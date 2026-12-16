@@ -29,6 +29,7 @@
 
     <section class="intro" aria-label="Cloudy voice assistant for Mac">
       <h1><img src="assets/cloudy.webp" width="1774" height="887" alt="Cloudy!" fetchpriority="high"></h1>
+      <p class="byline">by Sonu Kumar</p>
       <p class="tagline">One voice. Four windows.</p>
       <a class="primary" href="https://github.com/sonukumar-87/Cloudy" target="_blank" rel="noopener noreferrer">View on GitHub</a>
       <div class="story-links">
@@ -100,15 +101,15 @@
         </svg>
       </h2>
       <figure class="settings">
-        <a class="settings-frame" href="assets/agents.png" aria-describedby="settings-caption">
+        <a class="settings-frame" href="assets/cloudy-settings.webp" aria-describedby="settings-caption">
           <svg class="rays" viewBox="0 0 96 78" aria-hidden="true">
             <path d="M60 60 80 18 94 30 66 64Z M41 46 38 2 55 3 47 46Z M26 55 2 33 12 22 31 51Z"/>
           </svg>
-          <img src="assets/agents.png" width="1140" height="1130" loading="lazy"
-            alt="Cloudy’s Agents settings with a local model selected, Work in the background available and Include recent motion off.">
+          <img src="assets/cloudy-settings.webp" width="1456" height="1324" loading="lazy"
+            alt="Cloudy’s complete Agents and MCP window with the cloud mascot, model choices and Fully local selected.">
           <span class="reader">Open the full-size screenshot</span>
         </a>
-        <figcaption id="settings-caption">Settings <span aria-hidden="true">›</span> Agents <span aria-hidden="true">›</span> Work in the background</figcaption>
+        <figcaption id="settings-caption">Settings <span aria-hidden="true">›</span> Agents <span aria-hidden="true">›</span> Models</figcaption>
       </figure>
       <ul class="requests" role="list">
         <li>
@@ -133,6 +134,33 @@
         </li>
       </ul>
     </div>
+    <section class="in-three" aria-labelledby="steps-title">
+      <h2 id="steps-title">Your first move</h2>
+      <ol>
+        <li><img src="assets/01-choose-a-model.webp" alt="1. Choose a model. Cloudy points to Fully local." width="1200" height="1080"><p>Use your ChatGPT plan or keep tasks on your Mac with <strong>Fully local</strong>.</p></li>
+        <li><img src="assets/02-speak-a-task.webp" alt="2. Speak a task. Cloudy listens for a chess request." width="1200" height="1080"><p>With Chess open, tap the mic and say <strong>“Play chess while I work.”</strong></p></li>
+        <li><img src="assets/03-keep-working.webp" alt="3. Keep working. A poster and a chess game sit side by side." width="1200" height="1080"><p>Keep editing your poster while Cloudy plays in <strong>another window</strong>.</p></li>
+      </ol>
+    </section>
+    <section id="knight-shift" class="film" aria-labelledby="film-title">
+      <div class="film-copy">
+        <p class="film-timing">Short film &nbsp; / &nbsp; 50 seconds</p>
+        <h2 id="film-title">Knight <br>Shift</h2>
+        <p>A poster to finish. A chess game to win. Watch Cloudy sacrifice a queen, then draw the winning move right on the board.</p>
+        <p class="film-note" id="production">A staged puzzle using Cloudy’s Mac interface, local chess engine and drawing tools. Animated in Blender with AI narration.</p>
+      </div>
+      <div class="film-screen">
+        <video controls playsinline preload="none" width="1280" height="720" aria-label="Knight Shift, a Cloudy short film" aria-describedby="production" poster="assets/knight-shift.webp">
+          <source src="assets/knight-shift.mp4" type="video/mp4">
+          <track kind="captions" label="English" srclang="en" src="assets/knight-shift.en.vtt">
+          <a href="assets/knight-shift.mp4">Watch Knight Shift</a>
+        </video>
+        <button type="button" class="watch-film" hidden aria-label="Watch Knight Shift, 50 seconds">
+          <img src="assets/knight-shift.webp" width="1280" height="720" alt="">
+          <span><svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M4 3q0-2 2-1l12 7q2 1 0 2L6 18q-2 1-2-1Z"/></svg>Watch Knight Shift</span>
+        </button>
+      </div>
+    </section>
     <footer class="footnote">
       <p><img src="assets/mark.svg" width="36" height="28" alt="">Apple silicon <span aria-hidden="true">·</span> macOS 26 or later</p>
       <a href="https://github.com/sonukumar-87/Cloudy#build-on-your-mac" target="_blank" rel="noopener noreferrer">Mac setup guide

@@ -2,7 +2,7 @@
 
 **A second cursor for your Mac.** Ask Cloudy to explain something on screen, arrange a window, or play a game of chess while you finish a poster.
 
-[Visit Cloudy](https://cloudy-for-mac.netlify.app/) · [Build on your Mac](#build-on-your-mac) · [User guide](CLOUDY.md) · [Benchmarks](BENCHMARKS.md) · [Window tools](tools/WindowMCP/README.md)
+[Visit Cloudy](https://cloudy-for-mac.netlify.app/) · [Watch the 50-second film](https://cloudy-for-mac.netlify.app/#knight-shift) · [Build on your Mac](#build-on-your-mac) · [User guide](CLOUDY.md) · [Benchmarks](BENCHMARKS.md) · [Window tools](tools/WindowMCP/README.md)
 
 [![Three illustrated steps showing Cloudy’s model picker, a voice command and two windows side by side](Website/assets/cloudy-guide.webp)](https://cloudy-for-mac.netlify.app/#how-it-works)
 
