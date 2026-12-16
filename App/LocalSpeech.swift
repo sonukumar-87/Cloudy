@@ -102,6 +102,7 @@ final class SpeechPipe:@unchecked Sendable {
     typealias Decode = @Sendable (Data?) async throws -> String
     var ready:()->Void = {}
     var failure:()->Void = {}
+    var empty:(Int)->Void = {_ in}
     var output:(String,Bool,VoiceExcerpt?,Int)->Void = {_,_,_,_ in}
     private let decode:Decode
     private let shutdown:()->Void
@@ -193,7 +194,12 @@ final class SpeechPipe:@unchecked Sendable {
                         MicTrace.shared.event("parakeet_final_ms",elapsed)
                         prefix=""
                     }
-                    guard line.contains(where:{$0.isLetter || $0.isNumber}) else {continue}
+                    guard line.contains(where:{$0.isLetter || $0.isNumber}) else {
+                        // An empty decode still retires the cut. Never use
+                        // a provisional guess as the missing instruction.
+                        if final {empty(item.range.upperBound)}
+                        continue
+                    }
                     if final || (item.id==id && start != nil) {
                         output(line,final,item.excerpt,item.range.upperBound)
                     }
@@ -215,7 +221,7 @@ final class SpeechPipe:@unchecked Sendable {
         work?.cancel()
         requests.removeAll()
         start=nil;prefix=""
-        ready={};failure={};output={_,_,_,_ in}
+        ready={};failure={};empty={_ in};output={_,_,_,_ in}
         shutdown()
     }
 }

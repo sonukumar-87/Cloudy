@@ -497,6 +497,28 @@ extension LiveMenu {
                           submenuIndices:branches)
             return Row(node:node,item:item,children:data[6] as? [AXUIElement] ?? [])
         }
+        // The explicit menu path is the command. Do not infer a keyboard
+        // equivalent from a partial catalog or traverse page/history entries.
+        func tabCommand(_ action:NativeShortcut) -> Item? {
+            let names=LiveMenu.tabBranches(for:action)
+            guard !names.isEmpty else {return nil}
+            let top=roots()
+            guard (2...24).contains(top.count) else {return nil}
+            var options=[Item]()
+            for (i,element) in top.enumerated() where i>=2 {
+                guard let (title,menu)=root(element),names.contains(title.lowercased()) else {continue}
+                let entries=children(menu)
+                guard entries.count<=120 else {return nil}
+                for (j,node) in entries.enumerated() {
+                    guard active else {return nil}
+                    guard let option=row(node,indices:[i,j],path:[title],branches:[]),
+                          option.children.isEmpty,option.item.offered else {continue}
+                    options.append(option.item)
+                }
+            }
+            guard complete,active else {return nil}
+            return LiveMenu.directTab(action,items:options,pid:pid)
+        }
         func read(goal:String)->[Item] {
             var branches=[(AXUIElement,[Int],[String])]()
             // Skip Apple. Limit the app and Window menus to fixed commands
@@ -564,6 +586,24 @@ extension LiveMenu {
             }
             throw AgentFailure.stale
         }
+    }
+
+    static func tabBranches(for action:NativeShortcut)->Set<String> {
+        switch action {
+        case .newTab:["file"]
+        case .nextTab,.previousTab:["tab","window"]
+        default:[]
+        }
+    }
+    static func directTab(_ action:NativeShortcut,items:[Item],pid:pid_t)->Item? {
+        let roots=tabBranches(for:action)
+        let direct=items.filter{$0.path.count==2 && roots.contains($0.path[0].lowercased())}
+        guard let i=index(of:action,in:direct,pid:pid),!direct[i].checked else {return nil}
+        return direct[i]
+    }
+    @concurrent static func tabCommand(_ action:NativeShortcut,pid:pid_t) async ->Item? {
+        guard pid>0,AXIsProcessTrusted(),!Task.isCancelled else {return nil}
+        return Reader(pid:pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(120))).tabCommand(action)
     }
 
     @concurrent static func scan(pid:pid_t,budget:Duration = .milliseconds(85),goal:String="") async -> Catalog {
@@ -656,10 +696,10 @@ extension LiveMenu {
     /// Re-read the observed path, enabled state, mark, identity and binding.
     /// If a chord may have been sent, never also press the menu as a retry.
     @MainActor static func perform(_ item:Item,in catalog:[Item],lease:FocusLease,
-                   input:DesktopInput,validate:()throws->Void) async throws -> String {
+                   input:DesktopInput,directMenu:Bool=false,validate:()throws->Void) async throws -> String {
         guard item.pid==lease.pid,catalog.contains(item) else {throw AgentFailure.invalid}
         try validate()
-        let mayType=unambiguous(item,in:catalog,complete:true) ? await currentKeyIsUnique(item):false
+        let mayType = !directMenu && unambiguous(item,in:catalog,complete:true) ? await currentKeyIsUnique(item):false
         try Task.checkCancellation()
         try validate()
         let target=try Reader(pid:lease.pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(110))).resolve(item)

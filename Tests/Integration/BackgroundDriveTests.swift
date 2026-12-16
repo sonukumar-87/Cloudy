@@ -16,6 +16,16 @@ import Testing
         let offset=view.offsetBy(dx:-1890,dy:-800)
         #expect(WindowWorkspaceAX.projectedCenter(CGPoint(x:-1356,y:155),in:offset) == CGPoint(x:-1356,y:444))
     }
+    @Test func offCenterTipCandidatesFollowTheProjectedBoardPitch() {
+        let p=CGPoint(x:-1154,y:416),neighbor=CGPoint(x:-1154,y:366)
+        let grid=[p,neighbor,CGPoint(x:-1205,y:416)]
+        let tips=WindowWorkspaceAX.tipCandidates(p,neighbor:neighbor,grid:grid)
+        #expect(tips.first==CGPoint(x:-1154,y:431))
+        #expect(tips.contains(CGPoint(x:-1139,y:401)))
+        #expect(!tips.contains(p))
+        #expect(WindowWorkspaceAX.tipCandidates(p,neighbor:nil,grid:[p]).isEmpty)
+    }
+
     final class Surface:WindowSurface {
         var actions=[String]()
         var watched=0

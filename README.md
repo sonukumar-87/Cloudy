@@ -12,8 +12,8 @@
 | --- | --- |
 | “Show me where to change the font.” | Pick **Guide**. Cloudy can point to a control while you do the clicking. |
 | “Summarize this window in three points.” | Pick **Private**, choose an open window and review what the selected model can see. |
-| “Play chess while I work.” | Open Apple Chess, start a game and select **Background**. Install the optional Stockfish engine first. |
-| “Put Chrome on the left half.” | Choose **Foreground** for desktop control. Moving the mouse or typing can interrupt a foreground task. |
+| “Play chess while I work.” | Install Stockfish and use **Automatic** with an Apple Chess computer game. Say “Go faster” while it plays. |
+| “Put Chrome on the left half.” | Use **Automatic** for desktop control. Moving the mouse or typing can interrupt a foreground task. |
 | “Underline that heading.” | With the document visible, ask for an on-screen annotation to leave the document unchanged. |
 
 Background jobs can use up to four supported apps at once, one process per job. Keep the target windows open and unminimized. Two browser tabs in one process cannot run independently. Some apps expose too few controls to work in the background.
@@ -24,7 +24,7 @@ Background jobs can use up to four supported apps at once, one process per job. 
   <a href="Website/assets/cloudy-settings.webp"><img src="Website/assets/cloudy-settings.webp" width="580" alt="Full Cloudy settings window showing the cloud mascot, model cards, sidebar and motion option"></a>
 </p>
 
-* **ChatGPT plan** uses a signed-in Codex CLI. Check for **Signed in** in Welcome. Requests and any selected screen context go to OpenAI under your plan limits.
+* **ChatGPT plan** uses a signed-in Codex CLI. Check for **Signed in** in Welcome. Choose the Codex model in **Settings → Agents → Models**. Requests and any selected screen context go to OpenAI under your plan limits.
 * **Fully local** runs a downloaded Qwen model on this Mac. You can also connect an existing local server. See [local setup and storage](docs/local-setup.md).
 * **API providers** can use your own key. Choose **Settings → Agents → Models → Add model** to fetch compatible models. Check the destination before sharing windows.
 

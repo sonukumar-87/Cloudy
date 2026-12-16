@@ -290,6 +290,7 @@ struct WindowActionReceipt:Encodable,Sendable {
         awaitingChange=nil
         surface.close()
     }
+    func menuPlan(for request:String)->String? {(surface as? WindowMenuSurface)?.menuPlan(for:request)}
     func rankMenus(for request:String) {(surface as? WindowMenuSurface)?.focusSearch(request)}
     var compactPictures:Bool {(surface as? WindowMenuSurface)?.usesCompactPictures==true}
     func startLocalMatch() {(surface as? WindowMenuSurface)?.startLocalMatch()}

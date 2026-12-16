@@ -5,6 +5,148 @@ import AssistantControl
 @testable import DesktopAssistant
 
 struct NativeShortcutTests {
+    @MainActor private final class Application:ShortcutApplication {
+        let processIdentifier:pid_t
+        let bundleIdentifier:String?
+        var activations=0
+        var acceptsActivation=true
+        init(_ pid:pid_t,_ host:NativeShortcut.Host) {
+            processIdentifier=pid
+            bundleIdentifier=host.rawValue
+        }
+        func activateForShortcut()->Bool {
+            activations+=1
+            return acceptsActivation
+        }
+    }
+
+    private func newTab(pid:pid_t,key:String="t",row:Int=2,checked:Bool=false)->LiveMenu.Item {
+        .init(pid:pid,indices:[2,row],path:["File","New Tab"],binding:.init(key,modifiers:0),
+              checked:checked,identity:row,enabled:true)
+    }
+
+    @MainActor @Test func namedNewTabWaitsForExactlyOneBrowserThenUsesItsLiveBinding() async throws {
+        let safari=Application(41,.safari),chrome=Application(42,.chrome)
+        guard case let .shortcut(action,target)=InstantCommand.parse("Open a new tab in Chrome.") else {
+            Issue.record("Expected the native shortcut path")
+            return
+        }
+        var front=safari
+        var waits=0
+        let request=NativeShortcut.Request(action:action,app:target)
+        let recipient=try await request.recipient(allowActivation:true,focused:{front},running:{host in
+            #expect(host == .chrome)
+            return [chrome]
+        },wait:{_ in
+            waits+=1
+            if waits==2 {front=chrome}
+        })
+        #expect(recipient === chrome && waits==2)
+        #expect(chrome.activations==1 && safari.activations==0)
+        let remapped=newTab(pid:42,key:"h")
+        var retries=0
+        let menu=try await action.menu(pid:recipient.processIdentifier,first:.init(items:[],complete:false,bindings:[])) {
+            retries+=1
+            return .init(items:[newTab(pid:41),remapped],complete:true,bindings:[remapped.binding!])
+        }
+        #expect(retries==1 && menu.observed==remapped)
+        #expect(menu.observed?.binding?.lines=="hold command\npress h\nrelease")
+    }
+
+    @MainActor @Test func yieldingComposerDoesNotForceAScreenRequestOrReopenTheBrowser() async throws {
+        let chrome=Application(42,.chrome)
+        for goal in ["Open a new tab","In Chrome, open a new tab","Zoom in","Focus the address bar"] {
+            let request=try #require(NativeShortcut.request(goal))
+            var reads=0
+            let recipient=try await request.recipient(allowActivation:false,focused:{
+                reads+=1
+                if reads==1 {throw AgentFailure.inactive}
+                return chrome
+            },running:{_ in Issue.record("Already focused");return []},wait:{_ in})
+            #expect(recipient === chrome && reads==2)
+        }
+        #expect(chrome.activations==0)
+    }
+
+    @MainActor @Test func unsafeOrAmbiguousTargetsCannotAcquireFocus() async throws {
+        let notes=Application(41,.notes),chrome=Application(42,.chrome),other=Application(43,.chrome)
+        for goal in ["New tab","Close this tab in Chrome","In Chrome go back","New document in Pages"] {
+            let request=try #require(NativeShortcut.request(goal))
+            await #expect(throws:InstantCommand.Fallback.self) {
+                try await request.recipient(allowActivation:true,focused:{notes},running:{_ in Issue.record("Unexpected switch");return [chrome]})
+            }
+        }
+        let request=try #require(NativeShortcut.request("Open a new tab in Chrome"))
+        await #expect(throws:AgentFailure.privateInput) {
+            try await request.recipient(allowActivation:true,focused:{throw AgentFailure.privateInput},running:{_ in [chrome]})
+        }
+        await #expect(throws:AgentFailure.inactive) {
+            try await request.recipient(allowActivation:true,focused:{notes},running:{_ in [chrome,other]})
+        }
+        await #expect(throws:InstantCommand.Fallback.self) {
+            try await request.recipient(allowActivation:true,focused:{notes},running:{_ in [notes]})
+        }
+        #expect(chrome.activations==0 && other.activations==0 && notes.activations==0)
+    }
+
+    @MainActor @Test func namedBrowserRequiresPermissionToChangeTheForeground() async throws {
+        let safari=Application(41,.safari),chrome=Application(42,.chrome)
+        let request=try #require(NativeShortcut.request("Open a new tab in Chrome"))
+        await #expect(throws:InstantCommand.Fallback.self) {
+            try await request.recipient(allowActivation:false,focused:{safari},running:{_ in
+                Issue.record("A foreground switch was not authorized")
+                return [chrome]
+            })
+        }
+        var front=safari
+        let target=try await request.recipient(allowActivation:true,focused:{front},running:{_ in
+            front=chrome
+            return [chrome]
+        })
+        #expect(target === chrome && chrome.activations==0 && safari.activations==0)
+    }
+
+    @MainActor @Test func activationFailureTimeoutAndFocusTheftNeverRetryOrRedirect() async throws {
+        let safari=Application(41,.safari),chrome=Application(42,.chrome),other=Application(43,.chrome)
+        let request=try #require(NativeShortcut.request("In Chrome, make another tab"))
+        chrome.acceptsActivation=false
+        await #expect(throws:AgentFailure.inactive) {
+            try await request.recipient(allowActivation:true,focused:{safari},running:{_ in [chrome]},wait:{_ in Issue.record("Activation refused")})
+        }
+        chrome.acceptsActivation=true
+        await #expect(throws:AgentFailure.inactive) {
+            try await request.recipient(allowActivation:true,focused:{safari},running:{_ in [chrome]},wait:{_ in})
+        }
+        var front=safari
+        await #expect(throws:AgentFailure.stale) {
+            try await request.recipient(allowActivation:true,focused:{front},running:{_ in [chrome]},wait:{_ in front=other})
+        }
+        #expect(chrome.activations==3 && safari.activations==0 && other.activations==0)
+    }
+
+    @MainActor @Test func partialOrConflictingMenusCannotAuthorizeDefaultKeys() async throws {
+        let tab=newTab(pid:42)
+        let partial=LiveMenu.Catalog(items:[tab],complete:false,bindings:[tab.binding!])
+        let complete=LiveMenu.Catalog(items:[tab],complete:true,bindings:[tab.binding!])
+        let menu=try await NativeShortcut.newTab.menu(pid:42,first:complete) {
+            Issue.record("Complete menus should not be scanned twice before dispatch")
+            return partial
+        }
+        #expect(menu.observed==tab)
+        for scan in [partial,.init(items:[tab,newTab(pid:42,row:3)],complete:true,bindings:[]),
+                     .init(items:[newTab(pid:42,checked:true)],complete:true,bindings:[]),
+                     .init(items:[],complete:true,bindings:[tab.binding!])] {
+            await #expect(throws:InstantCommand.Fallback.self) {
+                try await NativeShortcut.newTab.menu(pid:42,first:scan) {scan}
+            }
+        }
+        await #expect(throws:AgentFailure.stale) {
+            try await NativeShortcut.newTab.menu(pid:42,first:partial) {
+                .init(items:[],complete:true,bindings:[])
+            }
+        }
+    }
+
     @Test func completeRequestsProduceOneBalancedChord() throws {
         let examples:[(String,NativeShortcut,String)] = [
             ("Open the new tab.",.newTab,"t"),
@@ -79,6 +221,23 @@ struct NativeShortcutTests {
         #expect(NativeShortcut.request("Open Chrome and make another tab")?.plan(for:.chrome) == nil)
         #expect(NativeShortcut.request("Make a new note")?.plan(for:.textEdit) == nil)
         #expect(NativeShortcut.request("Make a new document")?.plan(for:.notes) == nil)
+    }
+
+    @MainActor @Test func tabReceiptStopsOnAWindowSwitchOrLostForeground() async throws {
+        let before=try #require(BrowserTabState(pid:42,window:9,count:1,selected:0))
+        var reads=0
+        let confirmed=try await before.verify(.newTab,read:{pid in
+            reads+=1
+            return BrowserTabState(pid:pid,window:reads==1 ? 10:9,count:2,selected:1)
+        },check:{})
+        #expect(!confirmed && reads==1)
+        var active=true
+        await #expect(throws:AgentFailure.stale) {
+            try await before.verify(.newTab,read:{pid in
+                active=false
+                return BrowserTabState(pid:pid,window:9,count:2,selected:1)
+            },check:{if !active {throw AgentFailure.stale}})
+        }
     }
 
     @Test func tabCountAndSelectionBelongToOneWindowAndCannotBeReplayed() throws {

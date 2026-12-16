@@ -12,10 +12,12 @@ import SwiftUI
     @State private var saveFailed = false
 
     private enum Mode: String, CaseIterable {
+        // Preserve the existing desktop mode identifier across upgrades.
+        case foreground = "Foreground"
         case background = "Background"
         case guide = "Guide"
         case privateWindow = "Private"
-        case foreground = "Foreground"
+        var title: String {self == .foreground ? "Automatic" : rawValue}
 
         var symbol: String {
             switch self {
@@ -28,16 +30,16 @@ import SwiftUI
 
         var detail: String {
             switch self {
-            case .background: "Works in another window while you use your Mac."
+            case .background: "Keep tasks in separate windows. Name the app in your request."
             case .guide: "Reads and points only. You do all the clicking and typing."
             case .privateWindow: "Cloudy can see and use only the window you pick."
-            case .foreground: "Controls your desktop with the mouse and keyboard."
+            case .foreground: "Uses your active app and runs supported tasks like Chess alongside it."
             }
         }
     }
 
     private var colors: SurfaceColors { SurfaceColors(scheme) }
-    private var mode: Mode { Mode(rawValue: store.value("workMode")) ?? .background }
+    private var mode: Mode { Mode(rawValue: store.value("workMode")) ?? .foreground }
     private var hub: AgentHub? {
         guard let hub = session.hub, hub.owner == store.profile else { return nil }
         return hub
@@ -75,7 +77,7 @@ import SwiftUI
             } else if !canPick {
                 hint("End window tasks and MCP sessions before changing Private access.")
             } else if mode == .foreground {
-                hint("Click or type to pause control. Switch to Guide for pointers only.")
+                hint("You can keep working during background tasks. Your input pauses desktop control.")
             }
         }
         .multilineTextAlignment(.leading)
@@ -108,9 +110,9 @@ import SwiftUI
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 7) {
-                        Text(option.rawValue).font(.body.weight(.semibold))
-                        if option == .background || option == .foreground {
-                            Text(option == .background ? "Default" : "Optional")
+                        Text(option.title).font(.body.weight(.semibold))
+                        if option == .foreground {
+                            Text("Default")
                                 .font(.caption).foregroundStyle(colors.footnote)
                         }
                     }

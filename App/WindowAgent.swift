@@ -52,7 +52,7 @@ extension WindowWorkspace:WindowSurface {
     @ObservationIgnored private var planning:Task<String,Error>?
     @ObservationIgnored private var executing:Task<WindowBatch.View,Error>?
     @ObservationIgnored private var speechHeld=false
-    @ObservationIgnored private var pace=TaskPace.normal
+    @ObservationIgnored private(set) var pace=TaskPace.normal
     @ObservationIgnored private var progress:[String]=[]
     @ObservationIgnored private var verifiedPressCount=0
     @ObservationIgnored var ended:()->Void={}
@@ -209,6 +209,11 @@ extension WindowWorkspace:WindowSurface {
                 continue
             }
             if let turn=state.sample.chessTurn,let result=turn.result,localGame != nil {
+                if verifiedMoves==0 {
+                    conclusion = .ask
+                    finish(false,"This game is over. Start a new computer game in Chess to play again.")
+                    return
+                }
                 finish(result==turn.player,result=="draw" ? "Draw." : result.capitalized+" won.")
                 return
             }
@@ -219,7 +224,7 @@ extension WindowWorkspace:WindowSurface {
             }) == true {
                 if status != "Waiting for the computer’s move" {reportGame("Waiting for reply")}
                 status="Waiting for the computer’s move"
-                try await Task.sleep(for:.milliseconds(160))
+                try await Task.sleep(for:.milliseconds(pace == .faster ? 70:160))
                 guard active,!paused,priorVersion==revision else {continue}
                 if try await batch.opponentStillPlaying() {continue}
                 state=try await batch.observe()
@@ -243,8 +248,9 @@ extension WindowWorkspace:WindowSurface {
             """
             status="Thinking"
             reportGame("Thinking locally")
-            let direct=managed ? try? LocalWindowPlanner(input).directButtonPlan() : nil
-            if direct==nil && vision && state.sample.image.isEmpty && batch.compactPictures {
+            let menu=steps==0 && !parseRetried && !validationRetried ? batch.menuPlan(for:request) : nil
+            let direct=menu ?? (managed ? try? LocalWindowPlanner(input).directButtonPlan() : nil)
+            if localGame==nil && direct==nil && vision && state.sample.image.isEmpty && batch.compactPictures {
                 state=try await batch.observe()
                 guard !state.sample.image.isEmpty else {throw WindowWorkspace.Failure.capture}
                 continue
@@ -255,7 +261,8 @@ extension WindowWorkspace:WindowSurface {
             let picture=vision ? state.sample.image:Data()
             let nextPlan=Task { @MainActor in
                 try Task.checkCancellation()
-                if let solver {return try await solver.plan(turnBoard)}
+                if let solver {return try await solver.plan(turnBoard,pace:self.pace)}
+                if let menu {return menu}
                 return try await planner(input,Self.instructions,picture)
             }
             planning=nextPlan

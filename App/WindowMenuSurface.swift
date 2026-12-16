@@ -11,6 +11,27 @@ import QuartzCore
     private let target:WindowWorkspace.Choice
     private let driver:WindowWorkspace
     private var offered:[LiveMenu.Item]=[]
+    private var preparedMenu:(goal:String,plan:String)?
+    func menuPlan(for request:String)->String? {
+        guard !windowOnly,!playing,preparedMenu?.goal==request else {return nil}
+        return preparedMenu?.plan
+    }
+
+    // Reuse the foreground vocabulary but resolve the *observed* menu path
+    // for this window. Never synthesize foreground input in this driver.
+    static func menuPlan(goal:String,target:WindowWorkspace.Choice,
+                         catalog:[LiveMenu.Item],offered:[LiveMenu.Item])->String? {
+        guard var words=NativeShortcut.words(goal) else {return nil}
+        for suffix in [["in","the","background"],["in","background"],["while","i","work"]] {
+            if words.suffix(suffix.count).elementsEqual(suffix) {words.removeLast(suffix.count);break}
+        }
+        guard let request=NativeShortcut.request(words.joined(separator:" ")),
+              let action=request.plan(for:target.shortcutHost),!action.needsObservation,
+              let match=LiveMenu.index(of:action,in:catalog,pid:target.pid),
+              catalog[match].backgroundEligible,!catalog[match].checked,
+              let slot=offered.firstIndex(of:catalog[match]) else {return nil}
+        return #"{"actions":[{"type":"press","index":\#(menuStart+slot)}]}"#
+    }
     private var goal=""
     static let menuStart=4001
     init(_ target:WindowWorkspace.Choice) {
@@ -37,6 +58,7 @@ import QuartzCore
     }
     func readWindow() async throws -> WindowSample {
         offered=[]
+        preparedMenu=nil
         if playing || windowOnly {return try await driver.readWindow()}
         let terms=goal
         let native=firstRead && driver.compactPicture && !target.appleChess && LocalWindowPlanner.canLookUpButton(terms)
@@ -58,6 +80,9 @@ import QuartzCore
         guard driver.hasMainMenu else {return snapshot}
         offered=Self.options(menu,pid:target.pid,goal:goal)
         guard !offered.isEmpty else {return snapshot}
+        if terms==goal,let plan=Self.menuPlan(goal:terms,target:target,catalog:menu,offered:offered) {
+            preparedMenu=(terms,plan)
+        }
         let labels=offered.enumerated().map { i,item in
             "[#\(Self.menuStart+i)] Menu "+WindowWorkspacePolicy.quoted(item.route)+(item.checked ? " checked":"")+" (press)"
         }.joined(separator:"\n")

@@ -329,6 +329,7 @@ import Observation
         let number:Int
         var interruption:String?
         var isDeferred = false
+        var afterWindow:UUID?
     }
     private var upcoming:[SpokenTurn] = []
     var queuedSpeech:[String] { upcoming.map(\.text) }
@@ -394,7 +395,13 @@ import Observation
                                  requestInContext:requestInContext,rejected:rejected)
     }
     func acceptLocalFinal(_ text:String,turn:Int,store:SettingsStore,accepted:VoiceIntent.Directive? = nil) {
-        defer { activeLoop?.speechEnded();heldWindow?.setSpeechHold(false);heldWindow=nil }
+        defer {
+            if handsFree?.hasNewerPreview(than:turn) != true {
+                activeLoop?.speechEnded()
+                heldWindow?.setSpeechHold(false)
+                heldWindow=nil
+            }
+        }
         MicTrace.shared.event("intent_received",turn)
         // Use the decision already made for this exact final. A second
         // context-free pass would lose a recovered request here.
@@ -445,6 +452,15 @@ import Observation
         let combined = SpeechPhrase.join(unfinished ?? "",words)
         let instruction = SpokenInstruction(combined)
         let plan = instruction.plan
+        // A background job can continue while the user asks for another
+        // action. Only explicit corrections or stop commands replace it.
+        if !agentActive, pausedRequest==nil, hub?.pinned==nil, hub?.controlledTask != nil,
+           let separate=instruction.parallelRequest {
+            clearPhrase()
+            lastVoiceTime=conversationNow()
+            receiveSpokenTurn(separate,store:store,turn:turn)
+            return
+        }
         let incompleteLater:Bool
         if case .later(let task)=plan { incompleteLater = task.isEmpty || SpeechPhrase.unfinished(task) }
         else {incompleteLater=false}
@@ -811,7 +827,11 @@ import Observation
     }
     private func enqueue(_ incoming:SpokenTurn,store:SettingsStore) {
         MicTrace.shared.event(incoming.isDeferred ? "defer_request" : "enqueue",upcoming.count+1)
-        upcoming.append(incoming)
+        var scheduled=incoming
+        if incoming.isDeferred && !agentActive && mode != .acting {
+            scheduled.afterWindow=hub?.controlledTask?.id
+        }
+        upcoming.append(scheduled)
         nextToClarify = incoming.number
         drainSpokenQueue(store)
     }
@@ -859,10 +879,16 @@ import Observation
         } else {drainSpokenQueue(store)}
     }
     private func drainSpokenQueue(_ store:SettingsStore) {
-        if upcoming.first?.isDeferred==true && hub?.controlledTask != nil {return}
-        guard handoff == nil,pausedRequest == nil,!queuedSpeech.isEmpty,!agentActive,canRecord(),draft.isEmpty,
+        guard handoff == nil,pausedRequest == nil,!upcoming.isEmpty,!agentActive,canRecord(),draft.isEmpty,
               mode == .draft || mode == .recording || mode == .transcribing else { return }
-        let next = upcoming.removeFirst()
+        // "After this" belongs to a specific job. It must not block the next
+        // unrelated instruction or wait for a different, newer window.
+        let live = Set(hub?.tasks.filter(\.active).map(\.id) ?? [])
+        guard let ready=upcoming.firstIndex(where: { turn in
+            guard let job=turn.afterWindow else {return true}
+            return !live.contains(job)
+        }) else {return}
+        let next = upcoming.remove(at:ready)
         let words = next.text
         let turn = next.number
         currentVoiceTurn = turn
@@ -885,7 +911,10 @@ import Observation
     private func resumeConversation(_ store:SettingsStore) {
         guard voiceTask,!busy,canAsk,canRecord() else { return }
         if handsFree != nil {lastVoiceTime = conversationNow()}
-        if !queuedSpeech.isEmpty { drainSpokenQueue(store); return }
+        if !upcoming.isEmpty {
+            drainSpokenQueue(store)
+            if busy || !draft.isEmpty {return}
+        }
         guard handsFree != nil else { return }
         mode = .recording
         cue(.listening)
@@ -917,6 +946,19 @@ import Observation
     }
     #endif
     func connectVoicePolicy(_ input:VoiceSession,store:SettingsStore) {
+        input.onEmptyResult = { [weak self] in
+            guard let self,!self.hasOngoingTask else {return}
+            self.signalControl("Didn’t catch that")
+        }
+        input.onFocusMiss = { [weak self] reason in
+            guard let self,!self.agentActive else {return}
+            switch reason {
+            case .otherSpeaker: self.signalControl("Voice didn’t match")
+            case .multipleSpeakers: self.signalControl("Voices overlapped")
+            case .unclearSpeaker: self.signalControl("Couldn’t hear clearly")
+            default: break
+            }
+        }
         input.onMiss = { [weak self] in
             guard let self,!self.hasOngoingTask else {return}
             self.signalControl("For me? Say “Cloudy”")
@@ -990,6 +1032,21 @@ import Observation
         let profile = store.profile
         let input = VoiceSession()
         bindLiveVoice(input,store:store,reference:reference)
+        // A dropped input tap must not end a long desktop task. Reopen only
+        // this same mic once per outage and retire its old decoder first.
+        var lastReconnect:ContinuousClock.Instant?
+        input.onCaptureStall = { [weak self,weak input] in
+            guard let self,let input,handsFree === input,!generated,autoAsk,
+                  !switchingInput,heldKey==nil,heldRelease==nil,
+                  canRecord(),store.profile==profile,let uid=recording?.selectedDevice,
+                  AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return false}
+            let now=ContinuousClock.now
+            if let lastReconnect,lastReconnect.duration(to:now) < .seconds(15) {return false}
+            lastReconnect=now
+            signalControl("Reconnecting mic")
+            switchInput(uid,reconnect:true)
+            return true
+        }
         input.onWords = { [weak self,weak input] turn,text in
             guard let self,let input,handsFree === input,store.profile == profile,allowed(text),expected(text) else {return}
             if heldKey==generation {
@@ -1304,7 +1361,7 @@ import Observation
                 let result:MacActions.Result
                 if let runInstant {result = try await runInstant(command)}
                 else if let run,case .open(let name) = command {result = try await run(.app(name))}
-                else {result = try await command.run()}
+                else {result = try await command.run(allowBrowserActivation:store.value("workMode")=="Foreground")}
                 guard generation == id,!Task.isCancelled else { return }
                 onStep(1,0,Int((DispatchTime.now().uptimeNanoseconds-start)/1_000_000))
                 if case .shortcut = command {MicTrace.shared.event("shortcut_sent",result.problem ? 0 : 1)}
@@ -1374,6 +1431,9 @@ import Observation
                 guard generation==token else {return}
                 guard hub.owner==store.profile,hub.profiles.selectedID==profile,hub.pinned==nil else {throw WindowPlanError.revised}
                 let job=try hub.submitAutomatic(goal,to:target)
+                for i in upcoming.indices where upcoming[i].isDeferred && upcoming[i].afterWindow==nil {
+                    upcoming[i].afterWindow=job.id
+                }
                 signalControl("Background · "+(target.name.components(separatedBy:" · ").first ?? "Window"))
                 lastSpokenRequest=goal
                 savedProgress=nil
@@ -1391,8 +1451,10 @@ import Observation
             } catch {
                 guard generation==token,!Task.isCancelled else {return}
                 notice=(error as? WindowDispatch.Failure)?.errorDescription ?? WindowAgent.reason(error)
-                signalControl("Check Agents & MCP")
+                signalControl(error is WindowDispatch.Failure ? "Check the target window" : "Check Agents & MCP")
+                if voiceTask {writeOnDisplay(notice)}
                 MicTrace.shared.event("background_unavailable")
+                onTaskEnd(false,0,0)
                 if voiceTask {draft=""}
             }
             mode = .draft
@@ -1539,6 +1601,15 @@ import Observation
             draft = lastCompletedRequest
             quick = InstantCommand.parse(draft)
         }
+        // A named inactive browser in Automatic can create a tab via
+        // its own menu without activating it or redirecting the user's keys.
+        if case .shortcut(.newTab,target:.some)=quick,let hub,
+           preferences.value("workMode")=="Foreground",injectedWorld==nil,runInstant==nil,
+           let request=WindowDispatch(draft,automatic:true),
+           let scope=request.independent(in:hub.runningApps(),front:hub.foregroundPID(),browserTab:true) {
+            background(scope,hub:hub,store:preferences)
+            return
+        }
         if let quick, quick != .again {
             pendingQuestion=false
             unresolvedGoal=nil
@@ -1603,14 +1674,21 @@ import Observation
     }
 
     private func startAgent(_ store:SettingsStore,start:UInt64) {
-        // Never turn a failed window lookup into global pointer control.
-        // Native open, ink and explicit single shortcuts are handled earlier.
+        // The persisted desktop mode is Automatic. Resolve a qualified
+        // independent app before starting any desktop input monitor.
+        if let hub,store.value("workMode")=="Foreground",injectedWorld==nil,
+           savedProgress==nil,let request=WindowDispatch(draft,automatic:true),
+           let scoped=request.independent(in:hub.runningApps(),front:hub.foregroundPID()) {
+            background(scoped,hub:hub,store:store)
+            return
+        }
+        // Never turn a failed explicit window lookup into desktop control.
         if let hub,store.value("workMode")=="Background",injectedWorld==nil {
             if let request=WindowDispatch(draft,automatic:true) {
                 background(request,hub:hub,store:store)
             } else {
                 mode = .draft
-                notice="Choose a window in Agents & MCP, or switch to Foreground in Settings."
+                notice="Name the app or choose Automatic in Settings → General."
                 if voiceTask {draft="";resumeConversation(store)}
                 relayout()
             }

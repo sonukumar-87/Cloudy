@@ -560,12 +560,18 @@ import Darwin
     }
 
     /// Local signed-app check. No API, global input, personal tabs or saved images.
-    /// Never play in an existing game. The read-only mode reports counts only.
+    /// Never play in an existing game. --restore-game temporarily restores
+    /// the docked board for a read-only check, then returns it to the Dock.
     static func boardCheck() async ->Int32 {
         var stage="preflight"
         do {
-            let recognizer=await VoiceCaption.installedRecognition(locale:LiveSpeechLocale.preferred())
-            print("Speech",recognizer?.modelLabel ?? "unavailable",recognizer?.locale.identifier ?? "none")
+            let locale=LiveSpeechLocale.preferred()
+            if LocalSpeechEngine.current(locale) == .parakeet {
+                print("Local speech",LocalSpeechEngine.installed ? "Parakeet v3":"unavailable")
+            } else {
+                let recognizer=await VoiceCaption.installedRecognition(locale:locale)
+                print("Local speech",recognizer?.modelLabel ?? "unavailable",recognizer?.locale.identifier ?? "none")
+            }
             let watch=try Guard()
             let running=NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.Chess")
             let move=CommandLine.arguments.contains("--opening-move")
@@ -573,17 +579,41 @@ import Darwin
             guard let request=WindowDispatch("Play chess and win"),
                   request.game?.path=="/System/Applications/Chess.app" else {throw Failure.bundle}
             stage="window"
-            let target=try await request.resolve()
+            let restore=CommandLine.arguments.contains("--restore-game") && !move
+            var minimized:AXUIElement?
+            if let existing=running.first {
+                minimized=try WindowDispatch.minimizedGame(existing)
+                print("Chess minimized",minimized != nil)
+            }
+            defer {
+                if restore,let minimized {
+                    let result=AXUIElementSetAttributeValue(minimized,kAXMinimizedAttribute as CFString,kCFBooleanTrue)
+                    print("Chess previous window state restored",result == .success)
+                }
+            }
+            let target=try await request.resolve(restoreGame:restore)
             guard let app=NSRunningApplication(processIdentifier:target.pid),
                   app.bundleURL?.path==request.game?.path,app.bundleIdentifier=="com.apple.Chess" else {throw Failure.identity}
             try await Task.sleep(for:.milliseconds(900))
             try watch.check()
             stage="observe"
-            if CommandLine.arguments.contains("--check-cursor") {
+            if CommandLine.arguments.contains("--check-cursor") || CommandLine.arguments.contains("--read-local-board") {
                 let probe=WindowWorkspace(target)
                 defer {probe.close()}
                 probe.startLocalMatch()
                 let sample=try await probe.snapshot()
+                if CommandLine.arguments.contains("--read-local-board") {
+                    guard let turn=sample.chessTurn,!turn.waiting,turn.result==nil else {
+                        print("Board read",sample.squares.count,"squares, picture bytes",sample.image.count,"turn known",sample.chessTurn != nil,"finished",sample.chessTurn?.result != nil,"no move sent")
+                        return sample.squares.count==64 && sample.image.isEmpty ? 0:1
+                    }
+                    let board=WindowSample(image:sample.image,text:sample.text,size:sample.size,squares:sample.squares,chessTurn:turn)
+                    let suggestion=try await LocalChess().plan(board,pace:.normal)
+                    let plan=try WindowPlan.parse(suggestion)
+                    try watch.check()
+                    print("Local board",sample.squares.count,"squares, picture bytes",sample.image.count,"planned actions",plan.actions.count,"no move sent")
+                    return sample.squares.count==64 && sample.image.isEmpty ? 0:1
+                }
                 let alignment=probe.boardAlignment(sample.squares)
                 print("Chess alignment",alignment.hits,"of",alignment.probes,"addressable squares, total",sample.squares.count)
                 try watch.check()

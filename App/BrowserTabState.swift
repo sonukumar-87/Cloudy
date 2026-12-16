@@ -106,12 +106,19 @@ struct BrowserTabState:Equatable,Sendable {
     }
     /// Retry read-only queries to tolerate a delayed tab strip. Never send a
     /// second keystroke. A possibly delivered command is not safe to replay.
-    @MainActor func verify(_ action:NativeShortcut,check:()throws->Void) async throws ->Bool {
+    @MainActor func verify(_ action:NativeShortcut,
+                           read:(pid_t) async -> Self? = {await Self.read(pid:$0)},
+                           check:()throws->Void) async throws ->Bool {
         for delay in [0,30,55,100,150] {
+            if delay>0 {try await Task.sleep(for:.milliseconds(delay))}
             try Task.checkCancellation()
             try check()
-            if delay>0 {try await Task.sleep(for:.milliseconds(delay))}
-            if let next=await Self.read(pid:pid),confirms(action,after:next) {
+            guard let next=await read(pid) else {continue}
+            // A switch to another window invalidates this receipt, even if
+            // the original window becomes focused again during the wait.
+            guard next.pid==pid,next.window==window else {return false}
+            if confirms(action,after:next) {
+                try Task.checkCancellation()
                 try check()
                 return true
             }

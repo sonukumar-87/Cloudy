@@ -179,7 +179,7 @@ private struct SetupNoCredentials: AgentCredentialStore {
     }
 
     @Test func backgroundRoutesANamedRequestWithoutAnExplicitModePhrase() async throws {
-        let f = try Fixture()
+        let f = try Fixture("Background")
         defer { f.hub.shutdown() }
         try #require(f.store.value("workMode") == "Background")
         let goal = "Compare the totals in Ledger"
@@ -205,7 +205,7 @@ private struct SetupNoCredentials: AgentCredentialStore {
     @Test func ambiguousOrMissingAutomaticTargetNeverFallsBackToDesktop() async throws {
         let goal = "Compare the totals in Ledger"
         for choices in [[target, sibling], [Choice]()] {
-            let f = try Fixture()
+            let f = try Fixture("Background")
             defer { f.hub.shutdown() }
             f.hub.findTarget = { try $0.choose(choices) }
             f.session.draft = goal

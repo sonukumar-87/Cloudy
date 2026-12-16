@@ -157,7 +157,15 @@ struct VoiceReference:Sendable {
 
     func compare(_ clip:VoiceFeatures?) -> Verdict {
         guard let clip,clip.seconds>=0.24 else {return .unclear}
-        if let stability=clip.consistency,stability<0.32 {return .mixed}
+        if let stability=clip.consistency,stability<0.32 {
+            // Phonetically different halves of one utterance can correlate
+            // poorly with one another. Require three independent matches to
+            // the enrolled reference before overruling that disagreement.
+            guard enrolled,let a=clip.leading,let b=clip.trailing,
+                  min(a.similarity(center),b.similarity(center))>=0.40,
+                  clip.whole.similarity(center)>=0.44 else {return .mixed}
+            return .accepted
+        }
         if let a=clip.leading,let b=clip.trailing,
            min(a.similarity(center),b.similarity(center)) < 0.21 {return .different}
         let threshold:Float

@@ -148,7 +148,9 @@ actor WindowWorkspaceAX {
     private static func align(_ grid:[String:CGPoint],view:CGRect,pid:pid_t)->[String:CGPoint] {
         let app=AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app,0.03)
-        let deadline=ContinuousClock.now.advanced(by:.milliseconds(120))
+        // A restored Metal board can take several frames to expose every
+        // square. This budget runs only on the first observation per layout.
+        let deadline=ContinuousClock.now.advanced(by:.milliseconds(420))
         func square(_ point:CGPoint)->String? {
             guard !Task.isCancelled,ContinuousClock.now<deadline,view.contains(point) else {return nil}
             var element:AXUIElement?,title:CFTypeRef?
@@ -162,17 +164,41 @@ actor WindowWorkspaceAX {
         let invert=sample.map {square($0.value) != $0.key} ?? true
         let positions=invert ? grid.mapValues{projectedCenter($0,in:view)} : grid
         var result=positions
+        // Check every square once before spending more of the time budget on
+        // perspective errors around the near and far ranks.
+        var misses=[(String,CGPoint,CGPoint?)]()
         for (key,point) in positions {
-            guard let other=square(point),other != key,let neighbor=positions[other] else {continue}
-            // Step away from the neighboring square, then confirm the tip.
-            // These points affect drawing only. Pressing uses the AX row.
-            for fraction:CGFloat in [0.25,0.45,0.65] {
-                let candidate=CGPoint(x:point.x+(point.x-neighbor.x)*fraction,
-                                      y:point.y+(point.y-neighbor.y)*fraction)
-                if square(candidate)==key {result[key]=candidate;break}
+            let hit=square(point)
+            if hit != key { misses.append((key,point,hit.flatMap{positions[$0]})) }
+        }
+        for (key,point,neighbor) in misses {
+            guard ContinuousClock.now<deadline,!Task.isCancelled else {break}
+            let candidates=tipCandidates(point,neighbor:neighbor,grid:Array(positions.values))
+            if let actual=candidates.first(where:{square($0)==key}) {result[key]=actual}
+            }
+        return result
+    }
+
+    // Hit-test fixed fractions of the local square pitch. Chess projects a
+    // tilted board, and a piece can occlude its square's nominal center.
+    // Only the drawing tip changes. The press always uses the AX button.
+    nonisolated static func tipCandidates(_ point:CGPoint,neighbor:CGPoint?,grid:[CGPoint])->[CGPoint] {
+        var points=[CGPoint]()
+        if let neighbor {
+            for fraction:CGFloat in [0.3,0.55,0.8,1] {
+                points.append(CGPoint(x:point.x+(point.x-neighbor.x)*fraction,
+                                      y:point.y+(point.y-neighbor.y)*fraction))
             }
         }
-        return result
+        guard let pitch=grid.map({hypot($0.x-point.x,$0.y-point.y)}).filter({$0>1 && $0.isFinite}).min() else {return points}
+        for offset in [0.3*pitch,0.6*pitch,0.9*pitch] {
+            for dy:CGFloat in [-1,1,0] {
+                for dx:CGFloat in [0,1,-1] where dx != 0 || dy != 0 {
+                    points.append(CGPoint(x:point.x+dx*offset,y:point.y+dy*offset))
+                }
+            }
+        }
+        return points
     }
 
     /// A polling hint only. Never refresh numbered controls or authorize

@@ -59,6 +59,148 @@ import Testing
         await Task.yield()
         #expect(calls==0)
     }
+    @Test func emptyFinalReleasesItsPreviewWithoutExecutingIt() async throws {
+        let decoder=LocalCaptionStream(decode:{pcm in
+            guard let pcm else {return ""}
+            return pcm.last == 0 ? "…" : "Open"
+        })
+        let input=VoiceSample(rate:16000)
+        let caption=VoiceCaption(engine:.parakeet,injected:decoder)
+        let session=VoiceSession()
+        var words=[String](),holds=[Bool]()
+        session.personalSpeech={_ in false}
+        session.onWords={_,text in words.append(text)}
+        session.holdChanged={holds.append($0)}
+        session.start(sample:input,prepared:caption,permitted:{true})
+        defer {session.stop()}
+        func send(_ data:Data) {
+            session.consumeSpeech(data,rate:16000,submit:{caption.feed($0,rate:16000)},
+                                  finalize:{caption.finalizePause(signalEnd:session.activity.signalEnd)})
+            caption.recoverFinal(signalEnd:session.activity.signalEnd)
+        }
+        for _ in 0..<2 {
+            send(Array(repeating:Int16(700),count:8000).withUnsafeBytes{Data($0)})
+            try await decoder.drain()
+            await session.waitForCaptions()
+            #expect(holds.last==true)
+            send(Data(count:VoiceExcerpt.rate*3))
+            try await decoder.drain()
+            await session.waitForCaptions()
+            #expect(holds.last==false)
+            #expect(words.isEmpty)
+        }
+        #expect(holds==[true,false,true,false])
+    }
+
+    @Test func missingPacketsSuspendOnlyTheFailedDecoderUntilReconnect() async throws {
+        let session=VoiceSession()
+        defer {session.stop()}
+        var errors=0,stalls=0,words=[String]()
+        session.onError={_ in errors+=1}
+        session.onCaptureStall={stalls+=1;return true}
+        session.personalSpeech={_ in false}
+        session.onWords={_,text in words.append(text)}
+        func prepared() -> VoiceCaption {
+            VoiceCaption(engine:.parakeet,injected:LocalCaptionStream(decode:{_ in ""}))
+        }
+        var first:VoiceCaption?=prepared()
+        session.start(sample:VoiceSample(rate:16000),prepared:first,permitted:{true})
+        let oldCallback=try #require(first?.update)
+        first=nil
+        let limit=ContinuousClock.now.advanced(by:.seconds(6))
+        while stalls==0 && errors==0 && ContinuousClock.now<limit {
+            try await Task.sleep(for:.milliseconds(25))
+        }
+        try #require(stalls==1 && errors==0)
+        // Both weak references can now be nil. That must not make an old
+        // decoder callback valid while the replacement is being prepared.
+        oldCallback("Stale request",true,nil,nil)
+        await session.waitForCaptions()
+        #expect(words.isEmpty)
+        let next=prepared()
+        session.replaceInput(VoiceSample(rate:16000),prepared:next)
+        next.update("Fresh request",true,nil,nil)
+        await session.waitForCaptions()
+        #expect(words==["Fresh request"])
+    }
+
+    @Test func captureOverrunCanReplaceInputWithoutRevivingOldCaptions() async throws {
+        let format=try #require(AVAudioFormat(standardFormatWithSampleRate:16000,channels:1))
+        let frame=try #require(AVAudioPCMBuffer(pcmFormat:format,frameCapacity:48001))
+        frame.frameLength=48001
+        frame.floatChannelData?[0].update(repeating:0.1,count:48001)
+        func prepared() -> VoiceCaption {
+            VoiceCaption(engine:.parakeet,injected:LocalCaptionStream(decode:{_ in ""}))
+        }
+        for recover in [true,false] {
+            let input=VoiceSample(rate:16000),first=prepared(),replacement=prepared()
+            let session=VoiceSession()
+            defer {session.stop()}
+            var errors=0,stalls=0,words=[String]()
+            session.onError={_ in errors+=1}
+            session.personalSpeech={_ in false}
+            session.onWords={_,text in words.append(text)}
+            if recover {
+                session.onCaptureStall={ [weak session] in
+                    stalls+=1
+                    session?.suspendInput()
+                    session?.replaceInput(VoiceSample(rate:16000),prepared:replacement)
+                    return true
+                }
+            }
+            session.start(sample:input,prepared:first,permitted:{true})
+            let late=first.update
+            input.append(frame)
+            #expect(input.lostAudio)
+            for _ in 0..<200 where stalls+errors==0 {try await Task.sleep(for:.milliseconds(5))}
+            late("Old request",true,nil,nil)
+            replacement.update("New request",true,nil,nil)
+            await session.waitForCaptions()
+            #expect(stalls == (recover ? 1:0))
+            #expect(errors == (recover ? 0:1))
+            #expect(words == (recover ? ["New request"]:[]))
+        }
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
+                   FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)))
+    func publicRecordingRepeatsAcrossALongRoomPauseOnOneWorker() async throws {
+        let file=try AVAudioFile(forReading:Self.root.appendingPathComponent(".build/voice-control/office/libri-test/1089-134691-0000.flac"))
+        let buffer=try #require(AVAudioPCMBuffer(pcmFormat:file.processingFormat,frameCapacity:AVAudioFrameCount(file.length)))
+        try file.read(into:buffer)
+        let channel=try #require(buffer.floatChannelData?[0])
+        let speech=(0..<Int(buffer.frameLength)).map{Int16(clamping:Int(channel[$0]*32767))}
+        let input=VoiceSample(rate:16000)
+        let decoder=LocalCaptionStream(directory:Self.root.appendingPathComponent("Build/LocalSpeech"))
+        let caption=VoiceCaption(engine:.parakeet,injected:decoder)
+        let session=VoiceSession()
+        let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
+        var results=[String](),errors=[String](),ready=0
+        session.recognizeVoice={try await encoder.extract($0)}
+        session.personalSpeech={_ in false}
+        session.onWords={_,text in results.append(text)}
+        session.onReady={ready+=1}
+        session.onError={errors.append($0)}
+        session.start(sample:input,prepared:caption,permitted:{true})
+        defer {session.stop()}
+        try await decoder.drain()
+        // Advance the audio clock through a gap longer than the PCM ring.
+        // Each decode must come from a new range even for identical words.
+        for seconds in [75,2] {
+            let pcm=speech+Array(repeating:Int16(60),count:VoiceExcerpt.rate*seconds)
+            for i in stride(from:0,to:pcm.count,by:1600) {
+                let block=pcm[i..<min(i+1600,pcm.count)].withUnsafeBytes{Data($0)}
+                session.consumeSpeech(block,rate:16000,submit:{caption.feed($0,rate:16000)},
+                                      finalize:{caption.finalizePause(signalEnd:session.activity.signalEnd)})
+                caption.recoverFinal(signalEnd:session.activity.signalEnd)
+            }
+            try await decoder.drain()
+            await session.waitForCaptions()
+            #expect(session.activity.idle)
+        }
+        #expect(ready==1 && errors.isEmpty)
+        #expect(results.map(SpeechPhrase.terms)==Array(repeating:["he","could","wait","no","longer"],count:2))
+    }
 
     // Use an existing public LibriSpeech recording. No microphone, API or task executor.
     @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&

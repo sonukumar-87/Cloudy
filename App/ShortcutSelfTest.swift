@@ -1,6 +1,7 @@
 #if DEBUG
 import AppKit
 import AssistantScreenText
+import AssistantCore
 import AssistantControl
 
 /// Exercise the production command path on a private, disposable Chrome
@@ -121,6 +122,9 @@ import AssistantControl
             defer {finish(browser,base:base)}
             let session=WindowAccessibilitySession()
             defer {session.finish()}
+            if !browser.isActive {
+                _=browser.activate(options:[])
+            }
             var ready=false
             for _ in 0..<55 {
                 try await Task.sleep(for:.milliseconds(120))
@@ -131,7 +135,7 @@ import AssistantControl
             }
             guard ready else {
                 let tree=tabs(browser)
-                print("Chrome fixture not ready",browser.isActive,tree?.count ?? -1,tree?.first ?? false)
+                print("Chrome fixture not ready",browser.isActive,tree?.count ?? -1,tree?.first ?? false,"terminated",browser.isTerminated,"launched",browser.isFinishedLaunching)
                 return 1
             }
             let mouse=CGEvent(source:nil)?.location
@@ -144,14 +148,61 @@ import AssistantControl
                 print("Chrome page button confirmed",receipt,"stationary",stationary)
                 guard receipt,stationary else {return 9}
             }
-            for (utterance,expected,first) in [("Open the new tab",2,false),("Go to the previous tab",2,true),
+            // Feed already-final command text through a single continuous
+            // session. No recording, speaker samples, or planner calls.
+            let suite="Cloudy.isolated.chrome."+UUID().uuidString
+            guard let defaults=UserDefaults(suiteName:suite) else {return 3}
+            defer {defaults.removePersistentDomain(forName:suite)}
+            let store=SettingsStore(defaults:defaults)
+            let composer=ComposerSession(respond:{_,_,_ in throw AgentFailure.invalid})
+            composer.canRecord={true}
+            let input=VoiceSession()
+            composer.bindLiveVoice(input,store:store,reference:nil)
+            defer {composer.stop()}
+            input.onWords={ n,text in
+                composer.acceptLocalFinal(text,turn:n,store:store,accepted:input.acceptedDirective)
+            }
+            var sent=[InstantCommand]()
+            var receipt:MacActions.Result?
+            composer.runInstant={action in
+                guard try AgentCapture.foreground().processIdentifier==pid,
+                      browser.isActive,!browser.isTerminated else {throw AgentFailure.inactive}
+                sent.append(action)
+                do {
+                    let result=try await action.run()
+                    receipt=result
+                    return result
+                } catch InstantCommand.Fallback.needsAgent {
+                    print("Local command required a screen recheck")
+                    throw AgentFailure.invalid
+                } catch let issue as AgentFailure {
+                    print("Local command failed",issue)
+                    throw issue
+                } catch let issue as DesktopInputFailure.AtLine {
+                    print("Local command failed",issue.reason)
+                    throw issue
+                } catch {
+                    print("Local command failed",String(describing:type(of:error)))
+                    throw error
+                }
+            }
+            for (utterance,expected,first) in [("Open a new tab in Chrome",2,false),("Go to the previous tab",2,true),
                                                 ("Go to the next tab",2,false),("Cloudy, make another tab",3,false),
                                                 ("In Chrome open the new tab",4,false)] {
                 try await Task.sleep(for:.milliseconds(175))
                 guard let action=InstantCommand.parse(utterance),case .shortcut=action,
                       try AgentCapture.foreground().processIdentifier==pid else {return 3}
                 let start=DispatchTime.now().uptimeNanoseconds
-                let status=try await action.run()
+                let before=sent.count
+                receipt=nil
+                input.receiveCaption(utterance,final:true)
+                await composer.waitForTask()
+                guard sent.count==before+1,sent.last==action,let status=receipt,
+                      composer.mode == .recording,composer.queuedSpeech.isEmpty else {
+                    print("Final command did not finish in the same session",before,sent.count,receipt != nil,composer.mode,composer.queuedSpeech.count)
+                    return 11
+                }
+                print("Final to shortcut return ms",(DispatchTime.now().uptimeNanoseconds-start)/1_000_000)
                 print("Chrome structural receipt",status.title)
                 if CommandLine.arguments.contains("--require-tab-receipt"), status.title != "Tab change verified" {return 10}
                 guard !status.problem else {return 4}

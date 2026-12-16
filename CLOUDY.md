@@ -13,14 +13,16 @@ Open **Welcome → Model**. Choose **ChatGPT plan** to use an existing Codex sig
 | OpenAI API key | Configure a key in Keychain, then select the API planner. Speech clips and hosted spoken replies are separate opt-ins under Voice. |
 | Other providers | Connect a compatible local or hosted endpoint. Fetch the models, pick a vision model for the main bar and check the recipient before continuing. An independently operated server may forward requests. |
 
+With ChatGPT plan selected, stop listening and finish active tasks. Open **Settings → Agents → Models → Codex model**. Keep the account default or choose one of the text-and-image models reported by the CLI. Refresh the list after a CLI or plan change. This sets the planner. **Voice** has its own recognition and spoken reply settings.
+
 If Codex shows signed out, sign in through Codex itself and click **Check again**. You can also run `codex login` with the CLI installed. An API-key login and a ChatGPT login are different. [OpenAI authentication](https://developers.openai.com/codex/auth/) · [Codex app-server](https://developers.openai.com/codex/app-server/)
 
 ## Choose a work mode
 
-- **Background** is the default. Name an open app in the request, or pick the exact window under **Agents → Background**. Keep it unminimized and switch to another app. If several windows match, pick one. One job runs per process, up to four. Two tabs in the same app cannot be independent jobs. Native app launches and single shortcuts can still change focus. For work confined to a selected window, use Private.
+- **Automatic** is the default for new setups. It handles ordinary desktop requests and sends supported jobs to a separate window. Try “Play chess while I work”. You can also name a unique inactive app, for example “Open a new tab in Chrome”. It needs one eligible window. A desktop request can share the active display and focused window text with the planner. Moving your mouse or typing interrupts desktop control. An independent window job can continue.
+- **Background** keeps window tasks separate. Name the open app or pick its window in **Agents → Background**. Keep it on the current desktop. When several windows match, choose one. Up to four processes can work at once. Tabs in one process cannot act as independent jobs. Native launches and some shortcuts can change focus. Choose Private for a hard window boundary.
 - **Guide** reads a current display screenshot and accessibility text, then gives advice and can point. You do the clicking and typing. The model can use the last six questions and answers, kept in memory for this destination. Stop or change destination to clear them.
 - **Private** requires an explicit window. Cloudy captures only that window and its accessibility rows, excluding the rest of the desktop and application-wide menus. A hosted planner still receives the selected content. Losing the target stops the job. Choose it again after a restart. Additional windows and MCP sharing require leaving Private.
-- **Foreground** is for tasks spanning apps and ordinary desktop control. The planner can receive the active display and focused window text. Move the pointer or type to interrupt. Keep sensitive content off that display.
 
 Tap your open shortcut to show the composer. Hold for at least 200 ms, wait for the microphone indicator, speak and release to submit. Control Space is the preferred shortcut. Check **Welcome → Shortcuts** for the binding registered on this Mac. If another app owns it, try Control Shift Space. For a longer conversation, click the mic. Press Escape twice within one second to stop Cloudy’s tasks, including background jobs and MCP sessions. Global detection requires macOS keyboard monitoring permission.
 
@@ -55,6 +57,8 @@ Keep `Build/LocalSpeech` next to the signed app and reopen it. The check verifie
 A complete short command can end after 295 ms of quiet. Dictation, an unfinished request, or a long stretch without a new caption can wait 1.25 seconds so you can take a breath. For a quick check, say “Open Notes and”, pause for one second, then say “write a shopping list”. Look for one task with both parts.
 
 **If the mic seems quiet**, watch the level bars as you speak. If they stay flat, check the input device and the input level in macOS Sound settings. If the bars move and no words appear, check the Dictation language. A short pause inside a request and a late caption are handled separately. The input level alone cannot tell who spoke.
+
+If a final caption fails the speaker check, Cloudy can show “Voice didn’t match” or “Voices overlapped”. An empty turn can show “Didn’t catch that”. A stalled live input gets a reconnect attempt on the same device. A deliberate pause in speech should leave the session listening.
 
 ### Hearing Cloudy’s replies
 
@@ -112,6 +116,8 @@ Open **Settings → Agents → Models → Add model**. Choose a provider, enter 
 ## Work while Cloudy works
 
 For an installed Mac game, try “Play chess and win” while working in another app. For another open app, name it and say “in the background”. Cloudy needs one identifiable document window and controls it can reach through macOS Accessibility. Two hidden tabs in the same browser process cannot run as independent agents.
+
+In Automatic, say “Go faster” during local Apple Chess to shorten the search budget and check sooner for an opponent move. Say “After this, open Notes” to wait for that game, or “Also open Notes” to start another request now. If Chess is in a different Space, bring its board to the current desktop. Other apps can cover it while it plays.
 
 To check progress, open **Settings → Agents → Background → Window tasks**. For Apple Chess, look for the number of verified moves and the latest two squares. An agent step can be a wait or an attempted move. The move count rises only when the source is empty and the expected piece appears at the destination. “Waiting for the computer’s move” means Cloudy is checking the board locally. Automatic turn detection uses the English title of a computer game. A completed task alone does not establish a win. Confirm the result in Chess.
 

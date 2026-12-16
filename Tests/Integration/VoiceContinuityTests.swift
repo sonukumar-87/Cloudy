@@ -311,6 +311,66 @@ import AssistantControl
         #expect(fixture.starts == 1)
         #expect(fixture.pauses == [79200])
     }
+    @Test func packetRoomNoiseAfterLoudSpeechDoesNotJoinRepeatedRequests() {
+        // A steady room can sit above the original gate for the entire
+        // pause. Include short ticks in the room and a real one-second breath.
+        let voice=level(48000,6000)
+        let room=level(1440,100)+level(160,210)
+        var breath=Data()
+        for _ in 0..<10 {breath+=room}
+        let request=voice+breath+level(8000,5000)
+        let gap=breath+breath+breath
+        let data=request+gap+request+gap
+        for packets in [[160],[157,1,713,53],[4000]] {
+            let fixture=PacketFixture()
+            fixture.feed(data,packets:packets)
+            #expect(fixture.sent==data)
+            #expect(fixture.starts==2)
+            #expect(fixture.pauses==[92000,212000])
+            #expect(fixture.voice.activity.idle)
+        }
+    }
+    @Test func packetShortCommandRearmsAfterRaisedNoiseAndThenQuietSpeech() {
+        let fixture=PacketFixture()
+        // The fast cut ends on a 5 ms half-window. Align the next onset
+        // with the detector's new 10 ms boundary.
+        fixture.feed(level(8000,6000)+level(32080,130))
+        #expect(fixture.starts==1 && fixture.pauses==[12720])
+        fixture.feed(level(16000,0)+level(4800,128)+level(6400,0))
+        #expect(fixture.starts==2)
+        #expect(fixture.pauses==[12720,65600])
+        #expect(fixture.voice.activity.idle)
+    }
+    @Test func packetDelayedFinalKeepsItsAcousticTurnAndTheNewPreview() async {
+        let fixture=PacketFixture(),voice=fixture.voice
+        voice.personalSpeech={_ in false}
+        var holds=[Bool](),turns=[Int](),visible=""
+        voice.holdChanged={holds.append($0)}
+        voice.onWords={turn,_ in turns.append(turn)}
+        voice.onDisplay={_,text,_ in visible=text}
+        // Some cuts have no words. The first final is from onset four,
+        // ending before the quiet padding, while seven is already speaking.
+        for _ in 1...6 {fixture.feed(level(3200)+level(4720,0))}
+        fixture.feed(level(3200))
+        voice.enqueueCaption("Open",final:false,audio:nil,endingAt:voice.activity.submitted)
+        await voice.waitForCaptions()
+        voice.enqueueCaption("Scroll down",final:true,audio:nil,endingAt:3*7920+3200)
+        await voice.waitForCaptions()
+        #expect(voice.activity.confirmed && visible=="Open")
+        #expect(holds==[true])
+        fixture.feed(level(4720,0)+level(3200))
+        voice.enqueueCaption("Open Notes",final:false,audio:nil,endingAt:voice.activity.submitted)
+        voice.enqueueCaption("Scroll down",final:true,audio:nil,endingAt:5*7920)
+        await voice.waitForCaptions()
+        #expect(voice.activity.confirmed && visible=="Open Notes")
+        #expect(holds==[true])
+        fixture.feed(level(4720,0))
+        voice.enqueueCaption("Open Notes",final:true,audio:nil,endingAt:8*7920)
+        await voice.waitForCaptions()
+        #expect(turns==[4,5,8])
+        #expect(holds==[true,false] && visible.isEmpty)
+        voice.stop()
+    }
     @Test func packetBreathAndPauseBoundariesSurviveResamplingAndBacklog() {
         // 100 ms speech, 180 ms breath, 60 ms speech and 295 ms quiet.
         // The next request begins inside the same input packet as the pause.
@@ -688,6 +748,47 @@ import AssistantControl
             }
         }
         #expect(starts == 50 && ends == 50 && !sample.lostAudio)
+    }
+    @Test func packetPrefetchSurvivesFourSecondsWithoutAMainActorPoll() throws {
+        let sample=VoiceSample(rate:16000)
+        let packets=VoicePacketBuffer(sample)
+        defer {packets.stop()}
+        let format=try #require(AVAudioFormat(standardFormatWithSampleRate:16000,channels:1))
+        let frame=try #require(AVAudioPCMBuffer(pcmFormat:format,frameCapacity:4000))
+        frame.frameLength=4000
+        let channel=try #require(frame.floatChannelData?[0])
+        var expected=Data()
+        for i in 1...16 {
+            let value=Float(i)/32
+            channel.update(repeating:value,count:4000)
+            sample.append(frame)
+            expected+=level(4000,Int16(value*32767))
+            // One quarter-second timer tick. The last block is still in
+            // the sample when the consumer resumes or releases the key.
+            if i<16 {packets.prefetch()}
+        }
+        sample.finishInput()
+        let batch=try #require(packets.take())
+        #expect(!sample.lostAudio && batch.allSatisfy{$0.1==16000})
+        #expect(batch.reduce(into:Data()){$0.append($1.0)}==expected)
+        #expect(packets.take()?.isEmpty==true)
+    }
+    @Test func packetBacklogCannotDispatchTruncatedAudioOrCrossAnInputChange() throws {
+        let format=try #require(AVAudioFormat(standardFormatWithSampleRate:16000,channels:1))
+        let frame=try #require(AVAudioPCMBuffer(pcmFormat:format,frameCapacity:4000))
+        frame.frameLength=4000
+        frame.floatChannelData?[0].update(repeating:0.1,count:4000)
+        let sample=VoiceSample(rate:16000)
+        let old=VoicePacketBuffer(sample)
+        for _ in 0..<25 {sample.append(frame);old.prefetch()}
+        #expect(old.take()==nil)
+        old.stop()
+        let next=VoicePacketBuffer(sample)
+        defer {next.stop()}
+        sample.append(frame)
+        old.prefetch()
+        #expect(old.take()==nil)
+        #expect(next.take()?.count==1)
     }
 
     @Test func overlappingTranscriptsPreserveSpokenOrder() async throws {

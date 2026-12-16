@@ -16,7 +16,18 @@ import Observation
     private(set) weak var latestAutomatic:WindowAgent?
     var controlledTask:WindowAgent? {
         if pinned != nil {return pinnedTask}
-        return latestAutomatic?.active == true ? latestAutomatic:nil
+        if let latestAutomatic, latestAutomatic.active {return latestAutomatic}
+        return tasks.first { $0.active && automaticIDs.contains($0.id) }
+    }
+    private var automaticIDs = Set<UUID>()
+    @ObservationIgnored var foregroundPID:()->pid_t? = {NSWorkspace.shared.frontmostApplication?.processIdentifier}
+    @ObservationIgnored var runningApps:()->[(pid:pid_t,name:String)] = {
+        NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .regular, !app.isTerminated, !app.isHidden,
+                  app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                  let name=app.localizedName else {return nil}
+            return (app.processIdentifier,name)
+        }
     }
     @ObservationIgnored var findTarget:@MainActor (WindowDispatch) async throws -> WindowWorkspace.Choice = {request in
         try await request.resolve()
@@ -24,6 +35,8 @@ import Observation
 
     @discardableResult func submitAutomatic(_ goal:String,to target:WindowWorkspace.Choice) throws -> WindowAgent {
         let job=try submit(goal,to:target,using:profiles.selectedID)
+        automaticIDs.formIntersection(tasks.filter(\.active).map(\.id))
+        automaticIDs.insert(job.id)
         latestAutomatic=job
         MicTrace.shared.event("background_started",running)
         return job
@@ -282,13 +295,40 @@ struct WindowDispatch {
     typealias Choice = WindowWorkspace.Choice
     let terms:[String]
     let game:URL?
+    private(set) var expectedProcess:pid_t?
+
+    // Only infer a destination from an explicit app qualifier. A reference
+    // to text, a document title or the name of the front app isn't enough.
+    func independent(in apps:[(pid:pid_t,name:String)],front:pid_t?, browserTab:Bool=false) -> Self? {
+        guard let front, front>0, game==nil, let first=terms.first,
+              browserTab || !["open","quit","close","launch","switch","show","activate","play","type","write","dictate","draw"].contains(first),
+              !terms.contains(where:{["then","while","instead","using","between","foreground","desktop"].contains($0)}) else {return nil}
+        let targets=apps.filter { app in
+            let tokens=SpeechPhrase.terms(app.name)
+            guard !tokens.isEmpty else {return false}
+            return Self.contains(terms,tokens) ||
+                (tokens.first=="google" && tokens.count>1 && Self.contains(terms,Array(tokens.dropFirst())))
+        }
+        guard targets.count==1,let target=targets.first,target.pid != front else {return nil}
+        let tokens=SpeechPhrase.terms(target.name)
+        let names=tokens.first=="google" && tokens.count>1 ? [tokens,Array(tokens.dropFirst())]:[tokens]
+        guard names.contains(where:{name in
+            ["in","inside"].contains { prep in
+                terms.suffix(name.count+1).elementsEqual([prep]+name) || terms.starts(with:[prep]+name)
+            }
+        }) else {return nil}
+        var scoped=self
+        scoped.expectedProcess=target.pid
+        return scoped
+    }
 
     enum Failure:LocalizedError {
-        case choose, missing
+        case choose, missing, boardUnavailable
         var errorDescription:String? {
             switch self {
             case .choose: "More than one window matches. Choose one in Agents & MCP."
-            case .missing: "Open the target in a separate window and choose it in Agents & MCP."
+            case .missing: "Name an open app, or choose Automatic in Settings → General."
+            case .boardUnavailable: "Bring the game window to this desktop and keep it open. You can work in another app."
             }
         }
     }
@@ -332,6 +372,7 @@ struct WindowDispatch {
 
     func choose(_ choices:[Choice],isDocument:(Choice)->Bool = {_ in true}) throws -> Choice {
         let hits=choices.filter { item in
+            guard expectedProcess == nil || expectedProcess == item.pid else {return false}
             let name=item.name.components(separatedBy:" · ").first ?? ""
             let tokens=name.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber}).map(String.init)
             guard !tokens.isEmpty else {return false}
@@ -366,7 +407,39 @@ struct WindowDispatch {
             return WindowWorkspacePolicy.matches(CGRect(origin:point,size:size),bounds)
         }.count==1
     }
-    @MainActor func resolve() async throws -> Choice {
+    /// A minimized game disappears from ScreenCaptureKit's on-screen set.
+    /// Restore only the sole standard window of the requested game. No
+    /// activation, global input, Space switch or fallback to a different app.
+    @MainActor static func minimizedGame(_ app:NSRunningApplication) throws -> AXUIElement? {
+        guard !app.isTerminated,!app.isHidden,AXIsProcessTrusted() else {return nil}
+        var value:CFTypeRef?
+        let owner=AXUIElementCreateApplication(app.processIdentifier)
+        guard AXUIElementSetMessagingTimeout(owner,0.14) == .success,
+              AXUIElementCopyAttributeValue(owner,kAXWindowsAttribute as CFString,&value) == .success,
+              let windows=value as? [AXUIElement],!windows.isEmpty else {return nil}
+        var documents=[(AXUIElement,Bool)]()
+        for window in windows {
+            var fields:CFArray?
+            guard AXUIElementSetMessagingTimeout(window,0.10) == .success,
+                  AXUIElementCopyMultipleAttributeValues(window,[kAXSubroleAttribute,kAXMinimizedAttribute,kAXModalAttribute,kAXRoleAttribute] as CFArray,[],&fields) == .success,
+                  let row=fields as? [Any],row.count==4,let subrole=row[0] as? String,
+                  let role=row[3] as? String,role==kAXWindowRole,
+                  row[2] as? Bool == false else {return nil}
+            // Chess presents a docked game as a nonmodal AXDialog until it
+            // is restored. It still has to resolve as a standard document.
+            let dockedBoard=app.bundleIdentifier=="com.apple.Chess" &&
+                app.bundleURL?.standardizedFileURL.path=="/System/Applications/Chess.app" &&
+                WindowWorkspacePolicy.inDock(role:role,subrole:subrole,modal:row[2] as? Bool,minimized:row[1] as? Bool)
+            if subrole==kAXStandardWindowSubrole || dockedBoard {
+                guard let minimized=row[1] as? Bool else {return nil}
+                documents.append((window,minimized))
+            }
+        }
+        if documents.count>1,documents.allSatisfy({$0.1}) {throw Failure.choose}
+        guard documents.count==1,let (window,minimized)=documents.first,minimized else {return nil}
+        return window
+    }
+    @MainActor func resolve(restoreGame:Bool=true) async throws -> Choice {
         if let game,let identifier=Bundle(url:game)?.bundleIdentifier {
             let running=NSRunningApplication.runningApplications(withBundleIdentifier:identifier)
             guard running.count<2 else {throw Failure.choose}
@@ -380,6 +453,12 @@ struct WindowDispatch {
                 app=try await NSWorkspace.shared.openApplication(at:game,configuration:config)
             }
             guard app.bundleURL?.standardizedFileURL==game.standardizedFileURL else {throw Failure.missing}
+            if !running.isEmpty && app.isHidden {throw Failure.boardUnavailable}
+            if restoreGame,!running.isEmpty,let window=try Self.minimizedGame(app) {
+                try Task.checkCancellation()
+                guard AXUIElementSetAttributeValue(window,kAXMinimizedAttribute as CFString,kCFBooleanFalse) == .success
+                else {throw Failure.boardUnavailable}
+            }
             for attempt in 0..<20 {
                 try Task.checkCancellation()
                 // Games can have separate, tiny title widgets at layer zero.
@@ -391,7 +470,7 @@ struct WindowDispatch {
                 if let item=matches.first {return item}
                 if attempt != 19 {try await Task.sleep(for:.milliseconds(160))}
             }
-            throw Failure.missing
+            throw Failure.boardUnavailable
         }
         return try choose(await WindowWorkspace.choices(),isDocument:{Self.isDocument($0)})
     }

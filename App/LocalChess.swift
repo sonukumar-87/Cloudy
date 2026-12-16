@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import AssistantControl
 
 /// Offline computer games only. Resolve a move against this exact 64-button
 /// snapshot. The native agent still owns delivery, cancellation and evidence.
@@ -66,7 +67,10 @@ actor LocalChess {
     private var rights="KQkq"
     private var last:Position?
     private var verified=false
-    func plan(_ board:WindowSample) throws ->String {
+    static func searchMilliseconds(_ pace:TaskPace) -> Int {
+        switch pace {case .faster:60;case .normal:140;case .slower:280}
+    }
+    func plan(_ board:WindowSample,pace:TaskPace = .normal) throws ->String {
         guard let turn=board.chessTurn,!turn.waiting,turn.result==nil else {throw Failure.invalid}
         let current=try Position(board)
         if last==nil && current.layout != "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR" {rights=""}
@@ -90,7 +94,7 @@ actor LocalChess {
             verified=true
         }
         try Task.checkCancellation()
-        let token=try Self.search(fen)
+        let token=try Self.search(fen,pace:pace)
         try Task.checkCancellation()
         guard token.count==4 || token.count==5,
               let from=current.rows[String(token.prefix(2))],
@@ -100,7 +104,7 @@ actor LocalChess {
         return #"{"actions":[{"type":"press","index":\#(from)},{"type":"press","index":\#(to)}]}"#
     }
 
-    private static func search(_ fen:String) throws ->String {
+    private static func search(_ fen:String,pace:TaskPace) throws ->String {
         let process=Process(),input=Pipe(),output=Pipe()
         process.executableURL=executable
         process.standardInput=input
@@ -116,7 +120,7 @@ actor LocalChess {
             if process.isRunning {process.terminate()}
             try? output.fileHandleForReading.close()
         }
-        let command="uci\nsetoption name Threads value 1\nsetoption name Hash value 16\nisready\nposition fen \(fen)\ngo movetime 140\n"
+        let command="uci\nsetoption name Threads value 1\nsetoption name Hash value 16\nisready\nposition fen \(fen)\ngo movetime \(searchMilliseconds(pace))\n"
         try input.fileHandleForWriting.write(contentsOf:Data(command.utf8))
         var received=Data()
         while received.count < 131072 {

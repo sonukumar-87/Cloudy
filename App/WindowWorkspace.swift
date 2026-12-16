@@ -14,6 +14,7 @@ import UniformTypeIdentifiers
         let name: String
         fileprivate let bundle: String?
         var appleChess:Bool {bundle=="com.apple.Chess"}
+        var shortcutHost:NativeShortcut.Host? {bundle.flatMap(NativeShortcut.Host.init(rawValue:))}
         fileprivate let launched: Date?
 
         init(id: CGWindowID, pid: pid_t, name: String, bundle: String? = nil, launched: Date? = nil) {
@@ -272,6 +273,22 @@ import UniformTypeIdentifiers
     }
 
     private func readSnapshot(_ window:Policy.Window,ax:WindowWorkspaceAX,nativeLookup:Bool) async throws -> Observation {
+        if localMatch {
+            // Stockfish needs the square map, never pixels or OCR. Preserve
+            // the two independent AX scans and revalidate the window between
+            // them. These observations never reach a hosted planner.
+            try await ax.prepare(window)
+            _=try validate(window)
+            let rows=try await ax.publish(window,chess:true)
+            _=try validate(window)
+            guard rows.squares.count==64,let owner else {throw Failure.stale}
+            observed=window
+            centers=rows.centers
+            actions=0
+            gesture?.observe(window,centers:centers,owner:owner)
+            return Observation(image:Data(),text:rows.text,size:window.bounds.size,
+                               squares:rows.squares,chessTurn:rows.turn)
+        }
         async let traversal:Void = ax.prepare(window)
         let matches = try await Self.shareable().filter { $0.windowID == window.id }
         // Inspect the whole selected AX subtree for private panes both before

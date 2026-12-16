@@ -201,6 +201,12 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         session.settings = { [weak self] in self?.settings() }
         session.agents = { [weak self] in self?.agents() }
         session.permissions = { [weak self] in self?.permissions() }
+        hub.foregroundPID = { [weak self] in
+            let pid=NSWorkspace.shared.frontmostApplication?.processIdentifier
+            guard pid==ProcessInfo.processInfo.processIdentifier else {return pid}
+            guard let previous=self?.previousApp,!previous.isTerminated else {return nil}
+            return previous.processIdentifier
+        }
         session.yieldFocus = { [weak self] in
             self?.shortcuts.panel.resignKey()
             if NSApp.isActive {

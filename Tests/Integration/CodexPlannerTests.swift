@@ -26,6 +26,119 @@ import AssistantCore
          "sandbox": ["type": "readOnly", "networkAccess": false] as JSON, "approvalPolicy": "never"]
     }
 
+    @Test func discoveryResolvesDefaultWithoutStartingATurn() throws {
+        var discovery = CodexModelDiscovery()
+        #expect(discovery.request?["method"] as? String == "account/read")
+        #expect((discovery.request?["params"] as? JSON)?["refreshToken"] as? Bool == false)
+        let list = try discovery.receive(reply(2, ["account": ["type": "chatgpt"]]))
+        #expect(list?["method"] as? String == "model/list")
+        let filter = try #require(list?["params"] as? JSON)
+        #expect(filter["modelProvider"] as? String == "openai")
+        #expect(filter["includeHidden"] as? Bool == false)
+        let entries: [JSON] = [
+            ["model": "one", "id": "picker-only", "inputModalities": ["text", "image"]],
+            ["model": "hidden", "hidden": true], ["model": "text", "inputModalities": ["text"]],
+            ["model": "bad\nname"], ["id": "no-model"], ["model": "codex-default"]
+        ]
+        let next = try discovery.receive(reply(3, ["data": entries, "nextCursor": "second"]))
+        #expect(next?["method"] as? String == "model/list")
+        #expect((next?["params"] as? JSON)?["cursor"] as? String == "second")
+        let ignored = try discovery.receive(event("thread/started"))
+        #expect(ignored == nil)
+        let last: [JSON] = [["model": "one"], ["model": "two", "isDefault": true]]
+        let probe = try discovery.receive(reply(4, ["data": last, "nextCursor": NSNull()]))
+        #expect(discovery.models.choices == ["one", "two"])
+        #expect(discovery.models.recommended == "two")
+        #expect(discovery.models.defaultModel == nil)
+        #expect(probe?["method"] as? String == "thread/start")
+        let params = try #require(probe?["params"] as? JSON)
+        #expect(params["ephemeral"] as? Bool == true)
+        #expect(params["sandbox"] as? String == "read-only")
+        #expect(params["approvalPolicy"] as? String == "never")
+        #expect(params["model"] == nil && params["input"] == nil)
+        var response = started
+        response["model"] = "resolved-by-cli"
+        let outbound = try discovery.receive(reply(5, response))
+        #expect(outbound == nil && discovery.request == nil)
+        #expect(discovery.models.defaultModel == "resolved-by-cli")
+    }
+
+    @Test func unavailableDefaultKeepsVerifiedChoicesWithoutPromotingARecommendation() throws {
+        var discovery = CodexModelDiscovery()
+        _ = try discovery.receive(reply(2, ["account": ["type": "chatgpt"]]))
+        let entries: [JSON] = [["model": "suggested", "isDefault": true],
+                               ["model": "invalid", "inputModalities": "text"]]
+        _ = try discovery.receive(reply(3, ["data": entries]))
+        var unsolicited = discovery
+        #expect(throws: CodexFailure.tool) {
+            _ = try unsolicited.receive(["id": 4, "method": "item/tool/call"])
+        }
+        var wrongID = discovery
+        #expect(throws: CodexFailure.failed) {
+            _ = try wrongID.receive(["id": 42, "error": ["code": -1]])
+        }
+        let outbound = try discovery.receive(["id": 4, "error": ["code": -1]])
+        #expect(outbound == nil && discovery.request == nil)
+        #expect(discovery.models.choices == ["suggested"])
+        #expect(discovery.models.recommended == "suggested")
+        #expect(discovery.models.defaultModel == nil)
+    }
+
+    @Test func discoveryNeverGuessesOrContinuesAfterAccountChanges() throws {
+        var discovery = CodexModelDiscovery()
+        #expect(throws: CodexFailure.login(.apiKey)) {
+            _ = try discovery.receive(reply(2, ["account": ["type": "apiKey"]]))
+        }
+        var signedIn = CodexModelDiscovery()
+        _ = try signedIn.receive(reply(2, ["account": ["type": "chatgpt"]]))
+        var changed = signedIn
+        #expect(throws: CodexFailure.login(.unknown)) {
+            _ = try changed.receive(event("account/updated", ["authMode": NSNull()]))
+        }
+        var looping = signedIn
+        let page: JSON = ["data": [JSON](), "nextCursor": "repeated"]
+        _ = try looping.receive(reply(3, page))
+        #expect(throws: CodexFailure.incompatible) { _ = try looping.receive(reply(4, page)) }
+        _ = try signedIn.receive(reply(3, ["data": [["model": "first"]]]))
+        var unsafe = started
+        unsafe["model"] = "unknown"
+        unsafe["modelProvider"] = "other"
+        var wrongProvider = signedIn
+        #expect(throws: CodexFailure.incompatible) { _ = try wrongProvider.receive(reply(4, unsafe)) }
+        _ = try signedIn.receive(reply(4, started))
+        #expect(signedIn.models.defaultModel == nil && signedIn.models.recommended == nil)
+    }
+
+    @Test func explicitModelIsScopedToOneThreadAndVerifiedBeforeSendingInput() throws {
+        let original = AgentProfile.codex
+        var selected = try CodexExchange(trial(), model: "chosen-v1.2")
+        _ = selected.beginOnWarmServer()
+        let output = try selected.receive(reply(2, ["account": ["type": "chatgpt"]]))
+        let settings = try #require(output.first?["params"] as? JSON)
+        #expect(settings["model"] as? String == "chosen-v1.2")
+        #expect(settings["modelProvider"] as? String == "openai")
+        #expect(settings["input"] == nil)
+        var mismatch = selected
+        var response = started
+        response["model"] = "another"
+        #expect(throws: CodexFailure.model) { _ = try mismatch.receive(reply(3, response)) }
+        var absent = selected
+        #expect(throws: CodexFailure.model) { _ = try absent.receive(reply(3, started)) }
+        response["model"] = "chosen-v1.2"
+        let turn = try selected.receive(reply(3, response))
+        #expect(turn.first?["method"] as? String == "turn/start")
+        #expect((turn.first?["params"] as? JSON)?["model"] == nil)
+
+        var reset = try CodexExchange(trial())
+        _ = reset.beginOnWarmServer()
+        let next = try reset.receive(reply(2, ["account": ["type": "chatgpt"]]))
+        #expect((next.first?["params"] as? JSON)?["model"] == nil)
+        #expect(AgentProfile.codex == original && original.model == "codex-default")
+        for invalid in ["", "codex-default", "bad\nid", String(repeating: "x", count: 129)] {
+            #expect(throws: CodexFailure.model) { _ = try CodexExchange(trial(), model: invalid) }
+        }
+    }
+
     @Test func warmedWorkerRechecksSubscriptionBeforeEachEphemeralThread() throws {
         var first=try CodexExchange(trial())
         #expect(first.beginOnWarmServer()["method"] as? String == "account/read")

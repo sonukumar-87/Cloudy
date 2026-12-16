@@ -18,6 +18,36 @@ import AssistantControl
         let v=unit(person)
         return VoiceFeatures(whole:v,leading:v,trailing:unit(end ?? person),seconds:seconds)
     }
+    @Test func independentOwnerMatchesRecoverAChangingToneButNotANewVoice() throws {
+        let saved=VoiceReference(center:unit(0),enrolled:true)
+        func half(_ n:Int) throws -> VoiceVector {
+            var v=[Float](repeating:0,count:256)
+            v[0]=0.5
+            v[n]=sqrt(0.75)
+            return try #require(VoiceVector(v))
+        }
+        let a=try half(1),b=try half(2)
+        let same=VoiceFeatures(whole:unit(0),leading:a,trailing:b,seconds:1.8)
+        #expect(a.similarity(b)<0.32)
+        #expect(saved.compare(same) == .accepted)
+        #expect(saved.compare(.init(whole:unit(0),leading:a,trailing:unit(3),seconds:1.8)) == .mixed)
+        #expect(saved.compare(.init(whole:unit(3),leading:a,trailing:b,seconds:1.8)) == .mixed)
+        #expect(VoiceReference(center:unit(0),enrolled:false).compare(same) == .mixed)
+    }
+
+    @Test func filteredVoiceGetsFeedbackAndNextCommandCanStart() {
+        let voice=VoiceSession()
+        voice.configureFocus(.init(center:unit(0),enrolled:true))
+        var notices=[VoiceFocus.Result](),requests=[Int]()
+        voice.onFocusMiss={notices.append($0)}
+        voice.onWords={turn,_ in requests.append(turn)}
+        voice.receiveCaption("open chrome",final:false,features:clip(1))
+        voice.receiveCaption("open chrome",final:true,features:clip(1))
+        voice.receiveCaption("open chrome",final:true,features:clip(0,1))
+        voice.receiveCaption("open chrome",final:true,features:clip(0))
+        #expect(notices == [.otherSpeaker,.multipleSpeakers])
+        #expect(requests == [3])
+    }
     @Test func aWakeWordDoesNotAllowSomeoneElseToIssueARequest() {
         let focus=VoiceFocus(VoiceReference(center:unit(0),enrolled:true))
         #expect(focus.assess("Cloudy open the new tab",features:clip(1),personal:false) == .otherSpeaker)

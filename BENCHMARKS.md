@@ -4,6 +4,16 @@
 
 **Local Qwen completed the simulated two-screen task in 348 ms on the recheck.** Codex took 11.08 seconds. Both chose the right controls. The earlier real-window checks took 0.50–0.62 seconds just to accept an inferred button press. We have no live microphone-to-desktop timing.
 
+## Chrome, background work and voice continuity
+
+**[15 verified Chrome tab operations](benchmarks/chrome-tab.csv)** across three fresh Chrome profiles on this Mac. Each session received five final captions in order, through one signed debug instance of Cloudy. Create a tab, select the previous tab, move forward and create two more tabs. The median from final caption to a verified tab change was **104 ms**. The range was 65–557 ms and 14 of 15 finished within 300 ms. The independent check column includes a second accessibility read and a minimum 35 ms wait. It is measured from the same start. The pointer stayed still.
+
+These timings exclude microphone capture, recognition, app launch and planner calls. The browser was already active. Earlier diagnostic runs in development hit an incomplete menu scan or lacked a verified result. The table covers all three runs immediately after switching Chrome to scoped menu lookup. There is no matched before-and-after timing for the same tab sequence.
+
+**Four background windows** completed independent accessibility actions and four MCP sessions in one signed local fixture. The foreground app stayed unchanged while pointer activity was observed. This checks separate app processes. It does not measure four jobs in one browser or a named third-party integration.
+
+**Local voice** recognized the same public LibriSpeech utterance twice on one Parakeet worker with 75 seconds between utterances on the audio clock. The test feeds audio directly, without a microphone or wall-clock sleep. In a separate speaker-filter check on 40 readers, matching-speaker accepts rose from 186/191 to 191/191 on excerpts up to four seconds. Other-speaker accepts stayed at 16/7,449. Truncating clips to 800 ms gave 179/191 matches and 68/7,449 other-speaker accepts. The comparison uses three consistent enrollment samples per reader. These clean recordings cannot predict recognition in a shared office.
+
 ## Recheck against the GitHub baseline
 
 [Published runs](benchmarks/planner.csv) · [Pre-fix replay](benchmarks/precheck.csv) · [Recheck](benchmarks/recheck.csv) · [Recognition](benchmarks/speech-recheck.csv) · [First spoken reply](benchmarks/replies.csv)

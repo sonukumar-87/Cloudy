@@ -225,6 +225,44 @@ enum NativeShortcut: Equatable {
 
     var usesShift:Bool {self == .nextTab || self == .previousTab || self == .redo}
 
+    /// LiveMenu prioritizes branches by their titles, not by key equivalents.
+    /// This only affects scan order. A binding can live in any menu.
+    var menuGoal:String {
+        switch self {
+        case .newTab,.closeTab,.newDocument,.newNote:"File"
+        case .nextTab,.previousTab:"Tab Window"
+        case .zoomIn,.zoomOut,.resetZoom,.location:"View"
+        case .find,.findPage,.findDocument:"Edit Find"
+        default:""
+        }
+    }
+
+    /// A busy browser may not finish the first scan while coming forward.
+    /// Retry discovery once, never input. Don't turn a disappearing or
+    /// ambiguous command into permission to use the default chord.
+    @MainActor func menu(pid:pid_t,first:LiveMenu.Catalog,
+                         retry:() async throws -> LiveMenu.Catalog) async throws
+        -> (catalog:[LiveMenu.Item],observed:LiveMenu.Item?) {
+        try Task.checkCancellation()
+        var scan=first
+        if !first.complete {
+            let matches=LiveMenu.indices(of:self,in:first.items,pid:pid)
+            guard matches.count<=1 else {throw InstantCommand.Fallback.needsAgent}
+            scan=try await retry()
+            try Task.checkCancellation()
+            if let i=matches.first,!scan.items.contains(where:first.items[i].matches) {
+                throw AgentFailure.stale
+            }
+        }
+        guard scan.complete else {throw InstantCommand.Fallback.needsAgent}
+        if let index=LiveMenu.index(of:self,in:scan.items,pid:pid) {
+            guard !scan.items[index].checked else {throw InstantCommand.Fallback.needsAgent}
+            return (scan.items,scan.items[index])
+        }
+        guard scan.defaultAvailable(self,pid:pid) else {throw InstantCommand.Fallback.needsAgent}
+        return (scan.items,nil)
+    }
+
     var lines:String {
         // A tab without a focused child still owns its window's Command
         // shortcuts. Control-Tab needs an active responder on some pages.

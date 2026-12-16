@@ -168,6 +168,18 @@ struct SpokenInstruction {
         }
         return ""
     }
+    /// A conjunction by itself can modify the current task. A second
+    /// standalone imperative can run alongside an unpinned window job.
+    var parallelRequest:String? {
+        guard !reported,!correction,!body.isEmpty else {return nil}
+        let i=body.prefix(while:{["and","also"].contains($0)}).count
+        guard i>0 || immediate, i<body.count else {return nil}
+        let words=suffix(after:i)
+        let next=SpokenInstruction(words)
+        guard next.direct, next.plan == .ordinary, !SpeechPhrase.unfinished(words),
+              !next.body.contains(where:{["it","that","this","there","same","instead"].contains($0)}) else {return nil}
+        return words
+    }
     private var pace: TaskPace? {
         let fillers:Set<String> = ["a","bit","little","much","more","even","lot","very","really","way","slightly","please","now","it","that","this","the","task","things","move","play","do","work","go","get","be","make","try","to","as","possible","your","pace","speed","up","down","quickly","slowly","fast","normal","back","at","regular","faster","quicker","slower","slow","hurry","can","you","asap"]
         guard !body.isEmpty,body.allSatisfy(fillers.contains) else {return nil}

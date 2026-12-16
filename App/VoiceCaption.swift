@@ -320,6 +320,7 @@ struct DictationTurn {
     }
     var ready:()->Void = {}
     var failed:()->Void = {}
+    var empty:(Int)->Void = {_ in}
     var update:(String,Bool,VoiceExcerpt?,Int?)->Void = {_,_,_,_ in}
     private static let format = AVAudioFormat(commonFormat:.pcmFormatInt16,sampleRate:16000,channels:1,interleaved:false)
     private enum State {case cold, preparing, ready, failed, stopped}
@@ -357,6 +358,10 @@ struct DictationTurn {
             failureReason="Local recognition stopped. Check the model in Settings › Voice or choose Apple Speech."
             local.ready={ [weak self] in self?.becameReady() }
             local.failure={ [weak self] in self?.unavailable() }
+            local.empty={ [weak self] end in
+                guard let self,state == .ready,attached else {return}
+                empty(end)
+            }
             local.output={ [weak self] in self?.receiveRecognized($0,$1,$2,$3) }
             local.prepare()
             return
@@ -508,7 +513,7 @@ struct DictationTurn {
         cloud?.stop()
         turn=DictationTurn()
         inSpeech={_,_ in false}
-        ready = {};failed = {};update = {_,_,_,_ in}
+        ready = {};failed = {};empty = {_ in};update = {_,_,_,_ in}
         stream.continuation.finish()
         worker?.cancel()
         worker = nil

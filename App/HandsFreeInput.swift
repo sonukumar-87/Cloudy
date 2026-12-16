@@ -1,6 +1,59 @@
 import AssistantCore
 import Foundation
 
+/// Keep draining the three-second capture buffer even when the main actor
+/// is busy. The timer and the normal low-latency poll share one read cursor.
+/// Never splice across a gap or keep an unbounded backlog of instructions.
+final class VoicePacketBuffer: @unchecked Sendable {
+    typealias Packet = (Data,UInt32)
+    private let sample:VoiceSample
+    private let lock=NSLock()
+    private let timer=DispatchSource.makeTimerSource(queue:.global(qos:.userInitiated))
+    private var pending=[Packet]()
+    private var frames=0
+    private var stopped=false
+    private var overflow=false
+
+    init(_ sample:VoiceSample) {
+        self.sample=sample
+        sample.useRollingBuffer()
+        timer.schedule(deadline:.now()+0.25,repeating:.milliseconds(250))
+        timer.setEventHandler { [weak self] in self?.prefetch() }
+        timer.resume()
+    }
+    deinit {timer.cancel()}
+    func prefetch() {
+        lock.withLock {collect()}
+    }
+    private func collect() {
+        guard !stopped,!overflow else {return}
+        while let packet=sample.nextBlock() {
+            frames+=packet.0.count/2
+            guard frames<=6*Int(packet.1) else {
+                overflow=true
+                pending.removeAll()
+                return
+            }
+            pending.append(packet)
+        }
+    }
+    func take() -> [Packet]? {
+        lock.withLock {
+            guard !stopped else {return nil}
+            collect()
+            defer {pending=[];frames=0}
+            return overflow || sample.lostAudio ? nil : pending
+        }
+    }
+    func stop() {
+        timer.cancel()
+        lock.withLock {
+            stopped=true
+            pending.removeAll()
+        }
+    }
+}
+
 /// Delimit turns from the actual audio clock, including blocks received while
 /// the UI thread is busy. Keep at most 600ms of local pre-roll during silence.
 struct SpeechSlicer {
