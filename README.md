@@ -8,13 +8,15 @@
   Ask Cloudy to work in another window while you keep the mouse.
 </p>
 <p align="center">
-  <a href="#build-on-your-mac"><img alt="Apple silicon, macOS 26 or later" src="https://img.shields.io/badge/Apple_silicon-macOS_26%2B-abbcff?style=flat-square&amp;labelColor=25264f"></a>
+  <a href="#install-cloudy"><img alt="Apple silicon, macOS 26 or later" src="https://img.shields.io/badge/Apple_silicon-macOS_26%2B-abbcff?style=flat-square&amp;labelColor=25264f"></a>
   <a href="#choose-a-model"><img alt="Local and hosted models" src="https://img.shields.io/badge/models-local_%2B_hosted-b5ebda?style=flat-square&amp;labelColor=25264f"></a>
   <a href="tools/WindowMCP/README.md"><img alt="MCP over standard input and output" src="https://img.shields.io/badge/MCP-stdio-ffe4aa?style=flat-square&amp;labelColor=25264f"></a>
   <a href="LICENSE"><img alt="Original code under MIT or Apache 2.0" src="https://img.shields.io/badge/code-MIT_or_Apache--2.0-ffbfd8?style=flat-square&amp;labelColor=25264f"></a>
 </p>
 <p align="center">
-  <a href="https://cloudy-for-mac.netlify.app/#get-cloudy"><b>Get Cloudy</b></a> ·
+  <a href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg"><b>Download DMG</b></a> ·
+  <a href="#install-cloudy">Install</a> ·
+  <a href="https://cloudy-for-mac.netlify.app/#four-moves">Film</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#cloudy-and-skydive">Compare</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -25,27 +27,43 @@
 </p>
 
 <p align="center">
-  <a href="https://cloudy-for-mac.netlify.app/#knight-shift">
+  <a href="https://cloudy-for-mac.netlify.app/#four-moves">
     <picture>
-      <source media="(prefers-reduced-motion: reduce)" srcset="Website/assets/knight-shift.webp">
-      <img src="docs/work-while-you-play.gif" width="720" alt="Cloudy plays a practice chess position on the right while the poster on the left is edited.">
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/cloudy-split-bill.webp">
+      <img src="docs/cloudy-split-bill.gif" width="800" alt="Cloudy fills two spreadsheet formulas. A $54 grocery bill split between twelve friends comes to $4.50 per person.">
     </picture>
   </a>
-  <br><sub><a href="https://cloudy-for-mac.netlify.app/#knight-shift">Watch Knight Shift · 50 seconds with captions</a> &nbsp;·&nbsp; Staged puzzle, edited timing</sub>
+  <br><sub>Native window demo with sample data, a scripted planner and edited timing.</sub>
+  <br><a href="https://cloudy-for-mac.netlify.app/#four-moves"><b>Watch Four Moves</b> · 50 seconds with captions</a> &nbsp;·&nbsp; <a href="Website/assets/four-moves.mp4">Video</a> &nbsp;·&nbsp; <a href="Website/assets/four-moves.en.vtt">Subtitles</a>
 </p>
 
-**Source build · in development.** Cloudy is a voice and screen assistant for Apple silicon Macs. Ask it to point out a setting, arrange your windows or take a turn in Apple Chess while you work. Choose a local model, your ChatGPT plan through Codex or a compatible API.
+Cloudy is a voice and screen assistant for Mac. Ask it to find a setting, explain a number on screen or play a turn in Apple Chess while you work. Choose a local model, your ChatGPT plan through Codex or a compatible API.
 
-[**Download the source ZIP**](https://github.com/sonukumar-87/Cloudy/archive/refs/heads/main.zip) &nbsp;·&nbsp; [Try a receipt example in your browser](https://cloudy-for-mac.netlify.app/#try-cloudy) &nbsp;·&nbsp; [See the app](#try-it)
+## Install Cloudy
+
+[**Download the Mac preview**](https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg) &nbsp;·&nbsp; [Release notes](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.1) &nbsp;·&nbsp; [SHA-256](https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg.sha256) &nbsp;·&nbsp; [Try it in your browser](https://cloudy-for-mac.netlify.app/#try-cloudy)
+
+**Apple silicon · macOS 26 or later · Preview 1**
+
+> [!IMPORTANT]
+> The preview has an ad hoc signature and no Apple notarization. Gatekeeper rejected it in our assessment. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or [build the tagged source](#build-on-your-mac) with your own signing identity.
+
+1. Open the DMG, drag Cloudy to **Applications**, eject the disk image and launch the installed copy.
+2. Try **Welcome → Practice → Try an example**. You can start without a model or microphone.
+3. Choose **Welcome → Model**. To work on-device, choose **Fully local → Download Qwen and Stockfish · 1.05 GB**. The preview keeps these optional downloads in `~/Library/Application Support/Cloudy/LocalModels`.
+4. Review **Permissions** and **Shortcuts** in Welcome. Keep Cloudy open to use its shortcuts. Only a signed developer build includes the helper for reopening after quit.
 
 ## Build on your Mac
 
+<details>
+<summary><b>Developer setup and source build</b></summary>
+
 **Apple silicon · macOS 26 or later · Apple Command Line Tools · Swift 6.2 or later · Python 3.9 or later**
 
-1. Open Terminal in the unzipped folder, or clone the repository.
+1. Clone the source for this preview or open Terminal in the unzipped [source folder](https://github.com/sonukumar-87/Cloudy/archive/refs/tags/v0.1.0-preview.1.zip).
 
    ```sh
-   git clone https://github.com/sonukumar-87/Cloudy.git
+   git clone --branch v0.1.0-preview.1 https://github.com/sonukumar-87/Cloudy.git
    cd Cloudy
    ```
 
@@ -63,7 +81,9 @@
    open Build/Cloudy.app
    ```
 
-**First launch.** Open **Welcome → Practice → Try an example** without a model or microphone. Choose a model and follow the permission prompts when you’re ready. For the built-in offline option, choose **Fully local**, click **Download Qwen and Stockfish · 1.05 GB** and keep the app in the project. [Illustrated setup guide](https://cloudy-for-mac.netlify.app/#get-cloudy)
+Keep this developer build in the project for local downloads. To reproduce the ad hoc preview instead, run `tools/package-preview` after step 2. It writes the DMG and its checksum to `.build/Distribution`.
+
+</details>
 
 <details>
 <summary><b>Using Xcode or checking the build without a signing identity?</b></summary>
@@ -92,6 +112,10 @@ To compile without signing, run `tools/build-app --unsigned --release`. Use a si
 | “Open a new tab.” | With Chrome active, Cloudy looks up the current menu shortcut and checks the tab change where possible. |
 | “Explain this number.” | Ask Cloudy to circle or underline the relevant part of the screen. The annotation leaves the document unchanged. |
 | “Play chess while I work.” | Use a standard computer game with English labels in Apple Chess and [install Stockfish](docs/local-setup.md). Say “Go faster” to shorten its search or “After this, open Notes” to queue a follow-up. |
+
+### Background agents
+
+Cloudy can work in up to four supported apps at once. You can keep writing in the front window while a separate agent handles a turn in Apple Chess. Say “Go faster” to change its pace or “After this, open Notes” to queue the next job. [See a staged chess example](docs/work-while-you-play.gif).
 
 **Background** needs a supported, visible window on the current desktop. Leave it open and unminimized. Two tabs in the same browser process cannot run as separate background workers. [Work modes and limitations](CLOUDY.md#choose-a-work-mode)
 
@@ -128,13 +152,15 @@ Codex sign-in covers planning through that CLI. Speech API calls are billed sepa
 | Private mode | The chosen window supplies the screen context. The selected providers still apply. Check the microphone destination separately. |
 | A local server or an MCP client | The server or client can forward what it receives. Only connect software you trust. |
 
+Turn off **Save task history** under **Settings → General → Advanced model settings** to keep a new foreground task’s journal in memory. Earlier saved tasks stay intact. This does not change what a provider receives.
+
 [Screen context](CLOUDY.md#what-the-agent-sees) · [Speech and speaker matching](CLOUDY.md#in-a-shared-office) · [Storage and limits](CLOUDY.md#storage-and-limits)
 
 ## Connect an MCP client
 
 In **Settings → Agents → MCP**, pick a window and choose **Connect MCP… → Create session**. Copy the configuration beside that window into your client. A client can observe the shared window and act on its controls. Disconnect it when you finish.
 
-For more than one app, create a session per window and choose **Copy combined configuration**. The single-window adapter uses Python 3.9 or later. The combined tools require Node 20 or later. [Detailed setup](CLOUDY.md#connect-an-mcp-client) · [Tool behavior](tools/WindowMCP/README.md)
+For more than one app, create a session per window and choose **Copy combined configuration**. Both adapters need Python 3.9 or later from Apple’s Command Line Tools or Xcode. The combined tools also require Node 20 or later. [Detailed setup](CLOUDY.md#connect-an-mcp-client) · [Tool behavior](tools/WindowMCP/README.md)
 
 ## Cloudy and Skydive
 
@@ -142,7 +168,7 @@ Both let you speak or type, ask where a control is and request an action. Cloudy
 
 | What matters to you | Cloudy | OpenAI Skydive |
 | --- | --- | --- |
-| **Run without a model account** | Once you’ve signed the app, download Qwen. Use on-device speech or type offline. | Available through the ChatGPT Mac app on eligible plans. |
+| **Run without a model account** | Choose Fully local and download Qwen. Use on-device speech or type offline. | Available through the ChatGPT Mac app on eligible plans. |
 | **Choose the model** | Pick a local model, an available Codex model or a compatible API provider. | OpenAI manages the service. Its setup guide lists no local model or bring-your-own-key option. |
 | **Choose what to share** | Private mode takes context from one selected window. The built-in Qwen model runs on your Mac. A custom server can forward requests. | OpenAI describes a live desktop video feed during use. Its documentation says the app’s video and audio are not retained. |
 | **Keep working** | Up to four supported background windows in separate app processes. Foreground actions can still pause when you take over. | Moving your pointer or typing can pause a task. Some actions may continue. |
@@ -171,16 +197,23 @@ The second local series was slower on this task. Both sets passed 30 of 30 check
 ## FAQ
 
 <details>
+<summary><b>Why does macOS flag the download?</b></summary>
+
+This early preview lacks a Developer ID signature and Apple notarization. A [checksum](https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg.sha256) can confirm the download matches the published file. It cannot establish the developer’s identity or replace Apple’s verification. See the [installation notes](#install-cloudy).
+
+</details>
+
+<details>
 <summary><b>Can I use Cloudy without a subscription?</b></summary>
 
-Yes. Build the app and choose Fully local. The first download needs a connection. Local use requires disk space and compute on your Mac. Websites, hosted providers and remote tools have their own network requirements.
+Yes. Choose Fully local and download Qwen. The first download needs a connection. Local use requires disk space and compute on your Mac. Websites, hosted providers and remote tools have their own network requirements.
 
 </details>
 
 <details>
 <summary><b>Which permissions do I need? Can I share just one window?</b></summary>
 
-Desktop control uses Screen Recording and Accessibility. For live voice, also allow Microphone, Input Monitoring and permission to send clicks and keystrokes. Enable the permissions you plan to use, then choose **Private** to restrict screen context to one window. Guide can still read the active display. For a private conversation, check the speech provider too.
+Foreground actions use Screen Recording, Accessibility, permission to send pointer and keyboard input, and Input Monitoring. For live voice, also allow Microphone. Enable the permissions you plan to use, then choose **Private** to restrict screen context to one window. Guide can still read the active display. For a private conversation, check the speech provider too.
 
 </details>
 

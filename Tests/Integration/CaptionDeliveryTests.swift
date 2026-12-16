@@ -7,6 +7,23 @@ import Testing
 
 @MainActor struct CaptionDeliveryTests {
     @Test(arguments: [false, true])
+    func decoderRecoveryRequiresCurrentHostedConsent(allowed: Bool) throws {
+        let session = VoiceSession()
+        defer { session.stop() }
+        var errors = 0, recoveries = 0
+        session.onError = { _ in errors += 1 }
+        session.onDecoderFailure = { _ in recoveries += 1 }
+        let host = VoiceCaption.Hosted(profile: UUID(), allowed: { allowed })
+        let caption = VoiceCaption(hosted: host, engine: .apple)
+        try #require(session.bindDecoder(caption))
+        let fail = caption.failed
+        fail()
+        fail()
+        #expect(errors == (allowed ? 0 : 1))
+        #expect(recoveries == (allowed ? 1 : 0))
+    }
+
+    @Test(arguments: [false, true])
     func exhaustedLocalQueueDefersTeardown(replaceBeforeDelivery: Bool) async throws {
         let session = VoiceSession()
         defer { session.stop() }
@@ -84,6 +101,50 @@ import Testing
         #expect(peers.map(\.commits) == [1, 0, 1])
         #expect(words == ["Turn 1", "Turn 3"])
         #expect(ends == [3_200, lastEnd])
+    }
+
+    @Test func heldWatchdogAllowsDecoderWorkAndDelivery() async throws {
+        // Bind only. No recorder, recognizer or connection is started.
+        let host = VoiceCaption.Hosted(profile: UUID(), allowed: { false })
+        let cases: [(VoiceCaption, Duration)] = [
+            (VoiceCaption(engine: .apple), .seconds(6)),
+            (VoiceCaption(engine: .parakeet, injected: LocalCaptionStream(decode: { _ in "" })), .seconds(22)),
+            (VoiceCaption(hosted: host, engine: .parakeet), .seconds(26))
+        ]
+        for (caption, expected) in cases {
+            let session = VoiceSession()
+            defer { session.stop() }
+            try #require(session.bindDecoder(caption))
+            var waits = [Duration]()
+            let expired = await session.heldReleaseTimedOut { waits.append($0) }
+            #expect(expired && waits == [expected])
+        }
+    }
+
+    @Test func heldWatchdogRespectsProgressAndInputReplacement() async throws {
+        let session = VoiceSession()
+        defer { session.stop() }
+        let stream = LocalCaptionStream(decode: { _ in "" })
+        try #require(session.bindDecoder(VoiceCaption(engine: .parakeet, injected: stream)))
+        session.explicitlyAddressed = true
+        var delivered = [String]()
+        session.onWords = { _, words in delivered.append(words) }
+        var waits = [Duration]()
+        let expired = await session.heldReleaseTimedOut { budget in
+            waits.append(budget)
+            if waits.count == 1 {
+                session.enqueueCaption("Open Notes", final: true, audio: nil)
+                await session.waitForCaptions()
+            } else {
+                session.suspendInput()
+                #expect(session.bindDecoder(VoiceCaption(engine: .apple)))
+            }
+        }
+        #expect(waits == [.seconds(22), .seconds(22)])
+        #expect(delivered == ["Open Notes"])
+        #expect(!expired)
+        let cancelled = await session.heldReleaseTimedOut { _ in throw CancellationError() }
+        #expect(!cancelled)
     }
 
     @Test func heldMissCanReplaceInputDuringRelease() async throws {

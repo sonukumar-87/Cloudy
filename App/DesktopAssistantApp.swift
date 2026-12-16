@@ -10,8 +10,8 @@ import AppKit
 private struct LoginAgent: HelperRegistrationService {
     private var service: SMAppService { .agent(plistName: HelperChannel.plistName) }
 
-    var status: SMAppService.Status { service.status }
-    var hasAgent: Bool { HelperChannel.embeddedAgentPresent }
+    var status: SMAppService.Status { InstallLocations.preview ? .notFound : service.status }
+    var hasAgent: Bool { !InstallLocations.preview && HelperChannel.embeddedAgentPresent }
 
     func register() async throws {
         try await HelperChannel.verifyEmbeddedHelper()
@@ -28,7 +28,16 @@ struct HelperSetup: View {
     let model: HelperSettings
     let shortcuts: ShortcutController
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if InstallLocations.preview {
+            Label("Keep Cloudy open to use your shortcut. This preview doesn’t launch after you quit.", systemImage:"keyboard")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false, vertical:true)
+        } else {
+            signedControls
+        }
+    }
+
+    private var signedControls: some View {
         VStack(alignment:.leading,spacing:8) {
             HStack(spacing:10) {
                 if model.busy { ProgressView().controlSize(.small) }
@@ -93,6 +102,28 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     private var sleepObserver:NSObjectProtocol?
 
     static func main() {
+        #if CLOUDY_PREVIEW
+        // A distributor can verify the actual executable from the mounted
+        // DMG without registering shortcuts or opening a person's profile.
+        if Array(CommandLine.arguments.dropFirst()) == ["--verify-installation"] {
+            let app = Bundle.main
+            let key = "CloudyReleaseChannel"
+            let defaults = ModelDefaults.current
+            guard app.object(forInfoDictionaryKey:key) as? String == "preview",
+                  let manifest = InstallLocations.current.manifest,
+                  !defaults.agent.isEmpty, !defaults.voice.isEmpty, !defaults.transcription.isEmpty,
+                  app.url(forResource:"wespeaker_v2",withExtension:"mlmodelc",subdirectory:"VoiceMatch") != nil,
+                  ["CloudMark","MoonMark","CloudReactions","MoonReactions"].allSatisfy({
+                      app.url(forResource:$0,withExtension:"png") != nil
+                  }), ["cloudy-mcp","setup-local-speech","cloudy-windows.mjs"].allSatisfy({
+                      app.url(forResource:$0,withExtension:nil) != nil
+                  }) else { print("Cloudy preview resources are incomplete."); exit(1) }
+            do { try PackagedModelInstaller.verifyResources(manifest) }
+            catch { print("Cloudy local model setup is incomplete."); exit(1) }
+            print("Cloudy preview resources verified.")
+            return
+        }
+        #endif
         let app = NSApplication.shared
         let delegate = DesktopAssistantApp()
         app.setActivationPolicy(.regular)

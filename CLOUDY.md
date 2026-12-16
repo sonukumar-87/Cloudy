@@ -1,23 +1,31 @@
 # Cloudy on your Mac
 
-Open Cloudy after following the [build steps](README.md#build-on-your-mac). The bar says **Talk or type**, or names the window you pinned. Press Return to submit a typed task, or tap the mic once to start hands-free voice. Cloudy keeps an existing draft aside until the voice session ends.
+Open Cloudy after following the [install guide](README.md#install-cloudy). The bar says **Talk or type**, or names the window you pinned. Press Return to submit a typed task. With a live recognizer selected, tap the mic once to start hands-free voice. Cloudy keeps an existing draft aside until the voice session ends.
 
 ## First launch
 
-Open **Welcome → Model**. Choose **ChatGPT plan** to use an existing Codex sign-in, or **Fully local** to keep all planning on this Mac. Changing the selection updates the main bar immediately. You can change it later under **Settings → Agents → Models**. Finish active jobs and end listening first.
+**Using the DMG?** The [Apple silicon preview](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.1) runs on macOS 26 or later. Drag Cloudy into Applications, eject the image and open that copy. The app has an ad hoc signature. It has no Developer ID signature or Apple notarization. Gatekeeper rejected the preview in our assessment. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or use the developer build below. Keep Cloudy open for global shortcuts. Only the developer build includes the optional login helper.
+
+Open **Cloudy → Welcome and practice…**. To preview the interface without a model or microphone, choose **Practice → Try an example**. For real requests, choose **Model** and check the **Main bar** line to see which planner is active. To change it later, finish active jobs, stop listening and open **Settings → Agents → Models**.
 
 | Choice | What happens |
 | --- | --- |
-| ChatGPT plan | Cloudy asks the installed Codex CLI about its sign-in. With **Signed in** showing, click the card once. Requests and applicable screen context go to OpenAI under your plan limits. Planning uses your ChatGPT sign-in, with no API fallback. Speech starts on this Mac. Selecting GPT Live or a hosted voice separately in Voice settings enables API billing for that feature. |
-| Fully local | Use the Terminal build and click **Download Qwen and Stockfish · 1.05 GB**. For offline use, also pick on-device speech or type. A custom local server can forward data. Cloudy does not upgrade a hard task to a paid service on its own. |
-| OpenAI API key | Configure a key in Keychain, then select the API planner. Speech clips and hosted spoken replies are separate opt-ins under Voice. |
-| Other providers | Connect a compatible local or hosted endpoint. Fetch the models, pick a vision model for the main bar and check the recipient before continuing. An independently operated server may forward requests. |
+| ChatGPT plan | When **ChatGPT signed in** appears, click **ChatGPT plan** and look for **Codex in use**. Requests and applicable screen context go to OpenAI under your plan limits. There is no API fallback for planning. |
+| Fully local | Open **Fully local** and click **Download Qwen and Stockfish · 1.05 GB** on a fresh setup. For offline use, check that the main bar names the built-in Qwen model. A custom server on this Mac can forward requests. |
+| OpenAI API key | From a local setup, choose **OpenAI API key → Use for main bar**. This turns off **Local only**. Enter your key, click **Test**, then **Save** after the test passes. The test contacts OpenAI to check model access. Cloudy saves the key in Keychain. |
+| Other providers | Connect a [compatible server](#other-providers). Fetch the model list or enter an exact model ID. The main bar requires a model that accepts images. |
 
-With ChatGPT plan selected, stop listening and finish active tasks. Open **Settings → General → Codex model** at the top. You can also change it under **Welcome → Model** and **Agents → Models**. Keep the account default or choose one of the text-and-image models reported by the CLI. Refresh the list after a CLI or plan change. This sets the planner. **Voice** has its own recognition and spoken reply settings.
+**Check speech separately.** Leaving **Local only** resets recognition and replies to this Mac. If hosted access is already enabled, switching to Codex preserves any active **GPT Live · API** and **GPT Realtime · API** choices. Both use an OpenAI API key and incur charges outside your ChatGPT plan. Check **Settings → Voice → Listen with** and, if spoken replies are on, **Reply voice** before using the mic.
 
-If Codex shows signed out, sign in through Codex itself and click **Check again**. You can also run `codex login` with the CLI installed. An API-key login and a ChatGPT login are different. [OpenAI authentication](https://developers.openai.com/codex/auth/) · [Codex app-server](https://developers.openai.com/codex/app-server/)
+With **ChatGPT plan** selected, open **Settings → General → Codex model**. You can also change it under **Welcome → Model** and **Agents → Models**. Keep **Account default** or choose one of the text-and-image models reported by the CLI. Use the refresh button after a CLI or plan change.
+
+If Codex shows signed out, sign in with ChatGPT through Codex or run `codex login` with the CLI installed. Return to **Welcome → Model** and click **Check again**. An API-key login does not qualify for **ChatGPT plan**. [OpenAI authentication](https://developers.openai.com/codex/auth/) · [Codex app-server](https://developers.openai.com/codex/app-server/)
+
+**Desktop permissions.** For foreground control, even when typing, review **Welcome → Permissions**. Allow **Screen recording**, **Accessibility**, **Control the pointer and keyboard** and **Input monitoring**. macOS groups pointer and keyboard control under Accessibility. Live voice also requires **Microphone** under **Welcome → Voice**. Revisit these checks in **Settings → Permissions**.
 
 ## Choose a work mode
+
+Stop listening and finish active tasks, then open **Welcome → Work mode** or **Settings → General → How Cloudy helps**.
 
 - **Automatic** is the default for new setups. It handles ordinary desktop requests and sends supported jobs to a separate window. Try “Play chess while I work”. You can also name a unique inactive app, for example “Open a new tab in Chrome”. It needs one eligible window. A desktop request can share the active display and focused window text with the planner. Moving your mouse or typing interrupts desktop control. An independent window job can continue.
 - **Background** keeps window tasks separate. Name the open app or pick its window in **Agents → Background**. Keep it on the current desktop. When several windows match, choose one. Up to four processes can work at once. Tabs in one process cannot act as independent jobs. Native launches and some shortcuts can change focus. Choose Private for a hard window boundary.
@@ -30,7 +38,7 @@ Tap your open shortcut to show the composer. Hold for at least 200 ms, wait for 
 
 ## Using voice for several tasks
 
-For live voice, allow Microphone, Accessibility, Screen Recording, Input Monitoring and permission to send clicks and keystrokes. If the mic is moving but no task starts, open **Cloudy → Recent Activity**. A voice entry tells you whether Cloudy heard no clear words, heard overlapping voices, or could not tell that you were speaking to it. These entries last for this session and contain status and counts. They do not contain your words or screenshots.
+If the level bars move but no task starts, stop listening and wait for the main bar to be idle. Then open **Cloudy → Recent Activity…**. Cloudy hides this menu item during live listening and active desktop work. Voice entries can show **No clear words**, **Voice didn’t match**, **Voices overlapped** or **Not sure it was for me**. They contain status and counts for this session and omit your words and screenshots.
 
 1. Tap the mic once and look for the moving level bars. If you pause after “Cloudy, click”, finish the request with a target like “the blue button”. Cloudy now tracks each phrase by where it starts and ends in the microphone stream. A delayed caption for an earlier phrase should leave the next phrase active. Speak normally. Cloudy uses one recognition source per turn. A partial caption can hold an action while you finish speaking. Only a final caption starts a task. A later server transcript cannot cancel or restart that task.
 2. “Open Notes and…” keeps the sentence open. “And win the match” can update a running goal. Say “After this, open Notes” to save the next task quietly. One task controls the desktop at a time. Independent window agents can keep working in other apps.
@@ -43,22 +51,31 @@ For live voice, allow Microphone, Accessibility, Screen Recording, Input Monitor
 
 Open **Settings → Voice → Listen with** while the mic is off. Voice recognition and task planning are separate choices.
 
-* **Parakeet v3** runs locally. On English input it becomes the default when installed. It supports English and 24 other European languages. It does not support Hindi. A 400 ms audio buffer preserves soft words before speech detection. Only a final caption starts a task.
-* **Apple Speech** uses the installed macOS speech language and requires no Cloudy model download. The automatic setting uses it for other language preferences or when Parakeet is absent.
-* **GPT Live · API** streams detected speech, potentially including other people, to OpenAI before speaker filtering. It requires a separately billed API key and confirmation. Private mode limits screen sharing only. Fully local mode disables hosted speech. ChatGPT plan sign-in alone does not enable GPT Live.
+* **Automatic** uses installed Parakeet when **Preferred language** is English. Otherwise it uses Apple Speech. **Mac language** follows your Mac’s current locale.
+* **Parakeet v3** runs locally and recognizes English and 24 other European languages without a fixed language setting. It does not support Hindi. A 400 ms audio buffer preserves soft words before speech detection.
+* **Apple Speech** uses speech or dictation models installed in macOS. Check the language shown under **Preferred language**. If the requested language is unavailable, Cloudy can fall back to installed English. Choose another installed language or install the one you want in macOS before going offline.
+* **GPT Live · API** streams detected speech, potentially including other people, to OpenAI before speaker filtering. It requires confirmation and a separately billed OpenAI API key. Private mode limits screen sharing only. **Local only** disables hosted speech.
+* **Recorded clip · API** switches the mic to individual recordings. It is available when hosted access is enabled and the main bar uses a planner other than Codex. Tapping the mic again or releasing the held shortcut sends the recording to OpenAI for billed transcription and can submit the task. Press Escape to discard the recording.
 
-To install the optional [Parakeet recognizer](tools/local-speech/NOTICE.md), use Python 3.12 and uv from the project root. The verified local runtime and model used about 750 MiB in the development build. Temporary download data can take more space.
+**Optional local transcription.** You can skip this if you use Apple Speech. To add [Parakeet](tools/local-speech/NOTICE.md) to the DMG copy, install Python 3.12 and `uv` first. Run these commands after moving Cloudy to Applications. The first downloads the runtime and model to `~/Library/Application Support/Cloudy/LocalSpeech`. The second checks the installation. Reopen Cloudy after it passes.
+
+```sh
+python3 -IB /Applications/Cloudy.app/Contents/Resources/setup-local-speech --download
+python3 -IB /Applications/Cloudy.app/Contents/Resources/setup-local-speech --check
+```
+
+For a developer build, have Python 3.12 and `uv` installed first. Run these commands from the project root. The first needs internet access to fetch missing model files and packages. The verified runtime and model used about 750 MiB, plus temporary download space.
 
 ```sh
 tools/setup-local-speech --download
 tools/setup-local-speech --check
 ```
 
-Keep `Build/LocalSpeech` next to the signed app and reopen it. The check verifies the model files without downloading a second model.
+Keep `Build/LocalSpeech` next to `Build/Cloudy.app` and reopen the app. The offline check verifies the files and starts the recognizer without recording audio. If **Parakeet v3 · Missing** appears, check that you opened the copy beside `LocalSpeech`.
 
 A complete short command can end after 295 ms of quiet. Dictation, an unfinished request, or a long stretch without a new caption can wait 1.25 seconds so you can take a breath. For a quick check, say “Open Notes and”, pause for one second, then say “write a shopping list”. Look for one task with both parts.
 
-**If the mic seems quiet**, watch the level bars as you speak. If they stay flat, check the input device and the input level in macOS Sound settings. If the bars move and no words appear, check the Dictation language. A short pause inside a request and a late caption are handled separately. The input level alone cannot tell who spoke.
+**If the mic seems quiet**, watch the level bars as you speak. If they stay flat, check the input device and the input level in macOS Sound settings. If the bars move and no words appear, stop listening and check **Settings → Voice → Listen with**. For **Automatic** or **Apple Speech**, also check **Preferred language**. The input level alone cannot tell who spoke.
 
 If a final caption fails the speaker check, Cloudy can show “Voice didn’t match” or “Voices overlapped”. An empty turn can show “Didn’t catch that”. A stalled live input gets a reconnect attempt on the same device. A deliberate pause in speech should leave the session listening.
 
@@ -74,7 +91,9 @@ If a typed task fails, its draft comes back. An independent spoken request can s
 
 ### Hearing Cloudy’s replies
 
-Spoken replies are off by default. In Voice, turn on **Speak brief replies** and choose **System voice** under **Reply voice**. When live listening begins, Cloudy prepares the Mac voice once in the background. This silent warmup uses a fixed word and discards the audio. It has no effect on microphone recognition. With a short first request, the voice service may still be starting. A hosted reply is a separate, billed choice and does not use your Codex subscription.
+Spoken replies are off by default. In **Settings → Voice**, turn on **Speak brief replies** and choose **System voice** under **Reply voice**. Cloudy prepares the Mac voice in the background when live listening begins. The first reply can still take a moment. With hosted access enabled, **GPT Realtime · API** sends brief reply text to OpenAI and is billed separately. If it is unavailable, Cloudy can use **System voice**.
+
+For either **GPT Live · API** or **GPT Realtime · API**, confirm **Use paid API**. If there is no saved OpenAI key, choose **Add key** in Voice, enter the key, click **Test**, then **Save**. You can do this with **ChatGPT plan** selected.
 
 ## In a shared office
 
@@ -88,7 +107,7 @@ Voice matching and intent are separate. A local language check can ignore questi
 
 **No mic signal** means Cloudy is receiving little or no audio. Check mute, then click the cloud and choose **Retry mic**. This reopens the same device without changing the Mac’s default. Pick a different input there if needed. **Assistant → Voice check → Check input level** checks the chosen input locally for five seconds. **Assistant → Show microphone log in Finder** reveals the local event log. The log contains timings, numeric levels, device class and ID, echo status, caption length, task transitions, pause reasons, command kinds, speaker check time and reasons a turn was ignored. It omits audio, the words you say, typed text, pointer coordinates, window titles, voice references and screenshots.
 
-**Dictate into draft** is separate from live listening. It uses the configured transcription service for an explicitly recorded clip. Choose **Ask** to run a clip or **Edit** to review it first.
+**Assistant → Dictate into draft** records one clip even if you normally use local recognition. The command is hidden with **Local only** or **ChatGPT plan** selected. Both **Edit** and **Ask** send the recording to OpenAI for billed transcription using your OpenAI API key. **Edit** puts the transcript in the bar for review. **Ask**, when available, submits it as a task. Choose **Discard** to cancel without uploading.
 
 ## Keyboard shortcuts
 
@@ -109,32 +128,39 @@ The screen agent can request a new menu search if a command is missing. Search o
 
 ## Models and local inference
 
-**Settings → Agents → Models** opens the model controls. Leave **Local only** on to work without an API key. Cloudy starts the selected built-in model automatically. A missing or stalled local model produces a setup message or error. There is no paid fallback.
+Open **Settings → Agents → Models → Fully local**. Expand **Advanced model settings** on the Models tab to see the **Local only** switch and **Main bar** picker. Cloudy starts the selected built-in model automatically. A missing or stalled local model produces a setup message or error. There is no paid fallback.
 
-1. Open the project build at `Build/Cloudy.app`. On a fresh checkout, click **Download Qwen and Stockfish · 1.05 GB** when offered in the introduction or in Models. Keep `Build/LocalModels` beside the app. The [local setup guide](docs/local-setup.md) also covers verification and the optional second model.
-2. Stop listening and finish running tasks before switching **Main bar**. **Qwen3.5 0.8B · On this Mac** is the default. The separately installed **Qwen3.5 0.8B · Uncensored** is a community model. Both take text and images and use 8-bit weights. The switch changes planning. Parakeet or Apple Speech handles local voice recognition. Stockfish handles supported Apple Chess games.
-3. For an offline check, use a supported app with a visible named menu command. Try a request to choose that command. For a background task choose a window under **Agents → Background**. Watch the numbered pointer and check the change in the target window. A tiny model can select a wrong target or fail on a long goal. See [measured results and limits](BENCHMARKS.md).
-4. Only if you want to use a remote provider, turn off **Local only** and check the selected destination before starting a task. This may restore a previously selected provider. Review its billing and screen-sharing implications first.
+1. Click **Download Qwen and Stockfish · 1.05 GB** on a fresh setup. If one component is already installed, the button offers only the missing one. The download requires internet access. The DMG copy keeps the files in `~/Library/Application Support/Cloudy/LocalModels`. For the Terminal build, keep `Build/LocalModels` beside the app. The [local setup guide](docs/local-setup.md) also covers verification and the optional second model.
+2. Stop listening and finish running tasks before switching **Main bar**. **Qwen3.5 0.8B · On this Mac** is the default. The optional **Qwen3.5 0.8B · Uncensored** community model has a separate installer for developer builds. Both take text and images and use 8-bit weights. The switch changes planning. Parakeet or Apple Speech handles local voice recognition. Stockfish handles supported Apple Chess games.
+3. To try the built-in model offline, confirm **Qwen3.5 0.8B · On this Mac** and **Local only**. In **Guide**, open a sample document and type “Where do I change the font?” Check the answer against the app. A menu shortcut alone can succeed without calling the model. Websites and connected apps may still need internet access. See [measured results and limits](BENCHMARKS.md).
+4. Turning off **Local only** allows hosted providers and keeps the current local planner selected. Choose the planner you want and confirm the **Main bar** line before sending a request.
+
+### If the local model will not start
+
+In **Settings → Agents → Models** choose the built-in Qwen model. Let active work finish and stop listening. If Cloudy offers a repair, use it to verify the installation and restore missing files. It downloads only the model components that need replacing. If the files are intact, check whether another local server is already using the same port. If the message mentions task storage, unlock the login Keychain or turn off **Save task history** for the next request. Voice matching and provider credentials still use the Keychain independently.
 
 ### Other providers
 
-Open **Settings → Agents → Models**. For a hosted service, choose **Other providers → Allow hosted providers** if prompted. Click **Add model**. Choose a provider, enter its own key if needed, choose **Fetch models**, and select the exact model from the list. A nickname is optional. Confirm whether the model accepts images and select **Use for the main bar** if appropriate. The OpenAI key control is in General when hosted access is enabled. Keys for additional hosted services have separate Keychain entries.
+Open **Settings → Agents → Models**. Finish active work and stop listening before adding or switching models.
 
-* **On this Mac** works with a running OpenAI-compatible server. Presets include Ollama on port 11434, LM Studio on 1234 and llama.cpp on 8080. Choose a downloaded vision model such as a Qwen VL variant for the main bar. No Cloudy API key is needed for unauthenticated loopback servers. For these custom endpoints, start your own server and load the model first. A local proxy can still forward requests. A model tagged as cloud may send content off this Mac.
-* **Hosted** presets include OpenRouter, Gemini, Groq and DeepSeek. The custom option accepts a compatible HTTPS API base. The service needs a compatible model list and streaming Chat Completions. A model appearing in the list does not establish that it can handle images or follow the command format. Text-only models can work with accessible controls in an assigned window.
-* Select a different main model between tasks with listening stopped. Changing model destinations separates conversation and journal context. Supported shortcuts and basic window layouts can run on this Mac without a model call.
-* With a hosted main model and an eligible local profile, choose **Models → Small actions on this Mac → Local helper**. The helper receives only the short request. It can identify a shortcut lookup, an app to open or a window layout. If it is uncertain, needs the screen or takes longer than 450 ms, the main model can receive the task and screen context and may incur a charge. Select **Built-in only** to turn the helper off. Choosing a local main model keeps the main task local.
+* **Local server.** Start the server and load a model first. Under **Fully local**, choose **Add a local model…**. Presets include Ollama on port 11434, LM Studio on 1234 and llama.cpp on 8080. For **Other compatible service**, enter an HTTP base such as `http://127.0.0.1:11434/v1`. Cloudy accepts only `127.0.0.1` or `[::1]` with an explicit port for local HTTP. It rejects `localhost` and sends no API key to loopback servers. The server must accept unauthenticated requests. Check that the server and model run locally, since either can forward requests.
+* **Hosted service.** Choose **Other providers**, click **Allow hosted providers** if prompted, then **Add model…**. Select OpenRouter, Gemini, Groq, DeepSeek or **Other compatible service** for a custom HTTPS base. Check the destination before entering that provider’s key. Cloudy stores each hosted profile’s key separately in Keychain.
+* **OpenAI API planner.** Choose **OpenAI API key → Use for main bar**. While this planner is selected, **Settings → General** shows **API key** and **Model**. Use **Add key** or **Manage** to test and save a key.
+
+For a compatible server, use **Fetch models** or enter the exact model ID directly. The base URL should omit `/chat/completions`. Cloudy appends that path for streaming requests and uses `/models` for discovery. A model list is optional. Check **Model accepts images** only for a vision model. To make it the desktop planner, enable **Use for the main bar** before clicking **Save**. For text-only models, use **Agents → Background → Run with** and choose a window with accessible controls.
+
+With a hosted main model and an eligible local profile, open **Models → Advanced model settings → Small actions on this Mac → Local helper**. The helper receives only the short request. It can identify a shortcut lookup, an app to open or a window layout. If it is uncertain, needs the screen or takes longer than 450 ms, the main model can receive the task and screen context and may incur a charge. Select **Built-in only** to turn the helper off.
 
 ## Work while Cloudy works
 
-For an installed Mac game, try “Play chess and win” while working in another app. For another open app, name it and say “in the background”. Cloudy needs one identifiable document window and controls it can reach through macOS Accessibility. Two hidden tabs in the same browser process cannot run as independent agents.
+For the local chess demo, install Stockfish using **Fully local**, then start a standard game against the computer in Apple Chess with English labels. Leave the board open, switch to another app and ask “Play chess and win” in **Automatic**. For another open app, name it and say “in the background”. Cloudy needs one identifiable document window and controls it can reach through macOS Accessibility. Two hidden tabs in the same browser process cannot run as independent agents.
 
 In Automatic, say “Go faster” during local Apple Chess to shorten the search budget and check sooner for an opponent move. Say “After this, open Notes” to wait for that game, or “Also open Notes” to start another request now. If Chess is in a different Space, bring its board to the current desktop. Other apps can cover it while it plays.
 
 To check progress, open **Settings → Agents → Background → Window tasks**. For Apple Chess, look for the number of verified moves and the latest two squares. An agent step can be a wait or an attempted move. The move count rises only when the source is empty and the expected piece appears at the destination. “Waiting for the computer’s move” means Cloudy is checking the board locally. Automatic turn detection uses the English title of a computer game. A completed task alone does not establish a win. Confirm the result in Chess.
 
-1. Leave the target window open and unminimized. Open **Settings → Agents → Background** and choose the window. Use refresh if it was opened recently.
-2. Pick **Run with**, describe the task and choose **Run task**. Or choose **Use with main bar** to direct subsequent voice and typed instructions to that window. While pinned, a command never falls back to controlling your foreground app. Select **Use desktop** after the task to return the bar to normal.
+1. Use **Automatic** or **Background** under **Settings → General → How Cloudy helps**. Leave the target window open and unminimized. Open **Settings → Agents → Background** and choose the window. Use refresh if it was opened recently.
+2. Pick a model under **Run with**, describe the task and choose **Run task**. With a vision model, you can instead choose **Use with main bar** to select that model and direct subsequent voice and typed instructions to the window. While pinned, a command never falls back to controlling your foreground app. Select **Use desktop** after the task to return the bar to normal.
 3. Continue using a different app. Start another agent for a different app if desired. Up to four window sessions can run concurrently, with one per process. The menu bar shows the active count. Use **Pause**, **Resume**, **Update** or **Stop** in the task list. **Stop all** ends all window sessions.
 4. In a pinned session say “pause”, “continue”, “go faster” or “actually, …” to steer the task. “After this, …” waits for it to end. An update interrupts unfinished actions. A command that already reached another app cannot be undone automatically.
 
@@ -142,7 +168,9 @@ Window agents use that window’s accessible controls and eligible menu commands
 
 ### Connect an MCP client
 
-Open **Settings → Agents → MCP**. Choose one window, then **Connect MCP… → Create session**. In Window tasks, choose the copy icon beside that window (**Copy MCP configuration**). Paste the configuration into your MCP client’s local server settings. Keep the configuration private and Cloudy open. Each session grants access to its window’s picture, text and supported actions. Cloudy keeps its API credentials separate. Your client can send the window contents to its own service.
+The preview checks the Python supplied by Apple’s Command Line Tools or Xcode. If it’s unavailable, Cloudy explains what’s missing. Choose **Check again** once the tools are installed and selected. Node alone cannot run the adapters.
+
+Use **Automatic** or **Background** under **Settings → General → How Cloudy helps**. Open **Settings → Agents → MCP**. Choose one window, then **Connect MCP… → Create session**. In Window tasks, choose the copy icon beside that window (**Copy MCP configuration**). Paste the configuration into your MCP client’s local server settings. Keep the configuration private and Cloudy open. Each session grants access to its window’s picture, text and supported actions. Cloudy keeps its API credentials separate. Your client can send the window contents to its own service even with **Local only** enabled.
 
 **To use several apps from one client**, create a session for each. Select **Connect 2 windows to one client…** (the number reflects your active shares), review the windows and choose **Copy combined configuration**. You can still use separate configurations instead. Only the sessions in the copied configuration are connected. Stop one at any time without stopping the others. Quitting a shared app frees its slot. Opening it again requires a new share and a fresh configuration.
 
@@ -154,11 +182,11 @@ The client calls **observe** to read a snapshot and **act** with the returned id
 
 ## Following movement
 
-**Settings → Agents → Include recent motion** is off by default. Turn it on between foreground tasks to let Cloudy observe brief changes while working. A temporary screen-only stream samples at up to eight frames per second. The model can receive up to two earlier, smaller views with the fresh full-size view. This can increase image cost. There is no microphone or system audio in the motion stream, and no movie is saved. It begins after the first observation, cannot recover earlier events and can miss brief changes. It does not run for background window agents.
+**Settings → Agents → Models → Include recent motion** is off by default. Turn it on between foreground tasks with the main bar unpinned. A temporary screen-only stream samples at up to eight frames per second. The model can receive up to two earlier, smaller views with the fresh full-size view. This can increase image cost. There is no microphone or system audio in the motion stream, and no movie is saved. It begins after the first observation, cannot recover earlier events and can miss brief changes. It does not run for background window agents.
 
 ## What the agent sees
 
-Simple installed-app commands can run locally. Each desktop agent step captures the active display and focused window again. It sends the request, a fresh picture, focused-window text, recent task outcomes and action feedback to your selected desktop model. Every step includes a picture even when the pixels match. On a continuous OpenAI connection the app can send just the changed accessibility rows. Cloudy excludes its own panels. Other apps on the same display may be visible. Secure input stops the task.
+Simple installed-app commands and supported shortcuts can run without a model call. When the desktop planner needs to decide what to do next, it receives the request, a fresh picture of the active display, focused-window text and available task feedback. The picture can include other apps on the same display, even when the pixels match the previous step. Cloudy excludes its own panels. On a continuous OpenAI connection the app can send just the changed accessibility rows alongside the picture. Secure input stops the task.
 
 A small display symbol in the activity pill shows when desktop control is active. Click the cloud to see the current controls. The white stop control ends the session. Taking over with the mouse or keyboard pauses control and releases held input. Stopping cannot undo earlier actions.
 
@@ -168,7 +196,11 @@ Drag an explanation by its text or grip to move it on the display or to a second
 
 Supported apps can expose more accessibility information after an initial delay. Cloudy requests it per process, continues with the first image, and releases the request when the task ends or the foreground changes. It does not adjust system privacy preferences.
 
-**Settings → General → Advanced model settings** has two limits. A desktop task can run for up to 100 steps or ten minutes. A background session also counts individual window operations against the configured limit. Retries do not consume additional steps. The optional per-launch call limit includes retries and resets on relaunch. API calls can be billed separately. **More local actions** is off by default. It adds exact menu actions without a binding, basic drawing and extra screen tools. Live shortcuts are already preferred.
+Open **Settings → General → Advanced model settings** to adjust task limits and local actions.
+
+* **Maximum steps per task** allows up to 100 steps. Desktop tasks have a ten-minute limit. A background session also counts individual window operations against the configured limit.
+* **Agent calls this launch** appears when hosted access is enabled and the main bar is using a planner other than Codex. It counts hosted API planner requests, including retries, and resets to **Unlimited** on relaunch. It does not cap Codex plan usage, local inference or speech API charges.
+* **More local actions** is off by default. It adds exact menu actions without a binding, basic drawing and extra screen tools. Live shortcuts are already preferred.
 
 ## Try it
 
@@ -176,9 +208,9 @@ Supported apps can expose more accessibility information after an initial delay.
 |---|---|
 | “Open webcam” | Launch Photo Booth. Camera permission belongs to the camera app. |
 | “Open Notes and write a shopping list” | Open Notes, create a new note, enter the list and check it on screen. |
-| “Play chess and win” | In a practice game, continue from the current position and check each turn. A win is not guaranteed. |
+| “Play chess and win” | With [Stockfish and a supported Apple Chess game](#work-while-cloudy-works), continue from the current position and check each turn. A win is not guaranteed. |
 | “Draw a star” | A model-generated path appears on the display. Dismiss clears the overlay. |
-| “In Chrome, open a new tab” | Use the focused browser and its keyboard shortcut. |
+| “Open a new tab in Chrome” | In Automatic, use Chrome’s shortcut when it is in front. With one eligible inactive Chrome window, Cloudy can use its menu in the background. |
 | “Underline the selected words” | In an editor that supports formatting, use its underline command. |
 | “Underline that heading on screen without editing” | Draw a line over the display. |
 | “Open Chrome and switch to my River profile” | Inspect visible profile choices, select the exact existing match and check the updated window. An ambiguous or unavailable profile should leave you in control. |
@@ -188,4 +220,33 @@ Use **Screen access** in the composer to check permissions. If a picture cannot 
 
 ## Storage and limits
 
-Cloudy stores encrypted task checkpoints, notes and action receipts under the local profile in Application Support. Its independent encryption key and the API credential are separate Keychain entries. The journal does not retain screenshot files or audio. A paused task cannot replay inputs on relaunch. A full task-management interface, migrations and all history filters remain open.
+**Save task history** under **Settings → General → Advanced model settings** is on by default. Turn it off before a new foreground request to keep that task’s journal in memory. Notes then last only for the run, and Cloudy leaves any earlier saved history untouched. The switch does not change your planner, speech provider or saved speaker settings.
+
+When history is on, Cloudy stores encrypted task checkpoints, notes and action receipts under the local profile in Application Support. Its independent encryption key and the API credential are separate Keychain entries. The journal does not retain screenshot files or audio. A paused task cannot replay inputs on relaunch. A full task-management interface, migrations and all history filters remain open.
+
+## Build from a source copy
+
+Use an Apple silicon Mac with macOS 26 or later, Apple Command Line Tools, Swift 6.2 or later and Python 3.9 or later. Extract the source ZIP and open Terminal in the folder containing `Package.swift` and `tools`.
+
+Fetch the speaker-matching model and its notices, then verify the project. The first command downloads missing or mismatched files from Hugging Face. The signed build checks these files even if you plan to type.
+
+```sh
+python3 -IB tools/fetch_speaker_model.py --fetch
+python3 -IB tools/verify_project.py
+```
+
+Create `Configuration/Team.local.xcconfig` containing `DEVELOPMENT_TEAM = YOUR_TEAM_ID`. Replace `YOUR_TEAM_ID` with your ten-character Apple team ID. The Terminal build requires exactly one valid Apple Development signing identity on the Mac. Its team must match the file. Quit any running copy of Cloudy, then build the app and its embedded helper.
+
+```sh
+tools/build-app --release
+```
+
+Once verification succeeds, open `Build/Cloudy.app`. Keep this copy in the project so it can find the model installer and the adjacent `LocalModels` and `LocalSpeech` folders. The [local model setup](#models-and-local-inference) and [optional Parakeet setup](#choose-how-cloudy-listens) are separate downloads.
+
+**Optional developer checks.** Run these from the same folder. The last command also needs Node 20 or later on your path.
+
+```sh
+DEVELOPER_DIR=/Library/Developer/CommandLineTools tools/swift-local test --jobs 4 --scratch-path .build/Checks -c debug
+python3 -IB tools/test_cloudy_mcp.py
+python3 -IB tools/test_window_group.py
+```

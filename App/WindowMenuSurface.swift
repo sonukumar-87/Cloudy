@@ -70,6 +70,13 @@ import QuartzCore
         return try await read(terms:goal,native:false)
     }
 
+    func readPressEvidence() async throws -> WindowSample? {
+        guard !firstRead,!playing,!windowOnly,!target.appleChess else {return nil}
+        offered=[]
+        preparedMenu=nil
+        return try await driver.readWindow(.pressVerification)
+    }
+
     // Keep AX handles on the main actor while the menu scan overlaps the
     // snapshot. Both ends of the scan must agree with the selected window.
     @MainActor final class MenuInventory<Recipient: Equatable> {
@@ -119,9 +126,7 @@ import QuartzCore
         }, read: {
             await LiveMenu.scan(pid: pid, goal: terms)
         })
-        let frame=try await driver.snapshot(nativeLookup:native)
-        let snapshot=WindowSample(image:frame.image,text:frame.text,size:frame.size,squares:frame.squares,
-                                  chessTurn:frame.chessTurn,readback:frame.readback)
+        let snapshot=try await driver.readWindow(native ? .buttonLookup : .observation)
         let lookup = await inventory
         try Task.checkCancellation()
         let menu = await lookup?.menu(for: driver.menuRecipient, matches: { items in

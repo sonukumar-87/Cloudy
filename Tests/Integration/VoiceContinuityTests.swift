@@ -70,6 +70,91 @@ import AssistantControl
             #expect(gate.hear(false,samples:(end+39199)..<(end+39200)) == .quiet(1,finalize:true))
         }
     }
+    @Test(arguments: [
+        "Scroll to the bottom of this page",
+        "Cloudy, open the first link in a new tab.",
+        "Move the pointer to the top right corner of the screen"
+    ])
+    func currentSingleActionClosesAt295Milliseconds(_ words:String) {
+        var gate=LiveSpeechGate()
+        _=gate.hear(true,samples:0..<48_000)
+        _=gate.hear(false,samples:48_000..<49_600)
+        #expect(gate.untilPause==18_400)
+        gate.noteCaption(words,endingAt:48_000)
+        #expect(gate.untilPause==3_120)
+        #expect(gate.hear(false,samples:49_600..<52_719)==nil)
+        #expect(gate.hear(false,samples:52_719..<52_720) == .quiet(1,finalize:true))
+    }
+
+    @Test(arguments: [
+        "Open the first link in a new",
+        "Move the first file in this folder",
+        "Switch from this tab to the next",
+        "Open the first link in the new tab and",
+        "Open the first link then select the text",
+        "Open the first link click the next button",
+        "Open the first link in a new tab...",
+        "Open the first link in the window, the next tab",
+        "Type open the first link in a new tab",
+        "And write the next line in this document",
+        "Cloudy, the first item in this browser window",
+        "Which of the tabs is the current tab",
+        "After this open the first link in a new tab"
+    ])
+    func ambiguousLongPreviewsKeepTheFullBreath(_ words:String) {
+        var gate=LiveSpeechGate()
+        _=gate.hear(true,samples:0..<48_000)
+        gate.noteCaption(words,endingAt:48_000)
+        #expect(gate.hear(false,samples:48_000..<67_999)==nil)
+        #expect(gate.hear(false,samples:67_999..<68_000) == .quiet(1,finalize:true))
+    }
+
+    @Test func longActionMustStillCoverTheLatestSpeech() {
+        let words="Scroll to the bottom of this page"
+        var gate=LiveSpeechGate()
+        _=gate.hear(true,samples:0..<48_000)
+        gate.noteCaption(words,endingAt:47_999)
+        #expect(gate.untilPause==20_000)
+        gate.noteCaption(words,endingAt:48_000)
+        #expect(gate.untilPause==4_720)
+        // A resumed sentence invalidates even a previously complete preview.
+        _=gate.hear(false,samples:48_000..<51_200)
+        _=gate.hear(true,samples:51_200..<51_360)
+        #expect(gate.untilPause==20_000)
+        gate.noteCaption(words+" and",endingAt:51_360)
+        gate.noteCaption(words,endingAt:48_000)
+        #expect(gate.hear(false,samples:51_360..<67_360)==nil)
+        gate.noteCaption(words,endingAt:51_360)
+        #expect(gate.untilPause==4_000) // Cannot backdate a cut past submitted audio.
+    }
+
+    @Test func dictatedActionKeepsItsBreathUntilTheNextTurn() {
+        let words="Scroll to the bottom of this page"
+        var gate=LiveSpeechGate()
+        _=gate.hear(true,samples:0..<16_000)
+        gate.noteCaption("Type the following",endingAt:16_000)
+        _=gate.hear(true,samples:16_000..<48_000)
+        gate.noteCaption(words,endingAt:48_000)
+        #expect(gate.untilPause==20_000)
+        #expect(gate.hear(false,samples:48_000..<68_000) == .quiet(1,finalize:true))
+        _=gate.hear(true,samples:68_000..<116_000)
+        gate.noteCaption(words,endingAt:116_000)
+        #expect(gate.untilPause==4_720)
+    }
+
+    @Test func longActionsRetainBufferedAndHeldBoundaries() {
+        let words="Scroll to the bottom of this page"
+        var held=LiveSpeechGate()
+        _=held.hear(true,samples:0..<48_000)
+        held.noteCaption(words,endingAt:48_000,held:true)
+        #expect(held.untilPause==20_000)
+        var buffered=LiveSpeechGate()
+        _=buffered.hear(true,samples:0..<48_000)
+        buffered.recordSubmission(through:52_720)
+        buffered.noteCaption(words,endingAt:48_000)
+        #expect(buffered.untilPause==20_000)
+    }
+
     @Test func revisedShortCommandStillUsesTheFastPause() {
         var gate=LiveSpeechGate()
         _=gate.hear(true,samples:0..<6400)

@@ -265,6 +265,7 @@ final class ShortcutController {
            let stored = try? JSONDecoder().decode(ShortcutPlan.self, from: blob), stored.valid {
             plan = stored
         } else { plan = ShortcutPlan() }
+        if InstallLocations.preview { plan.retain=false }
         foregroundKeys.onPress = { [weak self] intent in
             guard let self else {return}
             if intent == .reveal {self.opener(.down,sent:DispatchTime.now().uptimeNanoseconds)}
@@ -317,7 +318,7 @@ final class ShortcutController {
     }
 
     var available: Bool {
-        SMAppService.agent(plistName: HelperChannel.plistName).status == .enabled
+        !InstallLocations.preview && SMAppService.agent(plistName: HelperChannel.plistName).status == .enabled
     }
 
     func sync(retry: Bool = false) async {
@@ -570,7 +571,9 @@ struct ShortcutRow: View {
     let id: String
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if id == "retainShortcut" {
+            if id == "retainShortcut" && InstallLocations.preview {
+                Text("Keep Cloudy open to use the shortcut in this preview.").font(.caption).foregroundStyle(.secondary)
+            } else if id == "retainShortcut" {
                 Toggle("Keep open shortcut after quitting",
                        isOn: Binding(get: { controller.plan.retain }, set: { controller.keep($0) }))
                     .toggleStyle(.switch).controlSize(.small)

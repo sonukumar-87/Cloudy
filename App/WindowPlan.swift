@@ -4,11 +4,20 @@ import AssistantCore
 /// The background driver has no access to DesktopInput, the clipboard or the
 /// foreground planner. Every command names a control observed in this window.
 @MainActor protocol WindowSurface: AnyObject {
+    var usesCompactPictures:Bool {get}
     func readWindow() async throws -> WindowSample
+    // Nil requests an ordinary read. A failed ownership or privacy check
+    // throws and must never be downgraded to a fallback.
+    func readPressEvidence() async throws -> WindowSample?
     func press(_ index:Int) async throws
     func set(_ index:Int,value:String) async throws
     func scroll(_ index:Int,down:Bool) async throws
     func close()
+}
+
+extension WindowSurface {
+    var usesCompactPictures:Bool {false}
+    func readPressEvidence() async throws -> WindowSample? { nil }
 }
 
 /// A native computer game announces the side to move in its window title.
@@ -50,6 +59,15 @@ struct WindowReadback: Sendable {
     var complete=false
     var menus=[Int:String]()
     var checked=Set<String>()
+
+    // Only an independently verified shortcut can dispense with a fresh
+    // menu checkmark. Acknowledgement alone never proves its effect.
+    func canVerifyWithoutMenu(_ actions:[WindowOperation],verifiedMenu:Int?) -> Bool {
+        guard complete,actions.count==1,case .press(let index)=actions[0] else {return false}
+        if menus[index] != nil {return verifiedMenu==index}
+        guard let button=controls[index] else {return false}
+        return button.role=="AXButton" && button.enabled
+    }
 
     func confirms(_ actions:[WindowOperation], in next:Self, verifiedMenu:Int?=nil) -> Bool {
         let presses=actions.filter { if case .press=$0 {return true};return false }
@@ -426,6 +444,7 @@ struct WindowActionReceipt:Encodable,Sendable {
         let id=UUID()
         let sample:WindowSample
         let date=ContinuousClock.now
+        var verificationOnly=false
     }
     private let surface:any WindowSurface
     private let lifetime:ContinuousClock.Instant
@@ -443,6 +462,7 @@ struct WindowActionReceipt:Encodable,Sendable {
         let transfer:WindowSample.Transfer?
         let verifiedMenu:Int?
         let waitFor:String?
+        var usePressEvidence=false
         func confirmed(in view:WindowSample)->Bool {
             if let transfer {return transfer.visible(in:view)}
             // A requested wait is an extra condition. It cannot substitute
@@ -471,7 +491,7 @@ struct WindowActionReceipt:Encodable,Sendable {
     }
     func menuPlan(for request:String)->String? {(surface as? WindowMenuSurface)?.menuPlan(for:request)}
     func rankMenus(for request:String) {(surface as? WindowMenuSurface)?.focusSearch(request)}
-    var compactPictures:Bool {(surface as? WindowMenuSurface)?.usesCompactPictures==true}
+    var compactPictures:Bool {surface.usesCompactPictures}
     func startLocalMatch() {(surface as? WindowMenuSurface)?.startLocalMatch()}
     func opponentStillPlaying() async throws -> Bool {
         try check()
@@ -486,6 +506,18 @@ struct WindowActionReceipt:Encodable,Sendable {
     }
     private func sample() async throws -> View {
         try check()
+        if pending?.usePressEvidence==true {
+            let evidence=try await surface.readPressEvidence()
+            try check()
+            if let evidence,evidence.readback.complete,evidence.squares.isEmpty,
+               evidence.chessTurn==nil,!WindowScreenText.sparse(evidence.text) {
+                return View(sample:evidence,verificationOnly:true)
+            }
+            // Incomplete rows or a canvas need the ordinary observation,
+            // including OCR privacy checks. Discard this read and keep all
+            // later retries for the same press on the full path.
+            pending?.usePressEvidence=false
+        }
         // A move animation can straddle both AX scans. Restart the read on
         // the original pinned surface, never the input or the model call.
         let end=min(lifetime,ContinuousClock.now.advanced(by:.seconds(4)))
@@ -529,11 +561,11 @@ struct WindowActionReceipt:Encodable,Sendable {
         defer {busy=false}
         let now=try await sample()
         reconcile(now.sample)
-        current=now
+        if !now.verificationOnly {current=now}
         return now
     }
-    func apply(_ actions:[WindowOperation],snapshot:UUID,exposedRows:Set<Int>?=nil,beforeAction:() async throws -> Void = {},
-               valid:()->Bool = {true}) async throws -> View {
+    func apply(_ actions:[WindowOperation],snapshot:UUID,exposedRows:Set<Int>?=nil,directPress:Bool=false,
+               beforeAction:() async throws -> Void = {},valid:()->Bool = {true}) async throws -> View {
         func currentRevision() throws {
             try check()
             guard valid() else {throw WindowPlanError.revised}
@@ -638,9 +670,17 @@ struct WindowActionReceipt:Encodable,Sendable {
             try currentRevision()
         }
         if result==nil {
+            // Opt in only after a single deterministic press was accepted.
+            // Keep the choice on its receipt through late paints, never on
+            // the surface or a subsequent goal. A wait needs a full view.
+            if directPress,!hasBoard,prior.sample.squares.isEmpty,prior.sample.chessTurn==nil,
+               prior.sample.readback.canVerifyWithoutMenu(actions,verifiedMenu:pending?.verifiedMenu),
+               !WindowScreenText.sparse(prior.sample.text) {
+                pending?.usePressEvidence=true
+            }
             // Give local AX controls an early chance to confirm. A slow
             // paint gets another observation without repeating input.
-            let quick = (surface as? WindowMenuSurface)?.usesCompactPictures == true && !move
+            let quick = compactPictures && !move
             try await Task.sleep(for:.milliseconds(quick ? 16:75))
             try currentRevision()
             result=try await sample()
@@ -677,7 +717,7 @@ struct WindowActionReceipt:Encodable,Sendable {
             receipt=transfer.from+" to "+transfer.to+(change ? " verified" : " not verified. Inspect the current position and choose a different legal move.")
             if !change {receipt+=" no change observed"}
         }
-        current=final
+        if !final.verificationOnly {current=final}
         return final
     }
     // Only an explicit user redirect starts another goal. Pausing, waiting

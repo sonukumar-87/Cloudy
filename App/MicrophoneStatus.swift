@@ -11,7 +11,7 @@ final class MicTrace: @unchecked Sendable {
     static let shared = MicTrace()
     static let file:URL = {
         let build = Bundle.main.bundleURL.deletingLastPathComponent()
-        let folder = build.lastPathComponent == "Build" ? build.appendingPathComponent("Diagnostics") :
+        let folder = build.lastPathComponent == "Build" && !InstallLocations.packaged ? build.appendingPathComponent("Diagnostics") :
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Cloudy")
         return folder.appendingPathComponent("Cloudy-mic.log")
     }()

@@ -394,6 +394,99 @@ private enum BridgeFixtureError: Error {
 }
 
 @MainActor struct BridgeIntegrationTests {
+    @Test func packagedMCPChecksTheSelectedPythonWithoutInvokingTheInstallShim() {
+        let adapter = URL(fileURLWithPath: #filePath)
+        let selector = "/usr/bin/xcode-select"
+        let developer = "/Fixture Tools/Contents/Developer"
+        let python = developer + "/usr/bin/python3"
+        var commands: [String] = []
+        var selected: String?
+        var shim = false
+        var installed = false
+        var result: String?
+        func check() -> AgentHub.MCPIssue? {
+            commands.removeAll()
+            return AgentHub.mcpPreflight(adapter: adapter, executable: { path in
+                path == "/usr/bin/python3" ? shim : installed && path == python
+            }) { path, arguments in
+                commands.append(path)
+                if path == selector {
+                    #expect(arguments == ["--print-path"])
+                    return selected
+                }
+                #expect(path == python)
+                #expect(Array(arguments.prefix(3)) == ["-I", "-B", "-c"])
+                return result
+            }
+        }
+        #expect(check() == .tools)
+        #expect(commands.isEmpty)
+        shim = true
+        #expect(check() == .tools)
+        #expect(commands == [selector])
+        selected = developer + "\n"
+        #expect(check() == .tools)
+        #expect(commands == [selector])
+        installed = true
+        #expect(check() == .tools)
+        result = "False\n"
+        #expect(check() == .tools)
+        result = "True\n"
+        #expect(check() == nil)
+        #expect(commands == [selector, python])
+        #expect(AgentHub.mcpPreflight(adapter: nil) == .adapter)
+    }
+
+    @Test func unavailableMCPDoesNotOpenASocketOrReserveAWindowAndCanRetry() async throws {
+        try await BridgeFixture.run { f in
+            await f.hub.checkMCP { .tools }
+            #expect(throws: AgentHub.MCPIssue.tools) { _ = try f.hub.share(f.first) }
+            #expect(f.hub.tasks.isEmpty && f.hub.running == 0)
+            let contents = try FileManager.default.contentsOfDirectory(atPath: f.directory.path)
+            #expect(contents.isEmpty)
+            await f.hub.checkMCP { nil }
+            let job = try f.hub.share(f.first)
+            #expect(f.hub.config(job) != nil)
+            job.stop()
+            try await bridgeEventually {
+                (try? FileManager.default.contentsOfDirectory(atPath: f.directory.path)) == []
+            }
+        }
+    }
+
+    @Test func longSocketPathsKeepThePrivateDirectoryAndReserveTheTerminatingByte() async throws {
+        try await BridgeFixture.run { f in
+            let limit = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
+            let padding = limit - 1 - "/0123456789".utf8.count - f.directory.path.utf8.count - "/π".utf8.count
+            func folder(_ count: Int) -> URL {
+                f.directory.appendingPathComponent("π" + String(repeating: "x", count: count), isDirectory: true)
+            }
+            if padding >= 11 {
+                let normal = try AgentBridge.socketURL(in: folder(padding - 11))
+                #expect(normal.path.utf8.count == limit - 1 && normal.pathExtension == "sock")
+            }
+            let tooLong = folder(max(0, padding + 1))
+            #expect(throws: AgentBridge.Failure.pathTooLong) { _ = try AgentBridge.socketURL(in: tooLong) }
+
+            let directory = padding >= 0 ? folder(padding) : f.directory
+            let bridge = try AgentBridge(directory: directory) { _ in .failed }
+            defer { bridge.stop() }
+            let path = bridge.url.path
+            #expect(bridge.url.deletingLastPathComponent().path == directory.path)
+            #expect(path.utf8.count < limit && bridge.url.lastPathComponent.utf8.count == 10)
+            if padding >= 0 { #expect(path.utf8.count == limit - 1) }
+            var info = stat()
+            let parentStatus = lstat(directory.path, &info)
+            try #require(parentStatus == 0)
+            #expect(info.st_uid == getuid() && info.st_mode & 0o777 == 0o700)
+            let socketStatus = lstat(path, &info)
+            try #require(socketStatus == 0)
+            #expect(info.st_mode & S_IFMT == S_IFSOCK && info.st_uid == getuid() && info.st_mode & 0o777 == 0o600)
+            bridge.stop()
+            try await bridgeEventually { !FileManager.default.fileExists(atPath: path) }
+        }
+    }
+
     @Test func onlyObserveEvaluatesTheImageEncoder() async throws {
         let workspace = UUID()
         let observe = AgentBridgeRequest(tool: .observe, arguments: .init(

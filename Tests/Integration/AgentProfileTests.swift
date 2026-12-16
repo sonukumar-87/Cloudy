@@ -108,6 +108,73 @@ struct AgentProfileTests {
         #expect(server.status=="Setup needed")
     }
 
+    @Test func readyLocalModelNeedsNoInitialSleep() async throws {
+        let model = AgentProfile.onDevice.model
+        let ready = try await LocalModelServer.waitForModel(model, isCurrent: { true }, wait: { _ in
+            Issue.record("A ready server should not incur a polling delay")
+        }) { return [model] }
+        #expect(ready)
+    }
+
+    @Test func localModelRetriesBackOffUntilTheExpectedIDAppears() async throws {
+        let start = ContinuousClock.now
+        var time = start
+        var probes: [Duration] = []
+        let ready = try await LocalModelServer.waitForModel(
+            AgentProfile.onDevice.model, isCurrent: { true },
+            now: { time }, wait: { time = time.advanced(by: $0) }
+        ) {
+            probes.append(start.duration(to: time))
+            switch probes.count {
+            case 1: throw URLError(.cannotConnectToHost)
+            case 2...5: return [AgentProfile.community.model]
+            default: return [AgentProfile.onDevice.model]
+            }
+        }
+        #expect(ready)
+        #expect(probes == [.zero, .milliseconds(20), .milliseconds(60), .milliseconds(140),
+                           .milliseconds(300), .milliseconds(460)])
+    }
+
+    @Test(arguments: [false, true])
+    func localModelStartupCountsProbeTimeAgainstOneDeadline(matchingAtDeadline: Bool) async throws {
+        let start = ContinuousClock.now
+        var time = start
+        var probes = 0
+        let ready = try await LocalModelServer.waitForModel(
+            AgentProfile.onDevice.model, isCurrent: { true },
+            now: { time }, wait: { time = time.advanced(by: $0) }
+        ) {
+            probes += 1
+            // A miss leaves 5 ms for the final wait. A match at expiry is too late.
+            time = time.advanced(by: matchingAtDeadline ? .seconds(45) : .milliseconds(44_995))
+            return matchingAtDeadline ? [AgentProfile.onDevice.model] : []
+        }
+        #expect(!ready && probes == 1)
+        #expect(start.duration(to: time) == .seconds(45))
+    }
+
+    @Test func stoppedLocalServerCannotPublishAnInFlightResult() async throws {
+        var current = true
+        let ready = try await LocalModelServer.waitForModel(AgentProfile.onDevice.model, isCurrent: { current },
+            wait: { _ in Issue.record("Retried a stopped server") }) {
+            current = false
+            return [AgentProfile.onDevice.model]
+        }
+        #expect(!ready)
+    }
+
+    @Test func cancelledLocalStartupDiscardsAMatchingCatalog() async {
+        let task = Task { @MainActor in
+            try await LocalModelServer.waitForModel(AgentProfile.onDevice.model, isCurrent: { true },
+                wait: { _ in Issue.record("Retried after cancellation") }) {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return [AgentProfile.onDevice.model]
+            }
+        }
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
     @Test func localOnlyRejectsBuiltInHostedAndExplicitCloudModels() throws {
         var cloud = local
         cloud.model = "example:32b-cloud"

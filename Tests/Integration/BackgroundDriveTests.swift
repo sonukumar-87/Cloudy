@@ -33,6 +33,7 @@ import Testing
         var value=""
         var ignore=false
         var nativeFirst=false
+        var usesCompactPictures=false
         var addOCR=false
         var prependRows=""
         var appendRows=""
@@ -40,7 +41,17 @@ import Testing
         var onPress:(()->Void)?
         var onFrame:(()->Void)?
         var clock:Int?
+        var evidenceRequests=0
+        var evidenceRead:((WindowSample) throws -> WindowSample)?
+        func readPressEvidence() async throws -> WindowSample? {
+            evidenceRequests+=1
+            guard let evidenceRead else {return nil}
+            return try evidenceRead(frame(native:true))
+        }
         func readWindow() async throws -> WindowSample {
+            try frame(native:nativeFirst && watched==0)
+        }
+        private func frame(native:Bool) throws -> WindowSample {
             try Task.checkCancellation()
             watched+=1
             onFrame?()
@@ -52,8 +63,8 @@ import Testing
             if let clock {
                 evidence.controls[4] = .init(id:4,role:"AXStaticText",label:"Clock second \(clock)",group:1)
             }
-            return .init(image:nativeFirst && watched==1 ? Data() : Data([0xff,0xd8,UInt8(count%256),0xff,0xd9]),
-                         text:prependRows+"[#1] AXButton \"Increment\" (press)\n[#2] AXStaticText \"Score \(count)\" (read)\n[#3] AXTextField \"Name\" value=\"\(value)\" (set)"+appendRows+(addOCR && watched>1 ? "\nOCR \"Newly read\" (read)":""),
+            return .init(image:native ? Data() : Data([0xff,0xd8,UInt8(count%256),0xff,0xd9]),
+                         text:prependRows+"[#1] AXButton \"Increment\" (press)\n[#2] AXStaticText \"Score \(count)\" (read)\n[#3] AXTextField \"Name\" value=\"\(value)\" (set)"+appendRows+(addOCR && !native && watched>1 ? "\nOCR \"Newly read\" (read)":""),
                          size:.init(width:400,height:200),readback:evidence)
         }
         func press(_ index:Int) async throws {
@@ -71,6 +82,188 @@ import Testing
         func close(){closed=true}
     }
     let target=WindowWorkspace.Choice(id:458,pid:451,name:"Scratch")
+    // First readback, compact recheck, and the last scheduled late read.
+    @Test(arguments:[2,3,5])
+    func directPressUsesOnlyFreshAXUntilConfirmed(_ changedOn:Int) async {
+        let s=Surface()
+        s.nativeFirst=true
+        s.usesCompactPictures=true
+        s.ignore=true
+        s.onFrame={ [weak s] in if s?.watched==changedOn {s?.count=1} }
+        s.evidenceRead={ frame in
+            #expect(frame.image.isEmpty)
+            return frame
+        }
+        let agent=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+        agent.run("Press Increment") { input,_,image in
+            #expect(image.isEmpty)
+            return try #require(try LocalWindowPlanner(input).directButtonPlan())
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==0 && s.actions==["press"])
+        #expect(s.watched==changedOn && s.evidenceRequests==changedOn-1)
+    }
+
+    @Test(arguments:[false,true])
+    func sparseOrClippedProofCannotConfirmAnIgnoredPress(_ clipped:Bool) async {
+        let s=Surface()
+        s.ignore=true
+        s.addOCR=true
+        s.evidenceRead={ frame in
+            // This would be enough to confirm a press if we used the
+            // partial result instead of the fresh, ordinary observation.
+            var partial=WindowReadback(controls:[
+                4:.init(id:1,role:"AXButton",label:"Increment",enabled:false,group:1)
+            ],complete:!clipped)
+            var text = #"[#4] AXButton "Increment" (disabled)"#
+            if clipped {
+                partial.controls[2]=frame.readback.controls[2]
+                text+="\n[#2] AXStaticText \"Score 0\" (read)"
+            }
+            return .init(image:Data(),text:text,size:frame.size,readback:partial)
+        }
+        let agent=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+        agent.run("Press Increment") { input,_,_ in try #require(try LocalWindowPlanner(input).directButtonPlan()) }
+        await agent.waitUntilDone()
+        #expect(!agent.complete && agent.status==WindowPlanError.noChange.errorDescription)
+        #expect(s.actions==["press"] && s.evidenceRequests==1 && s.watched==5)
+    }
+
+    @Test func modelSelectedButtonStillGetsAFullVisualReadback() async {
+        let s=Surface()
+        s.usesCompactPictures=true
+        let agent=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+        agent.run("Please press Increment") { input,_,image in
+            #expect(!image.isEmpty)
+            if agent.calls==1 {return self.increase}
+            #expect(input.contains("Score 1"))
+            return self.finish
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==2 && s.actions==["press"])
+        #expect(s.evidenceRequests==0 && s.watched==2)
+    }
+
+    @Test func verificationOnlyRowsCannotAuthorizeAnAction() async throws {
+        let s=Surface(),batch=WindowBatch(surface:s)
+        defer {batch.close()}
+        s.evidenceRead={ $0 }
+        let first=try await batch.observe()
+        let verified=try await batch.apply([.press(1)],snapshot:first.id,directPress:true)
+        #expect(!batch.needsEvidence && batch.verifiedPressCount==1 && batch.current==nil)
+        await #expect(throws:WindowPlanError.expired) {
+            try await batch.apply([.press(1)],snapshot:verified.id)
+        }
+        let next=try await batch.observe()
+        #expect(!next.sample.image.isEmpty && s.evidenceRequests==1 && s.actions==["press"])
+    }
+
+    @Test func failureDuringPressVerificationCannotFallBackOrReplay() async {
+        for failure in [WindowWorkspace.Failure.blocked,.foreground,.stale] {
+            let s=Surface()
+            s.evidenceRead={ _ in throw failure }
+            let agent=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+            agent.run("Press Increment") { input,_,_ in try #require(try LocalWindowPlanner(input).directButtonPlan()) }
+            await agent.waitUntilDone()
+            #expect(!agent.complete && agent.status==failure.errorDescription)
+            #expect(s.actions==["press"] && s.evidenceRequests==1 && s.watched==2)
+        }
+    }
+
+    @Test func redirectDuringVerificationNeedsANewVisualObservation() async {
+        let s=Surface()
+        let agent=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+        s.evidenceRead={ [weak agent] frame in
+            #expect(agent?.redirect("Read the score")==true)
+            return frame
+        }
+        agent.run("Press Increment") { input,_,image in
+            if let direct=try LocalWindowPlanner(input).directButtonPlan() {return direct}
+            #expect(input.contains("Read the score") && input.contains("Score 1") && !image.isEmpty)
+            return #"{"finish":"answer","message":"One"}"#
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.status=="One" && agent.calls==1)
+        #expect(s.actions==["press"] && s.evidenceRequests==1 && s.watched==3)
+    }
+
+    @Test(arguments: [false, true])
+    func menuConfirmationOnlyWaitsAfterAnAXTimeout(_ busy: Bool) async throws {
+        var calls = [String]()
+        var reads = 0
+        try await WindowWorkspace.confirmMenuRecipient(7, validate: {
+            calls.append("validate")
+        }, wait: { delay in
+            #expect(delay == .milliseconds(42))
+            calls.append("wait")
+        }, read: {
+            calls.append("read")
+            reads += 1
+            if busy && reads == 1 { throw WindowWorkspaceAX.MenuReadTimeout() }
+            return 7
+        })
+        let expected = busy ? ["validate","read","validate","wait","validate","read","validate"] :
+                              ["validate","read"]
+        #expect(calls == expected)
+    }
+
+    @Test func menuConfirmationCannotRecoverChangedOrMissingEvidence() async {
+        for scenario in ["unsupported", "different", "foreground", "replaced", "timeout"] {
+            var reads = 0, waits = 0
+            do {
+                try await WindowWorkspace.confirmMenuRecipient(7, validate: {
+                    if scenario == "foreground" && waits > 0 { throw WindowWorkspace.Failure.foreground }
+                }, wait: { _ in waits += 1 }, read: {
+                    reads += 1
+                    if scenario == "unsupported" { throw WindowWorkspace.Failure.unsupported }
+                    if scenario == "different" { return 8 }
+                    if reads == 1 || scenario == "timeout" { throw WindowWorkspaceAX.MenuReadTimeout() }
+                    return scenario == "replaced" ? 8 : 7
+                })
+                Issue.record("Accepted unconfirmed menu recipient for \(scenario)")
+            } catch {
+                let initialFailure = scenario == "unsupported" || scenario == "different"
+                #expect(waits == (initialFailure ? 0 : 1))
+                #expect(reads == (initialFailure || scenario == "foreground" ? 1 : 2))
+                if scenario == "timeout" { #expect(error is WindowWorkspaceAX.MenuReadTimeout) }
+                else {
+                    let expected: WindowWorkspace.Failure = scenario == "foreground" ? .foreground :
+                        scenario == "unsupported" ? .unsupported : .uncertain
+                    #expect(error as? WindowWorkspace.Failure == expected)
+                }
+            }
+        }
+    }
+
+    @Test func cancellationDuringMenuConfirmationStopsBeforeAnotherRead() async {
+        let task = Task { @MainActor in
+            var reads = 0
+            do {
+                try await WindowWorkspace.confirmMenuRecipient(7, validate: {}, wait: { _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }, read: {
+                    reads += 1
+                    if reads == 1 { throw WindowWorkspaceAX.MenuReadTimeout() }
+                    return 7
+                })
+                Issue.record("Confirmed a cancelled menu read")
+            } catch is CancellationError { #expect(reads == 1) }
+            catch { Issue.record(error) }
+        }
+        await task.value
+    }
+
+    @Test func onlyAnIndependentlyVerifiedMenuCanSkipTheCheckmark() {
+        let index=WindowMenuSurface.menuStart
+        var rows=WindowReadback(complete:true,menus:[index:"File › New Tab"])
+        #expect(!rows.canVerifyWithoutMenu([.press(index)],verifiedMenu:nil))
+        #expect(!rows.canVerifyWithoutMenu([.press(index)],verifiedMenu:index+1))
+        #expect(rows.canVerifyWithoutMenu([.press(index)],verifiedMenu:index))
+        #expect(!rows.canVerifyWithoutMenu([.press(index),.wait("Loaded")],verifiedMenu:index))
+        rows.complete=false
+        #expect(!rows.canVerifyWithoutMenu([.press(index)],verifiedMenu:index))
+    }
+
     @Test func nativeButtonFinishesOnlyAfterAChangedControlAndNeverRepeats() async throws {
         for ignored in [true,false] {
             let surface=Surface()
@@ -95,6 +288,7 @@ import Testing
     @Test(arguments:[false,true])
     func unrelatedClockCannotConfirmIgnoredButton(_ ticking:Bool) async {
         let surface=Surface()
+        surface.evidenceRead={ $0 }
         surface.nativeFirst=true
         surface.ignore=true
         surface.onFrame={ [weak surface] in
@@ -109,6 +303,7 @@ import Testing
         }
         await job.waitUntilDone()
         #expect(surface.actions==["press"] && surface.count==0 && job.calls==0)
+        #expect(surface.evidenceRequests==3)
         #expect(!job.complete)
     }
 
@@ -728,6 +923,7 @@ import Testing
         }
         await agent.waitUntilDone()
         #expect(agent.complete && agent.calls==2 && agent.steps==2 && surface.count==1)
+        #expect(surface.evidenceRequests==0)
     }
 
     @Test func textOnlyWindowNeverReceivesAPicture() async {
@@ -847,6 +1043,7 @@ import Testing
             #expect(surface.actions==["press","press"])
             #expect(surface.count==(ignored ? 1:2))
             #expect(agent.calls==2)
+            #expect(surface.evidenceRequests==0)
             surface.onPress=nil
         }
     }

@@ -1,6 +1,6 @@
 # Reporting a security or privacy concern
 
-Cloudy is in active development. The current main branch is the reference version. There is no maintained series of older releases.
+Cloudy is in active development. Include the release tag or commit in reports. The first DMG is an ad hoc preview without a Developer ID signature or Apple notarization. Gatekeeper rejected our test copy. See [Apple’s guidance](https://support.apple.com/en-us/102445) and the [source build](README.md#build-on-your-mac). There is no maintained series of older releases.
 
 ## Contact
 

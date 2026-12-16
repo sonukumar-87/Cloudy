@@ -13,6 +13,11 @@ extension LocalModelInstallation {
 }
 
 extension LocalModelServer {
+    func installTitle(for download: LocalModelInstallation.Download) -> String {
+        if download == .qwen && offersQwenRepair { return "Repair Qwen · Download up to 967 MB" }
+        return installation.title(for: download)
+    }
+
     var installationNotice: String? {
         // A manual repair can change which component is missing between visits.
         switch installation {
@@ -143,7 +148,9 @@ struct SetupProviderView: View {
                          : "Local only is off. Hosted providers are allowed.")
                     if expanded != .local, let runtime = profiles.selected?.runtime {
                         if let notice = runtime.installationNotice { hint(notice) }
-                        if runtime.download == .stockfish {
+                        if runtime.offersQwenRepair {
+                            hint("Open Fully local to verify and repair Qwen.")
+                        } else if runtime.download == .stockfish {
                             hint("Open Fully local to download Stockfish for chess.")
                         }
                     }
@@ -265,12 +272,12 @@ struct SetupProviderView: View {
             if let runtime = model.runtime {
                 if let notice = runtime.installationNotice { hint(notice) }
                 if let download = runtime.download {
-                    Button(runtime.installation.title(for: download)) {
+                    Button(runtime.installTitle(for: download)) {
                         guard canChange else { return }
-                        runtime.install(download)
+                        runtime.install(download, session: session)
                     }.buttonStyle(SoftButton())
                 } else if !runtime.installed && !runtime.installing {
-                    hint("Run tools/setup-local-models --download in the Cloudy project or add your own local model.")
+                    hint(InstallLocations.packaged ? "The model installer is unavailable. Check your Cloudy installation or add another local model." : "Run tools/setup-local-models --download in the Cloudy project or add your own local model.")
                 }
                 if runtime.installed || runtime.installing || runtime.status != "On demand" {
                     hint(runtime.status)

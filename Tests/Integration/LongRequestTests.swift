@@ -335,6 +335,52 @@ import AssistantControl
             #expect(requests.last?.contains("half of the screen")==true)
         }
     }
+    @Test(arguments:["Click the button on the","Move the window to the"])
+    func splitDirectionLeavesTheNextRequestIndependent(_ prefix:String) async {
+        await AgentLoopTests().usingStore {store in
+            let session=ComposerSession()
+            let voice=prepare(session,store:store,world:SimulatedDesktop())
+            defer {session.unbindLiveVoice()}
+            // Park the editor so we can inspect both accepted requests
+            // without dispatching either of them.
+            session.draft="Parked draft"
+            var clock=ContinuousClock.now
+            session.conversationNow={clock}
+            let owner=identity(0)
+            let features=VoiceFeatures(whole:owner,leading:owner,trailing:owner,seconds:2)
+            voice.receiveCaption(prefix,final:true,features:features)
+            clock=clock.advanced(by:.milliseconds(1300))
+            voice.receiveCaption("Yeah",final:true,features:features)
+            voice.receiveCaption("Right",final:false,features:features)
+            #expect(session.queuedSpeech.isEmpty && session.controlHint=="Go on…")
+            voice.receiveCaption("Right",final:true,features:features)
+            voice.receiveCaption("Open a new tab",final:true,features:features)
+            #expect(session.queuedSpeech==[prefix+" Right","Open a new tab"])
+            #expect(session.liveText.isEmpty && session.draft=="Parked draft")
+        }
+    }
+
+    @Test(arguments:["stale","other speaker","dictation","ambiguous"])
+    func bareDirectionCannotAuthorizeAnUnrelatedAction(_ reason:String) async {
+        await AgentLoopTests().usingStore {store in
+            let session=ComposerSession()
+            let voice=prepare(session,store:store,world:SimulatedDesktop())
+            defer {session.unbindLiveVoice()}
+            session.draft="Parked draft"
+            var clock=ContinuousClock.now
+            session.conversationNow={clock}
+            let prefix=reason=="dictation" ? "Type the button on the" :
+                reason=="ambiguous" ? "Open the" : "Click the button on the"
+            let owner=identity(0),speaker=identity(reason=="other speaker" ? 1:0)
+            voice.receiveCaption(prefix,final:true,features:.init(whole:owner,leading:owner,trailing:owner,seconds:2))
+            #expect(session.controlHint=="Go on…")
+            clock=clock.advanced(by:reason=="stale" ? .seconds(13):.seconds(2))
+            voice.receiveCaption("Right",final:true,features:.init(whole:speaker,leading:speaker,trailing:speaker,seconds:2))
+            #expect(session.queuedSpeech.isEmpty)
+            if reason=="other speaker" {#expect(session.controlHint=="Missed part. Repeat the request.")}
+        }
+    }
+
     @Test func shortAnswersOnlyCompleteAPendingQuestionFromTheSameSpeaker() async {
         await AgentLoopTests().usingStore {store in
             let world=SimulatedDesktop()

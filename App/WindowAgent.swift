@@ -5,7 +5,10 @@ import AssistantControl
 
 extension WindowWorkspace:WindowSurface {
     func readWindow() async throws -> WindowSample {
-        let frame=try await snapshot()
+        try await readWindow(.observation)
+    }
+    func readWindow(_ purpose:ReadPurpose) async throws -> WindowSample {
+        let frame=try await snapshot(purpose)
         return WindowSample(image:frame.image,text:frame.text,size:frame.size,squares:frame.squares,chessTurn:frame.chessTurn,readback:frame.readback)
     }
 }
@@ -342,14 +345,16 @@ extension WindowWorkspace:WindowSurface {
             let next:WindowBatch.View
             let operationsBefore=batch.completed
             let lastPress=localView?.finalSequenceButton.map {plan.actions == [.press($0)]} == true
-            pendingFinalPress=lastPress || direct.flatMap({try? WindowPlan.parse($0)})==plan
+            let directPress=direct.flatMap({try? WindowPlan.parse($0)})==plan
+            pendingFinalPress=lastPress || directPress
             // Keep a trailing wait with its mutation, even at slow pace.
             let split=pace == .slower && !move && plan.actions.filter({$0.controlIndex != nil}).count>1
             let actions=split ? Array(plan.actions.prefix(1)) : plan.actions
             do {
                 let snapshot=state.id
                 let delivery=Task { @MainActor in
-                    try await self.batch.apply(actions,snapshot:snapshot,beforeAction:{try await self.waitForCaption()},valid:{
+                    try await self.batch.apply(actions,snapshot:snapshot,directPress:directPress,
+                                               beforeAction:{try await self.waitForCaption()},valid:{
                         self.active && !self.paused && self.revision==atStart
                     })
                 }

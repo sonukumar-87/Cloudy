@@ -15,7 +15,7 @@ const start = pathToFileURL(path.join(__dirname, 'index.html')).href;
 async function checkLayout(page, width, height) {
   await page.setViewportSize({width, height});
   const cover = await page.evaluate(() => {
-    const controls = document.querySelectorAll('.primary,.social,#play,.details-link');
+    const controls = document.querySelectorAll('.primary,.install-link,.social,#play,.details-link,.motion-key');
     return {
       width: document.documentElement.scrollWidth,
       tagline: document.querySelector('.tagline').getBoundingClientRect().left,
@@ -31,6 +31,15 @@ async function checkLayout(page, width, height) {
   assert.deepEqual(cover.missed, [], 'Cover actions must fit at ' + width + ' × ' + height);
   await page.screenshot({path:'cover-' + width + '.png'});
 
+  await page.locator('nav .film-link').click();
+  await page.waitForURL(start + '#four-moves');
+  assert(await page.locator('.watch-film').evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return r.top >= 0 && r.bottom <= innerHeight && el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+  }), 'Film poster must be in view at ' + width + ' × ' + height);
+  assert(await page.locator('#four-moves video').evaluate(v => v.paused && !v.autoplay && !v.muted));
+  await page.getByRole('link', {name:'Back to comic'}).click();
+  await page.waitForURL(start + '#cover');
   await page.locator('.details-link').click();
   await page.waitForURL(start + '#how-it-works');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'how-it-works');
@@ -108,9 +117,16 @@ async function checkResizes(page) {
         const r = box(selector);
         if (['x','y','width','height'].some(k => Math.abs(r[k] - panel[k]) > 1)) errors.push(selector);
       }
-      if (overlap(box('.brand'),box('nav'))) errors.push('crowded header');
+      let previous = box('.brand');
+      for (const link of document.querySelectorAll('nav a')) {
+        const b = link.getBoundingClientRect();
+        if (b.left < previous.right + 3 || b.right > box('nav').right + 1 ||
+            !link.contains(document.elementFromPoint(b.x + b.width/2, b.y + b.height/2)))
+          errors.push('crowded header: ' + link.className);
+        previous = b;
+      }
       if (box('.film-screen').height > innerHeight) errors.push('oversize player');
-      for (const s of ['.brand','nav','h1','.tagline','.primary','#play','.details-link','.motion-key']) {
+      for (const s of ['.brand','nav','h1','.tagline','.primary','.install-link','#play','.details-link','.motion-key']) {
         const b = box(s);
         if (b.left < cover.left - 1 || b.right > cover.right + 1 || b.bottom > cover.bottom + 1)
           errors.push('clipped ' + s);
@@ -139,6 +155,27 @@ async function checkResizes(page) {
   await page.setViewportSize({width:1440,height:900});
   await page.locator('.motion-key').click();
   console.log('PASS', sweep.length, 'live resizes, controls, artwork, balloons and panel hit targets');
+}
+
+async function checkFilmKeyboard(page) {
+  await page.locator('#cover').focus();
+  await page.keyboard.press('Tab');
+  const active = selector => page.locator(selector).evaluate(el => el === document.activeElement);
+  assert(await active('nav .film-link'));
+  await page.keyboard.press('Enter');
+  await page.waitForURL(start + '#four-moves');
+  assert(await active('#four-moves'));
+  await page.keyboard.press('Tab');
+  assert(await active('.watch-film'));
+  const video = page.locator('#four-moves video');
+  assert(await video.evaluate(v => v.paused && v.currentTime === 0 && !v.autoplay));
+  // Chrome's audio output stays muted. Check the player's own state after a user action.
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#four-moves video').currentTime > 0);
+  assert(await video.evaluate(v => !v.paused && !v.muted && v.volume > 0));
+  await page.getByRole('link', {name:'Back to comic'}).click();
+  assert(await video.evaluate(v => v.paused));
+  console.log('PASS keyboard film navigation, explicit playback with sound enabled, pause on return');
 }
 
 async function checkStory(page) {
@@ -188,9 +225,9 @@ async function checkStory(page) {
   assert.equal(await page.locator('.intro .reader[role="status"]').textContent(), '');
   await page.keyboard.press('Tab');
   assert(await page.locator('.settings-frame').evaluate(el => el === document.activeElement));
-  for (const selector of ['#sheet','.setup .zip','.setup details:nth-of-type(1) summary','.setup details:nth-of-type(1) button',
-                          '.setup details:nth-of-type(2) summary','.setup details:nth-of-type(3) summary',
-                          '.setup details:nth-of-type(4) summary','.watch-film']) {
+  for (const selector of ['#sheet','.setup .dmg','.setup .release-notes','.setup .checksum','.setup-note a',
+                          '.setup details:nth-of-type(1) summary','.setup details:nth-of-type(2) summary',
+                          '.setup details:nth-of-type(3) summary','.setup .developer summary','.watch-film']) {
     await page.keyboard.press('Tab');
     assert(await page.locator(selector).evaluate(el => el === document.activeElement), 'Expected focus on ' + selector);
   }
@@ -247,11 +284,27 @@ async function checkStory(page) {
       observer.observe(comic, {attributes:true, attributeFilter:['data-scene']});
     });
     const href = selector => page.locator(selector).getAttribute('href');
-    assert.equal(await href('nav a:first-child'), 'https://www.linkedin.com/in/sonu-k-99a860354/');
-    assert.equal(await href('.primary'), '#get-cloudy');
-    assert.equal(await href('.zip'), repo + '/archive/refs/heads/main.zip');
+    assert.equal(await href('link[rel="canonical"]'), 'https://cloudy-for-mac.netlify.app/');
+    assert.equal(await page.locator('meta[name="twitter:card"]').getAttribute('content'), 'summary_large_image');
+    for (const selector of ['meta[name="twitter:image"]', 'meta[property="og:image"]']) {
+      assert.equal(await page.locator(selector).getAttribute('content'), 'https://cloudy-for-mac.netlify.app/assets/cloudy-share.jpg');
+    }
+    assert.deepEqual(await page.evaluate(async () => {
+      const image = new Image();
+      image.src = 'assets/cloudy-share.jpg';
+      await image.decode();
+      return [image.naturalWidth, image.naturalHeight];
+    }), [1200, 630]);
+    assert.equal(await href('nav .film-link'), '#four-moves');
+    assert.equal(await page.getByRole('link', {name:'Watch film, Four Moves, 50 seconds'}).count(), 1);
+    assert.equal(await href('nav a[aria-label*="LinkedIn"]'), 'https://www.linkedin.com/in/sonu-k-99a860354/');
+    const dmg = repo + '/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg';
+    assert.equal(await href('.primary'), dmg);
+    assert.equal(await href('.install-link'), '#get-cloudy');
+    assert.equal(await href('.setup .dmg'), dmg);
     assert.equal(await href('.source'), repo);
-    assert.equal(await href('.footnote a[target]'), repo + '#build-on-your-mac');
+    assert.equal(await href('.setup .developer a'), repo + '/tree/v0.1.0-preview.1#build-on-your-mac');
+    assert.equal(await href('.footnote a[target]'), repo + '/blob/v0.1.0-preview.1/CLOUDY.md');
     assert.equal(await href('.settings-frame'), 'assets/cloudy-settings.webp');
     assert.equal(await page.locator('.settings img').getAttribute('src'), 'assets/cloudy-settings.webp');
     assert(await page.locator('.settings img').getAttribute('alt'));
@@ -271,6 +324,7 @@ async function checkStory(page) {
     console.log('PASS host badge clearance at all sizes');
     await checkResizes(page);
     await checkStory(page);
+    await checkFilmKeyboard(page);
     assert.deepEqual(errors, []);
     console.log('PASS desktop, phone, Mac settings, keyboard, story, pause, replay, Escape, taps and reduced motion');
   } finally {

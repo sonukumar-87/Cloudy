@@ -120,7 +120,7 @@
   // Stop panel announcements when the reader moves to the Mac instructions.
   document.querySelector('.details-link').addEventListener('click', manualStop);
   document.querySelector('.primary').addEventListener('click', manualStop);
-  document.querySelector('#knight-shift video')?.addEventListener('play', manualStop);
+  document.querySelector('#four-moves video')?.addEventListener('play', manualStop);
   motion.addEventListener('click', () => setPaused(!paused));
   document.addEventListener('keydown', event => { if (event.key === 'Escape') manualStop(); });
   document.addEventListener('visibilitychange', () => document.hidden ? suspendTimer() : resumeTimer());
@@ -140,7 +140,7 @@
 // Local file previews cannot fetch a neighbouring text track in every browser.
 // Keep the standard track when served, and load the same cues offline by URL.
 (() => {
-  const film = document.querySelector('#knight-shift video');
+  const film = document.querySelector('#four-moves video');
   if (!film) return;
   const track = film.querySelector('track');
   const watch = document.querySelector('.watch-film');
@@ -159,7 +159,7 @@
   });
   film.addEventListener('ended', restorePoster);
   if (location.protocol === 'file:') {
-    track.src = 'data:text/vtt;charset=utf-8;base64,V0VCVlRUCgowMDowMDowMC4wMDAgLS0+IDAwOjAwOjAxLjAyMApbTXVzaWMgcmlzZXMgYXMgdGhlIGN1cnNvciB0YWtlcyBmbGlnaHQuXQoKMDA6MDA6MDEuMDcwIC0tPiAwMDowMDowMy4xMDUKV2hhdCBpZiB5b3VyIE1hYyBoYWQgYSBzZWNvbmQgY3Vyc29yPwoKMDA6MDA6MDQuMzEwIC0tPiAwMDowMDowNS44MTQKT25lIHlvdSBjb3VsZCB0YWxrIHRvLgoKMDA6MDA6MDcuNTQwIC0tPiAwMDowMDowOC45OTUKSGkhIEnigJltIENsb3VkeS4KCjAwOjAwOjA5Ljk1MCAtLT4gMDA6MDA6MTIuMzM1ClVzZSB5b3VyIENoYXRHUFQgcGxhbiwgb3IgZ28gbG9jYWwuCgowMDowMDoxMi4zNzAgLS0+IDAwOjAwOjEzLjkzMApJIGNhbiBwb2ludC4gWW91IGNsaWNrLgoKMDA6MDA6MTQuMTAwIC0tPiAwMDowMDoxNi4wNTkKT3IgSSBjYW4gd29yayBpbiB0aGUgYmFja2dyb3VuZC4KCjAwOjAwOjE2LjkzMCAtLT4gMDA6MDA6MTguNTA1ClBsYXkgY2hlc3Mgd2hpbGUgSSB3b3JrLgoKMDA6MDA6MjAuNDYwIC0tPiAwMDowMDoyMy4yODAKSeKAmWxsIGZpbmlzaCB0aGUgcG9zdGVyLiBDbG91ZHnigJlzIHBsYXlpbmcgd2hpdGUuCgowMDowMDoyNS4yNDAgLS0+IDAwOjAwOjI3LjM2MwpXYWl0LiBEaWQgeW91IGp1c3QgZ2l2ZSB1cCBteSBxdWVlbj8KCjAwOjAwOjI4Ljk2MCAtLT4gMDA6MDA6MzAuMzkwCk9oLCBJIHNlZSBpdCEKCjAwOjAwOjMxLjgyMCAtLT4gMDA6MDA6MzMuMjUwClNob3cgbWUgdGhlIG1hdGUuCgowMDowMDozMy45NTAgLS0+IDAwOjAwOjM1LjM4MApUaGUga25pZ2h0IGdpdmVzIGNoZWNrLgoKMDA6MDA6MzUuOTQwIC0tPiAwMDowMDozNy45MDAKQW5kIGhpcyBvd24gcGllY2VzIHRyYXAgdGhlIGtpbmcuCgowMDowMDozOS4yNDAgLS0+IDAwOjAwOjQwLjk4MApDaGVja21hdGUuIFBvc3RlciBkb25lLgoKMDA6MDA6NDIuMDAwIC0tPiAwMDowMDo0Ni45MDAKW0EgcnVzaCBvZiBhaXIsIHRoZW4gYSBicmlnaHQgY2hpbWUuXQoKMDA6MDA6NDcuMjEwIC0tPiAwMDowMDo0OS4wMDcKQ2xvdWR5LiBUaGluayBvdXQgbG91ZC4K';
+    track.src = 'data:text/vtt;charset=utf-8;base64,V0VCVlRUCgowMDowMDowMC4wNDAgLS0+IDAwOjAwOjAwLjM0MApbTXVzaWNdCgowMDowMDowMC4zNTAgLS0+IDAwOjAwOjAyLjM3MApJIGxvc3QgYXQgY2hlc3MgaW4gZm91ciBtb3Zlcy4KCjAwOjAwOjAyLjQ5MCAtLT4gMDA6MDA6MDQuNTAwCkFuZCBndWVzcyB3aG/igJlzIGhvc3RpbmcgdGhlIHJlbWF0Y2g/CgowMDowMDowNC41MTAgLS0+IDAwOjAwOjA2Ljk5MApNZWV0IENsb3VkeSwgbXkgdm9pY2UgYXNzaXN0YW50IGZvciBNYWMuCgowMDowMDowNy4zNDAgLS0+IDAwOjAwOjA5LjU1MApDbG91ZHksIHBsYXkgY2hlc3Mgd2hpbGUgSSB3b3JrLgoKMDA6MDA6MDkuNjUwIC0tPiAwMDowMDoxMS4zNTAKT29oLCBnbyBmYXN0ZXIhCgowMDowMDoxMS41ODAgLS0+IDAwOjAwOjE0LjM5MApOb3csIEkgcHJvbWlzZWQgZXZlcnlvbmUgc25hY2tzCmZvciBmaXZlIGJ1Y2tzIGVhY2guCgowMDowMDoxNC40NzAgLS0+IDAwOjAwOjE2LjM2MApBbmQgdGhlbuKApiBJIGJvdWdodCBjb29raWVzLgoKMDA6MDA6MTYuNDkwIC0tPiAwMDowMDoxOC42NjAKQ2xvdWR5LCBwdXQgdGhpcyByZWNlaXB0CmluIGEgc3ByZWFkc2hlZXQKCjAwOjAwOjE4LjY3MCAtLT4gMDA6MDA6MjAuNjQwCmFuZCBzcGxpdCBpdCB0d2VsdmUgd2F5cy4KCjAwOjAwOjIwLjk2MCAtLT4gMDA6MDA6MjMuMzcwCkhhbmcgb24uIENhbiB5b3Ugc2hvdyBtZQpob3cgeW91IGdvdCB0aGF0PwoKMDA6MDA6MjMuNzQwIC0tPiAwMDowMDoyNC45OTAKT2gsIGxvb2sgYXQgdGhhdCEKCjAwOjAwOjI1LjA0MCAtLT4gMDA6MDA6MjcuNzUwCkZvdXIgZmlmdHkgZWFjaC4KV2UgY2FuIGtlZXAgdGhlIGNvb2tpZXMhCgowMDowMDoyOC41NDAgLS0+IDAwOjAwOjMxLjAzMApTbywgYW0gSSBmcmVlIEZyaWRheSBhdCBzaXg/CgowMDowMDozMS4wOTAgLS0+IDAwOjAwOjMxLjkzMApJIGFtIQoKMDA6MDA6MzEuOTUwIC0tPiAwMDowMDozMy41NjAKT2theSwgZHJhZnQgdGhlIGludml0ZS4KCjAwOjAwOjMzLjU5MCAtLT4gMDA6MDA6MzUuMzUwCk1heWJlIGxlYXZlIG91dCB0aGUgZm91ciBtb3Zlcy4KCjAwOjAwOjM2LjAxMCAtLT4gMDA6MDA6MzguMDkwCkkgcnVuIENsb3VkeSBvZmZsaW5lIG9uIG15IE1hYywKCjAwOjAwOjM4LjEyMCAtLT4gMDA6MDA6NDEuNzEwCmJ1dCB5b3UgY2FuIHVzZSBDb2RleApvciB5b3VyIG93biBBUEkga2V5LCB0b28uCgowMDowMDo0MS44MDAgLS0+IDAwOjAwOjQzLjEyMApJdOKAmXMgZnJlZSBvbiBHaXRIdWIuCgowMDowMDo0My4xNTAgLS0+IDAwOjAwOjQ0Ljc0MApbTXVzaWMgc3dlbGxzXQoKMDA6MDA6NDQuODgwIC0tPiAwMDowMDo0Ny4yOTAKSGV5LCBDbG91ZHnigKYgb25lIG1vcmUgZ2FtZT8KCjAwOjAwOjQ3LjU0MCAtLT4gMDA6MDA6NDkuMjAwCkdvIGVhc3kgb24gbWUuCg==';
   }
 
   document.querySelector('.footnote a[href="#cover"]').addEventListener('click', () => film.pause());

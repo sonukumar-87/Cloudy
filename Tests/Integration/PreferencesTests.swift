@@ -85,6 +85,15 @@ struct PreferencesTests {
         }
     }
 
+    @Test func taskHistoryIsOptOutAndRejectsUnknownStorageModes() {
+        isolated { store, _ in
+            #expect(store.enabled("saveHistory"))
+            #expect(store.set("saveHistory","0"))
+            #expect(!store.enabled("saveHistory"))
+            #expect(!store.set("saveHistory","other"))
+        }
+    }
+
     @Test func modelChangesRevalidateEffort() {
         isolated { store, _ in
             #expect(!store.value("agent").isEmpty)

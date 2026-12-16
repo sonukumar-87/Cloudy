@@ -5,8 +5,7 @@ import AssistantControl
 /// Offline computer games only. Resolve a move against this exact 64-button
 /// snapshot. The native agent still owns delivery, cancellation and evidence.
 actor LocalChess {
-    static let executable=Bundle.main.bundleURL.deletingLastPathComponent()
-        .appendingPathComponent("LocalModels/Stockfish-19/stockfish-macos-universal")
+    static let executable=InstallLocations.current.chess
     static var installed:Bool {FileManager.default.isExecutableFile(atPath:executable.path)}
     static func supports(_ request:String)->Bool {
         let words=SpokenInstruction(request).body

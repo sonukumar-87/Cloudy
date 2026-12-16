@@ -3,7 +3,7 @@ import Foundation
 enum LocalSpeechEngine:String {
     case automatic, parakeet, apple
     static let key="Cloudy.localRecognitionEngine"
-    static var directory:URL {Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("LocalSpeech")}
+    static var directory:URL {InstallLocations.current.speechFolder}
     static var installed:Bool {
         let root=directory
         return FileManager.default.isExecutableFile(atPath:root.appendingPathComponent("start").path) &&

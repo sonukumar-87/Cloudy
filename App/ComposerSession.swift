@@ -383,18 +383,18 @@ import Observation
             } catch {
                 guard !Task.isCancelled,handsFree === input else {return}
                 MicTrace.shared.event("input_change_failed",(error as NSError).code)
-                inputRecoveryFailed(input,permission:missingInputPermission)
+                inputRecoveryFailed(input,permission:Self.missingInputPermission(access))
             }
         }
     }
-    private var missingInputPermission:Capability? {
+    private static func missingInputPermission(_ access:PermissionCoordinator)->Capability? {
         Capability.allCases.first {access.inspect($0) != .authorized}
     }
-    // Only a failed live device replacement or exhausted stall retry reaches
-    // here. The decoder owns unverified speech. The task owns accepted turns.
-    func inputRecoveryFailed(_ input:VoiceSession,permission:Capability?) {
+    // A lost device or decoder owns unverified speech. The task owns
+    // accepted turns, which still drain through their original completion.
+    func inputRecoveryFailed(_ input:VoiceSession,permission:Capability?,
+                             reason:String="Microphone unavailable. Choose an input in Settings.") {
         guard let liveInput,liveInput.session === input else {return}
-        let reason="Microphone unavailable. Choose an input in Settings."
         guard permission==nil,canRecord(),liveInput.store.profile==liveInput.profile,
               autoAsk,heldKey==nil,heldRelease==nil else {
             voiceFailure(permission.map { "Allow "+$0.title+" to start voice." } ?? reason,permission:permission)
@@ -514,17 +514,13 @@ import Observation
     /// One short hint can be shown over the existing activity pill. A
     /// rejected turn must not cancel an action or flood a busy desktop.
     @ObservationIgnored private var lastMissHint:ContinuousClock.Instant?
-    private enum HintKind {
-        case control, completion(deferredMiss:String?), miss
-    }
+    private enum HintKind {case control, status, miss}
     @ObservationIgnored private var hintKind=HintKind.control
+    @ObservationIgnored private var deferredMiss:String?
     private func clearVoiceMiss() {
         lastMissHint=nil
-        switch hintKind {
-        case .completion:hintKind = .completion(deferredMiss:nil)
-        case .miss:signalControl(nil)
-        case .control:break
-        }
+        deferredMiss=nil
+        if hintKind == .miss {signalControl(nil)}
     }
     private func showVoiceMiss(_ hint:String,for duration:Duration = .milliseconds(1950)) {
         lastMissHint=conversationNow()
@@ -547,16 +543,17 @@ import Observation
         }
         let now=conversationNow()
         if hasOngoingTask,let lastMissHint,lastMissHint.duration(to:now) < .seconds(6) {return}
-        // Let a brief success finish first. Keep at most one miss and
-        // discard it if a retry succeeds or another control takes over.
+        // A background start can be followed immediately by Done. Carry
+        // one miss through both banners until a retry or a control wins.
         switch hintKind {
-        case .completion:hintKind = .completion(deferredMiss:hint)
+        case .status:deferredMiss=hint
         case .control where controlHint != nil:return
         default:showVoiceMiss(hint)
         }
     }
     private func signalControl(_ hint:String?,for duration:Duration = .milliseconds(1100),kind:HintKind = .control) {
         hintTimer?.cancel()
+        if kind != .status {deferredMiss=nil}
         hintKind=kind
         controlHint = hint
         guard hint != nil else {return}
@@ -567,7 +564,7 @@ import Observation
         }
     }
     func expireControlHint() {
-        if case .completion(let hint?)=hintKind {showVoiceMiss(hint)}
+        if let deferredMiss {showVoiceMiss(deferredMiss)}
         else {signalControl(nil)}
     }
     private func redirectWindow(_ request:String,to job:WindowAgent) {
@@ -625,7 +622,8 @@ import Observation
         return VoiceIntent.check(text,requireName:store.enabled("addressVoice") && !continuing,
                                  conversational:true,fragment:continuing || awaitingAnswer,
                                  background:background,joining:continuing && fresh || fragment,
-                                 requestInContext:requestInContext,answering:awaitingAnswer,rejected:rejected)
+                                 requestInContext:requestInContext,answering:awaitingAnswer,
+                                 recentPrefix:fresh ? unfinished:nil,rejected:rejected)
     }
     func acceptLocalFinal(_ text:String,turn:Int,store:SettingsStore,accepted:VoiceIntent.Directive? = nil) {
         defer {
@@ -1169,10 +1167,14 @@ import Observation
         let profile=store.profile
         work=Task { [weak self,weak input] in
             guard let self,let input,handsFree === input,generation==token else {return}
-            let watchdog=Task { [weak self] in
-                try? await Task.sleep(for:.seconds(6))
-                guard !Task.isCancelled,let self,heldRelease==token else {return}
-                voiceFailure("Dictation didn’t finish. Try holding the shortcut again.")
+            let watchdog=Task { [weak self,weak input] in
+                guard let input,await input.heldReleaseTimedOut(),!Task.isCancelled,
+                      let self,generation==token,heldRelease==token,handsFree === input else {return}
+                // Cancel only this hold. A session-wide stop clears accepted
+                // requests that were queued while the shortcut was down.
+                heldRelease=nil
+                notice="Dictation didn’t finish. Try holding the shortcut again."
+                cancelHeldSpeech(token,store:store)
             }
             defer {watchdog.cancel()}
             do {
@@ -1414,9 +1416,11 @@ import Observation
             return !live.contains(job)
         }) else {return}
         let next = upcoming.remove(at:ready)
-        // A continuation held for verification must not attach to a
-        // newer request that arrived while the window was repainting.
-        if let expected=next.afterWindow,!next.isDeferred || InstantCommand.parse(next.text) == .again {
+        // During lookup a relative request is deferred against a temporary
+        // ID. Once resolved, it still belongs to that exact automatic job.
+        if let expected=next.afterWindow,
+           !next.isDeferred || InstantCommand.parse(next.text) == .again ||
+           (hub?.pinned==nil && SpokenInstruction(next.text).followsWindow) {
             guard let hub,let turn=windowTurn,turn.id==expected,owner(of:turn,in:hub) != nil else {
                 reportWindowIssue("The target changed. Name the window again.")
                 drainSpokenQueue(store)
@@ -1565,9 +1569,11 @@ import Observation
         handsFree.requestFinish(id)
         finishOption=nil
     }
-    func bindLiveVoice(_ input:VoiceSession,store:SettingsStore,reference:VoiceReference?) {
+    func bindLiveVoice(_ input:VoiceSession,store:SettingsStore,reference:VoiceReference?,
+                       checkAccess:@escaping @MainActor (PermissionCoordinator)->Capability? = ComposerSession.missingInputPermission) {
         let profile=store.profile
-        refreshContext(hub?.route.context ?? profile)
+        let context=hub?.route.context ?? profile
+        refreshContext(context)
         // Work can start between arming the preference row and opening
         // the mic. Recheck at use time, including a paused typed task.
         let guest=voiceSharing == .next(profile) && reference?.enrolled == true && speakerHandoffIdle
@@ -1577,6 +1583,12 @@ import Observation
         input.explicitlyAddressed = heldKey == generation
         liveInput=(input,store,profile)
         connectVoicePolicy(input,store:store)
+        input.onDecoderFailure = { [weak self,weak input] reason in
+            guard let self,let input,handsFree === input else {return}
+            MicTrace.shared.event("voice_error")
+            guard (hub?.route.context ?? store.profile)==context else {voiceFailure(reason);return}
+            inputRecoveryFailed(input,permission:checkAccess(access),reason:reason)
+        }
         input.focusChanged = { [weak self] title in self?.voiceFocusTitle=title }
         input.configureFocus(reference,guest:guest)
         input.onDisplay = { [weak self,weak input] status,text,hearing in
@@ -1623,7 +1635,7 @@ import Observation
                   canRecord(),store.profile==profile,
                   AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return false}
             guard let uid=recording?.selectedDevice,recovery.retry() else {
-                inputRecoveryFailed(input,permission:missingInputPermission)
+                inputRecoveryFailed(input,permission:Self.missingInputPermission(access))
                 return true
             }
             signalControl("Reconnecting mic")
@@ -2036,7 +2048,7 @@ import Observation
             if voiceTask {speakVoiceReply(answer,store:store)}
             relayout()
         } else if job.complete {
-            signalControl("Done",kind:.completion(deferredMiss:nil))
+            signalControl("Done",kind:.status)
         } else {
             reportWindowIssue(job.status)
         }
@@ -2176,7 +2188,7 @@ import Observation
                     (upcoming[i].afterWindow==token || upcoming[i].afterWindow==nil) {
                     upcoming[i].afterWindow=job.id
                 }
-                signalControl("Background · "+(target.name.components(separatedBy:" · ").first ?? "Window"))
+                signalControl("Background · "+(target.name.components(separatedBy:" · ").first ?? "Window"),kind:.status)
                 savedProgress=nil
                 draft="";notice=""
                 Task { [weak self,weak hub] in
@@ -2326,7 +2338,7 @@ import Observation
                     signalControl("Updated")
                 } else {
                     let job=try hub.submit(command,to:target,using:hub.profiles.selectedID)
-                    signalControl("Working in background")
+                    signalControl("Working in background",kind:.status)
                     Task { [weak self,weak hub] in
                         await job.waitUntilDone()
                         guard let self,let hub,self.hub===hub else {return}
@@ -2561,7 +2573,8 @@ import Observation
                     else {
                         journal = try AgentJournal(profile:route?.context ?? store.profile,notes:Int(store.value("notes")) ?? 8,
                                           words:Int(store.value("words")) ?? 1000,memory:Int(store.value("memory")) ?? 100,
-                                          retention:Int(store.value("retention")) ?? 30)
+                                          retention:Int(store.value("retention")) ?? 30,
+                                          persist:store.enabled("saveHistory"))
                     }
                 }
                 let configured = Int(Double(store.value("steps")) ?? 100)
@@ -2663,7 +2676,7 @@ import Observation
                     }
                 } else if spoken && handsFree != nil && !result.operations.isEmpty &&
                             result.answer.count <= 32 && !result.answer.hasSuffix("?") {
-                    signalControl(result.answer,kind:result.completed ? .completion(deferredMiss:nil) : .control)
+                    signalControl(result.answer,kind:result.completed ? .status : .control)
                 } else { writeOnDisplay(result.answer) }
                 if result.completed {cue(.done)}
                 else if result.outcome == .blocked {cue(.error("Check result"))}

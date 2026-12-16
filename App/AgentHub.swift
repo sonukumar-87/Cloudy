@@ -47,6 +47,8 @@ import Observation
     }
     private(set) var tasks:[WindowAgent]=[]
     @ObservationIgnored private var bridge:AgentBridge?
+    private(set) var mcpIssue:MCPIssue? = InstallLocations.packaged ? .checking : nil
+    @ObservationIgnored private var checkingMCP=false
     @ObservationIgnored private var exitObserver:NSObjectProtocol?
     @ObservationIgnored private let directory:URL
     @ObservationIgnored private let factory:(WindowWorkspace.Choice)->any WindowSurface
@@ -70,7 +72,7 @@ import Observation
         self.profiles=profiles ?? AgentProfiles(owner:store.profile)
         self.factory=factory
         let parent=Bundle.main.bundleURL.deletingLastPathComponent()
-        let root=parent.lastPathComponent=="Build" ? parent :
+        let root=parent.lastPathComponent=="Build" && !InstallLocations.packaged ? parent :
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Cloudy")
         self.directory=directory ?? root.appendingPathComponent("AgentSessions")
         watchMotion=UserDefaults.standard.bool(forKey:"Cloudy.motionContext."+store.profile.uuidString)
@@ -149,10 +151,47 @@ import Observation
         }
         return job
     }
+    nonisolated enum MCPIssue:String,LocalizedError,Sendable {
+        case checking = "Checking Python for MCP…"
+        case tools = "MCP needs Python 3.9 or later from Apple’s Command Line Tools or Xcode. Check that the tools are installed and selected, then try again."
+        case adapter = "Cloudy’s MCP adapter is missing. Check your copy of Cloudy."
+        var errorDescription:String? {rawValue}
+    }
+
+    func checkMCP(_ probe:@escaping @Sendable () -> MCPIssue? = { AgentHub.mcpPreflight() }) async {
+        guard !checkingMCP else {return}
+        checkingMCP=true
+        mcpIssue = .checking
+        mcpIssue=await Task.detached(priority:.userInitiated) {probe()}.value
+        checkingMCP=false
+    }
+
+    // Both single and grouped clients use /usr/bin/python3. That shim can
+    // prompt to install tools, so probe the selected interpreter directly.
+    nonisolated static func mcpPreflight(
+        adapter:URL? = Bundle.main.url(forResource:"cloudy-mcp",withExtension:nil),
+        executable:(String)->Bool = FileManager.default.isExecutableFile(atPath:),
+        run:(String,[String])->String? = toolOutput
+    ) -> MCPIssue? {
+        guard let adapter,FileManager.default.isReadableFile(atPath:adapter.path) else {return .adapter}
+        guard executable("/usr/bin/python3"),
+              let developer=run("/usr/bin/xcode-select",["--print-path"])?.trimmingCharacters(in:.whitespacesAndNewlines),
+              developer.hasPrefix("/"),developer != "/" else {return .tools}
+        let python=URL(fileURLWithPath:developer,isDirectory:true).appendingPathComponent("usr/bin/python3",isDirectory:false).path
+        let check="""
+        import ctypes, socket, sys
+        ctypes.CDLL(None).getpeereid
+        print(sys.version_info >= (3, 9))
+        """
+        guard executable(python),run(python,["-I","-B","-c",check]) == "True\n" else {return .tools}
+        return nil
+    }
+
     func share(_ target:WindowWorkspace.Choice) throws -> WindowAgent {
         guard !restrictedMode else {throw WindowPlanError.revised}
         guard store.profile==owner,active(for:target)==nil else {throw WindowPlanError.inUse}
         guard running<4 else {throw WindowPlanError.capacity}
+        if let mcpIssue {throw mcpIssue}
         if bridge==nil {
             bridge=try AgentBridge(directory:directory) { [weak self] request in
                 guard let self, self.owner==self.store.profile,
@@ -202,9 +241,12 @@ import Observation
     func config(_ item:WindowAgent)->String? {
         guard store.profile==owner,tasks.contains(where:{$0 === item}),
               item.active,item.external,let socket=bridge?.url.path else {return nil}
-        let app=Bundle.main.bundleURL
-        let tool=Bundle.main.url(forResource:"cloudy-mcp",withExtension:nil) ??
-                app.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("tools/cloudy-mcp")
+        let bundled = Bundle.main.url(forResource:"cloudy-mcp",withExtension:nil)
+        #if CLOUDY_STANDALONE
+        guard let tool=bundled else {return nil}
+        #else
+        let tool=bundled ?? Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("tools/cloudy-mcp")
+        #endif
         let object:[String:Any]=["mcpServers":["cloudy-"+String(item.id.uuidString.prefix(6)).lowercased():[
             "command":"/usr/bin/python3","args":["-I",tool.path,"--workspace",item.id.uuidString,"--socket",socket]]]]
         guard let data=try? JSONSerialization.data(withJSONObject:object,options:[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes]) else {return nil}
@@ -233,7 +275,7 @@ import Observation
         let home=FileManager.default.homeDirectoryForCurrentUser
         let candidates=["/opt/homebrew/bin/node","/usr/local/bin/node",
                         home.appendingPathComponent(".local/node/bin/node").path]
-        return supportedNode(in:candidates,version:nodeVersion)
+        return supportedNode(in:candidates) {toolOutput($0,["--version"])}
     }()
 
     nonisolated static func supportedNode(in candidates:[String],version:(String)->String?)->String? {
@@ -245,11 +287,11 @@ import Observation
         }
     }
 
-    private nonisolated static func nodeVersion(_ path:String)->String? {
+    private nonisolated static func toolOutput(_ path:String,_ arguments:[String])->String? {
         guard FileManager.default.isExecutableFile(atPath:path) else {return nil}
         let process=Process(), output=Pipe(), exited=DispatchSemaphore(value:0)
         process.executableURL=URL(fileURLWithPath:path)
-        process.arguments=["--version"]
+        process.arguments=arguments
         process.environment=["PATH":"/usr/bin:/bin"]
         process.standardInput=FileHandle.nullDevice
         process.standardError=FileHandle.nullDevice
@@ -261,7 +303,7 @@ import Observation
             return nil
         }
         guard process.terminationReason == .exit,process.terminationStatus==0,
-              let data=try? output.fileHandleForReading.read(upToCount:64) else {return nil}
+              let data=try? output.fileHandleForReading.read(upToCount:4096) else {return nil}
         return String(data:data,encoding:.utf8)
     }
 
@@ -274,7 +316,7 @@ import Observation
         var servers=[String:Any]()
         if let node=node() {
             let resource=Bundle.main.url(forResource:"cloudy-windows",withExtension:"mjs")
-            #if SWIFT_PACKAGE
+            #if SWIFT_PACKAGE && !CLOUDY_STANDALONE
             let checkout=URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent()
             let path=resource ?? checkout.appendingPathComponent("tools/WindowMCP/cloudy-windows.mjs")
             #else

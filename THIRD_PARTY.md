@@ -6,7 +6,7 @@ The [Cloudy license](LICENSE) covers original code and technical documentation. 
 | --- | --- | --- |
 | [OpenSkydive](https://github.com/Mars-CRM-Agent/OpenSkydive/tree/9c7f01324526db1e90101a2d7f0b9504829da1be) | The task scheduler, MCP registration and parts of screen text grouping are adaptations. [File-by-file credits](tools/WindowMCP/README.md#source-and-licenses) | [MIT license](tools/WindowMCP/OpenSkydive-LICENSE) |
 | MCP SDK and bundled dependencies | Optional multi-window tools | [Third-party notices](tools/WindowMCP/CloudyWindowNotices.txt) |
-| WeSpeaker via pyannote and Fluid Inference | Speaker matching, fetched separately before the signed build | [Attribution](App/Resources/VoiceMatch/Attribution.txt) · [CC BY 4.0](App/Resources/VoiceMatch/LICENSE) · [Notice](App/Resources/VoiceMatch/NOTICE.md) |
+| WeSpeaker via pyannote and Fluid Inference | Speaker matching, included in the DMG and fetched separately for source builds | [Attribution](App/Resources/VoiceMatch/Attribution.txt) · [CC BY 4.0](App/Resources/VoiceMatch/LICENSE) · [Notice](App/Resources/VoiceMatch/NOTICE.md) |
 | Qwen3.5 and llama.cpp | Optional local planner and runtime, downloaded during [setup](docs/local-setup.md) | [Model license](tools/local-models/licenses/Qwen3.5-Apache-2.0.txt) · [Runtime license](tools/local-models/licenses/llama.cpp-MIT.txt) |
 | NVIDIA Parakeet TDT 0.6B v3 | Optional local transcription model | [Attribution and conversion notes](tools/local-speech/NOTICE.md) |
 | [Stockfish](https://stockfishchess.org/) | Optional local chess engine | [Source and license](https://github.com/official-stockfish/Stockfish/blob/master/Copying.txt) · [Installation details](docs/local-setup.md) |

@@ -21,6 +21,37 @@ Both series passed 30 of 30 checks. Each column shows medians over five launches
 
 The hosted results below are from the earlier run. No paid requests were made for the second series.
 
+## What does a faster answer cost?
+
+The local planner can return a button choice quickly. Reading a number, comparing rows and working out a total put different demands on it. We gave the optional Qwen3.5-0.8B Q8_0 configuration the same 24 short reading questions twice on this Mac.
+
+| Question | Reasoning off | Reasoning on, 256-token budget |
+| --- | ---: | ---: |
+| Copy a value | 9/10 | 8/10 |
+| Compare values | 2/6 | 6/6 |
+| Do arithmetic | 1/6 | 4/6 |
+| Identify missing information | 1/2 | 2/2 |
+| **Total correct** | **13/24** | **20/24** |
+| Median first visible answer | 24.5 ms | 1,733 ms |
+| Median complete answer | 42 ms | 1,742 ms |
+
+The faster setting got just one of six calculations right. Even with reasoning on, the model missed two. For a real bill, let the spreadsheet calculate and verify the formula. The launch film shows an example with sample data.
+
+**How we ran it.** We sent synthetic text directly to the warm loopback server using the current reading prompt, temperature zero, streaming on and the two thinking settings in alternating order for each case. Times start before sending a request and end at the first content token or the end of the stream. The test excludes app launch, speech, screenshots, clicks and window verification. Scoring used a case-insensitive match after trimming whitespace, a dollar sign, quotes and terminal punctuation. All rows count, including wrong answers. The sample is small, with one attempt per case per setting.
+
+A second run started a new server for each reasoning budget. Reducing the token limit did not preserve accuracy.
+
+| Token budget | Correct out of 24 | Median complete answer |
+| ---: | ---: | ---: |
+| 32 | 7 | 272.5 ms |
+| 64 | 13 | 490 ms |
+| 96 | 11 | 695.5 ms |
+| 128 | 11 | 906.5 ms |
+| 192 | 15 | 1,333.5 ms |
+| 256 | 20 | 1,774.5 ms |
+
+[Questions and accepted answers](benchmarks/reading-cases.json) · [Paired runs](benchmarks/reading.csv) · [Budget sweep](benchmarks/reading-budgets.csv)
+
 ## First December 17 comparison
 
 [Five local runs](benchmarks/turns-local.csv) · [One Codex run](benchmarks/turns-terra.csv) · [Previous results](benchmarks/terra.csv)

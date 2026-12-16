@@ -11,7 +11,7 @@ enum JournalError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unavailable: "Could not save or open local task storage."
-        case .locked: "The local task key is unavailable."
+        case .locked: "Unlock your login Keychain or turn off Save task history in Settings → General → Advanced model settings. Then retry."
         case .integrity: "Could not verify the saved task."
         case .conflict: "The task is open elsewhere or its revision changed."
         case .inactive: "No authorized task is active."
@@ -28,10 +28,25 @@ final class AgentJournalStore {
     enum Page: Int { case head, task, history }
 
     private let db: OpaquePointer
-    private let lease: Int32
+    private let lease: Int32?
     private let profile: UUID
     private let key: SymmetricKey
     private let now: () -> Date
+
+    /// One foreground run. Neither a path nor a Keychain account is opened.
+    init(temporaryProfile profile: UUID, now: @escaping () -> Date) throws {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(":memory:", &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK,
+              let handle else {
+            sqlite3_close(handle)
+            throw JournalError.unavailable
+        }
+        db = handle
+        lease = nil
+        key = SymmetricKey(size: .bits256)
+        self.profile = profile
+        self.now = now
+    }
 
     init(directory: URL, profile: UUID, fixtureKey: SymmetricKey?, now: @escaping () -> Date) throws {
         self.now = now
@@ -60,7 +75,7 @@ final class AgentJournalStore {
 
     deinit {
         sqlite3_close(db)
-        close(lease)
+        if let lease { close(lease) }
     }
 
     private static func contentKey(_ profile: UUID, create: Bool) throws -> SymmetricKey {
@@ -128,9 +143,10 @@ final class AgentJournalStore {
                 guard sqlite3_step(stmt) == SQLITE_DONE else { throw JournalError.unsupported }
             }
         }
-        try statement("PRAGMA journal_mode=WAL") { stmt in
+        let inMemory = lease == nil
+        try statement(inMemory ? "PRAGMA journal_mode=MEMORY" : "PRAGMA journal_mode=WAL") { stmt in
             guard sqlite3_step(stmt) == SQLITE_ROW, let mode = sqlite3_column_text(stmt, 0),
-                  String(cString: mode) == "wal" else { throw JournalError.unavailable }
+                  String(cString: mode) == (inMemory ? "memory" : "wal") else { throw JournalError.unavailable }
         }
         try run("PRAGMA synchronous=FULL")
         if version == 0 {

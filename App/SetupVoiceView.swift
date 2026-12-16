@@ -81,6 +81,10 @@ struct SpeechKeyUse:Equatable {
                 hint(installed ? "Parakeet v3 · On this Mac. It recognizes 25 languages without a fixed language setting." :
                      "Parakeet is missing. Select Apple Speech or reinstall the local model.")
             }
+            if InstallLocations.packaged && !installed {
+                hint("Optional Parakeet requires Python 3.12 and uv. With Cloudy in Applications, run in Terminal\npython3 -IB /Applications/Cloudy.app/Contents/Resources/setup-local-speech --download")
+                    .textSelection(.enabled)
+            }
             if local.showsLanguage {
                 LiveRecognitionPreference(session:session,usesApple:local.decoder == .apple)
             }

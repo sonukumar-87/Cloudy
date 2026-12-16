@@ -2,6 +2,7 @@
 import Foundation
 import Testing
 import AssistantCore
+import AssistantPermissions
 import AssistantShortcutKit
 @testable import DesktopAssistant
 
@@ -41,6 +42,7 @@ import AssistantShortcutKit
         let desktop=SimulatedDesktop()
         var shortcuts=[InstantCommand]()
         var accepted=0
+        var missingPermission:Capability?
         init() {
             let memory=Memory()
             store=SettingsStore(defaults:memory)
@@ -61,7 +63,7 @@ import AssistantShortcutKit
             bindVoice()
         }
         func bindVoice() {
-            session.bindLiveVoice(voice,store:store,reference:nil)
+            session.bindLiveVoice(voice,store:store,reference:nil,checkAccess:{ [weak self] _ in self?.missingPermission })
             voice.onWords={ [weak self] n,text in
                 guard let self else {return}
                 accepted+=1
@@ -82,7 +84,103 @@ import AssistantShortcutKit
             #expect(hub.running==2 && session.mode == .recording)
             return (a,b)
         }
+        // Wait for the composer's completion observer. It drains the queue
+        // on the same actor turn, before a dependent task can start running.
+        func finish(_ job:WindowAgent,success:Bool=true) async {
+            let (results,signal)=AsyncStream<Bool>.makeStream()
+            session.onTaskEnd={ ok,_,_ in signal.yield(ok) }
+            defer {signal.finish();session.onTaskEnd={_,_,_ in}}
+            job.finish(success,success ? "Done":"Stopped")
+            var events=results.makeAsyncIterator()
+            let completed=await events.next()
+            #expect(completed==success)
+            await session.waitForTask()
+        }
         func close() {hub.shutdown();session.unbindLiveVoice()}
+    }
+
+    @Test(.timeLimit(.minutes(1)),arguments:[false,true])
+    func relativeTurnDuringLookupKeepsItsOriginalWindow(intervening:Bool) async throws {
+        let f=Fixture()
+        defer {f.close()}
+        let windows=[f.chrome,f.preview]
+        let followUp="search for orchids in that tab"
+        f.hub.findTarget={ [weak f] request in
+            let target=try request.choose(windows)
+            if let f,target==f.chrome {f.voice.receiveCaption("Then "+followUp,final:true)}
+            return target
+        }
+        f.voice.receiveCaption(f.tab,final:true)
+        await f.session.waitForTask()
+        let tab=try #require(f.hub.active(for:f.chrome))
+        try #require(f.accepted==2 && f.session.queuedSpeech==[followUp])
+        if intervening {await f.say(f.original)}
+        await f.finish(tab)
+        #expect(f.shortcuts.isEmpty && f.desktop.frames==0 && f.session.queuedSpeech.isEmpty)
+        #expect(f.hub.running==1)
+        if intervening {
+            #expect(f.hub.active(for:f.preview)?.request==f.original)
+            #expect(f.session.notice=="The target changed. Name the window again.")
+        } else {
+            #expect(f.hub.active(for:f.chrome)?.request==followUp)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)),arguments:["complete","cancel","revoked","hidden"])
+    func decoderFailureLeavesAcceptedTurnsWithTheirOwner(_ outcome:String) async throws {
+        let f=Fixture()
+        defer {f.close()}
+        let decoder=VoiceCaption(engine:.apple)
+        try #require(f.voice.bindDecoder(decoder))
+        await f.say(f.original)
+        let job=try #require(f.hub.active(for:f.preview))
+        await f.say("After this open a new tab")
+        let pending=["open a new tab"]
+        try #require(f.session.queuedSpeech==pending)
+        f.voice.receiveCaption("Cancel everything",final:false)
+        if outcome=="revoked" {f.missingPermission = .screen}
+        if outcome=="hidden" {f.session.canRecord={false}}
+        let fail=decoder.failed
+        fail()
+        let authorized=outcome=="complete" || outcome=="cancel"
+        #expect(!f.session.autoAsk && !f.session.speaking && f.session.liveText.isEmpty)
+        #expect(f.session.permissionNeeded==f.missingPermission)
+        #expect(f.session.queuedSpeech==(authorized ? pending : []))
+        if authorized {#expect(f.session.notice==decoder.failureReason)}
+        fail()
+        f.voice.receiveCaption("Stop everything",final:true)
+        try #require(job.active && f.shortcuts.isEmpty)
+        await f.finish(job,success:outcome != "cancel")
+        #expect(f.shortcuts==(outcome=="complete" ? [.newTab] : []))
+        #expect(f.session.queuedSpeech.isEmpty && f.desktop.frames==0)
+    }
+
+    @Test(.timeLimit(.minutes(1)),arguments:["automatic","pinned","completed","retry"])
+    func backgroundBannerPreservesUnverifiedShortTurnFeedback(_ outcome:String) async throws {
+        let f=Fixture()
+        defer {f.close()}
+        if outcome=="pinned" {f.hub.pinned=f.preview}
+        let owner=try #require(VoiceVector([1]+[Float](repeating:0,count:255)))
+        let features=VoiceFeatures(whole:owner,leading:owner,trailing:owner,seconds:2)
+        f.voice.receiveCaption(f.original,final:true,features:features)
+        await f.session.waitForTask()
+        let job=try #require(f.hub.active(for:f.preview))
+        let banner=outcome=="pinned" ? "Working in background":"Background · Preview"
+        try #require(f.session.voiceFocusTitle=="Session voice" && f.session.controlHint==banner)
+        // A short final may have text but no usable speaker excerpt.
+        f.voice.receiveCaption("Pause",final:true)
+        #expect(f.accepted==1 && !job.paused && f.session.controlHint==banner)
+        if outcome=="completed" {
+            await f.finish(job)
+            #expect(f.session.controlHint=="Done")
+        } else if outcome=="retry" {
+            f.voice.receiveCaption("Pause",final:true,features:features)
+            #expect(job.paused && f.accepted==2)
+        }
+        f.session.expireControlHint()
+        #expect(f.session.controlHint==(outcome=="retry" ? nil:"Couldn’t hear clearly"))
+        f.session.expireControlHint()
+        #expect(f.session.controlHint==nil && f.session.queuedSpeech.isEmpty)
     }
 
     @Test(arguments:[false,true])

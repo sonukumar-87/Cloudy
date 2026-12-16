@@ -133,6 +133,8 @@ import AssistantCore
         return CodexModels.title(codexModel)
     }
 
+    private var canManageModels: Bool { session.mayChangeDestination && hub.running == 0 }
+
     private var modelCard:some View {
         VStack(alignment:.leading,spacing:9) {
             Toggle("Local only",isOn:Binding(get:{hub.profiles.localOnly},set:{local in
@@ -159,16 +161,17 @@ import AssistantCore
                 }.labelsHidden().frame(maxWidth:250).disabled(!session.mayChangeDestination || hub.running>0)
                     .accessibilityIdentifier("agents.active")
             }
-            if !session.mayChangeDestination {
-                hint("Finish the current task or end listening to change the main bar.")
+            if !canManageModels {
+                hint("Finish active tasks and stop listening to change models.")
             } else if let runtime=hub.profiles.selected?.runtime {
                 if let notice = runtime.installationNotice { hint(notice) }
                 if let download = runtime.download {
-                    Button(runtime.installation.title(for: download)) {
-                        runtime.install(download)
+                    Button(runtime.installTitle(for: download)) {
+                        guard canManageModels, hub.profiles.selected?.runtime === runtime else { return }
+                        runtime.install(download, session: session)
                     }.buttonStyle(SoftButton(primary:true))
                 } else if runtime.status=="Setup needed" {
-                    hint("Run tools/setup-local-models --download in the Cloudy project or add a local vision model below.")
+                    hint(InstallLocations.packaged ? "The model installer is unavailable. Check your Cloudy installation or add another local model." : "Run tools/setup-local-models --download in the Cloudy project or add a local vision model below.")
                 } else {
                     hint("8-bit · Text and images · No paid fallback")
                 }
@@ -198,8 +201,11 @@ import AssistantCore
                         if !AgentProfile.reservedIDs.contains(item.id) {
                             Button("Edit") {edited=item;editor=true}.buttonStyle(SoftButton())
                                 .accessibilityLabel("Edit "+item.name)
-                        } else if let runtime=item.runtime,runtime.installed && !runtime.available && !runtime.starting {
-                            Button("Start") {runtime.prewarm()}.buttonStyle(SoftButton())
+                        } else if let runtime = item.runtime, runtime.canStart {
+                            Button("Start") {
+                                guard canManageModels, runtime.canStart else { return }
+                                runtime.prewarm()
+                            }.buttonStyle(SoftButton()).disabled(!canManageModels)
                         }
                     }
                 }
@@ -213,12 +219,13 @@ import AssistantCore
                 hint("Complex or uncertain requests go to your main model. A separate local server is optional.")
             } else {
                 Picker("Local helper",selection:Binding(get:{hub.profiles.localHelperID},set:{id in
+                    guard canManageModels else { return }
                     hub.profiles.selectLocalHelper(id)
                     hub.profiles.localHelpers.first{$0.id==id}?.runtime?.prewarm()
                 })) {
                     Text("Built-in only").tag(UUID?.none)
                     ForEach(hub.profiles.localHelpers) { entry in Text(entry.name).tag(Optional(entry.id)) }
-                }.disabled(!session.mayChangeDestination).accessibilityIdentifier("agents.localHelper")
+                }.disabled(!canManageModels).accessibilityIdentifier("agents.localHelper")
                 hint("The helper gets the short request only. Complex tasks and uncertain results go to your main model with screen context.")
             }
             Button {edited=nil;editor=true} label: {Label("Add model",systemImage:"plus")}
@@ -248,7 +255,18 @@ import AssistantCore
             if section == .tasks {
                 hint("Say “Play Chess” or name an open app and say “in the background”. For several tasks, choose one window per app. Use another app while Cloudy works.")
             } else {
-                hint("Choose a window. Create a session, then copy its configuration into your MCP client.")
+                HStack {
+                    if let issue=hub.mcpIssue {
+                        hint(issue.rawValue)
+                        if issue != .checking {
+                            Button("Check again") {Task {await hub.checkMCP()}}.buttonStyle(SoftButton())
+                        }
+                    } else {
+                        hint("Choose a window. Create a session, then copy its configuration into your MCP client.")
+                    }
+                }.task {
+                    if InstallLocations.packaged {await hub.checkMCP()}
+                }
             }
             Group {
                 VStack(alignment:.leading,spacing:10) {
@@ -292,7 +310,8 @@ import AssistantCore
                         Text("External agents").font(.body.weight(.medium))
                         Spacer()
                         Button("Connect MCP…"){sharing=true}.buttonStyle(SoftButton())
-                            .disabled(target==nil || hub.restrictedMode).accessibilityIdentifier("agents.share")
+                            .disabled(target==nil || hub.restrictedMode || hub.mcpIssue != nil)
+                            .accessibilityIdentifier("agents.share")
                     }
                     .confirmationDialog("Share this window with an MCP client?",isPresented:$sharing) {
                         Button("Create session"){share()}

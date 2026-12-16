@@ -105,6 +105,31 @@ import Testing
         #expect(throws: JournalError.self) { _ = try file("write", "bad", "password=fixture") }
     }
 
+    @Test func temporaryRunsHaveIndependentNotesAndNeverReplaceSavedHistory() throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // The existing writer stays open throughout. A temporary run cannot
+        // borrow that database, read its key or silently close that task.
+        let saved = try open()
+        _ = try saved.begin("saved", spoken: false)
+        let path = ["path":"note.md"]
+        _ = try saved.handle(command(.files, "write", "kept", path))
+        let root = URL.applicationSupportDirectory.appending(path: "Cloudy/Profiles").appending(path:profile.uuidString)
+        #expect(!FileManager.default.fileExists(atPath:root.path))
+        for value in ["alpha", "beta"] {
+            let temp = try AgentJournal(profile:profile, notes:2, words:3, memory:4, retention:30, persist:false)
+            #expect(try temp.context().isEmpty)
+            #expect(try temp.begin("temporary",spoken:true) == 1)
+            #expect(throws: JournalError.self) { _ = try temp.handle(command(.files,"read","",path)) }
+            _ = try temp.handle(command(.files, "write",value,path))
+            #expect(try temp.handle(command(.files,"read","",path)) == value)
+            #expect(try temp.context().contains(value))
+            try temp.finish(true)
+        }
+        #expect(!FileManager.default.fileExists(atPath:root.path))
+        #expect(try saved.handle(command(.files,"read","",path)) == "kept")
+        try saved.finish(true)
+    }
+
     @Test func retentionExpiresInactiveHistoryOnly() throws {
         defer { try? FileManager.default.removeItem(at: directory) }
         do {

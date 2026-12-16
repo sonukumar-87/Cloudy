@@ -34,7 +34,7 @@ enum SpeechPhrase {
         ["i","was"],["and","please"],["i","want","you"],["i","need","you"],["you","know","what"],
         ["change","of","plans"],["on","second","thought"],["actually"]
     ]
-    private static func dictation(_ body:[String])->Bool {
+    fileprivate static func dictation(_ body:[String])->Bool {
         ["type","write","dictate","transcribe","compose","draft"].contains(body.first ?? "")
     }
     // A decoder split right after "type" must not turn its object into
@@ -145,19 +145,66 @@ enum SpeechPhrase {
         // A full continuation buffer is never evidence of a complete request.
         return text.utf8.count < 7800 ? .needsMore:.tooLong
     }
-    /// Decide how long to listen, never which task to perform. Punctuation
-    /// in a provisional transcript is not reliable evidence of completion.
-    static func needsBreath(_ text:String) -> Bool {
-        let request=SpokenInstruction(text)
+    // An address or a question can also be "direct". For long previews
+    // require a single imperative with a concrete target. Unknown wording,
+    // a second verb or an open-ended payload keeps the full breath.
+    private static let actions:Set<String> = [
+        "open","show","switch","go","scroll","focus","select","highlight","click",
+        "press","move","zoom","expand","maximize","minimize"
+    ]
+    private static let targets:Set<String> = [
+        "tab","window","screen","display","page","document","file","folder","link","button",
+        "icon","menu","bar","field","panel","list","row","column","cell","paragraph","text",
+        "selection","result","item","article","corner","desktop","downloads","finder","safari",
+        "chrome","notes","settings"
+    ]
+    private static let modifiers:Set<String> = [
+        "the","a","an","my","this","that","all","of","in","on","at","to","into",
+        "first","second","third","last","new","next","previous","current","active","selected",
+        "most","recent","latest","top","bottom","left","right","up","down","front","back",
+        "address","browser","cursor","pointer","mouse","way","google","system"
+    ]
+    // Use the same narrow action vocabulary as the pause policy. A bare
+    // article is ambiguous unless the request already names the object
+    // and is waiting for its position.
+    fileprivate static func expectsDirection(_ prefix:String) -> Bool {
+        let request=SpokenInstruction(prefix)
+        let words=request.body
+        guard request.plan == .ordinary,request.direct,!request.reported,
+              let verb=words.first,actions.contains(verb),quoteEnd(prefix) != .open,
+              words.last=="the",let location=words.dropLast().last,["on","to"].contains(location) else {return false}
+        let object=words.dropFirst().dropLast(2)
+        return object.contains(where:targets.contains) && object.allSatisfy {modifiers.contains($0) || targets.contains($0)}
+    }
+    private static func singleAction(_ request:SpokenInstruction)->Bool {
+        let words=request.body
+        guard request.plan == .ordinary,request.direct,
+              let verb=words.first,actions.contains(verb),
+              let target=words.last,targets.contains(target),
+              let start=request.raw.range(of:verb,options:.caseInsensitive)?.lowerBound else {return false}
+        // Moving an object can still be waiting for a destination.
+        if verb=="move" && !words.contains("to") {return false}
+        if (verb=="go" || verb=="switch") && words[1] != "to" {return false}
+        // A comma after the address is fine. Within the action, a break,
+        // quote or ellipsis can mark another clause or dictated content.
+        let clause=request.raw[start...].trimmingCharacters(in:.whitespaces)
+        let content=clause.last=="." ? clause.dropLast() : clause[...]
+        guard content.allSatisfy({$0.isLetter || $0==" "}) else {return false}
+        return words.dropFirst().dropLast().allSatisfy {modifiers.contains($0) || targets.contains($0)}
+    }
+
+    enum Pause {case normal, breath, currentAction}
+    static func pause(for request:SpokenInstruction) -> Pause {
         switch request.plan {
-        case .end,.cancel,.clear,.pause,.resume,.pace:return false
+        case .end,.cancel,.clear,.pause,.resume,.pace:return .normal
         default:break
         }
-        if unfinished(text) || request.body.count>=7 {return true}
-        if case .later(let words)=request.plan {return words.isEmpty || unfinished(words)}
-        return dictation(request.body) ||
-            (!request.direct && request.body.count>=3)
+        if unfinished(request.raw) {return .breath}
+        if request.body.count>=7 {return singleAction(request) ? .currentAction:.breath}
+        if case .later(let words)=request.plan {return words.isEmpty || unfinished(words) ? .breath:.normal}
+        return dictation(request.body) || (!request.direct && request.body.count>=3) ? .breath:.normal
     }
+    static func needsBreath(_ text:String)->Bool {pause(for:SpokenInstruction(text)) == .breath}
     static func continuation(_ words:String)->Bool {
         let head = terms(words)
         guard let first = head.first else {return false}
@@ -213,7 +260,7 @@ enum VoiceIntent {
     static func check(_ text:String,requireName:Bool = false,conversational:Bool = false,fragment:Bool = false,
                       background:Bool = false,joining:Bool = false,
                       requestInContext:Bool = false,
-                      answering:Bool = false,
+                      answering:Bool = false,recentPrefix:String? = nil,
                       rejected:(Rejection)->Void = {_ in}) -> Directive {
         func ignore(_ reason:Rejection)->Directive {rejected(reason);return .ignore}
         let words = text.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -233,9 +280,14 @@ enum VoiceIntent {
         }
         let phrase=seq.joined(separator:" ")
         if ["thank you","thank you for watching","thanks for watching","thanks","bye","hello","hmm",
-            "hm","mm","subscribe","you","oh","nothing"].contains(phrase) ||
-            (!answering && ["yes","yeah","right","all right","alright"].contains(phrase)) {
+            "hm","mm","subscribe","you","oh","nothing"].contains(phrase) {
             return ignore(.filler)
+        }
+        if !answering,["yes","yeah","right","all right","alright"].contains(phrase) {
+            // Only the single directional word can complete this fragment.
+            // Keep the normal audience checks and join the original text.
+            guard joining,let recentPrefix,phrase=="right",SpeechPhrase.terms(words).count==1,
+                  SpeechPhrase.expectsDirection(recentPrefix) else {return ignore(.filler)}
         }
         if !instruction.addressed {
             guard !requireName else {return ignore(.name)}
@@ -260,7 +312,8 @@ struct LiveSpeechGate {
     private var active=0,quiet=0
     private(set) var nextID=0
     private(set) var speaking:Int?
-    private var longerPause=false
+    private var pause:SpeechPhrase.Pause = .normal
+    private var dictating=false
     private var captionEnd:Int?
     private var finishID:UUID?
     private var finishRequested=false
@@ -307,22 +360,30 @@ struct LiveSpeechGate {
     init(after id:Int=0) {nextID=id}
     // Never enqueue audio after a possible pause before requesting its
     // final. The last quiet window is 5 ms so 295 ms stays exact.
-    private var pauseLimit:Int {longerPause ? Self.breathSamples : Self.pauseSamples}
+    private var pauseLimit:Int {pause == .breath ? Self.breathSamples : Self.pauseSamples}
     var untilPause:Int { pauseLimit-quiet }
-    mutating func noteCaption(_ text:String,endingAt end:Int) {
+    mutating func noteCaption(_ text:String,endingAt end:Int,held:Bool=false) {
         guard !idle,ownsLatest(endingAt:end),end >= (captionEnd ?? 0) else {return}
         captionEnd=end
         // A decoder working on the beginning of a long request can finish
         // during the breath at its end. Only a current hypothesis may shorten
         // that breath. Compare samples, independent of the decoder's latency.
         if signalEnd-end >= VoiceExcerpt.rate {
-            if active>=VoiceExcerpt.rate*5/2 {longerPause=true}
+            if active>=VoiceExcerpt.rate*5/2 {pause = .breath}
             return
         }
-        // Extending a quiet interval is safe. Shortening one after audio
-        // has already been submitted would move the cut behind the cursor.
-        if SpeechPhrase.needsBreath(text) {longerPause=true}
-        else if submitted-signalEnd<Self.pauseSamples {longerPause=false}
+        let request=SpokenInstruction(text)
+        // A suffix of dictated text may itself look like a complete command.
+        if SpeechPhrase.dictation(request.body) {dictating=true}
+        let revised=SpeechPhrase.pause(for:request)
+        // Only a preview covering the last voiced sample can shorten a
+        // long request. A hold already has an explicit endpoint at key-up.
+        if revised == .breath || (revised == .currentAction && (held || dictating || end<signalEnd)) {
+            pause = .breath
+        } else if submitted-signalEnd<Self.pauseSamples {
+            // Never move the cut behind audio already given to the decoder.
+            pause=revised
+        }
     }
     var windowSamples:Int { min(VoiceExcerpt.rate/100,untilPause) }
     mutating func recordSubmission(through end:Int) {submitted=max(submitted,end)}
@@ -338,8 +399,10 @@ struct LiveSpeechGate {
             signalEnd=samples.upperBound
             // A stale "Open Notes" preview must not cut a much longer
             // utterance when the recognizer falls behind.
-            if active>=VoiceExcerpt.rate*5/2,captionEnd.map({signalEnd-$0>=VoiceExcerpt.rate}) ?? true {
-                longerPause=true
+            if pause == .currentAction,let captionEnd,signalEnd>captionEnd {
+                pause = .breath
+            } else if active>=VoiceExcerpt.rate*5/2,captionEnd.map({signalEnd-$0>=VoiceExcerpt.rate}) ?? true {
+                pause = .breath
             }
             if speaking==nil && active>=Self.onsetSamples {
                 nextID+=1
@@ -366,7 +429,8 @@ struct LiveSpeechGate {
         finishID=nil
         finishRequested=false
         firstEmpty=nil;lastEmpty=nil
-        longerPause=false
+        pause = .normal
+        dictating=false
     }
     func ownsLatest(endingAt end:Int?) -> Bool {
         guard let latestStart,let end else {return false}
@@ -618,6 +682,7 @@ struct SpeechLevels {
     var onWords:(Int,String)->Void = {_,_ in}
     var onDisplay:(String,String,Bool)->Void = {_,_,_ in}
     var onError:(String)->Void = {_ in}
+    var onDecoderFailure:((String)->Void)?
     var onCaptureStall:()->Bool = {false}
     var onBarge:()->Void = {}
     var onLocalSpeech:()->Void = {}
@@ -656,6 +721,29 @@ struct SpeechLevels {
             replaceInput(sample)
         }
         return true
+    }
+    // Run alongside release, never on its success path. Parakeet may finish
+    // a preview before decoding the final (10 s each). GPT Live may still
+    // be appending when key-up requests its commit (12 s each). Allow two
+    // seconds for delivery and keep Apple's existing end-of-input limit.
+    func heldReleaseTimedOut(sleep:@MainActor (Duration) async throws -> Void = {
+        try await Task.sleep(for:$0)
+    }) async -> Bool {
+        guard let decoder=caption else {return false}
+        let timeout:Duration
+        if decoder.hosted != nil {timeout = .seconds(12*2+2)}
+        else if decoder.engine == .parakeet {timeout = .seconds(10*2+2)}
+        else {timeout = .seconds(6)}
+        let source=inputGeneration
+        // A queue of valid pauses can take longer than a single decode.
+        // Only time out if the same input has stopped making progress.
+        while !Task.isCancelled,!done,source==inputGeneration,caption === decoder {
+            let revision=finalRevision
+            do {try await sleep(timeout)} catch {return false}
+            guard !Task.isCancelled,!done,source==inputGeneration,caption === decoder else {return false}
+            if revision==finalRevision {return true}
+        }
+        return false
     }
     func drainHeldSpeech(stopInput:()->Void) async throws {
         guard let decoder=caption,let sample=liveSample,let packets,!done else {throw CancellationError()}
@@ -749,7 +837,12 @@ struct SpeechLevels {
         decoder.failed = { [weak self,weak decoder] in
             guard let self,let decoder,!done,caption === decoder else {return}
             MicTrace.shared.event("dictation_unavailable")
-            abort(decoder.failureReason)
+            let reason=decoder.failureReason
+            // Revoked hosted consent is still a full stop. Only a decoder
+            // outage may leave accepted work with its existing owner.
+            guard let onDecoderFailure,decoder.hosted?.allowed() != false else {abort(reason);return}
+            stop()
+            onDecoderFailure(reason)
         }
         decoder.update = { [weak self,weak decoder] words,final,audio,end in
             guard let self,let decoder,!done,caption === decoder else {return}
@@ -765,7 +858,7 @@ struct SpeechLevels {
         }
         decoder.inSpeech = { [weak self,weak decoder] text,end in
             guard let self,let decoder,!done,caption === decoder else {return false}
-            activity.noteCaption(text,endingAt:end)
+            activity.noteCaption(text,endingAt:end,held:explicitlyAddressed)
             return activity.confirmed && activity.ownsLatest(endingAt:end)
         }
         return true

@@ -225,7 +225,7 @@ struct PreferencesView: View {
         let shortcut = general && matches("General keyboard shortcut open Cloudy hotkey")
         let keyboard = general && matches("Advanced keyboard shortcuts and background helper open stop login items after quit")
         let models = showOpenAI ? matchingRows(["agent","speed"]) : []
-        let advanced = general ? matchingRows(hosted ? ["effort","customEffort","steps","localFast"] : ["steps","localFast"]) : []
+        let advanced = general ? matchingRows(hosted ? ["effort","customEffort","steps","localFast","saveHistory"] : ["steps","localFast","saveHistory"]) : []
         let mic = audio && matches("Voice microphone review access")
         let ask = audio && matches("Voice Apple speech Automatic Parakeet GPT Live input output spoken reply replies Realtime System voice OpenAI API key language recognition dictation English India Hands-free voice Ask after a pause auto ask focus match speaker require Cloudy name office background people learn my voice local keychain")
         let transcription = audio && hosted ? matchingRows(["transcribe"]) : []
