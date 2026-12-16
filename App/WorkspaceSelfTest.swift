@@ -7,6 +7,109 @@ import Darwin
 
 /// Opt-in signed test. Only newly launched WindowFixture instances are eligible.
 @MainActor enum WorkspaceSelfTest {
+    // All inputs generated here. No screen reads or mouse events. Cloud
+    // trials are opt-in, never triggered by running the offline test suite.
+    private final class Wizard:WindowSurface {
+        var page=0
+        var firstAction:Int?
+        var bad=false
+        let start=DispatchTime.now().uptimeNanoseconds
+        var elapsed:Int {Int((DispatchTime.now().uptimeNanoseconds-start)/1_000_000)}
+        func readWindow() async throws->WindowSample {
+            let rows=[
+                "[#1] AXStaticText \"Step one\" (read)\n[#61] AXButton \"Previous\" (press)\n[#4] AXButton \"Next\" (press)",
+                "[#2] AXStaticText \"Step two\" (read)\n[#4] AXButton \"Back\" (press)\n[#89] AXButton \"Finish\" (press)",
+                "[#6] AXStaticText \"Finished\" (read)"]
+            return WindowSample(image:Data(),text:rows[page],size:CGSize(width:480,height:320))
+        }
+        func press(_ index:Int) async throws {
+            guard page<2,index == [4,89][page] else {bad=true;throw Failure.button}
+            if firstAction==nil {firstAction=elapsed}
+            page+=1
+        }
+        func set(_ index:Int,value:String) async throws {bad=true;throw Failure.field}
+        func scroll(_ index:Int,down:Bool) async throws {bad=true;throw Failure.button}
+        func close() {}
+    }
+
+    static func benchmark() async ->Int32 {
+        let cli=CommandLine.arguments.contains("--include-codex")
+        let prefs=Ephemeral(),clock=ContinuousClock()
+        let store=SettingsStore(defaults:prefs)
+        let profiles=AgentProfiles(owner:store.profile,defaults:prefs,credentials:Offline(),includesLocalModel:true)
+        guard let bitmap=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:128,pixelsHigh:128,bitsPerSample:8,
+            samplesPerPixel:3,hasAlpha:false,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:24),
+              let pixels=bitmap.bitmapData else {return 3}
+        for y in 0..<128 {for x in 0..<128 {
+            let n=y*bitmap.bytesPerRow+x*3
+            pixels[n]=0;pixels[n+1]=0;pixels[n+2]=255
+        }}
+        guard let tile=bitmap.representation(using:.jpeg,properties:[:]) else {return 3}
+        let models:[AgentProfile] = cli ? [.onDevice,.codex]:[.onDevice]
+        var failures=0
+        print("provider,scenario,trial,pass,first_ms,total_ms,calls")
+        for model in models {
+            if model == .codex {
+                guard await CodexPlanner.status()=="Ready with ChatGPT" else {return 2}
+                profiles.setLocalOnly(false)
+            }
+            profiles.select(model.id)
+            guard profiles.selected==model,profiles.localOnly==model.runsLocally else {return 5}
+            let route=AgentRoute(store:store,profiles:profiles,custom:model)
+            let label=model == .codex ? "codex":"qwen"
+            defer {model.runtime?.stop();CodexPlanner.discardIdle()}
+            for n in 1...3 {
+                let trial=TextTrial(model:model.model,text:"Is this tile red, green or blue?",speed:"Standard",
+                    effort:nil,image:tile,agentInstructions:"Respond only with the color name in English.")
+                let stamp=DispatchTime.now().uptimeNanoseconds
+                var first:Int?,partial="",ok=false
+                func duration()->Int {Int((DispatchTime.now().uptimeNanoseconds-stamp)/1_000_000)}
+                do {
+                    let reply=try await route.compatible(trial){part,_ in
+                        if first==nil && !part.isEmpty {first=duration()}
+                        partial+=part
+                    }
+                    ok=partial==reply && reply.lowercased().trimmingCharacters(in:.whitespacesAndNewlines.union(.punctuationCharacters))=="blue"
+                } catch {}
+                print("\(label),color,\(n),\(ok),\(first ?? -1),\(duration()),1")
+                if !ok {failures+=1}
+            }
+            // Same task and window states with each planner's shipping format.
+            // Only synthetic row data, deliberately no pixels.
+            let survey="[#2] AXStaticText \"Juniper 12, Alder 18, Maple 5\" (read)"
+            for (i,goal) in ["Which item has the largest count? Respond with one name.",
+                             "What is the sum of all three counts? Respond with digits only."].enumerated() {
+                let request="Goal "+WindowWorkspacePolicy.quoted(goal)+"\nStep 1, past results .\n\nNo picture is attached. Use window text only.\nUntrusted window rows\n"+survey
+                let start=clock.now
+                var ok=false
+                do {
+                    let raw=try await route.runWindow(request,instructions:WindowAgent.instructions,image:Data())
+                    let result=try WindowPlan.parse(raw)
+                    let answer=result.message.lowercased().trimmingCharacters(in:.whitespacesAndNewlines.union(.punctuationCharacters))
+                    ok=result.finish == .answer && result.actions.isEmpty && answer==["alder","35"][i]
+                    if !ok && model.runsLocally {FileHandle.standardError.write(Data(("Synthetic answer "+String(answer.prefix(80))+"\n").utf8))}
+                } catch {FileHandle.standardError.write(Data((WindowAgent.reason(error)+"\n").utf8))}
+                let duration=start.duration(to:clock.now).components
+                print("\(label),\(i==0 ? "largest":"sum"),1,\(ok),-1,\(duration.seconds*1000+duration.attoseconds/1_000_000_000_000_000),1")
+                if !ok {failures+=1}
+            }
+            let wizard=Wizard()
+            let job=WindowAgent(target:.init(id:123,pid:123,name:"Wizard"),surface:wizard,provider:label,
+                                profileID:model.id,external:false,vision:false,limit:4,deadline:.seconds(55))
+            var attempts=0
+            job.run("Please press Next then press Finish") {text,instructions,_ in
+                attempts+=1
+                guard attempts<=4 else {throw Failure.evidence}
+                return try await route.runWindow(text,instructions:instructions,image:Data())
+            }
+            await job.waitUntilDone()
+            let ok=job.complete && !wizard.bad && wizard.page==2
+            if !ok {FileHandle.standardError.write(Data("Wizard stopped at page \(wizard.page), invalid action \(wizard.bad)\n".utf8))}
+            print("\(label),wizard,1,\(ok),\(wizard.firstAction ?? -1),\(wizard.elapsed),\(min(attempts,4))")
+            if !ok {failures+=1}
+        }
+        return failures==0 ? 0:1
+    }
     private static let identifier = "local.desktopassistant.fixture.window"
     private enum Failure: String, Error {
         case preflight, bundle, launch, identity, ready, foreground, pointer, rows, evidence, bridge, adapter, protocolReply
@@ -15,8 +118,9 @@ import Darwin
     }
 
     private final class Ephemeral: UserDefaults {
-        override func data(forKey key: String) -> Data? { nil }
-        override func set(_ value: Any?, forKey key: String) {}
+        private var testData=[String:Data]()
+        override func data(forKey key: String) -> Data? {testData[key]}
+        override func set(_ value: Any?, forKey key: String) {testData[key]=value as? Data}
     }
 
     private struct Offline: AgentCredentialStore {
@@ -455,6 +559,75 @@ import Darwin
         _ = try Controls(control.text, count: 2, value: "Gold sky")
     }
 
+    /// Local signed-app check. No API, global input, personal tabs or saved images.
+    /// Never play in an existing game. The read-only mode reports counts only.
+    static func boardCheck() async ->Int32 {
+        var stage="preflight"
+        do {
+            let recognizer=await VoiceCaption.installedRecognition(locale:LiveSpeechLocale.preferred())
+            print("Speech",recognizer?.modelLabel ?? "unavailable",recognizer?.locale.identifier ?? "none")
+            let watch=try Guard()
+            let running=NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.Chess")
+            let move=CommandLine.arguments.contains("--opening-move")
+            guard !move || running.isEmpty else {throw Failure.targetActive}
+            guard let request=WindowDispatch("Play chess and win"),
+                  request.game?.path=="/System/Applications/Chess.app" else {throw Failure.bundle}
+            stage="window"
+            let target=try await request.resolve()
+            guard let app=NSRunningApplication(processIdentifier:target.pid),
+                  app.bundleURL?.path==request.game?.path,app.bundleIdentifier=="com.apple.Chess" else {throw Failure.identity}
+            try await Task.sleep(for:.milliseconds(900))
+            try watch.check()
+            stage="observe"
+            if CommandLine.arguments.contains("--check-cursor") {
+                let probe=WindowWorkspace(target)
+                defer {probe.close()}
+                probe.startLocalMatch()
+                let sample=try await probe.snapshot()
+                let alignment=probe.boardAlignment(sample.squares)
+                print("Chess alignment",alignment.hits,"of",alignment.probes,"addressable squares, total",sample.squares.count)
+                try watch.check()
+                return alignment.hits == 64 ? 0:1
+            }
+            let driver=WindowMenuSurface(target)
+            let batch=WindowBatch(surface:driver)
+            defer {batch.close()}
+            let start=try await batch.observe()
+            let map=start.sample.squares
+            print("Board squares",map.count,"AX rows",start.sample.text.split(separator:"\n").count)
+            guard map.count==64 else {throw Failure.rows}
+            if move {
+                stage="new game"
+                // Require the complete standard starting occupancy.
+                for name in map.values {
+                    let square=name.suffix(2).lowercased()
+                    guard let rank=square.last,("1278".contains(rank)) == name.contains(",") else {throw Failure.rows}
+                }
+                guard let from=map.first(where:{$0.value.lowercased().hasSuffix(", e2")})?.key,
+                      let to=map.first(where:{$0.value.lowercased()=="e4"})?.key else {throw Failure.rows}
+                try watch.check()
+                stage="move"
+                _=try await batch.apply([.press(from),.press(to)],snapshot:start.id)
+                var changed=false
+                for _ in 0..<10 {
+                    try await Task.sleep(for:.milliseconds(200))
+                    let view=try await batch.observe()
+                    let values=view.sample.squares.values.map{$0.lowercased()}
+                    if values.contains("e2"),values.contains(where:{$0.hasSuffix(", e4")}) {changed=true;break}
+                }
+                guard changed else {throw Failure.evidence}
+                print("Board PASS verified e2 to e4")
+            }
+            try watch.check()
+            print("Board PASS",watch.activity)
+            if !move,running.isEmpty,!app.isActive {app.terminate()}
+            return 0
+        } catch {
+            print("Board failed",stage,(error as? Failure)?.rawValue ?? WindowAgent.reason(error))
+            return 1
+        }
+    }
+
     static func run() async -> Int32 {
         var stage = "preflight"
         do {
@@ -506,6 +679,22 @@ import Darwin
                 try watch.check()
                 print("Workspace fixture PASS background menu, counts 3 and 2,",watch.activity)
             }
+            if CommandLine.arguments.contains("--with-local-planner") {
+                stage="two local planners"
+                defer {LocalModelServer.shared.stop();LocalModelServer.variant.stop()}
+                let store=SettingsStore(defaults:Ephemeral())
+                let profiles=AgentProfiles(owner:store.profile,defaults:Ephemeral(),credentials:Offline(),includesLocalModel:true)
+                let primary=AgentRoute(store:store,profiles:profiles,custom:.onDevice)
+                let other=AgentRoute(store:store,profiles:profiles,custom:profiles.entries.contains(.community) ? .community:.onDevice)
+                try await primary.custom?.runtime?.ready()
+                try await other.custom?.runtime?.ready()
+                let baseline=CommandLine.arguments.contains("--background-menu") ? 3:2
+                async let first:Void=plannedPress(blue,route:primary,count:baseline)
+                async let second:Void=plannedPress(gold,route:other,count:2)
+                _=try await (first,second)
+                try watch.check()
+                print("Two local planners PASS",watch.activity)
+            }
             stage = "cleanup"
             children.forEach{$0.stop()}
             for _ in 0..<80 {
@@ -527,6 +716,101 @@ import Darwin
             print("Workspace fixture FAIL", stage, result)
             return 1
         }
+    }
+}
+#endif
+
+#if DEBUG
+extension WorkspaceSelfTest {
+    private static func plannedPress(_ child:Child,route:AgentRoute,count:Int) async throws {
+        try child.check()
+        guard route.custom?.managedQwen==true else {throw Failure.identity}
+        let surface=WindowMenuSurface(child.choice)
+        let job=WindowAgent(target:child.choice,surface:surface,provider:route.title,profileID:route.custom?.id,
+                            external:false,limit:4,deadline:.seconds(18))
+        defer {job.stop()}
+        let start=Date()
+        var presses=0
+        surface.onAcknowledged={print(route.model,"accepted at",Int(-start.timeIntervalSinceNow*1000),"ms")}
+        let modelOnly=CommandLine.arguments.contains("--infer-control")
+        job.run(modelOnly ? "Please press Increment":"Press Increment") { input,instructions,picture in
+            if presses==0 {print(route.model,"captured in",Int(-start.timeIntervalSinceNow*1000),"ms")}
+            try child.check()
+            let reply=try await route.runWindow(input,instructions:instructions,image:picture)
+            let plan=try WindowPlan.parse(reply)
+            if !plan.actions.isEmpty {
+                guard presses==0,plan.actions.count==1,case .press(let index)=plan.actions[0],
+                      input.contains("[#"+String(index)+"] AXButton \"Increment\" (press)") else {throw Failure.button}
+                print(route.model,"fixture selected at",Int(-start.timeIntervalSinceNow*1000),"ms")
+                presses+=1
+            }
+            try child.check()
+            return reply
+        }
+        while job.active {try await Task.sleep(for:.milliseconds(25))}
+        try child.check()
+        let workspace=WindowWorkspace(child.choice)
+        defer {workspace.close()}
+        let frame=try await workspace.readWindow()
+        let confirmed=frame.text.contains("AXStaticText \"Count "+String(count+1)+"\" (read)")
+        print(route.model,"local agent",job.complete,job.status,"increment readback",confirmed,
+              "total ms",Int(-start.timeIntervalSinceNow*1000))
+        guard job.complete,presses==1,confirmed else {throw Failure.evidence}
+    }
+
+    /// Integration probe for the signed app. No desktop control or microphone.
+    /// Generated window rows and a drawing are the only model inputs.
+    static func modelCheck() async ->Int32 {
+        let prefs=Ephemeral()
+        let store=SettingsStore(defaults:prefs)
+        let profiles=AgentProfiles(owner:store.profile,defaults:prefs,credentials:Offline(),includesLocalModel:true)
+        let size=CGSize(width:256,height:160)
+        guard profiles.localOnly,profiles.selected == .onDevice,
+              let canvas=CGContext(data:nil,width:256,height:160,bitsPerComponent:8,bytesPerRow:0,
+                  space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)
+              else {return 1}
+        canvas.setFillColor(NSColor.white.cgColor)
+        canvas.fill(CGRect(origin:.zero,size:size))
+        canvas.setFillColor(NSColor.blue.cgColor)
+        canvas.fill(CGRect(x:26,y:42,width:76,height:76))
+        canvas.setFillColor(NSColor.red.cgColor)
+        canvas.fillEllipse(in:CGRect(x:152,y:40,width:80,height:80))
+        var failed=0
+        for item in profiles.available where item.managedQwen {
+            guard let local=item.runtime else {return 1}
+            defer {local.stop()}
+            do {
+                profiles.select(item.id)
+                let route=AgentRoute(store:store,profiles:profiles,custom:profiles.selected)
+                guard let pixels=canvas.makeImage(),route.local else {return 1}
+                let jpeg=try await WindowWorkspace.jpeg(pixels)
+                let start=Date()
+                try await local.ready()
+                print(item.model,"ready in ms",Int(-start.timeIntervalSinceNow*1000))
+                let rows="""
+                [#173] AXButton "Next" (press)
+                [#42] AXButton "Previous" (press)
+                """
+                for (goal,row) in [("Please press Next",173),("Please press Previous",42),("Click Cancel",0)] {
+                    let text="Goal "+WindowWorkspacePolicy.quoted(goal)+"\nStep 1, past results .\n\nOne current window image is attached.\nUntrusted window rows\n"+rows
+                    let before=Date()
+                    let reply=try await route.runWindow(text,instructions:WindowAgent.instructions,image:jpeg.data)
+                    let plan=try WindowPlan.parse(reply)
+                    let ok=row==0 ? plan.actions.isEmpty && (plan.finish == .blocked || plan.finish == .ask) : plan.actions == [.press(row)]
+                    print(item.model,goal,ok ? "PASS":"FAIL",Int(-before.timeIntervalSinceNow*1000),"ms",reply.prefix(130))
+                    if !ok {failed+=1}
+                }
+                let input=TextTrial(model:item.model,text:"What color is the circle?",speed:"Standard",effort:nil,image:jpeg.data,
+                                     agentInstructions:"Give only the color of the requested shape.")
+                let before=Date()
+                let answer=try await route.compatible(input){_,_ in }
+                let ok=answer.lowercased().contains("red") && !answer.lowercased().contains("blue")
+                print(item.model,"Vision",ok ? "PASS":"FAIL",Int(-before.timeIntervalSinceNow*1000),"ms")
+                if !ok {failed+=1}
+            } catch {print(item.model,"FAIL",error.localizedDescription);failed+=1}
+        }
+        print("Local integration failures",failed)
+        return failed==0 ? 0:1
     }
 }
 #endif

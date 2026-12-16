@@ -32,6 +32,8 @@ private struct NoBridgeCredentials: AgentCredentialStore {
     var closes = 0
     var lateCalls = 0
     var holdPress = false
+    var failNextRead = false
+    var unconfirmedPress = false
     private var suspended: CheckedContinuation<Void, Never>?
     var pressing: Bool { suspended != nil }
 
@@ -53,6 +55,10 @@ private struct NoBridgeCredentials: AgentCredentialStore {
     func readWindow() async throws -> WindowSample {
         try checkOpen()
         reads += 1
+        if failNextRead {
+            failNextRead = false
+            throw WindowWorkspace.Failure.capture
+        }
         let text = """
         [#1] AXButton "Count" (press)
         [#2] AXTextField "Label" (set)
@@ -66,6 +72,10 @@ private struct NoBridgeCredentials: AgentCredentialStore {
         try checkOpen()
         guard index == 1 else { throw WindowPlanError.unsupported }
         operations.append(.press(index))
+        if unconfirmedPress {
+            unconfirmedPress = false
+            throw WindowWorkspace.Failure.uncertain
+        }
         if holdPress {
             holdPress = false
             await withCheckedContinuation { suspended = $0 }
@@ -100,6 +110,16 @@ private struct BridgeResponse: Decodable {
     }
     struct Result: Decodable, Sendable {
         struct Tool: Decodable { let name: String }
+        struct Receipt: Decodable, Equatable, Sendable {
+            let state: String
+            let attempted: Int
+            let acknowledged: Int
+            let requiresFreshObservation: Bool
+            let retrySafe: Bool
+        }
+        struct Metadata: Decodable, Sendable { let cloudyAction: Receipt? }
+        let _meta: Metadata?
+        var receipt: Receipt? { _meta?.cloudyAction }
         let protocolVersion: String?
         let tools: [Tool]?
         let isError: Bool?
@@ -358,6 +378,81 @@ private enum BridgeFixtureError: Error {
 }
 
 @MainActor struct BridgeIntegrationTests {
+    @Test func onlyObserveEvaluatesTheImageEncoder() async throws {
+        let workspace = UUID()
+        let observe = AgentBridgeRequest(tool: .observe, arguments: .init(
+            workspace: workspace, snapshot: nil, actions: nil))
+        let act = AgentBridgeRequest(tool: .act, arguments: .init(
+            workspace: workspace, snapshot: UUID(), actions: [.press(1)]))
+        let handler: AgentBridge.Handler = { request in
+            func encode() -> String {
+                #expect(request.tool == .observe)
+                return "fixture"
+            }
+            return AgentBridgeReply(ok: true, text: "Done", jpeg: encode())
+        }
+        for request in [act, observe] {
+            let reply = await AgentBridge.respond(to: request, handler: handler)
+            let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(reply))
+            let body = try #require(raw as? [String: Any])
+            #expect(Set(body.keys) == (request.tool == .act ? ["ok", "text"] : ["ok", "text", "jpeg"]))
+            #expect(reply.jpeg == (request.tool == .act ? nil : "fixture"))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func failedBatchesReportOnlyTheirOwnMutationProgress(grouped: Bool) async throws {
+        if grouped && AgentHub.nodePath == nil { return }
+        try await BridgeFixture.run { f in
+            let agent = try f.hub.share(f.first)
+            let guest: BridgeGuest
+            let app: String? = grouped ? "1 North" : nil
+            if grouped {
+                let partner = try f.hub.share(f.second)
+                guest = try await f.grouped(agent, partner)
+            } else {
+                guest = try await f.connect(agent)
+            }
+            func snapshot() async throws -> UUID {
+                try await guest.observe(app.map { ["app": $0] } ?? [:]).snapshot()
+            }
+            let press: [String: Any] = ["type": "press", "index": 1]
+            let unsupported: [String: Any] = ["type": "press", "index": 2]
+            let initial = try await snapshot()
+            let partial = try await guest.act(initial, [press, unsupported, press], app: app)
+            #expect(partial.isError == true && partial.image == nil)
+            #expect(partial.text.contains("Partial result") && partial.text.contains("Observe again"))
+            #expect(partial.receipt == .init(state: "partial", attempted: 2, acknowledged: 1,
+                                             requiresFreshObservation: true, retrySafe: false))
+            let spent = try await guest.act(initial, [press], app: app)
+            #expect(spent.receipt == .init(state: "refused", attempted: 0, acknowledged: 0,
+                                           requiresFreshObservation: true, retrySafe: false))
+            #expect(f.north.operations == [.press(1)])
+            let refused = try await guest.act(snapshot(), [unsupported], app: app)
+            #expect(refused.receipt == .init(state: "refused", attempted: 1, acknowledged: 0,
+                                             requiresFreshObservation: true, retrySafe: false))
+
+            f.north.unconfirmedPress = true
+            let edit: [String: Any] = ["type": "set", "index": 2, "value": "fixture only"]
+            let unknown = try await guest.act(snapshot(), [edit, press, press], app: app)
+            #expect(unknown.receipt == .init(state: "uncertain", attempted: 2, acknowledged: 1,
+                                             requiresFreshObservation: true, retrySafe: false))
+            #expect(unknown.text.contains("uncertain") && !unknown.text.contains("fixture only"))
+
+            for wait in [false, true] {
+                let token = try await snapshot()
+                f.north.failNextRead = true
+                let actions = wait ? [press, ["type": "wait", "text": "fixture only"]] : [press]
+                let failedRead = try await guest.act(token, actions, app: app)
+                #expect(failedRead.receipt == .init(state: "partial", attempted: 1, acknowledged: 1,
+                                                    requiresFreshObservation: true, retrySafe: false))
+                #expect(!failedRead.text.contains("fixture only"))
+            }
+            #expect(f.north.operations == [.press(1), .set(2, "fixture only"), .press(1), .press(1), .press(1)])
+            #expect(f.south.operations.isEmpty && f.south.reads == 0)
+        }
+    }
+
     @Test func quittingOneOfFourAppsReleasesOnlyItsSlotAndIgnoresAnOldExitAfterRelaunch() async throws {
         try await BridgeFixture.run { f in
             let north = try f.hub.share(f.first)
@@ -546,6 +641,7 @@ private enum BridgeFixtureError: Error {
             let next = try done.snapshot()
             #expect(next != snapshot)
             #expect(done.image == nil)
+            #expect(done.receipt == nil && view.receipt == nil)
             #expect(done.text.contains("AX text found") && done.text.contains("North operations 3"))
             #expect(agent.steps == 4)
             let replay = try await client.act(snapshot, [["type": "press", "index": 1]])
@@ -626,6 +722,7 @@ private enum BridgeFixtureError: Error {
 
             let competing = try await otherNorth.act(snapshot, [["type": "press", "index": 1]])
             #expect(competing.isError == true && competing.text == WindowPlanError.inUse.errorDescription)
+            #expect(competing.receipt?.state == "refused" && competing.receipt?.attempted == 0)
             #expect(fixture.north.operations == [.press(1)])
 
             // A is definitely in its first operation when B observes and acts.
@@ -636,6 +733,7 @@ private enum BridgeFixtureError: Error {
             fixture.hub.remove(north)
             let interrupted = try await held.value
             #expect(interrupted.isError == true && interrupted.image == nil)
+            #expect(interrupted.receipt?.state == "partial" && interrupted.receipt?.acknowledged == 1)
             #expect(!north.active && fixture.hub.config(north) == nil)
             #expect(fixture.north.closes == 1 && fixture.north.operations == [.press(1)])
 

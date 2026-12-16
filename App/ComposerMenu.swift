@@ -20,7 +20,7 @@ struct ComposerMenu: View {
             ScrollView {
                 VStack(spacing:0) {
                     HStack {
-                        Text(session.hub?.profiles.selected == nil ? "Response speed" : session.selectedAgent)
+                        Text(session.hub?.profiles.selected == nil ? "Response speed" : "Quick settings")
                             .lineLimit(1).font(.system(size:12,weight:.semibold,design:.rounded))
                             .foregroundStyle(Color(rgb:0xdee2ff)).accessibilityAddTraits(.isHeader)
                         Spacer()

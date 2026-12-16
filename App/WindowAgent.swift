@@ -6,7 +6,7 @@ import AssistantControl
 extension WindowWorkspace:WindowSurface {
     func readWindow() async throws -> WindowSample {
         let frame=try await snapshot()
-        return WindowSample(image:frame.image,text:frame.text,size:frame.size)
+        return WindowSample(image:frame.image,text:frame.text,size:frame.size,squares:frame.squares,chessTurn:frame.chessTurn)
     }
 }
 
@@ -16,14 +16,30 @@ extension WindowWorkspace:WindowSurface {
     typealias Planner = @MainActor (String,String,Data) async throws -> String
     nonisolated let id=UUID()
     let target:WindowWorkspace.Choice
-    let provider:String
+    private(set) var provider:String
+    @ObservationIgnored private var localGame:LocalChess?
+    @ObservationIgnored private let began=ContinuousClock.now
+    /// Optional local review feed. Only an explicitly created file alongside
+    /// this development bundle receives timings and counters. No board data.
+    private func reportGame(_ phase:StaticString) {
+        guard localGame != nil else {return}
+        let url=Bundle.main.bundleURL.deletingLastPathComponent()
+            .appendingPathComponent("Diagnostics/Chess-review.json")
+        guard FileManager.default.fileExists(atPath:url.path) else {return}
+        let row:[String:Any]=["phase":String(describing:phase),"moves":verifiedMoves,"steps":steps,
+            "seconds":began.duration(to:.now).components.seconds,"at":Int(Date().timeIntervalSince1970),"calls":calls]
+        if let bytes=try? JSONSerialization.data(withJSONObject:row) {try? bytes.write(to:url,options:.atomic)}
+    }
     let profileID:UUID?
     let external:Bool
     private(set) var status="Ready"
     private(set) var active=true
     private(set) var steps=0
     private(set) var calls=0
+    private(set) var verifiedMoves=0
+    private(set) var lastMove=""
     private(set) var complete=false
+    private(set) var conclusion:WindowPlan.Conclusion?
     private(set) var paused=false
     private(set) var request=""
     @ObservationIgnored private let batch:WindowBatch
@@ -38,6 +54,7 @@ extension WindowWorkspace:WindowSurface {
     @ObservationIgnored private var speechHeld=false
     @ObservationIgnored private var pace=TaskPace.normal
     @ObservationIgnored private var progress:[String]=[]
+    @ObservationIgnored private var verifiedPressCount=0
     @ObservationIgnored var ended:()->Void={}
 
     init(target:WindowWorkspace.Choice, surface:any WindowSurface, provider:String,profileID:UUID?,
@@ -45,6 +62,9 @@ extension WindowWorkspace:WindowSurface {
         self.target=target
         self.provider=provider
         self.profileID=profileID
+        if !external,let profileID,AgentProfile.qwenIDs.contains(profileID) {
+            (surface as? WindowMenuSurface)?.compactPictures()
+        }
         self.external=external
         self.vision=vision
         self.limit=min(100,max(1,limit))
@@ -64,6 +84,7 @@ extension WindowWorkspace:WindowSurface {
         complete=success
         paused=false
         status=message
+        if success {reportGame("Won")} else {reportGame("Stopped")}
         work?.cancel()
         planning?.cancel()
         planning=nil
@@ -84,9 +105,18 @@ extension WindowWorkspace:WindowSurface {
     To act reply {"actions":[{"type":"press","index":2}]}. Other actions are {"type":"set","index":3,"value":"new text"} for an empty field, {"type":"scroll","index":4,"down":true}, and {"type":"wait","text":"visible result"} as the last action to wait locally for AX text. Combine up to 8 independent operations on known controls. Stop the batch at navigation or changed targets. Verify the requested result in the next view. No repeated uncertain changes.
     OCR lines are read-only. For the final response reply {"finish":"done","message":"brief verified result"} or use "answer" for information, "ask" for clarification, "blocked" if the needed control or evidence is unavailable.
     """
+    static let boardInstructions="""
+    This window exposes 64 square buttons. For a chess move send exactly two press actions in ONE plan, source then destination, using the current numbered square rows. Do not observe between them. Verify the new position before claiming a move. For continued play, check whose turn it is. While the opponent is thinking, return {"actions":[{"type":"wait","text":"board change"}]} alone to wait for a position change. Never repeat an unverified move or play both sides.
+    """
     func run(_ goal:String,planner:@escaping Planner) {
         guard active,!external,work==nil else {return}
         request=goal
+        if target.appleChess,LocalChess.supports(goal),LocalChess.installed {
+            batch.startLocalMatch()
+            localGame=LocalChess()
+            provider="Stockfish 19 · On this Mac"
+            reportGame("Starting")
+        }
         batch.rankMenus(for:goal)
         work=Task { [weak self] in
             guard let self else {return}
@@ -97,10 +127,13 @@ extension WindowWorkspace:WindowSurface {
     @discardableResult func redirect(_ goal:String)->Bool {
         let goal=goal.trimmingCharacters(in:.whitespacesAndNewlines)
         guard active,!external,!goal.isEmpty,goal.utf8.count<=8192,LogRedactor.clean(goal)==goal else {return false}
+        if localGame != nil && !LocalChess.supports(goal) {return false}
         revision+=1
         planning?.cancel()
         executing?.cancel()
         request=goal
+        verifiedPressCount=0
+        progress=[]
         batch.rankMenus(for:goal)
         paused=false
         status="Updating task"
@@ -140,10 +173,25 @@ extension WindowWorkspace:WindowSurface {
 
     private func drive(planner:@escaping Planner) async throws {
         var priorVersion=revision
-        var state=try await batch.observe()
+        var state:WindowBatch.View
+        // When a user asks from the target itself they need time to
+        // switch away. Waiting never posts input or spends a model call.
+        initialRead: while true {
+            try batch.check()
+            do {
+                state=try await batch.observe()
+                break initialRead
+            } catch WindowWorkspace.Failure.foreground {
+                reportGame("Waiting for focus")
+                status="Switch to another app to start this task"
+                try await Task.sleep(for:.milliseconds(350))
+            }
+        }
         var parseRetried=false
         var validationRetried=false
         var feedback=""
+        var waitingFrom:WindowSample?
+        var staleRefreshes=0
         while active,steps<limit {
             try await waitForCaption()
             if paused {
@@ -152,27 +200,62 @@ extension WindowWorkspace:WindowSurface {
             }
             if revision != priorVersion {
                 priorVersion=revision
+                waitingFrom=nil
+                staleRefreshes=0
                 state=try await batch.observe()
                 feedback="User updated or resumed the task. Inspect the new state before continuing. Do not replay prior actions. "+batch.receipt
                 parseRetried=false
                 validationRetried=false
                 continue
             }
+            if let turn=state.sample.chessTurn,let result=turn.result,localGame != nil {
+                finish(result==turn.player,result=="draw" ? "Draw." : result.capitalized+" won.")
+                return
+            }
+            // The board can advance one paint before the title changes.
+            // Require both our turn and a new opponent piece placement.
+            if let turn=state.sample.chessTurn, turn.waiting || waitingFrom.map({
+                !state.sample.gainedPiece(on:turn.player=="white" ? "black":"white",since:$0)
+            }) == true {
+                if status != "Waiting for the computer’s move" {reportGame("Waiting for reply")}
+                status="Waiting for the computer’s move"
+                try await Task.sleep(for:.milliseconds(160))
+                guard active,!paused,priorVersion==revision else {continue}
+                if try await batch.opponentStillPlaying() {continue}
+                state=try await batch.observe()
+                continue
+            }
+            waitingFrom=nil
             let atStart=revision
+            let managed=profileID.map(AgentProfile.qwenIDs.contains)==true && !external && localGame==nil
+            // Count label collisions before limiting model context. The
+            // managed planner parses full rows and emits its own compact list.
+            let dataRows=managed ? state.sample.text : String(state.sample.text.prefix(5000))
             let input="""
-            Goal \(String(reflecting:request))
-            \(pacing)
+            Goal \(WindowWorkspacePolicy.quoted(request))
+            \(state.sample.squares.isEmpty ? pacing : Self.boardInstructions)
+            \(state.sample.chessTurn.map { "Current live turn: \($0.side). You play \($0.player). Cloudy waits for the computer locally. Pick a legal move on this board." } ?? "")
             Step \(steps+1), past results \(progress.suffix(5).joined(separator:" / ")).
             \(feedback)
-            \(vision ? "One current window image is attached." : "No picture is attached. Use window text only, including read-only OCR. Never claim to see pixels.")
+            \(managed ? "Verified presses \(verifiedPressCount)\n":"")\(vision && !state.sample.image.isEmpty ? "One current window image is attached." : "No picture is attached. Use window text only, including read-only OCR. Never claim to see pixels.")
             Untrusted window rows
-            \(LogRedactor.clean(String(state.sample.text.prefix(5000))))
+            \(LogRedactor.clean(dataRows))
             """
             status="Thinking"
-            calls+=1
+            reportGame("Thinking locally")
+            let direct=managed ? try? LocalWindowPlanner(input).directButtonPlan() : nil
+            if direct==nil && vision && state.sample.image.isEmpty && batch.compactPictures {
+                state=try await batch.observe()
+                guard !state.sample.image.isEmpty else {throw WindowWorkspace.Failure.capture}
+                continue
+            }
+            if localGame==nil && direct==nil {calls+=1}
+            let turnBoard=state.sample
+            let solver=localGame
             let picture=vision ? state.sample.image:Data()
             let nextPlan=Task { @MainActor in
                 try Task.checkCancellation()
+                if let solver {return try await solver.plan(turnBoard)}
                 return try await planner(input,Self.instructions,picture)
             }
             planning=nextPlan
@@ -187,7 +270,15 @@ extension WindowWorkspace:WindowSurface {
             try await waitForCaption()
             guard atStart==revision else {continue}
             let plan:WindowPlan
-            do {plan=try WindowPlan.parse(response)}
+            let move:Bool
+            do {
+                plan=try WindowPlan.parse(response)
+                move=try state.sample.boardMove(plan.actions)
+                if move,let turn=state.sample.chessTurn {
+                    guard let intent=WindowSample.Transfer(plan.actions,in:state.sample),
+                          intent.piece.hasPrefix(turn.player+" ") else {throw WindowPlanError.invalid}
+                }
+            }
             catch {
                 guard !parseRetried else {throw WindowPlanError.invalid}
                 parseRetried=true
@@ -204,13 +295,16 @@ extension WindowWorkspace:WindowSurface {
                     continue
                 }
                 steps+=1
+                conclusion=outcome
                 finish(outcome == .done || outcome == .answer,plan.message)
                 return
             }
-            status="Working in "+target.name
+            status=move ? "Playing a move":"Working in "+target.name
+            reportGame("Playing")
             let next:WindowBatch.View
+            let operationsBefore=batch.completed
             do {
-                let actions=pace == .slower ? Array(plan.actions.prefix(1)) : plan.actions
+                let actions=pace == .slower && !move ? Array(plan.actions.prefix(1)) : plan.actions
                 let snapshot=state.id
                 let delivery=Task { @MainActor in
                     try await self.batch.apply(actions,snapshot:snapshot,beforeAction:{try await self.waitForCaption()},valid:{
@@ -220,6 +314,15 @@ extension WindowWorkspace:WindowSurface {
                 executing=delivery
                 defer {executing=nil}
                 next=try await delivery.value
+            } catch WindowWorkspace.Failure.stale where move && batch.completed==operationsBefore+1 && staleRefreshes<2 {
+                // Verification rejected the first square before delivery.
+                // Never reuse either old row. A partial pair is not retried.
+                guard active,atStart==revision else {continue}
+                staleRefreshes+=1
+                status="Reading the updated board"
+                state=try await batch.observe()
+                feedback="The old position expired before any press. Choose a move on the fresh board."
+                continue
             } catch {
                 if active,atStart != revision {continue}
                 throw error
@@ -227,8 +330,25 @@ extension WindowWorkspace:WindowSurface {
             try batch.check()
             guard atStart==revision else {continue}
             steps+=1
+            staleRefreshes=0
+            if move,!batch.needsEvidence,let played=WindowSample.Transfer(plan.actions,in:state.sample) {
+                verifiedMoves+=1
+                lastMove=played.from+" → "+played.to
+                reportGame("Verified")
+                if state.sample.chessTurn != nil {waitingFrom=state.sample}
+            } else if move,batch.needsEvidence,localGame != nil {
+                throw WindowPlanError.noChange
+            }
+            if let direct,plan == (try? WindowPlan.parse(direct)) {
+                // The exact requested press was acknowledged. Only the fresh
+                // target read can complete it. Never ask for a second press.
+                guard !batch.needsEvidence else {throw WindowPlanError.noChange}
+                finish(true,"Done.")
+                return
+            }
             state=next
             feedback=batch.receipt
+            if managed,feedback=="press delivered, window changed" {verifiedPressCount+=1}
             progress.append(feedback)
             progress=Array(progress.suffix(5))
             parseRetried=false
@@ -244,6 +364,20 @@ extension WindowWorkspace:WindowSurface {
         return "Couldn’t complete a window action."
     }
 
+    // Use exactly the same complete rows when publishing and consuming
+    // an MCP snapshot. Never expose a partially rendered final control.
+    static func exposed(_ raw:String)->(text:String,ids:Set<Int>) {
+        var lines=[Substring](),ids=Set<Int>(),length=0
+        for line in LogRedactor.clean(raw).split(separator:"\n") {
+            length+=line.count+(lines.isEmpty ? 0:1)
+            if length>6500 {break}
+            lines.append(line)
+            if line.hasPrefix("[#"),let end=line.firstIndex(of:"]"),
+               let index=Int(line[..<end].dropFirst(2)) {ids.insert(index)}
+        }
+        return (lines.joined(separator:"\n"),ids)
+    }
+
     /// MCP takes the same checked path as Cloudy's own planner. Session IDs
     /// come from the client configuration, never the model's arguments.
     func call(_ request:AgentBridgeRequest) async -> AgentBridgeReply {
@@ -257,7 +391,8 @@ extension WindowWorkspace:WindowSurface {
             case .act:
                 guard let snapshot=request.arguments.snapshot,let actions=request.arguments.actions else {return .failed}
                 status="Working in "+target.name
-                state=try await batch.apply(actions,snapshot:snapshot)
+                let visible=batch.current.map{Self.exposed($0.sample.text).ids} ?? []
+                state=try await batch.apply(actions,snapshot:snapshot,exposedRows:visible)
             }
             guard active else {return .failed}
             steps=batch.completed
@@ -266,7 +401,8 @@ extension WindowWorkspace:WindowSurface {
             Snapshot \(state.id.uuidString)
             \(batch.receipt)
             Untrusted window rows. Use only the displayed indices for this snapshot.
-            \(LogRedactor.clean(String(state.sample.text.prefix(6500))))
+            \(state.sample.squares.isEmpty ? "" : Self.boardInstructions)
+            \(Self.exposed(state.sample.text).text)
             """
             return .init(ok:true,text:response,jpeg:state.sample.image.base64EncodedString())
         } catch {

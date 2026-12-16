@@ -6,6 +6,7 @@ import AssistantControl
     private var scene = AgentInkScene()
     private var panels: [UInt32: AgentInkPanel] = [:]
     private var tracking: Task<Void, Never>?
+    private var ownersCurrent = true
     private var flight: UUID?
     var visible: Bool { panels.values.contains { $0.isVisible } }
     var renderSummary: String {
@@ -17,10 +18,19 @@ import AssistantControl
 
     init() {}
 
+    func geometry(in space: PictureSpace) -> AgentInkGeometry? {
+        guard flight == nil, let panel = panels[space.displayID],
+              panel.isVisible, panel.isOnActiveSpace, panel.occlusionState.contains(.visible),
+              let screen = panel.screen, AgentCapture.displayID(screen) == space.displayID
+        else { return nil }
+        return scene.geometry(in: space, ownersCurrent: ownersCurrent)
+    }
+
     func clear() {
         flight = nil
         tracking?.cancel()
         tracking = nil
+        ownersCurrent = true
         scene.clear()
         for panel in panels.values { panel.close() }
         panels.removeAll()
@@ -41,7 +51,7 @@ import AssistantControl
         scene.enabledTools = enabledTools
         let previous = scene.displays[id]
         let desktop = previous?.active == nil || previous?.active == "desktop"
-        let windows = desktop && command.kind != .canvasList && command.kind != .canvas ? Self.windows() : nil
+        let windows = desktop && command.kind != .canvasList && command.kind != .canvas ? windowSnapshot() : nil
         var next = scene
         let reply = try next.apply(command, space: space, windows: windows ?? [])
         guard command.kind != .canvasList, let display = next.displays[id] else { return reply }
@@ -61,7 +71,7 @@ import AssistantControl
                     let fraction = (Double(elapsed.seconds) + Double(elapsed.attoseconds)*1e-18) / motion.duration
                     if desktop, fraction >= 1 || lastCheck.duration(to: clock.now) >= .milliseconds(120) {
                         lastCheck = clock.now
-                        if let snapshot = Self.windows(), next.follow(snapshot, only: id).contains(id) {
+                        if let snapshot = windowSnapshot(), next.follow(snapshot, only: id).contains(id) {
                             _ = scene.follow(snapshot, only: id)
                             throw CancellationError()
                         }
@@ -114,7 +124,8 @@ import AssistantControl
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
                 guard let self, !Task.isCancelled else { return }
-                guard self.flight == nil, let windows = Self.windows() else { continue }
+                guard self.flight == nil, let windows = self.windowSnapshot() else { continue }
+                self.ownersCurrent = true
                 for id in self.scene.follow(windows) {
                     guard let display = self.scene.displays[id], display.active == "desktop",
                           let screen = self.panels[id]?.screen ?? NSScreen.screens.first(where: {
@@ -130,9 +141,12 @@ import AssistantControl
         }
     }
 
-    private static func windows() -> [AgentInkWindow]? {
+    private func windowSnapshot() -> [AgentInkWindow]? {
         guard let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
-                as? [[String: Any]] else { return nil }
+                as? [[String: Any]] else {
+            ownersCurrent = false
+            return nil
+        }
         return rows.compactMap { row in
             guard row[kCGWindowLayer as String] as? Int == 0,
                   let pid = row[kCGWindowOwnerPID as String] as? Int32, pid != ProcessInfo.processInfo.processIdentifier,

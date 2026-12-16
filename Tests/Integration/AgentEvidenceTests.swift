@@ -2,10 +2,111 @@
 import Foundation
 import Testing
 import AssistantControl
+import AssistantScreenText
 @testable import AssistantCore
 @testable import DesktopAssistant
 
 @MainActor struct AgentEvidenceTests {
+    private func frame(_ source:AgentFrame,nodes:[WindowText.Node],partial:Bool=false)->AgentFrame {
+        AgentFrame(space:source.space,time:source.time,image:source.image,
+                   ax:WindowText(lease:source.ax.lease,nodes:nodes,partial:partial),
+                   app:source.app,pointer:source.pointer)
+    }
+
+    @Test func selectedControlWithMultipleStatesNeedsNoModelTurn() async throws {
+        try await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            world.label="Blue"
+            world.state="focused,selected,AXPress"
+            let loop=AgentLoop(world:world,store:store,limit:1){_,_,emit in
+                emit("finish [blocked] Unexpected turn\n",0)
+                return nil
+            }
+            let result=try await loop.run("Choose Blue 1",spoken:false)
+            #expect(result.completed && result.calls==0 && result.answer=="Already selected.")
+            #expect(world.frames==1 && world.performed.isEmpty)
+        }
+    }
+
+    @Test func localSelectionRequiresAnUnambiguousCompleteEnabledMatch() async throws {
+        let world=SimulatedDesktop()
+        world.fixedLabel="Blue"
+        world.state="selected,AXPress"
+        let original=try await world.observe()
+        let node=original.ax.nodes[0]
+        func selected(_ request:String,_ frame:AgentFrame)->Bool {
+            AgentLoop.selectedGoal(request,frame:frame,verification:nil) != nil
+        }
+        #expect(selected("Please switch to Blue",original))
+        for request in ["Choose Blue and open it","Choose Blue then print","Do not choose Blue",
+                        "Choose Blue. Select Blue","Choose Blue in A","Choose Blue twice"] {
+            #expect(!selected(request,original),Comment(rawValue:request))
+        }
+        #expect(!selected("Choose Blue",frame(original,nodes:[node],partial:true)))
+        let other=WindowText.Node(path:"1.3",role:node.role,label:"Blue",state:"AXPress",bounds:node.bounds)
+        #expect(!selected("Choose Blue",frame(original,nodes:[node,other])))
+        let titled=WindowText.Node(path:"1.3",role:node.role,label:"The Blue",state:"AXPress",bounds:node.bounds)
+        #expect(!selected("Choose the Blue",frame(original,nodes:[node,titled])))
+        for state in ["disabled,selected,AXPress","unselected,AXPress","focused,AXPress","selectedItem"] {
+            world.state=state
+            let next=try await world.observe()
+            #expect(!selected("Choose Blue",next),Comment(rawValue:state))
+        }
+    }
+
+    @Test func deliveredButtonPressCannotReplayOnTheSameUnchangedTarget() async throws {
+        try await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            world.unchanged=true
+            world.fixedLabel="Panel"
+            world.state="AXPress"
+            var calls=0
+            let loop=AgentLoop(world:world,store:store,limit:3){_,_,emit in
+                calls+=1
+                emit(calls<=2 ? "press #1\n":"finish [blocked] Unexpected third turn\n",0)
+                return nil
+            }
+            let result=try await loop.run("Open the panel",spoken:false)
+            #expect(result.outcome == .blocked && result.calls==2)
+            #expect(world.performed.count==1 && world.frames==3)
+        }
+    }
+
+    @Test func aButtonReceiptFollowsItsPathAndExpiresOnVisibleChange() async throws {
+        let world=SimulatedDesktop()
+        world.fixedLabel="Panel"
+        world.state="AXPress"
+        let first=try await world.observe()
+        let node=first.ax.nodes[0]
+        let other=WindowText.Node(path:"1.3",role:node.role,label:node.label,state:node.state,bounds:node.bounds)
+        let heading=WindowText.Node(path:"1.1",role:"AXStaticText",label:"Heading",state:"",bounds:node.bounds)
+        let before=frame(first,nodes:[node,other])
+        let renumbered=frame(first,nodes:[heading,node,other])
+        let commands=try CommandParser.parse("press #1\npress #2\npress #3\npress a\nclick left 2\ndrag 90,30",
+                                            size:first.space.size,pointer:first.pointer)
+        let goal="Open the panel"
+        var evidence=try #require(AgentEvidence(command:commands[0],frame:before,goal:goal))
+        #expect(evidence.observe(renumbered) == .unchanged)
+        #expect(evidence.repeatsObservedButton(commands[1],frame:renumbered,goal:goal))
+        #expect(!evidence.repeatsObservedButton(commands[1],frame:renumbered,goal:"Open the panel again"))
+        for command in commands where command.line != 2 {
+            #expect(!evidence.repeatsObservedButton(command,frame:renumbered,goal:goal))
+        }
+        for different in [frame(first,nodes:[other,node]),frame(first,nodes:before.ax.nodes,partial:true)] {
+            var copy=evidence
+            _=copy.observe(different)
+            _=copy.observe(before)
+            #expect(!copy.repeatsObservedButton(commands[0],frame:before,goal:goal))
+        }
+        // Even if AX shows no effect, a changed picture invalidates replay
+        // suppression. Returning to the old picture must not re-arm it.
+        let changed=try await world.observe()
+        let changedPixels=frame(changed,nodes:[node,other])
+        #expect(evidence.observe(changedPixels) == .unchanged)
+        #expect(evidence.observe(before) == .unchanged)
+        #expect(!evidence.repeatsObservedButton(commands[0],frame:before,goal:goal))
+    }
+
     @Test func aSinglePlacementCanFinishFromANewPictureWithoutAnotherPaidTurn() async throws {
         try await AgentLoopTests().usingStore {store in
             for split in 1...33 {

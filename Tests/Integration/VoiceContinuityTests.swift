@@ -8,7 +8,361 @@ import AssistantControl
 @testable import AssistantCore
 @testable import DesktopAssistant
 
+@MainActor struct DictationTurnTests {
+    @Test func installedLocaleBeatsAnEquivalentAcrossModels() {
+        let us=Locale(identifier:"en_US"),india=Locale(identifier:"en_IN")
+        for requested in [india,Locale(identifier:"en_US@rg=inzzzz")] {
+            let choice=VoiceCaption.selectRecognition(locale:requested,dictation:[us],speech:[india],
+                                                     dictationMatch:us,speechMatch:india)
+            #expect(choice?.locale == india)
+            #expect(choice?.modelLabel == "Apple Speech")
+            #expect(choice?.localeLabel.isEmpty == false)
+        }
+        let explicit=VoiceCaption.selectRecognition(locale:us,dictation:[us],speech:[india,us],
+                                                    dictationMatch:us,speechMatch:us)
+        #expect(explicit?.locale == us)
+        #expect(explicit?.modelLabel == "Apple Dictation")
+    }
+    @Test func supportedButUninstalledModelsAreNeverChosen() {
+        let india=Locale(identifier:"en_IN"),us=Locale(identifier:"en_US")
+        let fallback=VoiceCaption.selectRecognition(locale:india,dictation:[us],speech:[],
+                                                    dictationMatch:us,speechMatch:india)
+        #expect(fallback?.locale == us)
+        #expect(VoiceCaption.selectRecognition(locale:india,dictation:[],speech:[],
+                                              dictationMatch:india,speechMatch:india) == nil)
+    }
+    @Test func oneSecondBreathDoesNotSplitDictationOrLongSpeech() {
+        for hint in ["Type very","Open Notes and",""] {
+            var gate=LiveSpeechGate()
+            let end=hint.isEmpty ? 40000 : 6400
+            #expect(gate.hear(true,samples:0..<end) == .began(1))
+            if !hint.isEmpty {gate.noteCaption(hint,endingAt:end)}
+            #expect(gate.hear(false,samples:end..<(end+16000)) == nil)
+            #expect(gate.hear(true,samples:(end+16000)..<(end+19200)) == nil)
+            #expect(gate.hear(false,samples:(end+19200)..<(end+39199)) == nil)
+            #expect(gate.hear(false,samples:(end+39199)..<(end+39200)) == .quiet(1,finalize:true))
+        }
+    }
+    @Test func revisedShortCommandStillUsesTheFastPause() {
+        var gate=LiveSpeechGate()
+        _=gate.hear(true,samples:0..<6400)
+        gate.noteCaption("Open",endingAt:3200)
+        _=gate.hear(false,samples:6400..<8000)
+        gate.noteCaption("Open Notes",endingAt:6400)
+        #expect(gate.hear(false,samples:8000..<11120) == .quiet(1,finalize:true))
+    }
+    @Test func revisionCannotMoveThePauseBehindBufferedSamples() {
+        var gate=LiveSpeechGate()
+        _=gate.hear(true,samples:0..<6400)
+        gate.noteCaption("Open",endingAt:3200)
+        _=gate.hear(false,samples:6400..<11040)
+        gate.recordSubmission(through:11140)
+        gate.noteCaption("Open Notes",endingAt:6400)
+        #expect(gate.untilPause>100)
+    }
+    @Test func spontaneousFinalAndRevisedTailProduceOneTask() {
+        var turn=DictationTurn()
+        let early=turn.receive("Type very",samples:0..<12000,final:true){_,_ in true}
+        #expect(early.committed.isEmpty)
+        #expect(early.preview?.words == "Type very")
+        let duplicate=turn.receive("Type very",samples:0..<12000,final:true){_,_ in true}
+        #expect(duplicate.committed.isEmpty && duplicate.preview == nil)
+        let draft=turn.receive("bad",samples:12000..<36000,final:false){_,_ in true}
+        #expect(draft.preview?.words == "Type very bad")
+        let last=turn.receive("very good",samples:12000..<40000,final:true){_,_ in true}
+        #expect(last.committed.isEmpty)
+        let complete=turn.pause(signalEnd:40000,through:60000)
+        #expect(complete?.words == "Type very very good")
+        #expect(complete?.samples == 0..<40000)
+        #expect(turn.pause(signalEnd:40000,through:60000) == nil)
+    }
+    @Test func delayedSegmentsRespectTheOriginalPause() {
+        var turn=DictationTurn()
+        _=turn.pause(signalEnd:48000,through:68000)
+        let prefix=turn.receive("Write a",samples:0..<18000,final:true){_,_ in false}
+        #expect(prefix.committed.isEmpty)
+        let tail=turn.receive("letter",samples:18000..<48000,final:true){_,_ in false}
+        #expect(tail.committed.map(\.words) == ["Write a letter"])
+        let next=turn.receive("Open Notes",samples:69000..<75000,final:true){_,_ in false}
+        #expect(next.committed.map(\.words) == ["Open Notes"])
+    }
+    @Test func stopWinsOverAnUnfinishedRequest() {
+        var turn=DictationTurn()
+        _=turn.receive("Open Notes and",samples:0..<12000,final:true){_,_ in true}
+        let stop=turn.receive("Stop",samples:12000..<18000,final:true){_,_ in true}
+        #expect(stop.committed.map(\.words) == ["Stop"])
+        #expect(turn.pause(signalEnd:18000,through:24000) == nil)
+    }
+    @Test func newTurnRetiresAnUnresolvedCorrectionAndItsLateFinal() {
+        var turn=DictationTurn()
+        _=turn.receive("Open Notes",samples:0..<12000,final:true){_,_ in true}
+        _=turn.receive("actually open Safari",samples:12000..<23000,final:false){_,_ in true}
+        #expect(turn.pause(signalEnd:23000,through:43000) == nil)
+        #expect(turn.finished(through:43000) == nil)
+        let later=ContinuousClock.now.advanced(by:.seconds(3))
+        #expect(turn.recoverFinal(through:71000,at:later) == nil)
+        let next=turn.receive("Stop",samples:72000..<80000,final:false){_,_ in true}
+        #expect(next.committed.isEmpty)
+        #expect(next.preview?.words == "Stop")
+        #expect(next.preview?.samples == 72000..<80000)
+        let late=turn.receive("actually open Safari",samples:12000..<23000,final:true){_,_ in false}
+        #expect(late.committed.isEmpty && late.preview == nil)
+        let stop=turn.receive("Stop",samples:72000..<80000,final:true){_,_ in true}
+        #expect(stop.committed.map(\.words) == ["Stop"])
+        #expect(turn.pause(signalEnd:80000,through:84720) == nil)
+    }
+    @Test func missingCorrectionCannotPrefixTheNextRequest() {
+        var turn=DictationTurn()
+        _=turn.receive("Open Notes",samples:0..<12000,final:true){_,_ in true}
+        _=turn.receive("actually open Safari",samples:12000..<23000,final:false){_,_ in true}
+        _=turn.pause(signalEnd:23000,through:43000)
+        let next=turn.receive("Open Calendar",samples:45000..<56000,final:true){_,_ in true}
+        #expect(next.committed.isEmpty)
+        #expect(next.preview?.words == "Open Calendar")
+        #expect(turn.finished(through:43000) == nil)
+        let done=turn.pause(signalEnd:56000,through:60720)
+        #expect(done?.words == "Open Calendar")
+        #expect(done?.samples == 45000..<56000)
+    }
+    @Test func deliberatePauseKeepsACompleteEarlierRequestOnce() {
+        var turn=DictationTurn()
+        _=turn.receive("Open Notes",samples:0..<12000,final:true){_,_ in true}
+        #expect(turn.pause(signalEnd:16000,through:20720) == nil)
+        let next=turn.receive("Open Calendar",samples:22000..<33000,final:false){_,_ in true}
+        #expect(next.committed.map(\.words) == ["Open Notes"])
+        #expect(next.preview?.words == "Open Calendar")
+        #expect(turn.finished(through:20720) == nil)
+        _=turn.receive("Open Calendar",samples:22000..<33000,final:true){_,_ in true}
+        #expect(turn.pause(signalEnd:33000,through:37720)?.words == "Open Calendar")
+    }
+    @Test func correctionCuesAllowABreathWithoutSlowingCompleteCommands() {
+        for cue in ["actually", "I mean", "on second thought"] {
+            let prefix="Open Notes, \(cue)…"
+            #expect(SpeechPhrase.unfinished(prefix))
+            #expect(!SpeechPhrase.unfinished("Type \(cue)"))
+            var gate=LiveSpeechGate()
+            _=gate.hear(true,samples:0..<12800)
+            gate.noteCaption(prefix,endingAt:12800)
+            #expect(gate.untilPause == 20000)
+            #expect(gate.hear(false,samples:12800..<22400) == nil)
+            #expect(gate.hear(true,samples:22400..<32000) == nil)
+            var turn=DictationTurn()
+            _=turn.receive(prefix,samples:0..<12800,final:true){_,_ in true}
+            let revised=turn.receive("open Safari",samples:22400..<32000,final:true){_,_ in true}
+            #expect(revised.committed.isEmpty)
+            #expect(turn.pause(signalEnd:32000,through:52000)?.words == prefix+" open Safari")
+        }
+        for text in ["Open Notes","Stop","Cloudy, stop listening"] {
+            var gate=LiveSpeechGate()
+            _=gate.hear(true,samples:0..<12800)
+            gate.noteCaption(text,endingAt:12800)
+            #expect(gate.untilPause == 4720)
+        }
+    }
+    @Test func splitLiteralControlsStayInTheDictation() {
+        for (prefix,tail) in [("Type","stop"),("Write","hold on"),("Dictate","stop listening"),
+                              ("Please type the word","cancel"),("Write she said","“stop”")] {
+            var turn=DictationTurn()
+            _=turn.receive(prefix,samples:0..<12000,final:true){_,_ in true}
+            let draft=turn.receive(tail,samples:12000..<20000,final:false){_,_ in true}
+            #expect(draft.committed.isEmpty)
+            #expect(draft.preview?.words == prefix+" "+tail)
+            let result=turn.receive(tail,samples:12000..<20000,final:true){_,_ in true}
+            let words=prefix+" "+tail
+            #expect(result.committed.isEmpty)
+            #expect(result.preview?.words == words)
+            #expect(turn.pause(signalEnd:20000,through:40000)?.words == words)
+            #expect(VoiceIntent.check(words) == .task(words))
+        }
+    }
+    @Test func intentionalInterruptionsStillCommitImmediately() {
+        for (prefix,tail,start) in [("Type","Cloudy, stop",12000),("Write","Actually, cancel",12000),
+                                    ("Type","stop now",12000),("Type","no stop",12000),
+                                    ("Type hello","Stop",12000),("Dictate","stop listening",16720),
+                                    ("Type","hold on",21600),("Open Notes and","stop everything",12000)] {
+            var turn=DictationTurn()
+            _=turn.receive(prefix,samples:0..<12000,final:true){_,_ in true}
+            let draft=turn.receive(tail,samples:start..<30000,final:false){_,_ in true}
+            #expect(draft.committed.isEmpty)
+            #expect(draft.preview?.words == tail)
+            let result=turn.receive(tail,samples:start..<30000,final:true){_,_ in true}
+            #expect(result.committed.map(\.words) == [tail])
+            #expect(result.committed.first?.samples == start..<30000)
+            #expect(result.preview == nil)
+            #expect(turn.pause(signalEnd:30000,through:50000) == nil)
+        }
+    }
+    @Test func drainedPauseReleasesANoisyTailOnlyOnce() {
+        var turn=DictationTurn()
+        _=turn.receive("Open Notes",samples:0..<12000,final:true){_,_ in true}
+        #expect(turn.pause(signalEnd:16000,through:20720) == nil)
+        #expect(turn.finished(through:20720)?.words == "Open Notes")
+        #expect(turn.finished(through:20720) == nil)
+        _=turn.receive("Write a note",samples:21000..<32000,final:true){_,_ in true}
+        #expect(turn.finished(through:20720) == nil)
+        #expect(turn.pause(signalEnd:32000,through:52000)?.words == "Write a note")
+    }
+    @Test func continuousNoiseCannotStrandANativeFinalOrPromoteAPreview() {
+        var turn=DictationTurn()
+        _=turn.receive("Open Notes",samples:0..<12000,final:true){_,_ in true}
+        let later=ContinuousClock.now.advanced(by:.seconds(3))
+        #expect(turn.recoverFinal(through:48000) == nil)
+        #expect(turn.recoverFinal(through:16000,at:later) == nil)
+        #expect(turn.recoverFinal(through:48000,at:later)?.words == "Open Notes")
+        #expect(turn.recoverFinal(through:48000,at:later) == nil)
+        _=turn.receive("Write a",samples:48000..<60000,final:true){_,_ in true}
+        _=turn.receive("letter",samples:60000..<69000,final:false){_,_ in true}
+        #expect(turn.recoverFinal(through:100000,at:later) == nil)
+    }
+    @Test func explicitlyDictatedConversationIsContent() {
+        #expect(SpeechPhrase.unfinished("Please dictate"))
+        let words="Dictate are we meeting for lunch"
+        #expect(VoiceIntent.check(words) == .task(words))
+        #expect(VoiceIntent.check("She said dictate are we meeting for lunch") == .ignore)
+        #expect(VoiceIntent.check(words,requireName:true) == .ignore)
+    }
+}
+
 @MainActor struct VoiceContinuityTests {
+    /// PCM level fixtures only. The sink records exactly what the decoder
+    /// would have received by the time a pause was requested.
+    @MainActor private final class PacketFixture {
+        let voice=VoiceSession()
+        var sent=Data()
+        var pauses=[Int]()
+        var starts=0
+        var words=[String]()
+        init() {
+            voice.onLocalSpeech={ [weak self] in self?.starts+=1 }
+            voice.onWords={ [weak self] _,text in self?.words.append(text) }
+        }
+        func feed(_ data:Data,rate:UInt32=16000,packets:[Int]=[4000]) {
+            var index=0,position=data.startIndex
+            while position<data.endIndex {
+                let end=min(data.endIndex,position+packets[index%packets.count]*2)
+                voice.consumeSpeech(data[position..<end],rate:rate,submit:{ chunk in
+                    let first=self.sent.count/2
+                    self.sent.append(chunk)
+                    return first..<(self.sent.count/2)
+                },finalize:{self.pauses.append(self.sent.count/2)})
+                index+=1
+                position=end
+            }
+        }
+    }
+    private func level(_ samples:Int,_ value:Int16=655) -> Data {
+        Array(repeating:value.littleEndian,count:samples).withUnsafeBytes {Data($0)}
+    }
+    @Test func packetNoiseCannotAccumulateAnOnsetOrSuppressValidWords() {
+        let isolated=level(320)+level(7680,0)
+        var sparse=Data()
+        for _ in 0..<6 {sparse+=level(320)+level(3200,0)}
+        sparse+=level(4800,0)
+        // 98/32768 is above the sustaining cutoff but below the initial
+        // cutoff. One loud frame must not lower the threshold for the rest.
+        let faint=level(160)+level(3200,98)+level(4800,0)
+        for input in [isolated,sparse,faint] {
+            for packets in [[320],[3200],[37,183,1600,11,409]] {
+                let fixture=PacketFixture()
+                fixture.feed(input,packets:packets)
+                #expect(fixture.sent==input)
+                #expect(fixture.starts==0 && fixture.pauses.isEmpty)
+                #expect(fixture.voice.activity.idle)
+                fixture.voice.receiveCaption("Stop",final:false)
+                #expect(fixture.words.isEmpty)
+                fixture.voice.receiveCaption("Stop",final:true,endingAt:input.count/2)
+                #expect(fixture.words==["Stop"])
+            }
+        }
+    }
+    @Test func packetFractionalRateSubmitsTheEntireTailOnTheDecoderClock() {
+        let input=level(8820)+level(15457,0)
+        var reference=VoiceResampler()
+        let expected=reference.convert(input,rate:44100).withUnsafeBytes {Data($0)}
+        for packets in [[441],[1,273,11025,43]] {
+            let fixture=PacketFixture()
+            fixture.feed(input,rate:44100,packets:packets)
+            #expect(fixture.sent==expected)
+            #expect(fixture.pauses==[7920])
+            #expect(fixture.voice.activity.submitted==expected.count/2)
+            #expect(fixture.voice.activity.ownsLatest(endingAt:expected.count/2))
+        }
+    }
+    @Test func packetReplacementClearsCandidateAndBufferedPrefix() {
+        let fixture=PacketFixture()
+        fixture.feed(level(959))
+        #expect(fixture.starts==0)
+        fixture.voice.suspendInput()
+        fixture.sent.removeAll()
+        fixture.feed(level(1))
+        #expect(fixture.starts==0 && fixture.voice.activity.submitted==1)
+        fixture.feed(level(959))
+        #expect(fixture.starts==1 && fixture.voice.activity.latestStart==0)
+        fixture.feed(level(960)+level(4719,0))
+        #expect(fixture.pauses.isEmpty)
+        fixture.feed(level(1,0))
+        #expect(fixture.pauses==[6640])
+    }
+    @Test func packetLongSpeechSurvivesOneSecondBreathInABacklog() {
+        let fixture=PacketFixture()
+        let data=level(40000)+level(16000,0)+level(3200)+level(20000,0)
+        fixture.feed(data,packets:[data.count/2])
+        #expect(fixture.sent == data)
+        #expect(fixture.starts == 1)
+        #expect(fixture.pauses == [79200])
+    }
+    @Test func packetBreathAndPauseBoundariesSurviveResamplingAndBacklog() {
+        // 100 ms speech, 180 ms breath, 60 ms speech and 295 ms quiet.
+        // The next request begins inside the same input packet as the pause.
+        let expected=level(1600)+level(2880,0)+level(960)+level(4720,0)+level(1920)+level(4720,0)
+        for factor in [1,3] {
+            let first=level(1600*factor)+level(2880*factor,0)+level(960*factor)
+            let input=first+level(4720*factor,0)+level(1920*factor)+level(4720*factor,0)
+            for packets in [[4000*factor],[157,1,713,53],[input.count/2]] {
+                let fixture=PacketFixture()
+                fixture.feed(input,rate:UInt32(16000*factor),packets:packets)
+                #expect(fixture.sent==expected)
+                #expect(fixture.starts==2)
+                #expect(fixture.pauses==[10160,16800])
+                #expect(fixture.voice.activity.idle)
+            }
+        }
+    }
+    @Test func packetFinalInsideAnUnfinishedWindowPreservesLaterSamples() {
+        let fixture=PacketFixture()
+        fixture.feed(level(1920)+level(4720,0)+level(2040))
+        let voice=fixture.voice
+        #expect(fixture.pauses==[6640])
+        #expect(voice.activity.submitted==8680)
+        voice.receiveCaption("Open Notes",final:true,endingAt:6640)
+        #expect(voice.activity.confirmed)
+        // The last complete window ends at 8560. The final consumes the
+        // first 40 of the 120 remaining samples, leaving 80 for next time.
+        voice.receiveCaption("Scroll down",final:true,endingAt:8600)
+        #expect(voice.activity.idle)
+        #expect(fixture.words==["Open Notes","Scroll down"])
+        fixture.feed(level(880))
+        #expect(voice.activity.confirmed && voice.activity.latestStart==8600)
+        fixture.feed(level(4720,0))
+        #expect(fixture.starts==3 && fixture.pauses==[6640])
+    }
+    @Test func packetNoiseAllowsStalePartialRecoveryButSpeechKeepsTheHold() {
+        let fixture=PacketFixture(),voice=fixture.voice
+        var holds=[Bool]()
+        voice.holdChanged={holds.append($0)}
+        voice.receiveCaption("Close",final:false)
+        for _ in 0..<12 {fixture.feed(level(320)+level(3200,0))}
+        voice.recoverPreview(at:.now.advanced(by:.seconds(3)))
+        #expect(holds==[true,false])
+        voice.receiveCaption("Close",final:false)
+        fixture.feed(level(1920)+level(4640,0))
+        voice.recoverPreview(at:.now.advanced(by:.seconds(3)))
+        #expect(holds==[true,false,true] && fixture.pauses.isEmpty)
+        fixture.feed(level(80,0))
+        voice.recoverPreview(at:.now.advanced(by:.seconds(3)))
+        #expect(holds==[true,false,true,false])
+        #expect(fixture.pauses==[48880] && fixture.words.isEmpty)
+    }
     @Test func aFinalDuringContinuousSoundCannotSwallowTheNextTurn() {
         var gate=LiveSpeechGate()
         #expect(gate.hear(true,samples:0..<2400) == .began(1))

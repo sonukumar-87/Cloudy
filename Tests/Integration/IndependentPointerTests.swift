@@ -97,6 +97,57 @@ import Testing
             }
         }
     }
+    @Test func gestureTurnsAwayFromTheOuterBadgeRimWithoutMovingTheHotspot() throws {
+        let bounds=CGRect(x:-400,y:80,width:300,height:220)
+        let tip=CGPoint(x:-250.25,y:190.75)
+        // The old 30-point square missed this sliver of the 22 + 10 point badge.
+        let rim=CGRect(x:tip.x+31,y:tip.y+21,width:1,height:2)
+        let mark=try #require(WindowGesture.placement(at:tip,destination:tip,in:bounds,avoiding:[rim],displays:[bounds]))
+        #expect(mark.anchor == tip)
+        #expect(mark.direction == CGPoint(x:-1,y:1))
+        #expect(WindowGesture.appKit(mark.anchor,display:bounds,screen:bounds) == CGPoint(x:-250.25,y:189.25))
+    }
+
+    @Test func gestureDocksWhenAllFourBadgesAreBlockedAndReturnsToTheSamePoint() throws {
+        let box=CGRect(x:0,y:0,width:200,height:200)
+        let tip=CGPoint(x:100,y:100)
+        let covers=[CGRect(x:68,y:77,width:1,height:46),CGRect(x:131,y:77,width:1,height:46)]
+        let docked=try #require(WindowGesture.placement(at:tip,destination:tip,in:box,avoiding:covers,displays:[box]))
+        #expect(docked.direction == nil && !docked.allowsPulse)
+        let badge=CGRect(x:docked.anchor.x-10,y:docked.anchor.y-10,width:20,height:20)
+        #expect(box.contains(badge) && !covers.contains(where:{$0.intersects(badge)}))
+        let restored=try #require(WindowGesture.placement(at:tip,destination:tip,in:box,avoiding:[],displays:[box]))
+        #expect(restored.anchor == tip && restored.direction != nil && restored.allowsPulse)
+    }
+
+    @Test func gestureHidesInSliversAndNeverStraddlesDisplays() throws {
+        let box=CGRect(x:0,y:0,width:160,height:160)
+        let tip=CGPoint(x:15,y:80)
+        let strip=CGRect(x:0,y:0,width:31,height:160)
+        let cover=CGRect(x:31,y:0,width:129,height:160)
+        #expect(WindowGesture.placement(at:tip,destination:tip,in:strip,avoiding:[],displays:[box]) == nil)
+        #expect(WindowGesture.placement(at:tip,destination:tip,in:box,avoiding:[cover],displays:[box]) == nil)
+        #expect(WindowGesture.placement(at:tip,destination:tip,in:box,avoiding:[],displays:[strip]) == nil)
+        let split=[strip,strip.offsetBy(dx:31,dy:0)]
+        #expect(WindowGesture.placement(at:tip,destination:tip,in:box,avoiding:[],displays:split) == nil)
+        let small=CGRect(x:0,y:0,width:48,height:48)
+        let center=CGPoint(x:24,y:24)
+        let compact=try #require(WindowGesture.placement(at:center,destination:center,in:small,avoiding:[],displays:[box]))
+        #expect(compact.direction == nil && !compact.allowsPulse)
+    }
+
+    @Test func gestureSuppressesObscuredPulseAndSkipsTravelForReducedMotion() throws {
+        let box=CGRect(x:0,y:0,width:200,height:180)
+        let start=CGPoint(x:45,y:50),tip=CGPoint(x:120,y:90)
+        let cover=CGRect(x:98,y:88,width:2,height:4)
+        let mark=try #require(WindowGesture.placement(at:tip,destination:tip,in:box,avoiding:[cover],displays:[box]))
+        #expect(mark.anchor == tip && mark.direction != nil && !mark.allowsPulse)
+        let hiddenTarget=try #require(WindowGesture.placement(at:start,destination:tip,in:box,
+            avoiding:[CGRect(x:119,y:89,width:2,height:2)],displays:[box]))
+        #expect(hiddenTarget.direction == nil && !hiddenTarget.allowsPulse)
+        #expect(WindowGesture.travelSeconds(from:start,to:tip,reduced:true) == 0)
+        #expect(WindowGesture.travelSeconds(from:start,to:tip,reduced:false) > 0)
+    }
     @Test func sameCurveTopologyAndOpticalSizeAtBothEnds() {
         let arrow = CursorFlight.outline(contact:false), dot = CursorFlight.outline(contact:true)
         func elements(_ p:CGPath)->[CGPathElementType] {

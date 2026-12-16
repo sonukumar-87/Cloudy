@@ -5,6 +5,12 @@ public enum ShortcutIntent: Int, CaseIterable, Sendable, Codable {
     case reveal = 1, stop
 }
 
+/// Hardware edges are transient, never assignable shortcuts. Older helpers
+/// ignore the optional registration capability and still send one-shot reveal.
+public enum OpenerEdge: Int, Sendable {
+    case down = 3, up = 4
+}
+
 public struct Chord: Codable, Equatable, Sendable {
     public let code: UInt32
     public let modifiers: UInt32
@@ -47,6 +53,8 @@ public struct ShortcutPlan: Codable, Equatable, Sendable {
     public var stop: Chord?
     public var retain: Bool
     public var revision: Int
+    // Only set on the outgoing XPC copy, never on the stored or retained plan.
+    public fileprivate(set) var openerEdges: Bool?
     public init(open: Chord? = nil, stop: Chord? = .defaultStop, retain: Bool = false, revision: Int = 0) {
         self.open = open
         self.stop = stop
@@ -84,7 +92,7 @@ public final class ShortcutBank {
     public typealias Remove = (UInt32) -> Void
     public private(set) var plan = ShortcutPlan(stop: nil)
     private var registered: [ShortcutIntent: UInt32] = [:]
-    private var held: Set<UInt32> = []
+    private var held: [UInt32: ShortcutIntent] = [:]
     private var sequence: UInt32 = 0
     private var installed = false
     private let add: Add
@@ -117,7 +125,7 @@ public final class ShortcutBank {
             }
         }
         for old in registered.values where !staged.values.contains(old) { remove(old) }
-        held.formIntersection(staged.values)
+        held = held.filter { staged.values.contains($0.key) }
         registered = staged
         plan = next
         installed = true
@@ -130,21 +138,29 @@ public final class ShortcutBank {
         for intent in ShortcutIntent.allCases where retained[intent] == nil {
             if let id = registered.removeValue(forKey: intent) { remove(id) }
         }
-        held.removeAll()
+        // A held opener must not auto-repeat into a launch after quit.
+        held = held.filter { registered.values.contains($0.key) }
         plan = retained
     }
 
     public func press(_ id: UInt32, down: Bool) -> ShortcutIntent? {
-        if !down { held.remove(id); return nil }
-        guard let intent = registered.first(where: { $0.value == id })?.key,
-              held.insert(id).inserted else { return nil }
+        if !down { _ = release(id); return nil }
+        guard held[id] == nil, let intent = registered.first(where: { $0.value == id })?.key else { return nil }
+        held[id] = intent
+        return intent
+    }
+
+    /// Match only a genuine down from the same binding. A chord may have
+    /// changed roles while held, in which case its release is only cleanup.
+    public func release(_ id: UInt32) -> ShortcutIntent? {
+        guard let intent = held.removeValue(forKey: id), registered[intent] == id else { return nil }
         return intent
     }
 
     #if DEBUG
     /// Exercises only the in-process state machine. Does not send system input.
     public func testOpenPress() -> ShortcutIntent? {
-        guard let id = registered[.reveal], !held.contains(id) else { return nil }
+        guard let id = registered[.reveal], held[id] == nil else { return nil }
         defer { _ = press(id, down: false) }
         return press(id, down: true)
     }
@@ -199,31 +215,43 @@ public protocol RegistrationChannel: HelperHealth {
 public final class ShortcutInbox: NSObject, ShortcutReceiver, Sendable {
     let callback: @MainActor @Sendable (ShortcutIntent, Int, UInt64) -> Void
 
-    public init(callback: @escaping @MainActor @Sendable (ShortcutIntent, Int, UInt64) -> Void) {
+    let opener: (@MainActor @Sendable (OpenerEdge, Int, UInt64) -> Void)?
+
+    public init(callback: @escaping @MainActor @Sendable (ShortcutIntent, Int, UInt64) -> Void,
+                opener: (@MainActor @Sendable (OpenerEdge, Int, UInt64) -> Void)? = nil) {
         self.callback = callback
+        self.opener = opener
     }
 
     public func receive(_ intent: Int, revision: Int, sent: UInt64) {
-        guard let intent = ShortcutIntent(rawValue: intent) else { return }
-        Task { @MainActor in callback(intent, revision, sent) }
+        // Queue edges in delivery order, including very short presses.
+        if let action = ShortcutIntent(rawValue: intent) {
+            DispatchQueue.main.async { self.callback(action, revision, sent) }
+        } else if let edge = OpenerEdge(rawValue: intent), let opener {
+            DispatchQueue.main.async { opener(edge, revision, sent) }
+        }
     }
 }
 
 @MainActor
 public final class ShortcutClient {
     private let connection: NSXPCConnection
+    private let wantsEdges: Bool
     public convenience init(receive: @escaping @MainActor @Sendable (ShortcutIntent, Int, UInt64) -> Void,
+                            opener: (@MainActor @Sendable (OpenerEdge, Int, UInt64) -> Void)? = nil,
                             lost: @escaping @MainActor @Sendable () -> Void) throws {
-        try self.init(connection: HelperChannel.registrationConnection(), receive: receive, lost: lost)
+        try self.init(connection: HelperChannel.registrationConnection(), receive: receive, opener: opener, lost: lost)
     }
 
     init(connection: NSXPCConnection,
          receive: @escaping @MainActor @Sendable (ShortcutIntent, Int, UInt64) -> Void,
+         opener: (@MainActor @Sendable (OpenerEdge, Int, UInt64) -> Void)? = nil,
          lost: @escaping @MainActor @Sendable () -> Void) {
+        wantsEdges = opener != nil
         self.connection = connection
         connection.remoteObjectInterface = NSXPCInterface(with: RegistrationChannel.self)
         connection.exportedInterface = NSXPCInterface(with: ShortcutReceiver.self)
-        connection.exportedObject = ShortcutInbox(callback: receive)
+        connection.exportedObject = ShortcutInbox(callback: receive, opener: opener)
         connection.invalidationHandler = { Task { @MainActor in lost() } }
         connection.interruptionHandler = { [weak connection] in connection?.invalidate() }
         connection.resume()
@@ -252,7 +280,9 @@ public final class ShortcutClient {
     #endif
 
     public func apply(_ plan: ShortcutPlan) async -> BindingResult {
-        guard plan.valid, let bytes = try? JSONEncoder().encode(plan) else { return .invalid }
+        var registration = plan
+        registration.openerEdges = wantsEdges ? true : nil
+        guard plan.valid, let bytes = try? JSONEncoder().encode(registration) else { return .invalid }
         let (stream, sender) = AsyncStream<BindingResult>.makeStream()
         let timer = Task {
             do { try await Task.sleep(for: .seconds(5)) } catch { return }

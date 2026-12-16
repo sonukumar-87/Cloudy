@@ -42,6 +42,9 @@ class WindowGroupTests(unittest.IsolatedAsyncioTestCase):
     async def test_four_active_apps(self):
         await self.run_group(self.exercise)
 
+    async def test_four_windows_keep_action_receipts_separate(self):
+        await self.run_group(self.receipts)
+
     async def test_cancelled_backlog_and_zero_id_leave_windows_available(self):
         await self.run_group(self.cancel_backlog)
 
@@ -152,6 +155,40 @@ class WindowGroupTests(unittest.IsolatedAsyncioTestCase):
         writer.close()
         self.assertEqual(await self.result(request_id), {
             "isError": not ok, "content": [{"type": "text", "text": text}]})
+
+    async def receipts(self):
+        first, second, third, fourth = APPS
+        outcomes = {
+            first: {"state": "partial", "attempted": 2, "acknowledged": 1},
+            second: {"state": "refused", "attempted": 0, "acknowledged": 0},
+            third: {"state": "uncertain", "attempted": 1, "acknowledged": 0},
+        }
+        args = {app: {"snapshot": SNAPSHOTS[app],
+                      "actions": [{"type": "press", "index": i} for i in (1, 2)]}
+                for app in APPS}
+        for app in APPS:
+            self.call(app, "act", app, **args[app])
+        writes = await self.barrier("act", args)
+        for app in (third, fourth, second, first):
+            if app == fourth:
+                await self.release(writes[app], app, "Done")
+                continue
+            reader, writer = writes[app]
+            receipt = outcomes[app]
+            wire = {"ok": False, "text": "Stopped " + app, "receipt": receipt}
+            writer.write((json.dumps(wire) + "\n").encode())
+            await writer.drain()
+            self.assertEqual(await reader.read(1), b"")
+            writer.close()
+            result = await self.result(app)
+            self.assertIs(result["isError"], True)
+            self.assertEqual(result["_meta"], {"cloudyAction": {
+                **receipt, "requiresFreshObservation": True, "retrySafe": False}})
+            self.assertTrue(all(item["type"] == "text" for item in result["content"]))
+            text = " ".join(item["text"] for item in result["content"])
+            self.assertIn("Stopped " + app, text)
+            self.assertIn(receipt["state"], text.lower())
+            self.assertIn("Observe again", text)
 
     async def cancel_backlog(self):
         first, second = APPS[:2]

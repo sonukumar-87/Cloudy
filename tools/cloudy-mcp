@@ -232,10 +232,50 @@ def tool_result(text, failed=False):
     return {"content": [{"type": "text", "text": text}], "isError": failed}
 
 
-def app_result(name, reply):
-    if (not isinstance(reply, dict) or reply.keys() - {"ok", "text", "jpeg"}
+def action_error(text, receipt=None):
+    # Missing replies include timeouts. No counters are known in that case.
+    details = dict(receipt) if receipt is not None else {"state": "uncertain"}
+    details.update(requiresFreshObservation=True, retrySafe=False)
+    result = tool_result(text, True)
+    result["_meta"] = {"cloudyAction": details}
+    count = details.get("acknowledged")
+    noun = "action" if count == 1 else "actions"
+    if details["state"] == "refused":
+        advice = "Action refused. No change was acknowledged."
+    elif details["state"] == "partial":
+        advice = f"Partial result. The app acknowledged {count} {noun}. The effect is unverified."
+    else:
+        advice = "Delivery is uncertain."
+        if count:
+            advice += f" The app acknowledged {count} earlier {noun}."
+    advice += " Observe again before acting. Do not replay the batch."
+    # Preserve the original refusal reason for existing clients. Put any
+    # possible delivery first so even a text-only client sees the warning.
+    if details["state"] == "refused":
+        result["content"].append({"type": "text", "text": advice})
+    else:
+        result["content"][0]["text"] = advice + " " + text
+    return result
+
+
+def app_result(name, reply, mutations=0):
+    if (not isinstance(reply, dict) or reply.keys() - {"ok", "text", "jpeg", "receipt"}
             or type(reply.get("ok")) is not bool or not isinstance(reply.get("text"), str)):
         raise ValueError
+    if "receipt" in reply:
+        receipt = reply["receipt"]
+        if (name != "act" or reply["ok"] or "jpeg" in reply
+                or not isinstance(receipt, dict) or receipt.keys() != {"state", "attempted", "acknowledged"}):
+            raise ValueError
+        state, tried, ack = receipt["state"], receipt["attempted"], receipt["acknowledged"]
+        # Sequential execution stops on the first error. A wait or final
+        # read can fail without adding another mutation to the counts.
+        if (type(tried) is not int or type(ack) is not int or not 0 <= ack <= tried <= mutations
+                or tried - ack > 1 or state not in ("refused", "partial", "uncertain")
+                or (state == "refused" and ack != 0) or (state == "partial" and ack == 0)
+                or (state == "uncertain" and tried == ack)):
+            raise ValueError
+        return action_error(reply["text"], receipt)
     result = tool_result(reply["text"], not reply["ok"])
     if "jpeg" in reply:
         jpeg = reply["jpeg"]
@@ -246,6 +286,8 @@ def app_result(name, reply):
             raise ValueError
         if name == "observe" and reply["ok"]:
             result["content"].append({"type": "image", "mimeType": "image/jpeg", "data": jpeg})
+    # Legacy app errors have no receipt. Forward them unchanged without
+    # guessing whether an operation was attempted.
     return result
 
 
@@ -262,25 +304,31 @@ class Server:
         self.calls = deque()
 
     def call(self, name, args):
+        def refused(text):
+            if name == "act":
+                return action_error(text, {"state": "refused", "attempted": 0, "acknowledged": 0})
+            return tool_result(text, True)
+
         try:
             validate_arguments(name, args)
         except ValueError as error:
-            return tool_result(str(error), True)
+            return refused(str(error))
         # Only validated tool arguments ever cross the socket, never MCP metadata.
         request = encode({"tool": name, "arguments": {**args, "workspace": self.workspace}})
         if len(request) - 1 > MAX_REQUEST:
-            return tool_result("The request is too large. Use fewer or shorter actions.", True)
+            return refused("The request is too large. Use fewer or shorter actions.")
         now = time.monotonic()
         while self.calls and self.calls[0] <= now - 1:
             self.calls.popleft()
         if len(self.calls) >= CALLS_PER_SECOND:
-            return tool_result("Too many calls. Wait a second before trying again.", True)
+            return refused("Too many calls. Wait a second before trying again.")
         self.calls.append(now)
         try:
-            return app_result(name, exchange(self.path, request))
+            mutations = sum(action["type"] != "wait" for action in args.get("actions", []))
+            return app_result(name, exchange(self.path, request), mutations)
         except PermissionError:
-            return tool_result("Cloudy requires a private socket and directory owned by "
-                               "your account and a listener running as the same user.", True)
+            message = ("Cloudy requires a private socket and directory owned by "
+                       "your account and a listener running as the same user.")
         except (socket.timeout, TimeoutError):
             message = "Cloudy timed out."
         except OSError:
@@ -288,7 +336,7 @@ class Server:
         except (ValueError, RecursionError):
             message = "Cloudy returned an invalid or oversized reply."
         if name == "act":
-            message += " The action outcome is unknown. Observe again before retrying."
+            return action_error(message)
         return tool_result(message, True)
 
     def handle(self, request):

@@ -58,6 +58,103 @@ struct WindowWorkspaceTests {
     typealias Policy = WindowWorkspacePolicy
     typealias Failure = WindowWorkspace.Failure
     typealias Rows = WindowWorkspaceRows<Int>
+
+    @Test func closedChessPollStopsBeforeAnySystemQuery() async {
+        let ax = WindowWorkspaceAX()
+        ax.close()
+        let window = Policy.Window(id: 1, pid: 2, bounds: bounds)
+        await #expect(throws: Failure.closed) { try await ax.chessTurn(window) }
+    }
+
+    @Test func centersUseGlobalPointsAndRetireWithTheirRows() throws {
+        var rows = Rows()
+        var entry = Rows.Entry(identity: 1, control: button)
+        entry.control.bounds = CGRect(x: -804, y: -125, width: 31, height: 19)
+        _ = try rows.publish([entry])
+        #expect(rows.centers == [1: CGPoint(x: -788.5, y: -115.5)])
+        entry.control.bounds.origin.x += 20
+        _ = try rows.publish([entry])
+        #expect(rows.centers == [2: CGPoint(x: -768.5, y: -115.5)])
+        _ = try rows.publish([])
+        #expect(rows.centers.isEmpty)
+    }
+
+    private func board(_ offset:Int) -> [Rows.Entry] {
+        (0..<64).map { n in
+            let name = String(UnicodeScalar(97+n/8)!) + String(n%8+1)
+            let title = name == "e2" ? "White Pawn, e2" : name
+            let frame = CGRect(x: (n/8)*40, y: (n%8)*40, width: 40, height: 40)
+            let control = Policy.Control(role: "AXButton", title: title, bounds: frame, actions: ["AXPress"])
+            return Rows.Entry(identity: offset+n, control: control, parent: 999)
+        }
+    }
+
+    @Test func completeBoardRebindsOnlyExactSquaresUnderTheSameParent() throws {
+        var rows = Rows()
+        let initial = board(0), refreshed = Array(board(100).reversed())
+        #expect(Rows.consistent(initial,refreshed))
+        let noise = (0..<100).map { n in
+            Rows.Entry(identity: 500+n, control: .init(role: "AXStaticText", title: String(repeating:"x",count:170), bounds: bounds))
+        }
+        let text = try rows.publish(noise + initial)
+        #expect(rows.squares.count == 64)
+        #expect(text.prefix(5000).components(separatedBy:"(press)").count == 65)
+        let source = try #require(rows.squares.first(where: { $0.value == "White Pawn, e2" })?.key)
+        let destination = try #require(rows.squares.first(where: { $0.value == "e4" })?.key)
+        #expect(rows.centers[source] == CGPoint(x: 180, y: 60))
+        #expect(rows.centers[destination] == CGPoint(x: 180, y: 140))
+        #expect(try rows.verify(source,.press,fresh:refreshed).identity == 133)
+        rows.completed(source,.press)
+        #expect(try rows.verify(destination,.press,fresh:board(200)).identity == 235)
+        let numbers = rows.squares
+        _ = try rows.publish(refreshed)
+        #expect(rows.squares == numbers)
+        #expect(rows.centers.count == 64 && rows.centers[destination] == CGPoint(x: 180, y: 140))
+        for n in 3...70 { _ = try rows.publish(board(n*100)) }
+        #expect(rows.squares == numbers)
+    }
+
+    @Test func incompleteAmbiguousOrChangedBoardsNeverRebind() throws {
+        var rows = Rows()
+        let original = board(0)
+        _ = try rows.publish(original)
+        let destination = try #require(rows.squares.first(where:{ $0.value == "e4" })?.key)
+        for change in 0...9 {
+            var fresh = board(100)
+            switch change {
+            case 0: fresh.removeLast()
+            case 1: fresh[0].control.title = "a2"
+            case 2: fresh[0].control.title = "Black Bishop, a1"
+            case 3: fresh[0].control.bounds.origin.x += 10
+            case 4: fresh[35].control.enabled = false
+            case 5: fresh[35].control.actions = []
+            case 6: fresh[35].control.restrictedAncestor = true
+            case 7: for i in fresh.indices {fresh[i].parent=888}
+            case 8: fresh[0].control.title = "a10"
+            default: fresh[0].control.identifier = "newButton"
+            }
+            #expect(!Rows.consistent(original,fresh))
+            #expect(throws: Failure.stale) {try rows.verify(destination,.press,fresh:fresh)}
+        }
+        var lone = Rows()
+        _ = try lone.publish([original[35]])
+        #expect(lone.squares.isEmpty)
+        #expect(throws: Failure.stale) {try lone.verify(1,.press,fresh:[board(100)[35]])}
+    }
+
+    @MainActor @Test func switchingUnrelatedAppsMayRetryOnlyMissingFocus() async throws {
+        var attempts=0
+        try await WindowWorkspace.stableRead(wait:{_ in}) {
+            attempts+=1
+            try Policy.background(pid:21,bundle:"fixture",active:false,
+                                  frontPID:attempts == 1 ? nil : 22,frontBundle:nil)
+        }
+        #expect(attempts==2)
+        #expect(throws:Failure.foreground) {
+            try Policy.background(pid:21,bundle:"fixture",active:true,frontPID:nil,frontBundle:nil)
+        }
+    }
+
     @Test func readOnlyCanvasRetiresAllOldControlIndices() throws {
         var rows=Rows()
         let entry=Rows.Entry(identity:7,control:button)
@@ -289,7 +386,54 @@ struct WindowWorkspaceTests {
         #expect(!row.contains("\n"))
     }
 
-    @Test func unreportedAndDuplicateEntriesAreNeverActionable() throws {
+    @Test func plannedPressChecksDuplicatesBeyondBothTextLimitsAndOnRescan() throws {
+        let first = Rows.Entry(identity: 1, control: button)
+        var other = Rows.Entry(identity: 2, control: button)
+        other.control.title = "  “INCREMENT…”  "
+        other.control.bounds.origin.y += 60
+        for count in [26, 90] {
+            let padding = (0..<count).map { n in
+                Rows.Entry(identity: 10+n, control: .init(role: "AXStaticText",
+                    title: String(repeating: "x", count: 180), bounds: bounds))
+            }
+            var rows = Rows()
+            let unique = [first] + padding
+            let duplicate = unique + [other]
+            let text = try rows.publish(duplicate)
+            #expect(!text.prefix(5000).contains("INCREMENT"))
+            #expect(text.contains("INCREMENT") == (count == 26))
+            #expect(throws: Failure.stale) { try rows.lookup(1, .press) }
+            // A disappearing duplicate cannot retroactively authorize an ambiguous plan.
+            #expect(throws: Failure.stale) { try rows.verify(1, .press, fresh: unique) }
+            _ = try rows.publish(unique)
+            #expect(try rows.lookup(1, .press).identity == first.identity)
+            #expect(throws: Failure.stale) { try rows.verify(1, .press, fresh: duplicate) }
+            #expect(try rows.verify(1, .press, fresh: unique) == first)
+        }
+    }
+
+    @Test func onlyCompetingPressChoicesCollide() throws {
+        var rows = Rows()
+        let first = Rows.Entry(identity: 1, control: button)
+        var second = Rows.Entry(identity: 2, control: .init(role: "AXCheckBox",
+            detail: "increment", bounds: bounds, actions: ["AXPress"]))
+        var other = Rows.Entry(identity: 3, control: button)
+        other.control.title = "Increment twice"
+        _ = try rows.publish([first, second, other])
+        #expect(throws: Failure.stale) { try rows.lookup(1, .press) }
+        #expect(throws: Failure.stale) { try rows.lookup(2, .press) }
+        #expect(try rows.verify(3, .press, fresh: [second, other, first]) == other)
+        second.control.enabled = false
+        _ = try rows.publish([first, second])
+        #expect(try rows.verify(1, .press, fresh: [second, first]) == first)
+        second.control.enabled = true
+        second.control.restrictedAncestor = true
+        #expect(try rows.verify(1, .press, fresh: [first, second]) == first)
+        second.control.restrictedAncestor = false
+        #expect(throws: Failure.stale) { try rows.verify(1, .press, fresh: [second, first]) }
+    }
+
+    @MainActor @Test func unreportedAndDuplicateEntriesAreNeverActionable() throws {
         var refs = Rows()
         var long = button
         long.title = String(repeating: "a", count: 160)
@@ -298,7 +442,16 @@ struct WindowWorkspaceTests {
         #expect(text.utf8.count <= 16_384)
         let shown = text.split(separator: "\n").count
         #expect(shown < list.count)
-        #expect(try refs.lookup(shown, .press).identity == shown - 1)
+        #expect(refs.centers.count == shown && refs.centers[shown + 1] == nil)
+        #expect(throws: Failure.stale) { try refs.lookup(shown, .press) }
+        try WindowActionReceipt.$current.withValue(WindowActionReceipt.Progress()) { () throws -> Void in
+            let published=try refs.lookup(shown, .press)
+            let verified=try refs.verify(shown, .press, fresh: list)
+            #expect(published.identity == shown - 1)
+            #expect(verified.identity == shown - 1)
+            #expect(throws: Failure.stale) { try refs.lookup(shown + 1, .press) }
+            #expect(throws: Failure.stale) { try refs.verify(shown, .press, fresh: [list[0]]) }
+        }
         #expect(throws: Failure.stale) { try refs.lookup(shown + 1, .press) }
         #expect(throws: Failure.stale) { try refs.publish([list[0],list[0]]) }
     }

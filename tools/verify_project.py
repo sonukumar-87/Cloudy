@@ -142,8 +142,12 @@ def check_app(path, *, signed):
         bundled=path/'Contents/Resources/VoiceMatch'/resource.relative_to(source)
         require(bundled.is_file() and bundled.read_bytes()==resource.read_bytes(),
                 'Missing or stale voice model component '+resource.name)
-    require((path/'Contents/Resources/VoiceMatch/wespeaker_v2.mlmodelc/weights/weight.bin').is_file(),
-            'Voice model weights missing.')
+    model = 'wespeaker_v2.mlmodelc'
+    packaged = path/'Contents/Resources/VoiceMatch'/model
+    if signed or (source/model).exists():
+        require((packaged/'weights/weight.bin').is_file(), 'Voice model weights missing.')
+    else:
+        require(not packaged.exists() and not packaged.is_symlink(), 'Unexpected bundled voice model.')
     for resource in ('Assistant.icns','CloudMark.png','MoonMark.png','CloudReactions.png','MoonReactions.png'):
         bundled = path / 'Contents/Resources' / resource
         require(bundled.is_file() and bundled.read_bytes() == (ROOT/'App/Resources'/resource).read_bytes(),

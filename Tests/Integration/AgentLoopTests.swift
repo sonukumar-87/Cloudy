@@ -25,6 +25,8 @@ import AssistantScreenText
     var reviewed = 0
     var allowReview = false
     var label = "Sample"
+    var fixedLabel:String?
+    var snapshotNodes:[WindowText.Node]?
     var app = "Example"
     var role = "AXButton"
     var state = "enabled"
@@ -44,13 +46,13 @@ import AssistantScreenText
         let r = CGRect(x:-1000,y:0,width:1000,height:800)
         let lease = FocusLease(pid:89,window:windowID,bounds:windowBounds ?? r,focus:2)
         let revision=unchanged ? 1:frames
-        let node = WindowText.Node(path:"1.2",role:role,label:"\(label) \(revision)",state:state,bounds:.init(x:-960,y:10,width:60,height:50))
+        let node = WindowText.Node(path:"1.2",role:role,label:fixedLabel ?? "\(label) \(revision)",state:state,bounds:.init(x:-960,y:10,width:60,height:50))
         var nodes=[node]
         if tickingClock {
             nodes.append(.init(path:"1.3",role:"AXStaticText",label:"Tick \(frames)",state:"",
                                bounds:.init(x:-80,y:0,width:70,height:20)))
         }
-        let ax = WindowText(lease:lease,nodes:nodes,partial:false)
+        let ax = WindowText(lease:lease,nodes:snapshotNodes ?? nodes,partial:false)
         let pixels=tickingClock ? frames:revision
         return AgentFrame(space:PictureSpace(displayID:42,bounds:r,size:r.size),time:Double(frames),
                           image:missing ? Data() : Data([255,216,UInt8(truncatingIfNeeded:pixels),255,217]),
@@ -79,6 +81,149 @@ import AssistantScreenText
 }
 
 @MainActor struct AgentLoopTests {
+    private func button(_ label:String="Indigo",role:String="AXButton",state:String="AXPress",
+                        path:String="1.2",bounds:CGRect?=CGRect(x:-960,y:10,width:60,height:50))->WindowText.Node {
+        .init(path:path,role:role,label:label,state:state,bounds:bounds)
+    }
+
+    @Test func managedExactButtonSkipsChoiceButStillObservesAndVerifies() async throws {
+        try await usingStore {store in
+            let profiles=AgentProfiles(owner:store.profile)
+            for (profile,spoken) in [(AgentProfile.onDevice,false),(AgentProfile.community,true)] {
+                let world=SimulatedDesktop()
+                world.snapshotNodes=[button("Caption",role:"AXStaticText",state:"",path:"1.1"),button()]
+                world.afterCommand={_,desktop in desktop.snapshotNodes=nil}
+                var dispatchFrames=[Int]()
+                let route=AgentRoute(store:store,profiles:profiles,custom:profile)
+                let loop=AgentLoop(world:world,store:store,limit:3,route:route) {_,_,emit in
+                    dispatchFrames.append(world.frames)
+                    emit("finish [done] Changed\n",1)
+                    return nil
+                }
+                let result=try await loop.run(spoken ? "Cloudy, please click Indigo." : "Press Indigo",spoken:spoken)
+                #expect(world.performed.map{$0.options["element"]} == ["2"])
+                #expect(world.performed.first?.options["operation"] == "press")
+                #expect(result.completed && result.calls==1 && dispatchFrames == [2])
+            }
+        }
+    }
+
+    @Test func exactButtonRequiresACompleteUniqueVisibleLiteral() async throws {
+        let base=try await SimulatedDesktop().observe()
+        func row(_ nodes:[WindowText.Node],goal:String="Click Indigo",partial:Bool=false,first:Bool=true)->Int? {
+            let ax=WindowText(lease:base.ax.lease,nodes:nodes,partial:partial)
+            let frame=AgentFrame(space:base.space,time:base.time,image:base.image,ax:ax,app:base.app,pointer:base.pointer)
+            return LocalDesktopPrompt(goal:goal,frame:frame,context:"",first:first).exactButtonRow
+        }
+        #expect(row([button()]) == 1)
+        #expect(row([button()],partial:true) == nil)
+        #expect(row([button()],first:false) == nil)
+        #expect(row([button(),button("INDIGO",path:"1.3")]) == nil)
+        #expect(row([button(),button("Indigo Options",path:"1.3")]) == nil)
+        #expect(row([button(),button(state:"disabled,AXPress",path:"1.3")]) == nil)
+        for node in [button("Indigo Options"),button("Indigo…"),button(role:"AXLink"),
+                     button(state:"disabled,AXPress"),button(state:"hidden,AXPress"),
+                     button(state:"AXPressable"),button(path:""),button(bounds:nil),button(bounds:.zero),
+                     button(bounds:CGRect(x:-15,y:0,width:60,height:60)),
+                     button(bounds:CGRect(x:50,y:0,width:60,height:60))] {
+            #expect(row([node]) == nil)
+        }
+        for goal in ["Click Indigo Blue","Click Indigo then press OK","Click Indigo twice",
+                     "Don't click Indigo","Select Indigo","What happens if I click Indigo?"] {
+            #expect(row([button()],goal:goal) == nil)
+        }
+        let prefix=String(repeating:"a",count:80)
+        #expect(row([button(prefix+"x")],goal:"Click "+prefix) == nil)
+        #expect(row([button("Indigo [redacted]")],goal:"Click Indigo [redacted]") == nil)
+        #expect(row([button("Indigo Bearer example")],goal:"Click Indigo [redacted]") == nil)
+    }
+
+    @Test func namedButtonReplyCannotSubstituteAPartialLabel() async throws {
+        let world=SimulatedDesktop()
+        func prompt(_ nodes:[WindowText.Node],_ goal:String="Click Show Details") async throws -> LocalDesktopPrompt {
+            world.snapshotNodes=nodes
+            let frame=try await world.observe()
+            return LocalDesktopPrompt(goal:goal,frame:frame,context:"",first:true)
+        }
+        let grid=button("Show Grid")
+        let details=button("Show Details",path:"1.3")
+        let wrong=try await prompt([grid],"Click Show Details")
+        #expect(wrong.kind == .choose && wrong.input.contains("A \"Show Grid\""))
+        #expect(wrong.command("A").hasPrefix("finish [ask]"))
+        let both=try await prompt([grid,details])
+        #expect(both.command("A").hasPrefix("finish [ask]"))
+        #expect(both.command("B")=="press #2\n")
+        for nodes in [[grid,button("Show Details",state:"disabled,AXPress")],
+                      [details,button("SHOW DETAILS")],[button("Details Show")],
+                      [button("Show Details More")],[button("Show Details…")]] {
+            let choice=try await prompt(nodes)
+            #expect(choice.command("A").hasPrefix("finish [ask]"))
+        }
+        let overflow=try await prompt((0..<27).map{button("Show \($0)",path:"1.\($0+1)")})
+        #expect(overflow.kind == .missing && overflow.command("A").hasPrefix("finish [ask]"))
+        let prefix=String(repeating:"a",count:80)
+        let truncated=try await prompt([button(prefix+" more")],"Click "+prefix)
+        #expect(truncated.command("A").hasPrefix("finish [ask]"))
+        let redacted=try await prompt([button("Indigo Bearer example")],"Click Indigo [redacted]")
+        #expect(redacted.command("A").hasPrefix("finish [ask]"))
+        let described=try await prompt([grid],"Click the button that shows the grid")
+        #expect(described.exactButtonRow == nil && described.command("A")=="press #1\n")
+        let tied=try await prompt([grid,button("Grid Options")],"Click the button that shows the grid")
+        #expect(tied.command("A").hasPrefix("finish [ask]"))
+    }
+
+    @Test func exactButtonLeavesOtherRoutesSensitiveAndOmittedRowsWithPlanner() async throws {
+        try await usingStore {store in
+            let profiles=AgentProfiles(owner:store.profile)
+            let custom=AgentProfile(name:"Other",baseURL:"http://127.0.0.1:9876/v1",model:"fixture")
+            let padding=(0..<45).map{button(String(repeating:"x",count:90),role:"AXStaticText",state:"focused",path:"2.\($0)")}
+            let cases:[(AgentProfile?,String,[WindowText.Node])]=[
+                (nil,"Indigo",[button()]),(custom,"Indigo",[button()]),
+                (.onDevice,"Delete",[button("Delete")]),(.onDevice,"Indigo",padding+[button()])
+            ]
+            for (profile,label,nodes) in cases {
+                let world=SimulatedDesktop()
+                world.snapshotNodes=nodes
+                let route=AgentRoute(store:store,profiles:profiles,custom:profile)
+                let loop=AgentLoop(world:world,store:store,limit:2,route:route) {_,_,emit in
+                    #expect(world.frames==1 && world.performed.isEmpty)
+                    emit("finish [ask] Which one?\n",1)
+                    return nil
+                }
+                let result=try await loop.run("Click "+label,spoken:false)
+                #expect(result.calls==1 && world.performed.isEmpty && world.reviewed==0)
+            }
+        }
+    }
+
+    @Test func smallModelsUseNumberedRowsFromTheCurrentFrame() async throws {
+        let world=SimulatedDesktop()
+        world.state="enabled AXPress"
+        world.fixedLabel="Next"
+        let frame=try await world.observe()
+        let open=LocalDesktopPrompt(goal:"Click Next",frame:frame,context:"",first:true)
+        #expect(open.input.contains("Next"))
+        #expect(open.command("A")=="press #1\n")
+        #expect(open.command("B").hasPrefix("finish [ask]"))
+        #expect(open.command("A\npress #7").hasPrefix("finish [ask]"))
+        let missing=LocalDesktopPrompt(goal:"Click Cancel",frame:frame,context:"",first:true)
+        #expect(missing.kind == .missing)
+        #expect(missing.command("A").hasPrefix("finish [ask]"))
+        let answer=LocalDesktopPrompt(goal:"What does this say?",frame:frame,context:"",first:true)
+        #expect(answer.command("Next\npress #1")=="finish [answer] Next press #1\n")
+    }
+    private final class ReadHistory:AgentHistory {
+        let output:String
+        init(length:Int) { output=String(repeating:"x",count:length) }
+        func begin(_ request:String,spoken:Bool) throws -> Int {1}
+        func feedback(_ status:String) throws {}
+        func handle(_ command:DesktopCommand) throws -> String {
+            #expect(command.kind == .files && command.name == "read")
+            return output
+        }
+        func finish(_ success:Bool) throws {}
+        func context() throws -> String {""}
+    }
     func usingStore(_ run:(SettingsStore) async throws -> Void) async rethrows {
         let name = "local.desktopassistant.loop." + UUID().uuidString
         let defaults = UserDefaults(suiteName:name)!
@@ -303,7 +448,7 @@ import AssistantScreenText
             let loop = AgentLoop(world:world,store:store) { _,input,emit in
                 if world.frames == 1 {emit("type #1 missing-quotes",1)}
                 else {
-                    #expect(input.text.contains("single line"))
+                    #expect(input.text.contains("Last batch Step failed.") && input.text.contains("single line"))
                     #expect(!input.text.contains("missing-quotes"))
                     emit("finish Stopped",1)
                 }
@@ -311,6 +456,28 @@ import AssistantScreenText
             }
             let result = try await loop.run("Fill a blank field",spoken:true)
             #expect(result.calls == 2 && world.performed.isEmpty)
+        }
+    }
+    @Test func retryKeepsTheActualFailureAheadOfLongResults() async throws {
+        try await usingStore {store in
+            for length in [12,1200] {
+                let world=SimulatedDesktop()
+                world.failLine=3
+                let loop=AgentLoop(world:world,history:ReadHistory(length:length),store:store,limit:1){_,trial,emit in
+                    if world.frames==1 {
+                        emit("files read notes.md\nfiles read notes.md\nmove 20,20\nclick\n",0)
+                    } else {
+                        let batch=trial.text.components(separatedBy:"Last batch ").last ?? ""
+                        #expect(batch.hasPrefix("Step failed at line 3. Check the target and command."))
+                        #expect(batch.contains("Skipped remaining lines.") && batch.contains("Never repeat uncertain input."))
+                    #expect(batch.contains("#2 files ") && batch.contains("#1 files ") == (length==12))
+                        emit("finish [blocked] Stopped\n",0)
+                    }
+                    return nil
+                }
+                let result=try await loop.run("Check notes and move",spoken:false)
+                #expect(result.calls==2 && result.steps==1 && world.performed.isEmpty)
+            }
         }
     }
     @Test func failedLineSkipsRemainingAndObservesAgain() async throws {
@@ -451,6 +618,38 @@ import AssistantScreenText
         }
     }
 
+    @Test func namedButtonGuardPreservesIntentionalRepeatsAndNewTargets() async throws {
+        try await usingStore {store in
+            let cases:[(String,(SimulatedDesktop)->Void)]=[
+                ("Press Panel twice",{_ in}),
+                ("Click Panel 2 times",{_ in}),
+                ("Open the panel then open the panel",{_ in}),
+                ("Keep pressing Panel until it stops",{_ in}),
+                ("Open the panel",{$0.windowID=2}),
+                ("Open the panel",{$0.fixedLabel="Other"}),
+                ("Open the panel",{$0.state="focused,AXPress"})
+            ]
+            for (goal,update) in cases {
+                let world=SimulatedDesktop()
+                world.unchanged=true
+                world.fixedLabel="Panel"
+                world.state="AXPress"
+                world.afterCommand={_,desktop in
+                    if desktop.performed.count==1 {update(desktop)}
+                    else {desktop.fixedLabel="Finished"}
+                }
+                var calls=0
+                let loop=AgentLoop(world:world,store:store,limit:3){_,_,emit in
+                    calls+=1
+                    emit(calls<=2 ? "press #1\n":"finish [done] Finished\n",0)
+                    return nil
+                }
+                let result=try await loop.run(goal,spoken:false)
+                #expect(result.completed && world.performed.map(\.kind) == [.press,.press],Comment(rawValue:goal))
+            }
+        }
+    }
+
     @Test func uncertainPressCannotBeReissuedEvenAfterInspectOrByClickingTheSameTarget() async throws {
         try await usingStore {store in
             for repeatLine in ["press #1","move 60,30\nclick"] {
@@ -484,7 +683,9 @@ import AssistantScreenText
             }
             let paused=try await first.run("Insert Example",spoken:false)
             #expect(paused.outcome == .ask && first.checkpoint.hasProgress)
-            let resumed=AgentLoop(world:world,store:store,limit:2){_,_,emit in
+            let resumed=AgentLoop(world:world,store:store,limit:2){_,trial,emit in
+                #expect(trial.text.contains("may have been delivered"))
+                #expect(!trial.text.contains("No input posted"))
                 emit("text Example\n",0)
                 return nil
             }

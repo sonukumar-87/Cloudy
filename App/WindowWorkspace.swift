@@ -13,6 +13,7 @@ import UniformTypeIdentifiers
         let pid: pid_t
         let name: String
         fileprivate let bundle: String?
+        var appleChess:Bool {bundle=="com.apple.Chess"}
         fileprivate let launched: Date?
 
         init(id: CGWindowID, pid: pid_t, name: String, bundle: String? = nil, launched: Date? = nil) {
@@ -28,6 +29,8 @@ import UniformTypeIdentifiers
         let image: Data
         let text: String
         let size: CGSize
+        var squares: [Int: String] = [:]
+        var chessTurn:ChessTurn?
     }
 
     enum Failure: LocalizedError, Equatable, Sendable {
@@ -36,7 +39,7 @@ import UniformTypeIdentifiers
         var errorDescription: String? {
             switch self {
             case .permissions: "Cloudy needs Accessibility and Screen Recording access."
-            case .foreground: "The selected app is in use. Switch to another app to continue."
+            case .foreground: "The target took focus. Switch to another app, then restart this task or refresh the MCP view."
             case .blocked: "Cloudy can’t use this protected window, control or text."
             case .stale: "The window or control changed, is ambiguous or has a dialog. Check the window again."
             case .unsupported: "That control doesn’t support this background operation."
@@ -51,6 +54,37 @@ import UniformTypeIdentifiers
 
     private typealias Policy = WindowWorkspacePolicy
     private let choice: Choice
+    private let gesture: WindowGesture?
+    private var localMatch=false
+    var compactPicture=false
+    func startLocalMatch() {
+        guard choice.appleChess,owner==nil,!busy,ax != nil else {return}
+        localMatch=true
+        gesture?.allowWatchingMatch=true
+        ax=WindowWorkspaceAX(localMatch:true)
+    }
+    private var centers: [Int:CGPoint] = [:]
+#if DEBUG
+    // Read-only, only from the signed --board-self-test process. Compare
+    // the click-through artwork to Chess's own hit test, never the mouse.
+    func boardAlignment(_ squares:[Int:String]) -> (hits:Int,probes:Int) {
+        guard choice.appleChess,squares.count==64,let observed else {return (0,0)}
+        let app=AXUIElementCreateApplication(choice.pid)
+        AXUIElementSetMessagingTimeout(app,0.04)
+        var hits=0,probes=0
+        for (index,label) in squares {
+            guard let center=centers[index],observed.bounds.contains(center) else {continue}
+            var item:AXUIElement?
+            guard AXUIElementCopyElementAtPosition(app,Float(center.x),Float(center.y),&item) == .success,let item else {continue}
+            var value:CFTypeRef?
+            guard AXUIElementCopyAttributeValue(item,kAXTitleAttribute as CFString,&value) == .success,
+                  let title=value as? String,squares.values.contains(title) else {continue}
+            probes+=1
+            if title==label {hits+=1}
+        }
+        return (hits,probes)
+    }
+#endif
     private var owner: NSRunningApplication?
     private var ax: WindowWorkspaceAX?
     private var observed: Policy.Window?
@@ -59,14 +93,17 @@ import UniformTypeIdentifiers
     private var actions = 0
     private var busy = false
 
-    init(_ choice: Choice) {
+    init(_ choice: Choice, gesture: WindowGesture? = nil) {
         self.choice = choice
+        self.gesture = gesture
         ax = WindowWorkspaceAX()
     }
 
     func close() {
         ax?.close()
         ax = nil
+        gesture?.close()
+        centers.removeAll()
         observed = nil
         observedMain = nil
         owner = nil
@@ -94,16 +131,28 @@ import UniformTypeIdentifiers
         }
     }
 
+    // Simultaneous agents can share the same in-flight inventory request.
+    // Never retain it for the next observation. Each agent still verifies
+    // its own process, window and geometry and takes a separate screenshot.
+    @MainActor private final class Inventory {
+        let windows:[SCWindow]
+        init(windows:[SCWindow]) {self.windows=windows}
+    }
+    private static var inventoryRead: Task<Inventory,Error>?
     private static func shareable() async throws -> [SCWindow] {
         try preflight()
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-            try preflight()
-            return content.windows
-        } catch {
-            try preflight()
-            throw Failure.capture
+        if inventoryRead == nil {
+            inventoryRead=Task { @MainActor in
+                defer {inventoryRead=nil}
+                let content=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
+                return Inventory(windows:content.windows)
+            }
         }
+        guard let read=inventoryRead else {throw Failure.capture}
+        let result=await read.result
+        try preflight()
+        guard case .success(let frame)=result else {throw Failure.capture}
+        return frame.windows
     }
 
     private static func application(_ pid: pid_t) throws -> NSRunningApplication {
@@ -164,23 +213,43 @@ import UniformTypeIdentifiers
               expected == nil || expected == window else { throw Failure.stale }
         try window.verify(among: inventory)
         let front = NSWorkspace.shared.frontmostApplication
-        try Policy.background(pid: choice.pid, bundle: app.bundleIdentifier ?? "", active: app.isActive,
-                              frontPID: front?.processIdentifier, frontBundle: front?.bundleIdentifier)
+        if localMatch {
+            guard choice.appleChess, app.bundleIdentifier=="com.apple.Chess",
+                  app.bundleURL?.standardizedFileURL.path=="/System/Applications/Chess.app" else {throw Failure.blocked}
+        } else {
+            try Policy.background(pid: choice.pid, bundle: app.bundleIdentifier ?? "", active: app.isActive,
+                                  frontPID: front?.processIdentifier, frontBundle: front?.bundleIdentifier)
+        }
         owner = app
         return window
     }
 
-    func snapshot() async throws -> Observation {
+    func computerThinking() async throws -> Bool {
+        guard choice.appleChess, let window=observed else {return false}
+        let ax=try begin()
+        defer {busy=false}
+        _=try validate(window)
+        let turn=try await ax.chessTurn(window)
+        _=try validate(window)
+        return turn?.waiting == true
+    }
+
+    func snapshot(nativeLookup:Bool=false) async throws -> Observation {
         let ax = try begin()
-        defer { busy = false }
+        defer {
+            busy = false
+            if observed == nil {gesture?.reset()}
+        }
         observed = nil
         observedMain = nil
+        centers.removeAll(keepingCapacity:true)
         // WindowServer and AX can momentarily disagree during a transition.
         // A retry restarts both scans and the image. It never repeats input.
-        let window = try await Self.stableRead {try self.validate()}
         return try await Self.stableRead {
-            _ = try self.validate(window)
-            return try await self.readSnapshot(window,ax:ax)
+            // Reacquire geometry only for a fresh observation of the same
+            // chosen ID and process. Actions still require observed bounds.
+            let window = try self.validate()
+            return try await self.readSnapshot(window,ax:ax,nativeLookup:nativeLookup)
         }
     }
 
@@ -202,35 +271,48 @@ import UniformTypeIdentifiers
         throw Failure.stale
     }
 
-    private func readSnapshot(_ window:Policy.Window,ax:WindowWorkspaceAX) async throws -> Observation {
+    private func readSnapshot(_ window:Policy.Window,ax:WindowWorkspaceAX,nativeLookup:Bool) async throws -> Observation {
+        async let traversal:Void = ax.prepare(window)
         let matches = try await Self.shareable().filter { $0.windowID == window.id }
+        // Inspect the whole selected AX subtree for private panes both before
+        // taking pixels and before returning them to the caller.
+        try await traversal
         _ = try validate(window)
         guard matches.count == 1, let source = matches.first, let owner else { throw Failure.stale }
         try Self.verify(source, window: window, app: owner)
-        // Inspect the whole selected AX subtree for private panes both before
-        // taking pixels and before returning them to the caller.
-        try await ax.prepare(window)
         // The two AX scans bracket this optional main-window identity. Both
         // require a unique AXWindows match and the same pinned AX object.
-        let main = try? mainWindow(window)
+        let main = localMatch ? nil : try? mainWindow(window)
+        let image:(data:Data,size:CGSize)
+        if nativeLookup && compactPicture && !choice.appleChess {
+            // A native lookup can use AX alone. A miss or post-action
+            // verification always takes a fresh picture.
+            image=(Data(),window.bounds.size)
+        } else {
+            image = try await Self.capture(source,compact:compactPicture || localMatch)
+            _ = try validate(window)
+        }
+        let rows = try await ax.publish(window,chess:owner.bundleIdentifier=="com.apple.Chess")
         _ = try validate(window)
-        let image = try await Self.capture(source)
-        _ = try validate(window)
-        let rows = try await ax.publish(window)
-        _ = try validate(window)
-        let text = try await WindowScreenText.enrich(rows,image:image.data,size:image.size)
-        _ = try validate(window)
+        var text = rows.text
+        if !image.data.isEmpty && WindowScreenText.sparse(text) {
+            text = try await WindowScreenText.enrich(text,image:image.data,size:image.size)
+            _ = try validate(window)
+        }
         observed = window
         observedMain = main
+        centers = rows.centers
+        gesture?.observe(window,centers:centers,owner:owner)
         actions = 0
-        return Observation(image: image.data, text: text, size: image.size)
+        return Observation(image: image.data, text: text, size: image.size, squares: rows.squares,chessTurn:rows.turn)
     }
 
-    private static func capture(_ source: SCWindow) async throws -> (data: Data, size: CGSize) {
+    private static func capture(_ source: SCWindow,compact:Bool) async throws -> (data: Data, size: CGSize) {
         let filter = SCContentFilter(desktopIndependentWindow: source)
         let config = SCStreamConfiguration()
         let size = source.frame.size
-        let scale = min(2, 1536 / max(size.width, size.height))
+        // Local models use AX rows. Avoid upsampling small windows.
+        let scale = min(compact ? 1:2, (compact ? 1024:1536) / max(size.width, size.height))
         config.width = max(1, Int((size.width * scale).rounded()))
         config.height = max(1, Int((size.height * scale).rounded()))
         config.showsCursor = false
@@ -278,12 +360,19 @@ import UniformTypeIdentifiers
         do {
             guard actions < 8 else { throw Failure.limit }
             _ = try await Self.stableRead {try self.validate(window)}
+            // Travel while the AX actor resolves the same numbered row.
+            // On validation the tip must already be on the target. Pulse
+            // only when the OS has accepted the operation.
+            gesture?.approach(centers[index])
             try await ax.perform(index, operation, window: window) { [self] in
                 _ = try validate(window)
+                gesture?.land()
             }
             actions += 1
+            if self.ax != nil, !Task.isCancelled {gesture?.acknowledge()}
         } catch {
             // A failed or timed-out dispatch never triggers a retry or fallback.
+            gesture?.reset()
             observed = nil
             observedMain = nil
             throw error
@@ -363,12 +452,15 @@ import UniformTypeIdentifiers
             do {
                 _ = try validate(window)
                 guard try mainWindow(window) == expected else { throw Failure.uncertain }
+                // Background menus have no visible AX position in the window.
+                gesture?.park()
             } catch {
                 // The action has already been delivered. A changed recipient
                 // at this point cannot be reported as safe to retry.
                 throw Failure.uncertain
             }
         } catch {
+            gesture?.reset()
             observed = nil
             observedMain = nil
             throw error

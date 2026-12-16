@@ -124,32 +124,51 @@ enum LiveMenu {
             LiveMenu.allowedPath(path) &&
             !LiveMenu.excluded(label)
         }
+        private var actionTitle:String {
+            label.lowercased().trimmingCharacters(in:.init(charactersIn:".…⋯ "))
+        }
         var needsEditorContext:Bool {
-            let name=label.lowercased().trimmingCharacters(in:.init(charactersIn:".… "))
-            return ["bold","italic","underline","select all","copy","cut","paste","undo","redo"].contains(name)
+            return LiveMenu.foregroundEdits.contains(actionTitle) ||
+                ["bold","italic","underline","select all","すべてを選択","全選",
+                 "fett","kursiv","unterstrichen","unterstreichen","alles auswählen",
+                 "negrito","itálico","sublinhado","sublinhar","selecionar tudo"].contains(actionTitle)
         }
         var backgroundEligible:Bool {
-            guard offered,binding != nil,!label.contains("…"),!label.hasSuffix("...") else {return false}
+            guard offered,binding != nil,!label.contains("…"),!label.contains("⋯"),!label.hasSuffix("...") else {return false}
             // Focus changes, panels and shared clipboard actions belong to foreground work.
-            guard !LiveMenu.isWindow(path.first ?? ""),indices.first != 1 else {return false}
-            return LiveMenu.tokens(label).isDisjoint(with:[
-                "coller","copier","couper","einsetzen","kopieren","ausschneiden","pegar","copiar","cortar",
-                "incolla","copia","taglia","pasteboard","clipboard","ouvrir","fenster","ventana","fenetre",
+            guard !LiveMenu.isWindow(path.first ?? ""),indices.first != 1,
+                  !LiveMenu.foregroundEdits.contains(actionTitle) else {return false}
+            let words=LiveMenu.tokens(label)
+            return words.isDisjoint(with:LiveMenu.foregroundEdits) && words.isDisjoint(with:[
+                "pasteboard","clipboard","ouvrir","fenster","ventana","fenetre",
                 "open","window","preferences","settings","panel","fullscreen","inspector",
-                "paste","copy","cut","duplicate","import","switch","activate","bring",
-                "full","launch","undo","redo","connect","address","speak","dictation"
+                "duplicate","import","switch","activate","bring",
+                "full","launch","connect","address","speak","dictation"
             ])
         }
         func matches(_ current:Item) -> Bool { self == current && current.offered }
     }
+
+    // Match whole menu titles. Folding diacritics can change Japanese kana.
+    private static let foregroundEdits:Set<String> = [
+        "copy","cut","paste","undo","redo","copier","couper","coller","kopieren","ausschneiden","einsetzen",
+        "copiar","cortar","pegar","colar","desfazer","refazer","copia","taglia","incolla",
+        "ペーストしてスタイルを合わせる","ペーストしてスタイルを一致させる","colar e ajustar estilo","colar sem formatação",
+        "コピー","カット","ペースト","取り消す","やり直す","拷貝","剪下","貼上","還原","重做"
+    ]
+    private static let localizedRestricted:Set<String> = [
+        "保存","すべてを保存","変更を保存","別名で保存","保存する","閉じる","削除","現在のファイルを削除","關閉","刪除","將目前檔案丟到垃圾桶"
+    ]
 
     /// Recent documents, history, accounts and window titles are data, not
     /// a command vocabulary. Do not open menus or ask those branches for it.
     private static let nonCommandBranches:Set<String> = [
         "historique","favoris","signets","fichiers récents","ouvrir récent","fenêtre","comptes","profils",
         "verlauf","lesezeichen","benutzte dokumente","zuletzt benutzt","zuletzt geöffnet","fenster","dienste",
+        "histórico","favoritos","janela","janelas","recentes","abrir recentes","perfis",
         "historial","marcadores","ventana","recientes","perfiles","preferiti","cronologia","finestra","recenti",
         "履歴","最近使った項目","ブックマーク","最近打开","历史记录","书签","最近使用的项目","最近使用的項目",
+        "最近使った項目を開く","打開最近使用過的檔案","ウインドウ","視窗","playlist","プレイリスト","播放列表",
         "apple","services","history","window","windows","help","bookmarks","favorites","favourites",
         "profiles","people","recent","recents","open recent","recent items","recent documents","extensions",
         "share","share with","sharing","devices","workspaces","scripts","automator","shortcuts","accounts",
@@ -164,10 +183,10 @@ enum LiveMenu {
         return !path.dropLast().contains(where:privateBranch)
     }
     private static func privateBranch(_ title:String) -> Bool {
-        let key=title.lowercased().trimmingCharacters(in:.init(charactersIn:".… "))
+        let key=title.lowercased().trimmingCharacters(in:.init(charactersIn:".…⋯ "))
         return nonCommandBranches.contains(key) ||
             tokens(key).contains(where:{["recent","recents","bookmarks","passwords","account","profiles","history",
-                "recientes","recenti","zuletzt","historial","verlauf","historique","profils","profile","favoris","lesezeichen"].contains($0)})
+                "recentes","recientes","recenti","zuletzt","historial","verlauf","historique","profils","profile","favoris","lesezeichen"].contains($0)})
     }
     private static func staticTitle(_ s:String)->Bool {
         if ["push/pull","show/hide","play/pause","play/stop","zoom in/out","pan/zoom"].contains(s.lowercased()) {return true}
@@ -181,12 +200,13 @@ enum LiveMenu {
         return true
     }
     private static func excluded(_ label:String) -> Bool {
+        if localizedRestricted.contains(label.trimmingCharacters(in:.init(charactersIn:".…⋯ "))) {return true}
         let keys=tokens(label)
         return keys.contains(where:AgentPolicy.sensitive.contains) ||
             !keys.isDisjoint(with:["trash","clear","erase","remove","permanently","revert","quit","discard",
                  "supprimer","effacer","enregistrer","imprimer","quitter","fermer","exporter","sauvegarder",
                  "loschen","entfernen","speichern","sichern","beenden","schliessen","drucken","exportieren",
-                 "eliminar","borrar","guardar","cerrar","salir","exportar","imprimir","cancella","salva","chiudi",
+                 "salvar","fechar","excluir","apagar","eliminar","borrar","guardar","cerrar","salir","exportar","imprimir","cancella","salva","chiudi",
                  "password","payment","sign","login","script","terminal","shell","history","share","logout","publish",
                  "install","uninstall","download","upload","service","hide","close","reset","save","export","print",
                  "shareplay","synchronize","record","recording","unlock","invite","authorize","enable","disable"]) ||
@@ -421,6 +441,13 @@ extension LiveMenu {
         let item:Item
         let children:[AXUIElement]
     }
+    // A slice ending at the global budget may end partway through a group.
+    // Leave the unvisited tail queued so the catalog reports a partial scan.
+    static func menuSliceEnd(offset:Int,count:Int,priority:Bool,visited:Int) -> Int {
+        min(count, offset + min(priority ? 24 : 8, max(0, menuRowBudget - visited)))
+    }
+    static let menuRowBudget = 480
+
     private final class Reader {
         let pid:pid_t
         let deadline:ContinuousClock.Instant
@@ -492,11 +519,12 @@ extension LiveMenu {
             }
             var pending=branches.map{branch($0.0,$0.1,$0.2)}
             pending.sort{$0.priority && !$1.priority}
-            while !pending.isEmpty && active && visited<480 {
+            while !pending.isEmpty && active && visited<LiveMenu.menuRowBudget {
                 var group=pending.removeFirst()
-                let upper=min(group.offset+(group.priority ? 24 : 8),group.rows.count)
+                let upper=LiveMenu.menuSliceEnd(offset:group.offset,count:group.rows.count,
+                                                 priority:group.priority,visited:visited)
                 for i in group.offset..<upper {
-                    guard active,visited<480 else {break}
+                    guard active else {complete=false;break}
                     visited+=1
                     guard let option=row(group.rows[i],indices:group.indices+[i],path:group.path,branches:group.branches) else {continue}
                     if option.children.isEmpty {
@@ -548,16 +576,30 @@ extension LiveMenu {
         await scan(pid:pid,budget:budget,goal:goal).items
     }
 
-    @MainActor static func pressBehind(_ item:Item,pid:pid_t) throws {
+    @MainActor static func pressBehind(_ item:Item,for window:WindowWorkspace.Choice) throws {
+        let pid=window.pid
         guard item.pid==pid,item.backgroundEligible else {throw WindowPlanError.unsupported}
-        let target=try Reader(pid:pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(100))).resolve(item)
-        try Task.checkCancellation()
-        var owner:pid_t=0
-        guard AXUIElementGetPid(target,&owner) == .success,owner==pid,
-              AXUIElementSetMessagingTimeout(target,0.18) == .success else {throw WindowPlanError.expired}
-        guard AXUIElementPerformAction(target,kAXPressAction as CFString) == .success else {
-            throw WindowWorkspace.Failure.uncertain
+        let expected=try WindowWorkspaceAX.menuRecipient(pid:pid,matching:window.id)
+        try submitBehind(expected:expected,recipient:{try WindowWorkspaceAX.menuRecipient(pid:pid)},resolve:{
+            let target=try Reader(pid:pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(100))).resolve(item)
+            var owner:pid_t=0
+            guard AXUIElementGetPid(target,&owner) == .success,owner==pid,
+                  AXUIElementSetMessagingTimeout(target,0.18) == .success else {throw WindowPlanError.expired}
+            return target
+        }) { target in
+            guard AXUIElementPerformAction(target,kAXPressAction as CFString) == .success else {
+                throw WindowWorkspace.Failure.uncertain
+            }
         }
+    }
+
+    @MainActor static func submitBehind<Window:Equatable,Target>(expected:Window,recipient:()throws->Window,
+                  resolve:()throws->Target,press:(Target)throws->Void) throws {
+        try Task.checkCancellation()
+        let target=try resolve()
+        guard try recipient()==expected else {throw WindowWorkspace.Failure.stale}
+        try Task.checkCancellation()
+        try press(target)
     }
 
     static func unambiguous(_ item:Item,in catalog:[Item],complete:Bool)->Bool {

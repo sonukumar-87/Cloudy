@@ -12,7 +12,7 @@ public struct SettingsGroup: Identifiable, Sendable {
     private static let general: [(String, [String], Bool)] = [
         ("Responses", ["agent", "speed", "effort", "customEffort"], false),
         ("Keyboard shortcuts", ["openKey", "stopKey", "retainShortcut"], false),
-        ("Opening the assistant", ["focus", "hidden", "voiceStart", "autoAsk", "addressVoice", "spokenStatus"], true),
+        ("Opening the assistant", ["workMode", "focus", "hidden", "voiceStart", "autoAsk", "addressVoice", "speechInput", "speechReply", "spokenStatus"], true),
         ("More model settings", ["instructions", "autoModel", "voice", "transcribe", "effortControl", "steps", "localFast"], true),
         ("Memory and usage", ["notes", "words", "memory", "retention", "cost"], true),
         ("Advanced", ["developer"], true)

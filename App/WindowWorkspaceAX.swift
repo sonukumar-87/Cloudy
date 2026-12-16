@@ -18,6 +18,11 @@ actor WindowWorkspaceAX {
     private typealias Entry = WindowWorkspaceRows<Handle>.Entry
     private let closed = Atomic(false)
     private var pinned: Handle?
+    private let localMatch:Bool
+    init(localMatch:Bool=false) {self.localMatch=localMatch}
+    private var chessWindow: Policy.Window?
+    private var boardGeometry:[String:CGPoint]=[:]
+    private var boardTips:[String:CGPoint]=[:]
     private var staged: [Entry]?
     private var rows = WindowWorkspaceRows<Handle>()
 
@@ -25,7 +30,9 @@ actor WindowWorkspaceAX {
     // Let the existing bounded re-read give that app one longer opportunity.
     // This applies only to reads. A failed dispatch is never repeated.
     struct ReadBudget {
-        private(set) var seconds:Float = 0.25
+        private(set) var seconds:Float
+
+        init(seconds: Float = 0.25) { self.seconds = seconds }
 
         mutating func accepted(_ status:AXError) throws -> Bool {
             switch status {
@@ -43,6 +50,42 @@ actor WindowWorkspaceAX {
     }
     private var budget = ReadBudget()
 
+    // Called only inside performMainWindowMenu, after the driver has matched
+    // the selected window to a unique AX window. Keep that exact main window
+    // across the remaining synchronous menu reads, even for sibling documents.
+    @MainActor static func menuRecipient(pid: pid_t, matching id: CGWindowID? = nil) throws -> some Equatable {
+        let app = AXUIElementCreateApplication(pid)
+        let keys = [kAXMainWindowAttribute, kAXFrontmostAttribute]
+        var raw: CFArray?
+        guard AXUIElementSetMessagingTimeout(app, 0.08) == .success,
+              AXUIElementCopyMultipleAttributeValues(app, keys as CFArray, [], &raw) == .success,
+              let values = raw as? [Any], values.count == keys.count,
+              CFGetTypeID(values[0] as CFTypeRef) == AXUIElementGetTypeID() else { throw Failure.stale }
+        guard values[1] as? Bool == false else { throw Failure.foreground }
+        let main = values[0] as! AXUIElement
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(main, &owner) == .success, owner == pid else { throw Failure.stale }
+        if let id {
+            // Don't adopt a sibling that became main just after the driver's check.
+            let frameKeys = [kAXPositionAttribute, kAXSizeAttribute]
+            var frame: CFArray?
+            guard let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String:Any]],
+                  rows.count == 1, let row = rows.first,
+                  row[kCGWindowNumber as String] as? CGWindowID == id,
+                  row[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  row[kCGWindowIsOnscreen as String] as? Bool == true,
+                  let box = row[kCGWindowBounds as String] as? NSDictionary,
+                  let selected = CGRect(dictionaryRepresentation: box),
+                  AXUIElementSetMessagingTimeout(main, 0.08) == .success,
+                  AXUIElementCopyMultipleAttributeValues(main, frameKeys as CFArray, [], &frame) == .success,
+                  let parts = frame as? [Any], parts.count == frameKeys.count,
+                  let actual = Self.bounds(Dictionary(uniqueKeysWithValues: zip(frameKeys, parts))),
+                  Policy.matches(actual, selected) else { throw Failure.stale }
+        }
+        guard !IsSecureEventInputEnabled() else { throw Failure.blocked }
+        return Handle(element: main)
+    }
+
     nonisolated func close() { closed.store(true, ordering: .releasing) }
 
     private func check() throws {
@@ -52,20 +95,114 @@ actor WindowWorkspaceAX {
     }
 
     func prepare(_ window: Policy.Window) throws {
+        chessWindow = nil
         staged = nil
         staged = try scan(window)
     }
 
-    func publish(_ window: Policy.Window) throws -> String {
+    func publish(_ window: Policy.Window, chess:Bool) throws -> (text: String, squares: [Int: String], turn:ChessTurn?, centers: [Int: CGPoint]) {
         defer { staged = nil }
         let entries = try scan(window)
-        guard entries == staged else { throw Failure.stale }
-        return try rows.publish(entries)
+        guard let staged, WindowWorkspaceRows<Handle>.consistent(staged, entries) else { throw Failure.stale }
+        var turn:ChessTurn?
+        if chess,let pinned {
+            let values=try attributes(pinned.element,[kAXTitleAttribute])
+            let title = values[kAXTitleAttribute] as? String ?? ""
+            guard !Policy.privateText(title) else { throw Failure.blocked }
+            turn = ChessTurn(title)
+        }
+        let text=try rows.publish(entries)
+        if turn != nil && rows.squares.count != 64 {throw Failure.stale}
+        chessWindow = chess && rows.squares.count == 64 ? window : nil
+        var centers=rows.centers
+        if chessWindow != nil, let parent=entries.first(where:{$0.control.square != nil})?.parent,
+           let fields=try? attributes(parent.element,[kAXPositionAttribute,kAXSizeAttribute]),
+           let view=Self.bounds(fields),Policy.valid(view),window.bounds.intersects(view) {
+            // Metal Chess's square proxies can return projected bottom-up Y
+            // inside the board view. Anchor the conversion to its actual frame,
+            // including title-bar inset, and leave all AX actions untouched.
+            let grid=Dictionary(uniqueKeysWithValues:rows.squares.compactMap { index,label -> (String,CGPoint)? in
+                guard let p=centers[index] else {return nil}
+                return (String(label.suffix(2)),p)
+            })
+            if grid.count==64 {
+                if grid != boardGeometry {
+                    boardTips=Self.align(grid,view:view,pid:window.pid)
+                    boardGeometry=grid
+                }
+                for (index,label) in rows.squares {
+                    centers[index]=boardTips[String(label.suffix(2))]
+                }
+            }
+        }
+        return (text, rows.squares, turn, centers)
+    }
+
+    nonisolated static func projectedCenter(_ p:CGPoint,in view:CGRect)->CGPoint {
+        CGPoint(x:p.x,y:view.minY+view.maxY-p.y)
+    }
+
+    // A projection is approximate near the edges of a perspective view.
+    // Calibrate once per geometry, without a mouse move or an input event.
+    // Cache by square name. Numeric AX row identifiers can change every turn.
+    private static func align(_ grid:[String:CGPoint],view:CGRect,pid:pid_t)->[String:CGPoint] {
+        let app=AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app,0.03)
+        let deadline=ContinuousClock.now.advanced(by:.milliseconds(120))
+        func square(_ point:CGPoint)->String? {
+            guard !Task.isCancelled,ContinuousClock.now<deadline,view.contains(point) else {return nil}
+            var element:AXUIElement?,title:CFTypeRef?
+            guard AXUIElementCopyElementAtPosition(app,Float(point.x),Float(point.y),&element) == .success,
+                  let element,AXUIElementCopyAttributeValue(element,kAXTitleAttribute as CFString,&title) == .success,
+                  let label=title as? String else {return nil}
+            let key=String(label.suffix(2))
+            return grid[key] == nil ? nil:key
+        }
+        let sample=grid.max {abs($0.value.y-view.midY)<abs($1.value.y-view.midY)}
+        let invert=sample.map {square($0.value) != $0.key} ?? true
+        let positions=invert ? grid.mapValues{projectedCenter($0,in:view)} : grid
+        var result=positions
+        for (key,point) in positions {
+            guard let other=square(point),other != key,let neighbor=positions[other] else {continue}
+            // Step away from the neighboring square, then confirm the tip.
+            // These points affect drawing only. Pressing uses the AX row.
+            for fraction:CGFloat in [0.25,0.45,0.65] {
+                let candidate=CGPoint(x:point.x+(point.x-neighbor.x)*fraction,
+                                      y:point.y+(point.y-neighbor.y)*fraction)
+                if square(candidate)==key {result[key]=candidate;break}
+            }
+        }
+        return result
+    }
+
+    /// A polling hint only. Never refresh numbered controls or authorize
+    /// delivery from a title. The caller still needs a full board observation.
+    func chessTurn(_ window: Policy.Window) throws -> ChessTurn? {
+        try check()
+        guard let chessWindow else { return nil }
+        guard window == chessWindow, let pinned else { throw Failure.stale }
+
+        // Give each polling IPC a short timeout without changing the adaptive
+        // budget of the next full scan. There is no suspension in this scope.
+        let saved = budget
+        budget = ReadBudget(seconds: 0.08)
+        defer { budget = saved }
+        let root = try resolve(window)
+        guard CFEqual(root, pinned.element) else { throw Failure.stale }
+        let node = try inspect(pinned.element, root: root, window: window, inherited: false, titleOnly: true)
+        try background(window.pid)
+        try check()
+        guard let control = node.control, control.enabled else { return nil }
+        return ChessTurn(control.title)
     }
 
     private func verifiedElement(_ index: Int, _ operation: Policy.Operation, window: Policy.Window,
                                 validate: @MainActor @Sendable () throws -> Void) async throws -> AXUIElement {
         try check()
+        if localMatch {
+            guard case .press=operation,rows.squares.count==64,rows.squares[index] != nil,
+                  chessWindow==window else {throw Failure.unsupported}
+        }
         _ = try rows.lookup(index, operation)
         let fresh = try scan(window)
         let reference = try rows.verify(index, operation, fresh: fresh)
@@ -79,7 +216,10 @@ actor WindowWorkspaceAX {
         let info = try inspect(element, root: root, window: window, inherited: container.restricted)
         guard var control = info.control else { throw Failure.stale }
         try readField(element, control: &control)
-        _ = try rows.verify(index, operation, fresh: [Entry(identity: reference.identity, control: control)])
+        // The full scan above binds a virtual square to this exact handle.
+        // Never substitute another handle after the last suspension.
+        guard control == reference.control else { throw Failure.stale }
+        try control.authorize(operation)
         try background(window.pid)
         try check()
         return element
@@ -124,7 +264,7 @@ actor WindowWorkspaceAX {
     private func background(_ pid: pid_t) throws {
         let app = AXUIElementCreateApplication(pid)
         let flags = try attributes(app, [kAXFrontmostAttribute, kAXHiddenAttribute])
-        guard flags[kAXFrontmostAttribute] as? Bool == false else { throw Failure.foreground }
+        guard localMatch || flags[kAXFrontmostAttribute] as? Bool == false else { throw Failure.foreground }
         guard flags[kAXHiddenAttribute] as? Bool != true else { throw Failure.stale }
     }
 
@@ -132,19 +272,33 @@ actor WindowWorkspaceAX {
         try check()
         let app = AXUIElementCreateApplication(window.pid)
         let info = try attributes(app, [kAXFrontmostAttribute, kAXWindowsAttribute])
-        guard info[kAXFrontmostAttribute] as? Bool == false else { throw Failure.foreground }
+        guard localMatch || info[kAXFrontmostAttribute] as? Bool == false else { throw Failure.foreground }
         let windows = try elements(info[kAXWindowsAttribute])
         guard (1...64).contains(windows.count) else { throw Failure.stale }
         var frames: [CGRect] = []
+        var candidates: [AXUIElement] = []
         var standard = Set<Int>()
-        for (index, item) in windows.enumerated() {
+        for item in windows {
             try owned(item, by: window.pid)
             let fields = try attributes(item, [kAXRoleAttribute,kAXSubroleAttribute,kAXModalAttribute,
                                                kAXMinimizedAttribute,kAXPositionAttribute,kAXSizeAttribute])
-            guard let role = fields[kAXRoleAttribute] as? String, let frame = bounds(fields) else {
+            guard let role = fields[kAXRoleAttribute] as? String, let frame = Self.bounds(fields) else {
                 throw Failure.stale
             }
             let subrole = fields[kAXSubroleAttribute] as? String ?? ""
+            // macOS retains the old screen frame when a finished document
+            // is in the Dock. It cannot be the selected on-screen window.
+            if Policy.inDock(role:role,subrole:subrole,modal:fields[kAXModalAttribute] as? Bool,
+                             minimized:fields[kAXMinimizedAttribute] as? Bool) {continue}
+            let index=candidates.count
+            candidates.append(item)
+            // AppKit exposes nonmodal utility panels alongside a document.
+            // Retain their geometry to detect ambiguity. Never operate on one.
+            if Policy.nonmodalSibling(role:role,subrole:subrole,modal:fields[kAXModalAttribute] as? Bool,
+                                      frame:frame,selected:window.bounds) {
+                frames.append(frame)
+                continue
+            }
             try Policy.checkNode(role: role, subrole: subrole, protected: false,
                                  modal: fields[kAXModalAttribute] as? Bool == true, labels: [])
             if role == kAXWindowRole, subrole == kAXStandardWindowSubrole,
@@ -154,7 +308,7 @@ actor WindowWorkspaceAX {
         }
         let index = try window.pair(frames)
         guard standard.contains(index) else { throw Failure.stale }
-        let target = Handle(element: windows[index])
+        let target = Handle(element: candidates[index])
         if let pinned, pinned != target { throw Failure.stale }
         pinned = target
         return target.element
@@ -169,21 +323,23 @@ actor WindowWorkspaceAX {
     private func scan(_ window: Policy.Window) throws -> [Entry] {
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(1500))
         let root = try resolve(window)
-        var queue = [(root, false)]
+        var queue: [(AXUIElement, Bool, Handle?)] = [(root, false, nil)]
         var entries = [Entry]()
         var seen = Set<Handle>()
         var cursor = 0
         while cursor < queue.count {
             guard ContinuousClock.now < deadline else { throw Failure.stale }
-            let (element, inherited) = queue[cursor]
+            let (element, inherited, parent) = queue[cursor]
             cursor += 1
             let identity = Handle(element: element)
             guard seen.insert(identity).inserted else { throw Failure.stale }
             let node = try inspect(element, root: root, window: window, inherited: inherited)
-            if let control = node.control { entries.append(Entry(identity: identity, control: control)) }
+            if let control = node.control {
+                entries.append(Entry(identity: identity, control: control, parent: parent))
+            }
             // A partial tree could conceal a sheet or a private input.
             guard node.children.count <= 512 - queue.count else { throw Failure.unsupported }
-            queue.append(contentsOf: node.children.map { ($0, node.restricted) })
+            queue.append(contentsOf: node.children.map { ($0, node.restricted, identity) })
         }
         // A complete, verified window can contain only a canvas. The caller
         // may read its pixels but will get no addressable AX controls.
@@ -214,13 +370,19 @@ actor WindowWorkspaceAX {
     }
 
     private func inspect(_ element: AXUIElement, root: AXUIElement,
-                         window: Policy.Window, inherited: Bool) throws -> Node {
+                         window: Policy.Window, inherited: Bool, titleOnly: Bool = false) throws -> Node {
         try owned(element, by: window.pid)
         let isRoot = CFEqual(root, element)
         var names = [kAXRoleAttribute,kAXSubroleAttribute,kAXTitleAttribute,kAXDescriptionAttribute,
                      kAXIdentifierAttribute,kAXHelpAttribute,kAXPlaceholderValueAttribute,kAXModalAttribute,
-                     kAXPositionAttribute,kAXSizeAttribute,kAXChildrenAttribute,kAXEnabledAttribute,
-                     kAXOrientationAttribute,kAXWindowAttribute,kAXTopLevelUIElementAttribute]
+                     kAXPositionAttribute,kAXSizeAttribute,kAXEnabledAttribute]
+        if titleOnly {
+            guard isRoot else { throw Failure.stale }
+            names.append(kAXMinimizedAttribute)
+        } else {
+            names += [kAXChildrenAttribute,kAXOrientationAttribute,kAXWindowAttribute,
+                      kAXTopLevelUIElementAttribute,kAXParentAttribute]
+        }
         // Some providers advertise supplementary protection and sheet flags.
         // Only read provider-advertised extensions via the public AX API.
         var raw: CFArray?
@@ -239,7 +401,7 @@ actor WindowWorkspaceAX {
                                      placeholder: fields[kAXPlaceholderValueAttribute] as? String ?? "",
                                      identifier: fields[kAXIdentifierAttribute] as? String ?? "",
                                      help: fields[kAXHelpAttribute] as? String ?? "",
-                                     bounds: bounds(fields) ?? .null,
+                                     bounds: Self.bounds(fields) ?? .null,
                                      enabled: fields[kAXEnabledAttribute] as? Bool == true,
                                      vertical: fields[kAXOrientationAttribute] as? String == kAXVerticalOrientationValue,
                                      restrictedAncestor: inherited)
@@ -250,9 +412,26 @@ actor WindowWorkspaceAX {
         if isRoot {
             guard role == kAXWindowRole, subrole == kAXStandardWindowSubrole,
                   Policy.matches(control.bounds, window.bounds) else { throw Failure.stale }
+            if titleOnly {
+                guard fields[kAXModalAttribute] as? Bool == false,
+                      fields[kAXMinimizedAttribute] as? Bool != true else { throw Failure.stale }
+                return Node(children: [], control: control, restricted: control.restricted)
+            }
         } else {
-            guard role != kAXWindowRole, let owner = handle(fields[kAXWindowAttribute]), CFEqual(root, owner)
-            else { throw Failure.stale }
+            guard role != kAXWindowRole else {throw Failure.stale}
+            if let value=fields[kAXWindowAttribute] {
+                guard let owner=handle(value),CFEqual(root,owner) else {throw Failure.stale}
+            } else {
+                // A Metal board may report only an AXParent. AppKit can
+                // insert a content view between the group and its window.
+                // The group itself is never actionable.
+                guard role == kAXGroupRole,let parent=handle(fields[kAXParentAttribute]) else {throw Failure.stale}
+                if !CFEqual(parent,root) {
+                    try owned(parent,by:window.pid)
+                    let ancestor=try attributes(parent,[kAXWindowAttribute])
+                    guard let outer=handle(ancestor[kAXWindowAttribute]),CFEqual(outer,root) else {throw Failure.stale}
+                }
+            }
             if let top = fields[kAXTopLevelUIElementAttribute] {
                 guard let container = handle(top), CFEqual(root, container) else { throw Failure.stale }
             }
@@ -308,7 +487,7 @@ actor WindowWorkspaceAX {
         }
     }
 
-    private func bounds(_ fields: [String: Any]) -> CGRect? {
+    private static func bounds(_ fields: [String: Any]) -> CGRect? {
         guard let origin = fields[kAXPositionAttribute], let dimensions = fields[kAXSizeAttribute],
               CFGetTypeID(origin as CFTypeRef) == AXValueGetTypeID(),
               CFGetTypeID(dimensions as CFTypeRef) == AXValueGetTypeID() else { return nil }

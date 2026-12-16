@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+umask 077
+cd -P "$(/usr/bin/dirname "$0")"
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME="$PWD" CFFIXED_USER_HOME="$PWD" \
+  TMPDIR="$PWD/tmp/" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 HF_HUB_OFFLINE=1 \
+  /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+  "$PWD/runtime/bin/python" -IBu "$PWD/recognize.py"

@@ -11,6 +11,22 @@ import AssistantControl
                       binding:.init(raw,modifiers:mods),checked:checked,identity:row,enabled:true,
                       toolKey:LiveMenu.Binding.toolHint(raw,modifiers:mods))
     }
+    @Test func aLastRowOutsideTheMenuBudgetCannotProveUniqueness() {
+        let first=item(["Format","Emphasis"],"b",mods:0,row:4)
+        let last=item(["Format","Bold"],"b",mods:0,row:119)
+        // One single-row menu and three full 120-row menus precede this one.
+        // Seven of the last eight rows fit. The eighth might bind the same key.
+        for priority in [false,true] {
+            let end=LiveMenu.menuSliceEnd(offset:112,count:120,priority:priority,visited:473)
+            #expect(end==119)
+            #expect(!LiveMenu.unambiguous(first,in:[first],complete:end==120))
+            let exact=LiveMenu.menuSliceEnd(offset:112,count:120,priority:priority,visited:472)
+            #expect(exact==120)
+            #expect(LiveMenu.unambiguous(first,in:[first],complete:exact==120))
+            #expect(!LiveMenu.unambiguous(first,in:[first,last],complete:exact==120))
+        }
+    }
+
     @Test func bareToolsUseTheirExactMenuWithoutTyping() async throws {
         let push=item(["Tools","Solid Tools","Push/Pull"])
         let box=item(["Draw","Shapes","Rectangle"],"r",row:2)
@@ -104,6 +120,101 @@ import AssistantControl
         let tab=item(["Window","Show Next Tab"],"]",mods:1)
         #expect(tab.offered && !tab.backgroundEligible)
         #expect(LiveMenu.index(of:.newTab,in:[item(["Fichier","Nouvel onglet"],"t",mods:0)],pid:89)==0)
+    }
+    @Test func localizedCommandsKeepTheirSafetyChecksAfterRemapping() {
+        for (root,label) in [("ファイル","閉じる"),("ファイル","現在のファイルを削除"),("編集","削除"),
+                             ("檔案","關閉"),("檔案","將目前檔案丟到垃圾桶"),("編輯","刪除")] {
+            let action=item([root,label],"k",mods:3)
+            #expect(!action.offered && !action.backgroundEligible)
+        }
+        let actions=["コピー","カット","ペースト","取り消す","やり直す"].map {item(["編集",$0],"g",mods:0)}
+            + ["拷貝","剪下","貼上","還原","重做"].map {item(["編輯",$0],"g",mods:0)}
+        for action in actions {
+            #expect(action.offered && action.needsEditorContext && !action.backgroundEligible)
+        }
+        #expect(!item(["ファイル","閉じる"],"w",mods:0).offered)
+        #expect(!item(["編集","コピー"],"c",mods:0).backgroundEligible)
+        #expect(!item(["檔案","打開⋯"],"o",mods:0).backgroundEligible)
+        #expect(item(["編集","すべてを選択"],"a",mods:0).needsEditorContext)
+        #expect(item(["編輯","全選"],"a",mods:0).needsEditorContext)
+        let safe=item(["再生","プレイリストを繰り返し再生"],"g",mods:0)
+        for goal in ["","コピー"] {
+            #expect(WindowMenuSurface.options(actions+[safe],pid:89,goal:goal)==[safe])
+        }
+    }
+    @Test func localizedEditorAndFileActionsKeepTheSameSemanticsWhenRemapped() {
+        for path in [["Arquivo","Salvar"],["Arquivo","Salvar como…"],["ファイル","保存"],
+                     ["ファイル","別名で保存…"],["Arquivo","Abrir Recentes","Example"],
+                     ["Arquivo","Mais","Documentos Recentes","Draft"]] {
+            let action=item(path,"g",mods:3)
+            #expect(!action.offered && !action.backgroundEligible)
+        }
+        for label in ["Colar","Desfazer","Refazer"] {
+            let action=item(["Editar",label],"k",mods:0)
+            #expect(action.offered && action.needsEditorContext && !action.backgroundEligible)
+        }
+        for label in ["Fett","Kursiv","Unterstrichen","Negrito","Itálico","Sublinhado"] {
+            let action=item(["Format",label],"k",mods:0)
+            #expect(action.offered && action.needsEditorContext)
+        }
+    }
+    @Test func recentDocumentsAndPlaylistTitlesStayPrivateAtAnyDepth() {
+        for branch in ["最近使った項目を開く","打開最近使用過的檔案","ウインドウ","視窗","Playlist","プレイリスト","播放列表"] {
+            for path in [[branch,"Draft"],["File",branch,"Draft"],["File","More",branch+"…","Draft"]] {
+                let row=item(path,"d",mods:0)
+                #expect(!row.offered && !row.backgroundEligible)
+                #expect(LiveMenu.choices([row],pid:89,goal:"Draft",includeBindings:true).isEmpty)
+            }
+        }
+    }
+    @Test func menuResolutionRechecksTheExactInactiveRecipientBeforeDelivery() throws {
+        let selected=WindowWorkspace.Choice(id:10,pid:89,name:"Document")
+        let sibling=WindowWorkspace.Choice(id:11,pid:89,name:"Document")
+        var current=selected, active=false, deliveries=[Int]()
+        func attempt(_ change:() -> Void) throws {
+            try LiveMenu.submitBehind(expected:selected,recipient:{
+                guard !active else {throw WindowWorkspace.Failure.foreground}
+                return current
+            },resolve:{
+                change()
+                return 42
+            },press:{deliveries.append($0)})
+        }
+        #expect(throws:WindowWorkspace.Failure.stale) {try attempt {current=sibling}}
+        #expect(throws:WindowWorkspace.Failure.stale) {try attempt {}}
+        current=selected
+        #expect(throws:WindowWorkspace.Failure.foreground) {try attempt {active=true}}
+        #expect(deliveries.isEmpty)
+        active=false
+        try attempt {}
+        #expect(deliveries==[42])
+    }
+    @Test func cancellationDuringFinalMenuCheckPreventsDelivery() async {
+        let task=Task { @MainActor in
+            var pressed=false
+            do {
+                try LiveMenu.submitBehind(expected:10,recipient:{
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return 10
+                },resolve:{42},press:{_ in pressed=true})
+                Issue.record("Expected cancellation before pressing the menu")
+            } catch is CancellationError {
+                #expect(!pressed)
+            } catch {
+                Issue.record(error)
+            }
+        }
+        await task.value
+    }
+    @Test func unconfirmedMenuDeliveryIsNeverReplayed() {
+        var presses=0
+        #expect(throws:WindowWorkspace.Failure.uncertain) {
+            try LiveMenu.submitBehind(expected:10,recipient:{10},resolve:{42}) { _ in
+                presses+=1
+                throw WindowWorkspace.Failure.uncertain
+            }
+        }
+        #expect(presses==1)
     }
 }
 #endif

@@ -1,86 +1,81 @@
-# Cloudy
+# Cloudy ☁️
 
-Cloudy lets you control your Mac by voice or keyboard. Ask it to arrange windows, explain a diagram or underline a heading. Give it a window to summarize while you keep typing in another app.
+**A second cursor for your Mac.** Ask Cloudy to explain something on screen, arrange a window, or play a game of chess while you finish a poster.
+
+[Visit Cloudy](https://cloudy-for-mac.netlify.app/) · [Build on your Mac](#build-on-your-mac) · [User guide](CLOUDY.md) · [Benchmarks](BENCHMARKS.md) · [Window tools](tools/WindowMCP/README.md)
+
+[![Three illustrated steps showing Cloudy’s model picker, a voice command and two windows side by side](Website/assets/cloudy-guide.webp)](https://cloudy-for-mac.netlify.app/#how-it-works)
+
+## Try it
+
+| Say this | How to try it |
+| --- | --- |
+| “Show me where to change the font.” | Pick **Guide**. Cloudy can point to a control while you do the clicking. |
+| “Summarize this window in three points.” | Pick **Private**, choose an open window and review what the selected model can see. |
+| “Play chess while I work.” | Open Apple Chess, start a game and select **Background**. Install the optional Stockfish engine first. |
+| “Put Chrome on the left half.” | Choose **Foreground** for desktop control. Moving the mouse or typing can interrupt a foreground task. |
+| “Underline that heading.” | With the document visible, ask for an on-screen annotation to leave the document unchanged. |
+
+Background jobs can use up to four supported apps at once, one process per job. Keep the target windows open and unminimized. Two browser tabs in one process cannot run independently. Some apps expose too few controls to work in the background.
+
+## Choose how to run it
 
 <p align="center">
-  <a href="Website/README.md"><img src="Website/cover.webp" width="600" alt="Cloudy hears a request, works across four windows and celebrates"></a>
+  <a href="Website/assets/cloudy-settings.webp"><img src="Website/assets/cloudy-settings.webp" width="580" alt="Full Cloudy settings window showing the cloud mascot, model cards, sidebar and motion option"></a>
 </p>
 
-[Explore the interactive comic](Website/README.md) · [User guide](CLOUDY.md) · [Window tools](tools/WindowMCP/README.md)
+* **ChatGPT plan** uses a signed-in Codex CLI. Check for **Signed in** in Welcome. Requests and any selected screen context go to OpenAI under your plan limits.
+* **Fully local** runs a downloaded Qwen model on this Mac. You can also connect an existing local server. See [local setup and storage](docs/local-setup.md).
+* **API providers** can use your own key. Choose **Settings → Agents → Models → Add model** to fetch compatible models. Check the destination before sharing windows.
 
-To play the comic offline, open [Website/index.html](Website/index.html) in your browser and choose **Play comic**.
+Cloudy uses local speech by default. [Parakeet v3](CLOUDY.md#choose-how-cloudy-listens) is optional. Hosted speech is a separate, billed choice. **Private** limits which window Cloudy can share. A hosted model still receives the selected content.
 
 ## Build on your Mac
 
-Use an Apple silicon Mac with macOS 26+, Swift 6.2+, Apple Command Line Tools and Python 3.9+. Node 20+ is optional and lets one MCP client manage several windows through a single adapter.
+Cloudy is a source build for Apple silicon, macOS 26 or newer, Swift 6.2+, Apple Command Line Tools and Python 3.9+. The optional Parakeet setup needs Python 3.12 and uv. For one MCP client across multiple windows, use Node 20+.
 
-**With Xcode**, open `DesktopAssistant.xcodeproj`, select your development team for both the app and helper, then run the **DesktopAssistant** scheme.
+1. Clone Cloudy and fetch the pinned speaker-matching dependency. This downloads model files from Hugging Face.
 
-**With Terminal**, the build script expects one Apple Development signing identity. Create `Configuration/Team.local.xcconfig` and set `DEVELOPMENT_TEAM` to your ten-character team ID. Keep this file local. Run these commands from the repository root.
+   ```sh
+   git clone https://github.com/sonukumar-87/Cloudy.git
+   cd Cloudy
+   python3 -IB tools/fetch_speaker_model.py --fetch
+   python3 -IB tools/verify_project.py
+   ```
 
-```sh
-python3 -IB tools/verify_project.py
-tools/build-app --release
-open Build/Cloudy.app
-```
+2. Open `DesktopAssistant.xcodeproj`, select your development team for the app and helper, then run the **DesktopAssistant** scheme. To use Terminal instead, create `Configuration/Team.local.xcconfig` with `DEVELOPMENT_TEAM = YOUR_TEAM_ID`. The script expects one matching Apple Development identity.
+
+   ```sh
+   tools/build-app --release
+   open Build/Cloudy.app
+   ```
+
+3. Pick a model and a work mode in Welcome. Check the open shortcut shown there. Tap it to type, or hold it until you see the mic indicator, speak and release. The default is Control Space when available.
+4. Review **Screen access** before using desktop control. Foreground tasks can share an entire display with your planner. Say **Hold on** to pause or **Stop** to cancel. Double Escape stops all jobs when keyboard monitoring is available.
 
 <details>
-<summary>Check the build and run tests without a signing identity</summary>
+<summary>Check the project without signing a Mac app</summary>
 
 ```sh
 python3 -IB tools/verify_project.py
 tools/build-app --unsigned --release
-tools/swift-local test
+tools/swift-local test --no-parallel
 tools/swift-local test --package-path Packages/Control
+python3 -IB tools/benchmark-report.py
 ```
 
-The unsigned build verifies the bundle layout in `.build/UnsignedApp/Cloudy.app`. Use a signed build for everyday use.
+The unsigned build checks layout in `.build/UnsignedApp/Cloudy.app`. A signed app is needed for normal use. Tests that need private recordings, local models or Mac permissions have separate prerequisites.
 
 </details>
 
-## Your first task
+## Learn more
 
-### 1. Choose a model
+[Voice commands](CLOUDY.md#using-voice-for-several-tasks) · [Working in an office](CLOUDY.md#in-a-shared-office) · [Shortcuts](CLOUDY.md#keyboard-shortcuts) · [Window agents and MCP](CLOUDY.md#connect-an-mcp-client) · [Screen sharing](CLOUDY.md#what-the-agent-sees)
 
-For a local setup, start Ollama with a downloaded vision model. In Cloudy, open **Settings → Agents → Add model** and choose **Ollama**. Click **Fetch models**, select your model and check **Model accepts images**. Select **Use for the main bar**, then click **Save**.
+The [benchmark report](BENCHMARKS.md) separates model response, app interaction and speech recognition. It includes failed attempts and reproduction steps. Latency varies with the Mac, model and task.
 
-<p align="center">
-  <img src="Website/assets/add-model.png" width="420" alt="Cloudy’s Add a model panel with Ollama selected, Fetch models and the main bar option">
-</p>
+## Credits
 
-For OpenAI, add your key in **Settings → General**. Hosted services may receive prompts, audio and screen content. See [model setup](CLOUDY.md#models-and-local-inference) for other providers.
+Made by [Sonu Kumar](https://www.linkedin.com/in/sonu-k-99a860354/). Inspired by OpenAI’s Skydive and the independent [OpenSkydive](https://github.com/Mars-CRM-Agent/OpenSkydive) project. Cloudy is an independent project.
 
-### 2. Ask by voice or keyboard
-
-Choose **Screen access…** in the main bar and review the requested permissions. Desktop tasks can send the entire active display to your model, so move sensitive content out of view first.
-
-Type **Open Calculator** and press **Return**. To try voice, tap the mic once, say **Open Notes** and watch for the level bars and live caption.
-
-Say **Hold on** to pause, **Continue** to resume or **Stop** to cancel the task. **Stop listening** turns off voice input.
-
-### 3. Give Cloudy one window
-
-Leave a document open and unminimized. In **Settings → Agents**, expand **Work in the background**.
-
-<p align="center">
-  <img src="Website/assets/agents.png" width="470" alt="Cloudy’s Agents settings with an example local model and the Work in the background option">
-</p>
-
-Select the window and choose a model under **Run with**. Enter **Summarize the visible text in three points** and click **Run task**. Cloudy shares that window’s image and text with the selected vision model. You can run up to four window sessions, one per app. Some apps expose fewer controls in the background.
-
-## Quick fixes
-
-| What you see | What to try |
-| --- | --- |
-| No models appear | Start the local server and check that a model is installed. Click **Fetch models** again. |
-| No mic signal | Check mute, click the cloud and choose **Retry mic**. |
-| A window is missing | Restore it from the Dock and click **Refresh windows**. |
-| Desktop control pauses | Check **Screen access** for missing permissions. Using your mouse or keyboard also pauses Cloudy. |
-
-## Guides and credits
-
-[Voice controls](CLOUDY.md#using-voice-for-several-tasks) · [Keyboard shortcuts](CLOUDY.md#keyboard-shortcuts) · [What Cloudy sees](CLOUDY.md#what-the-agent-sees) · [Connect an MCP client](CLOUDY.md#connect-an-mcp-client)
-
-Voice matching uses WeSpeaker, wrapped by pyannote and converted to Core ML by Fluid Inference. See the [model attribution](App/Resources/VoiceMatch/Attribution.txt) and [CC BY 4.0 license](App/Resources/VoiceMatch/LICENSE).
-
-The [window tool notices](tools/WindowMCP/CloudyWindowNotices.txt) credit the OpenSkydive contributors and list the bundled dependencies and their licenses.
+See the [window tool notices](tools/WindowMCP/CloudyWindowNotices.txt), [speaker model attribution](App/Resources/VoiceMatch/Attribution.txt), [Parakeet credit](tools/local-speech/NOTICE.md), [local model sources](docs/local-setup.md) and [site credits](Website/README.md).

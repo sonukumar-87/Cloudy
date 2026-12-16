@@ -34,7 +34,7 @@ struct CaptionBoundary {
             }
         }
         if final && valid { through=range.end }
-        let words=String(text[start...].characters.prefix(8192)).trimmingCharacters(in:.whitespacesAndNewlines)
+        let words=String(text[start...].characters).trimmingCharacters(in:.whitespacesAndNewlines)
         return words.contains(where:{$0.isLetter || $0.isNumber}) ? words : nil
     }
 }
@@ -87,6 +87,28 @@ struct CaptionAudio {
             end+=1
         }
     }
+    func pcm(_ span:Range<Int>) -> Data? {
+        guard !span.isEmpty,span.lowerBound>=max(0,through,end-capacity),span.upperBound<=end else {return nil}
+        let a=span.lowerBound%capacity
+        let first=min(span.count,capacity-a)
+        var result=Data(capacity:span.count*2)
+        samples.withUnsafeBytes { bytes in
+            result.append(contentsOf:bytes[a*2..<(a+first)*2])
+            if first<span.count {result.append(contentsOf:bytes.prefix((span.count-first)*2))}
+        }
+        return result
+    }
+    func quietest(in span:Range<Int>)->Int {
+        let block=320
+        guard span.count>block,span.lowerBound>=max(end-capacity,through),span.upperBound<=end else {return span.upperBound}
+        var least=Int.max,cut=span.upperBound
+        for i in stride(from:span.lowerBound,through:span.upperBound-block,by:block) {
+            var energy=0
+            for j in i..<(i+block) {energy+=abs(Int(samples[j%capacity]))}
+            if energy<=least {least=energy;cut=i+block/2}
+        }
+        return cut
+    }
     static func sampleRange(_ range:CMTimeRange) -> Range<Int>? {
         guard range.isValid,range.start.isNumeric,range.start >= .zero,range.end.isNumeric,range.duration > .zero else {return nil}
         let from=Int(CMTimeConvertScale(range.start,timescale:16000,method:.roundTowardZero).value)
@@ -115,26 +137,199 @@ struct CaptionAudio {
     }
 }
 
+/// Apple can finalize part of a sentence without a pause. Keep those
+/// committed ranges separate from the replaceable, provisional suffix.
+struct DictationTurn {
+    struct Segment {
+        let words:String
+        let samples:Range<Int>
+    }
+    private var pending:Segment?
+    // Some native ranges end just before the last voiced detector window.
+    private static let tolerance=VoiceExcerpt.rate/10
+    private var cuts:[(voice:Int,end:Int)] = []
+    private var previewEnd=0
+    private var through=0
+    private var waitingSince:ContinuousClock.Instant?
+
+    mutating func pause(signalEnd:Int,through end:Int) -> Segment? {
+        cuts.append((signalEnd,end))
+        if cuts.count>32 {cuts.removeFirst()}
+        guard let pending,pending.samples.upperBound+Self.tolerance>=signalEnd else {return nil}
+        return finished(through:end)
+    }
+    // A noisy tail may extend past the last recognized word. Once the
+    // analyzer has drained this pause, do not strand an earlier final.
+    mutating func finished(through end:Int) -> Segment? {
+        guard let pending,pending.samples.upperBound<=end,previewEnd<=pending.samples.upperBound else {return nil}
+        return take()
+    }
+    // Continuous noise may conceal every acoustic endpoint. Require both
+    // clocks to advance, so one burst of buffered audio can't fire a task.
+    mutating func recoverFinal(through end:Int,at now:ContinuousClock.Instant = .now) -> Segment? {
+        guard let waitingSince,waitingSince.duration(to:now) >= .seconds(2),
+              end-through>=VoiceExcerpt.rate*2 else {return nil}
+        return finished(through:end)
+    }
+    private mutating func take() -> Segment? {
+        defer {pending=nil;previewEnd=0;waitingSince=nil}
+        return pending
+    }
+    mutating func receive(_ words:String,samples:Range<Int>,final:Bool,
+                          inSpeech:(String,Int)->Bool) -> (committed:[Segment],preview:Segment?) {
+        let end=samples.upperBound
+        guard end>through else {return ([],nil)}
+        var ready=[Segment]()
+        let start=max(through,samples.lowerBound)
+        // A later turn can arrive before our finalize call returns.
+        if let cut=cuts.last(where:{$0.end<=start}),let pending,
+           pending.samples.upperBound<=cut.end {
+            if let earlier=finished(through:cut.end) {
+                ready.append(earlier)
+            } else {
+                // An unresolved preview superseded this prefix. Retire
+                // its range so a late final cannot displace the new turn.
+                _=take()
+                through=cut.end
+            }
+        }
+        cuts.removeAll{$0.end<=start}
+        // An interruption can hold work on preview, but only its final
+        // may displace the pending request or publish the control.
+        if final || pending != nil {
+            let tail=SpokenInstruction(words)
+            let plan=tail.plan
+            let control=plan == .cancel || plan == .clear || plan == .end || plan == .pause
+            let literal=control && (pending.map {
+                SpeechPhrase.literalControl(after:$0.words,tail:tail,gap:start-$0.samples.upperBound)
+            } ?? false)
+            if control && !literal {
+                let interrupt=Segment(words:words,samples:start..<end)
+                _=inSpeech(words,end)
+                if !final {previewEnd=end;return (ready,interrupt)}
+                through=end
+                _=take()
+                ready.append(interrupt)
+                return (ready,nil)
+            }
+        }
+        let prefix=pending.map{$0.words+" "} ?? ""
+        // Timed runs were already trimmed in CaptionBoundary. Never remove
+        // a repeated word from two distinct, non-overlapping audio ranges.
+        // Keep one byte beyond the intent limit so an oversized turn is
+        // rejected whole. Never execute a truncated command.
+        let joined=prefix+words
+        let bounded=joined.utf8.count>8192 ? String(decoding:joined.utf8.prefix(8193),as:UTF8.self) : joined
+        let segment=Segment(words:bounded,samples:(pending?.samples.lowerBound ?? start)..<end)
+        let active=inSpeech(segment.words,end)
+        if !final {previewEnd=end;return (ready,segment)}
+        through=end
+        pending=segment
+        let cut=cuts.first(where:{$0.end>=end})
+        let waiting=cut.map{end+Self.tolerance<$0.voice} ?? active
+        if waiting {
+            waitingSince = .now
+            return (ready,segment)
+        } else if let complete=take() {ready.append(complete)}
+        return (ready,nil)
+    }
+}
+
 /// A provisional caption can never invoke a desktop action.
-/// Use only speech assets that macOS already has on this machine.
+/// Each session uses one recognizer. All recognizers share the same 16 kHz timeline.
 @MainActor final class VoiceCaption {
-    private let stream = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy:.bufferingNewest(100))
+    private let stream = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy:.bufferingOldest(512))
     private var worker:Task<Void,Never>?
     private var analyzer:SpeechAnalyzer?
+    private var deferredPause:Int?
     private var resampler=VoiceResampler()
     private var audio=CaptionAudio()
     private var nextSample:Int64 {Int64(audio.end)}
     private var boundary = CaptionBoundary()
+    private var turn=DictationTurn()
+    var inSpeech:(String,Int)->Bool = {_,_ in false}
+    let locale:Locale
+    struct Hosted {
+        let profile:UUID
+        let allowed:@MainActor ()->Bool
+    }
+    private let local:LocalCaptionStream?
+    private let cloud:CloudLiveCaption?
+    let hosted:Hosted?
+    let engine:LocalSpeechEngine
+    private(set) var failureReason="Mac dictation stopped. Check the language under System Settings › Keyboard › Dictation."
+    init(locale:Locale = .current,hosted:Hosted?=nil,engine:LocalSpeechEngine?=nil,
+         injected:LocalCaptionStream?=nil) {
+        self.locale=locale
+        self.hosted=hosted
+        self.engine=engine ?? LocalSpeechEngine.current(locale)
+        cloud=hosted.map{CloudLiveCaption(profile:$0.profile,allowed:$0.allowed)}
+        if hosted != nil {local=nil}
+        else if let injected {local=injected}
+        else if self.engine == .parakeet {local=LocalCaptionStream()}
+        else {local=nil}
+    }
+    func beganSpeech(at sample:Int) {
+        local?.begin(sample)
+        cloud?.begin(sample)
+    }
+    func discardNoise(through end:Int) {
+        local?.discard(through:end)
+        cloud?.discard(through:end)
+    }
+    private func receiveRecognized(_ text:String,_ final:Bool,_ excerpt:VoiceExcerpt?,_ end:Int) {
+        guard state == .ready,attached else {return}
+        if !final && !inSpeech(text,end) {return}
+        update(text,final,excerpt,end)
+    }
+    struct Recognition:Equatable,Sendable {
+        enum Model:Sendable {case dictation,speech}
+        let model:Model
+        let locale:Locale
+        var modelLabel:String {model == .dictation ? "Apple Dictation" : "Apple Speech"}
+        var localeLabel:String {
+            Locale.current.localizedString(forIdentifier:locale.identifier) ?? locale.identifier
+        }
+    }
+    nonisolated static func selectRecognition(locale:Locale,dictation:[Locale],speech:[Locale],
+                                dictationMatch:Locale?,speechMatch:Locale?) -> Recognition? {
+        let choices=dictation.map{Recognition(model:.dictation,locale:$0)} +
+                    speech.map{Recognition(model:.speech,locale:$0)}
+        // Region overrides (en_US@rg=inzzzz) live on Locale, not Language.
+        // Compare across both installed models before considering equivalents.
+        func matches(_ a:Locale,_ b:Locale) -> Bool {
+            a.language.languageCode == b.language.languageCode &&
+                a.region == b.region && a.language.script == b.language.script
+        }
+        if let match=choices.first(where:{matches($0.locale,locale)}) {return match}
+        if let dictationMatch,let installed=dictation.first(where:{matches($0,dictationMatch)}) {
+            return Recognition(model:.dictation,locale:installed)
+        }
+        if let speechMatch,let installed=speech.first(where:{matches($0,speechMatch)}) {
+            return Recognition(model:.speech,locale:installed)
+        }
+        if locale.region?.identifier=="IN",let india=choices.first(where:{matches($0.locale,Locale(identifier:"en_IN"))}) {return india}
+        return choices.first{$0.locale.language.languageCode?.identifier=="en"}
+    }
+    nonisolated static func installedRecognition(locale:Locale = .current) async -> Recognition? {
+        let dictation=await DictationTranscriber.installedLocales
+        let speech=await SpeechTranscriber.installedLocales
+        return await selectRecognition(locale:locale,dictation:dictation,speech:speech,
+            dictationMatch:DictationTranscriber.supportedLocale(equivalentTo:locale),
+            speechMatch:SpeechTranscriber.supportedLocale(equivalentTo:locale))
+    }
     var ready:()->Void = {}
     var failed:()->Void = {}
     var update:(String,Bool,VoiceExcerpt?,Int?)->Void = {_,_,_,_ in}
     private static let format = AVAudioFormat(commonFormat:.pcmFormatInt16,sampleRate:16000,channels:1,interleaved:false)
     private enum State {case cold, preparing, ready, failed, stopped}
     private var state:State = .cold
+    private var finishingHeld=false
     private var attached=false
     private func becameReady() {
         guard state == .preparing else {return}
         state = .ready
+        if let end=deferredPause {deferredPause=nil;finalize(through:end)}
         MicTrace.shared.event("decoder_prepared")
         if attached {ready()}
     }
@@ -158,24 +353,35 @@ struct CaptionAudio {
     func prepare() {
         guard state == .cold else {return}
         state = .preparing
+        if let local {
+            failureReason="Local recognition stopped. Check the model in Settings › Voice or choose Apple Speech."
+            local.ready={ [weak self] in self?.becameReady() }
+            local.failure={ [weak self] in self?.unavailable() }
+            local.output={ [weak self] in self?.receiveRecognized($0,$1,$2,$3) }
+            local.prepare()
+            return
+        }
+        if let cloud {
+            cloud.failure={ [weak self] reason in self?.failureReason=reason;self?.unavailable() }
+            cloud.output={ [weak self] in self?.receiveRecognized($0,$1,$2,$3) }
+            becameReady()
+            return
+        }
         let inputs = stream.stream
+        let requested=locale
         worker = Task { [weak self] in
             guard let format = Self.format else {self?.unavailable();return}
             // A live session can last hours. Use the installed progressive
             // long dictation preset, with our sample-aligned pause endpoint
             // for short commands. Only one decoder consumes the mic.
-            let dictation = await DictationTranscriber.installedLocales
-            let selected = await DictationTranscriber.supportedLocale(equivalentTo:.current)
-            let available = await SpeechTranscriber.installedLocales
-            let preferred = await SpeechTranscriber.supportedLocale(equivalentTo:.current)
+            let selected=await Self.installedRecognition(locale:requested)
             guard !Task.isCancelled else {return}
-            let language = dictation.first(where:{$0 == selected}) ??
-                (available.contains(where:{$0 == preferred}) ? nil : dictation.first(where:{$0.language.languageCode?.identifier == "en"}))
+            guard let selected else {self?.unavailable();return}
             do {
-                if let language {
+                if selected.model == .dictation {
                     var preset = DictationTranscriber.Preset.progressiveLongDictation
                     preset.attributeOptions.insert(.audioTimeRange)
-                    let t = DictationTranscriber(locale:language,preset:preset)
+                    let t = DictationTranscriber(locale:selected.locale,preset:preset)
                     let a = SpeechAnalyzer(modules:[t])
                     self?.analyzer = a
                     try await a.prepareToAnalyze(in:format)
@@ -187,10 +393,10 @@ struct CaptionAudio {
                         guard !Task.isCancelled else {break}
                         self?.emit(result.text,range:result.range,final:result.isFinal)
                     }
-                } else if let fallback = available.first(where:{$0 == preferred}) ?? available.first(where:{$0.language.languageCode?.identifier == "en"}) {
+                } else {
                     var preset = SpeechTranscriber.Preset.progressiveTranscription
                     preset.attributeOptions.insert(.audioTimeRange)
-                    let t = SpeechTranscriber(locale:fallback,preset:preset)
+                    let t = SpeechTranscriber(locale:selected.locale,preset:preset)
                     let a = SpeechAnalyzer(modules:[t])
                     self?.analyzer = a
                     try await a.prepareToAnalyze(in:format)
@@ -204,7 +410,7 @@ struct CaptionAudio {
                     }
                 }
             } catch {if !Task.isCancelled {MicTrace.shared.event("dictation_error",(error as NSError).code)}}
-            if !Task.isCancelled {self?.unavailable()}
+            if !Task.isCancelled,self?.finishingHeld != true {self?.unavailable()}
         }
     }
     private func emit(_ text:AttributedString,range:CMTimeRange,final:Bool) {
@@ -213,12 +419,25 @@ struct CaptionAudio {
         // the text boundary or the audio cursor past the next phrase.
         let span=CaptionAudio.sampleRange(range).flatMap { $0.upperBound <= audio.end ? $0 : nil }
         guard let words=boundary.portion(text,range:span == nil ? .invalid : range,final:final) else {return}
-        let excerpt=audio.excerpt(samples:span,final:final)
-        update(words,final,excerpt,span?.upperBound)
+        guard let span else {
+            update(words,final,nil,nil)
+            return
+        }
+        let result=turn.receive(words,samples:span,final:final,inSpeech:inSpeech)
+        for segment in result.committed {publish(segment,final:true)}
+        if let preview=result.preview {publish(preview,final:false)}
+    }
+    private func publish(_ segment:DictationTurn.Segment,final:Bool) {
+        let excerpt=audio.excerpt(samples:segment.samples,final:final)
+        update(segment.words,final,excerpt,segment.samples.upperBound)
     }
     func feed(_ bytes:Data,rate:UInt32) -> Range<Int> {
         let first=audio.end
         let input=resampler.convert(bytes,rate:rate)
+        if cloud != nil || local != nil {
+            audio.append(input)
+            return first..<audio.end
+        }
         guard !input.isEmpty,let format=Self.format,
               let block=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:AVAudioFrameCount(input.count)),
               let dst=block.int16ChannelData?[0] else {return first..<first}
@@ -228,18 +447,67 @@ struct CaptionAudio {
         block.frameLength=AVAudioFrameCount(input.count)
         let start=CMTime(value:nextSample,timescale:16000)
         audio.append(input)
-        stream.continuation.yield(AnalyzerInput(buffer:block,bufferStartTime:start))
+        guard case .enqueued=stream.continuation.yield(AnalyzerInput(buffer:block,bufferStartTime:start)) else {
+            unavailable()
+            return first..<first
+        }
         return first..<audio.end
     }
-    func finalizePause() {
-        guard let analyzer,nextSample>0 else {return}
+    func recoverFinal(signalEnd:Int=0) {
+        if let local {local.advance(&audio,signalEnd:signalEnd);return}
+        if let cloud {cloud.advance(&audio,signalEnd:signalEnd);return}
+        if let segment=turn.recoverFinal(through:audio.end) {publish(segment,final:true)}
+    }
+    // On key-up there will be no silence packets. Flush through the last
+    // submitted sample and wait for the same result stream as hands-free.
+    func releaseKey() async throws {
+        while state == .preparing {try await Task.sleep(for:.milliseconds(15))}
+        try Task.checkCancellation()
+        guard state == .ready else {throw CancellationError()}
+        if local != nil || cloud != nil {
+            finalizePause(signalEnd:audio.end)
+            try await local?.drain()
+            try await cloud?.drain()
+            return
+        }
+        guard let analyzer else {throw CancellationError()}
+        let end=audio.end
+        guard end>0 else {return}
+        finishingHeld=true
+        stream.continuation.finish()
+        try await analyzer.finalizeAndFinishThroughEndOfInput()
+        await worker?.value
+        guard state == .ready,!Task.isCancelled else {throw CancellationError()}
+        if let segment=turn.finished(through:end) {publish(segment,final:true)}
+    }
+    func finalizePause(signalEnd:Int) {
+        if let local {local.advance(&audio,signalEnd:signalEnd,final:true);return}
+        if let cloud {cloud.advance(&audio,signalEnd:signalEnd,final:true);return}
+        if let segment=turn.pause(signalEnd:signalEnd,through:audio.end) {publish(segment,final:true)}
+        if state == .preparing {deferredPause=audio.end;return}
+        finalize(through:audio.end)
+    }
+    private func finalize(through end:Int) {
+        guard let analyzer,end>0 else {return}
         // Pin the end to the last submitted sample of THIS pause, even
         // if recognition is behind or more speech arrives before the hop.
-        let last=CMTime(value:nextSample-1,timescale:16000)
-        Task {try? await analyzer.finalize(through:last)}
+        let last=CMTime(value:Int64(end)-1,timescale:16000)
+        Task { [weak self] in
+            do {
+                try await analyzer.finalize(through:last)
+                // Give the result stream a chance to deliver its queued tail.
+                await Task.yield()
+                guard let self,state == .ready,!finishingHeld,let segment=turn.finished(through:end) else {return}
+                publish(segment,final:true)
+            } catch {if !Task.isCancelled {MicTrace.shared.event("dictation_finalize_error")}}
+        }
     }
     func stop() {
         state = .stopped
+        local?.stop()
+        cloud?.stop()
+        turn=DictationTurn()
+        inSpeech={_,_ in false}
         ready = {};failed = {};update = {_,_,_,_ in}
         stream.continuation.finish()
         worker?.cancel()

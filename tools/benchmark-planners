@@ -1,0 +1,26 @@
+#!/bin/sh
+# Run the signed Debug app. It produces only synthetic observations.
+set -eu
+cd "$(dirname "$0")/.."
+case "${1:-}" in
+    "") set -- ;;
+    --include-codex) printf '%s\n' 'Includes metered ChatGPT subscription use for synthetic requests.' >&2 ;;
+    *) echo 'Usage: tools/benchmark-planners [--include-codex]' >&2; exit 2 ;;
+esac
+if /usr/bin/pgrep -x Cloudy >/dev/null; then echo 'Quit Cloudy before running this benchmark.' >&2; exit 2; fi
+if [ ! -x Build/Cloudy.app/Contents/MacOS/Cloudy ] ||
+    ! /usr/bin/strings Build/Cloudy.app/Contents/MacOS/Cloudy | /usr/bin/grep -Fq -- '--planner-benchmark'; then
+    echo 'Build a signed debug copy with tools/build-app first.' >&2
+    exit 2
+fi
+mkdir -p .build/Benchmarks
+out=$(mktemp -d "$PWD/.build/Benchmarks/run.XXXXXX")
+touch "$out/results.csv" "$out/diagnostic.txt"
+open -g -W --stdout "$out/results.csv" --stderr "$out/diagnostic.txt" Build/Cloudy.app --args --planner-benchmark "$@"
+cat "$out/results.csv"
+expected=6
+if [ "$#" -ne 0 ]; then expected=12; fi
+awk -F, -v expected="$expected" '
+NR==1 && $0!="provider,scenario,trial,pass,first_ms,total_ms,calls" {bad=1}
+NR>1 {if (NF!=7 || $4!="true") bad=1}
+END {if (expected+1!=NR) exit 2; if (bad) exit 1}' "$out/results.csv"

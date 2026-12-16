@@ -70,7 +70,7 @@ enum ModelService:String,CaseIterable,Identifiable {
                         Text("Provider").font(.headline)
                         Spacer()
                         Picker("Provider",selection:$service) {
-                            ForEach(ModelService.allCases) { item in
+                            ForEach(ModelService.allCases.filter{!hub.profiles.localOnly || $0.local || $0 == .custom}) { item in
                                 if item == .router || item == .custom {Divider()}
                                 Text(item.rawValue).tag(item)
                             }
@@ -109,7 +109,7 @@ enum ModelService:String,CaseIterable,Identifiable {
                         Text("Model").font(.headline)
                         Spacer()
                         Button(catalog.isEmpty ? "Fetch models":"Refresh models",action:fetch)
-                            .buttonStyle(SoftButton()).disabled(endpoint==nil || needsKey)
+                            .buttonStyle(SoftButton()).disabled(endpoint==nil || needsKey || (hub.profiles.localOnly && !keyless))
                             .accessibilityIdentifier("agents.fetch")
                     }
                     if !catalog.isEmpty {
@@ -192,6 +192,7 @@ enum ModelService:String,CaseIterable,Identifiable {
     private func invalidate() {catalog=[];picking=false;search="";entry.model="";issue=nil}
     private func fetch() {
         guard let endpoint,!busy else {return}
+        guard !hub.profiles.localOnly || endpoint.isLocal else {issue="Choose a server on this Mac.";return}
         issue=nil
         operation=Task {
             defer {operation=nil}
@@ -215,6 +216,7 @@ enum ModelService:String,CaseIterable,Identifiable {
         guard !busy,!inUse,(!isSelected || entry.vision),let endpoint else {return}
         var item=entry
         item.baseURL=endpoint.baseURL
+        guard !hub.profiles.localOnly || item.runsLocally else {issue="Choose a model that runs on this Mac.";return}
         if item.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {item.name=item.model}
         pending=true
         let reset=isSelected || useOnDesktop

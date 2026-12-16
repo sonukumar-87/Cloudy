@@ -7,6 +7,7 @@ import Carbon.HIToolbox
     private var handler: EventHandlerRef?
     private static let signature: OSType = 0x44415354
     public var onPress: ((ShortcutIntent) -> Void)?
+    public var onRelease: ((ShortcutIntent) -> Void)?
     public lazy var bank = ShortcutBank(add: { [weak self] chord, id in self?.add(chord, id) ?? false },
                                  remove: { [weak self] id in self?.remove(id) })
 
@@ -27,7 +28,11 @@ import Carbon.HIToolbox
             return MainActor.assumeIsolated {
                 guard signature == CarbonKeys.signature else { return OSStatus(eventNotHandledErr) }
                 let object = Unmanaged<CarbonKeys>.fromOpaque(ref).takeUnretainedValue()
-                if let intent = object.bank.press(keyID, down: down) { object.onPress?(intent) }
+                if down {
+                    if let intent = object.bank.press(keyID, down: true) { object.onPress?(intent) }
+                } else if let intent = object.bank.release(keyID) {
+                    object.onRelease?(intent)
+                }
                 return noErr
             }
         }

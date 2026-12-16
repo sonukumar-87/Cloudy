@@ -47,3 +47,9 @@ node_modules/
 *.mov
 *.mp4
 *.xcodeproj/project.xcworkspace/contents.xcworkspacedata
+*.mlmodelc/
+*.mlpackage/
+*.mlmodel
+*.onnx
+*.gguf
+*.safetensors

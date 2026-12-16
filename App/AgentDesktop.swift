@@ -58,6 +58,7 @@ enum AgentPolicy {
     private var motionContext:DesktopMotion?
     func includeMotion() {motionContext=DesktopMotion()}
     func discardMotion() {motionContext?.reset()}
+    func inkGeometry(in space: PictureSpace) -> AgentInkGeometry? { ink.geometry(in: space) }
     private let settings:SettingsStore
     private let ink:AgentInk
     private let marker:AgentCursor

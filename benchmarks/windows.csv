@@ -1,0 +1,7 @@
+run,model,dispatch,capture_ms,selection_ms,acceptance_ms,readback_ms,verified,focus_unchanged,pointer_activity
+fullnative3,cloudy-qwen,native,99,102,252,612,True,True,False
+fullnative3,cloudy-community,native,91,95,248,733,True,True,False
+fullinfer3,cloudy-qwen,inference,273,398,567,1110,True,True,False
+fullinfer3,cloudy-community,inference,190,332,503,1236,True,True,False
+fullinfer4,cloudy-qwen,inference,342,455,615,1142,True,True,True
+fullinfer4,cloudy-community,inference,256,402,568,1251,True,True,True

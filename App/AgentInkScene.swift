@@ -60,6 +60,27 @@ struct AgentInkWindow: Equatable {
     }
 }
 
+/// A transient projection of committed shapes in the current picture coordinates.
+/// No mark IDs, layer names, strings from the drawing, paths or pixels cross this boundary.
+struct AgentInkGeometry: Equatable, Sendable {
+    static let maxBytes = 384
+    static let maxBoxes = 8
+    let bounds: CGRect
+    let count: Int
+    let boxes: [CGRect]
+    let canvas: Bool
+
+    var prompt: String {
+        func box(_ r: CGRect) -> String {
+            "[\(Int(r.minX)),\(Int(r.minY)),\(Int(r.maxX)),\(Int(r.maxY))]"
+        }
+        let kind = canvas ? "canvas" : "desktop"
+        let line = "Visible Cloudy ink (\(kind), x1,y1,x2,y2) count \(count), bounds \(box(bounds)), newest first "
+            + boxes.map(box).joined(separator: " ")
+        return line.utf8.count <= Self.maxBytes ? line : ""
+    }
+}
+
 /// Value snapshots let a cancelled animation discard its entire proposed edit.
 @MainActor struct AgentInkScene {
     @MainActor struct Display {
@@ -87,6 +108,53 @@ struct AgentInkWindow: Equatable {
     var canvasCount: Int { displays.values.reduce(0) { $0 + $1.boards.count - 1 } }
 
     mutating func clear() { displays.removeAll() }
+
+    func geometry(in space: PictureSpace, ownersCurrent: Bool = true) -> AgentInkGeometry? {
+        guard let display = displays[space.displayID], display.space == space else { return nil }
+        let board = display.current
+        guard board.size == space.size, board.pending == nil,
+              ownersCurrent || !board.marks.contains(where: { $0.owner != nil }) else { return nil }
+        let area = CGRect(origin: .zero, size: space.size)
+        var bounds = CGRect.null
+        var count = 0
+        var boxes: [CGRect] = []
+        var masks: [CGRect] = []
+        func mask(_ rect: CGRect) {
+            // Bound both storage and work per mark. Merging can hide extra
+            // shapes, but an older erased shape can never reappear on overflow.
+            if masks.count < AgentInkGeometry.maxBoxes { masks.append(rect) }
+            else { masks[masks.count - 1] = masks[masks.count - 1].union(rect) }
+        }
+        // The renderer paints in insertion order. Walk backwards so a later
+        // eraser or cut cannot revive an earlier mark in the prompt. Prefer
+        // omitting a partially masked path to reporting stale coordinates.
+        for mark in board.marks.reversed() where !mark.hidden {
+            guard mark.offset.x.isFinite, mark.offset.y.isFinite else { return nil }
+            let frame = mark.frame.intersection(area)
+            guard !frame.isNull, !frame.isEmpty else { continue }
+            let covers: Bool
+            switch mark.content {
+            case .erase, .cut, .bitmap, .text:
+                mask(frame)
+                continue
+            case let .path(_, fill, stroke, width):
+                guard (fill?.alphaComponent ?? 0) > 0 ||
+                        (width > 0 && (stroke?.alphaComponent ?? 0) > 0) else { continue }
+                covers = fill?.alphaComponent == 1
+            case .platter:
+                covers = true
+            }
+            let obscured = masks.contains(where: { $0.intersects(frame) })
+            if covers { mask(frame) }
+            guard !obscured else { continue }
+            let box = frame.integral
+            count += 1
+            bounds = bounds.union(box)
+            if boxes.count < AgentInkGeometry.maxBoxes { boxes.append(box) }
+        }
+        guard count > 0 else { return nil }
+        return AgentInkGeometry(bounds: bounds, count: count, boxes: boxes, canvas: display.active != "desktop")
+    }
 
     mutating func interrupt(_ id: UInt32) {
         guard let key = displays[id]?.active else { return }

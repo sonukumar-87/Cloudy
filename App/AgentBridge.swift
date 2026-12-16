@@ -31,7 +31,15 @@ struct AgentBridgeRequest:Decodable,Sendable {
 struct AgentBridgeReply:Encodable,Sendable {
     let ok:Bool
     let text:String
-    var jpeg:String?=nil
+    let jpeg:String?
+    var receipt:WindowActionReceipt?
+    init(ok:Bool,text:String,jpeg:@autoclosure () -> String? = nil) {
+        self.ok=ok
+        self.text=text
+        // Only observe returns pixels to the MCP client. Defer base64 work
+        // until we know that the caller needs the image.
+        self.jpeg=WindowActionReceipt.current == nil ? jpeg() : nil
+    }
     static let failed=Self(ok:false,text:"No window access. Check the session in Cloudy.")
 }
 
@@ -95,7 +103,7 @@ final class AgentBridge:Sendable {
                     return
                 }
                 Task {
-                    let answer=await handler(request)
+                    let answer=await Self.respond(to:request,handler:handler)
                     queue.async {
                         defer {Darwin.close(client);permits.signal()}
                         Self.write(client,answer)
@@ -108,6 +116,16 @@ final class AgentBridge:Sendable {
 
     func stop() {source.cancel()}
     deinit {source.cancel()}
+
+    @MainActor static func respond(to request:AgentBridgeRequest,handler:Handler) async -> AgentBridgeReply {
+        guard request.tool == .act else {return await handler(request)}
+        let progress=WindowActionReceipt.Progress()
+        var reply=await WindowActionReceipt.$current.withValue(progress) {
+            await handler(request)
+        }
+        if !reply.ok {reply.receipt=progress.failure}
+        return reply
+    }
 
     private static func read(_ fd:Int32)->AgentBridgeRequest? {
         var uid=uid_t.max,gid=gid_t.max

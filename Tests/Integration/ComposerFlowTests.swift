@@ -166,6 +166,24 @@ import AssistantControl
         }
     }
 
+    @Test func aLocalOnlyRefusalSurvivesForegroundRecoveryWithoutAnotherDispatch() async {
+        await isolated { store in
+            var attempts = 0
+            let session = ComposerSession(respond: { _,_,_ in
+                attempts += 1
+                throw WindowPlanError.localOnly
+            })
+            let world = SimulatedDesktop()
+            session.injectedWorld = world
+            session.draft = "Explain gravity"
+            session.send(store)
+            await session.waitForTask()
+            #expect(attempts == 1 && world.performed.isEmpty)
+            #expect(session.notice == WindowPlanError.localOnly.errorDescription)
+            #expect(session.mode == .draft && session.draft == "Explain gravity")
+        }
+    }
+
     @Test func lostConnectionRetainsTextAndNotice() async {
         await isolated { store in
             let session = ComposerSession(respond:{ _,_,delta in

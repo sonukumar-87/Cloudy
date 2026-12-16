@@ -1,16 +1,30 @@
 #if SWIFT_PACKAGE
+import ApplicationServices
 import Foundation
 import Testing
 @testable import DesktopAssistant
 @testable import AssistantCore
 
 @MainActor struct BackgroundDriveTests {
+    @Test func metalBoardYUsesBoardViewIncludingTheTitleInset() {
+        let view=CGRect(x:16,y:759,width:971,height:681)
+        // Game 2, white queen on e2. The UI depicts its base at roughly (534,1245).
+        let raw=CGPoint(x:534,y:955)
+        let corrected=WindowWorkspaceAX.projectedCenter(raw,in:view)
+        #expect(corrected == CGPoint(x:534,y:1244))
+        #expect(WindowWorkspaceAX.projectedCenter(corrected,in:view)==raw)
+        let offset=view.offsetBy(dx:-1890,dy:-800)
+        #expect(WindowWorkspaceAX.projectedCenter(CGPoint(x:-1356,y:155),in:offset) == CGPoint(x:-1356,y:444))
+    }
     final class Surface:WindowSurface {
         var actions=[String]()
         var watched=0
         var count=0
         var value=""
         var ignore=false
+        var nativeFirst=false
+        var addOCR=false
+        var appendRows=""
         var closed=false
         var onPress:(()->Void)?
         var onFrame:(()->Void)?
@@ -18,8 +32,8 @@ import Testing
             try Task.checkCancellation()
             watched+=1
             onFrame?()
-            return .init(image:Data([0xff,0xd8,UInt8(count%256),0xff,0xd9]),
-                         text:"[#1] AXButton \"Increment\" (press)\n[#2] AXStaticText \"Score \(count)\" (read)\n[#3] AXTextField \"Name\" value=\"\(value)\" (set)",
+            return .init(image:nativeFirst && watched==1 ? Data() : Data([0xff,0xd8,UInt8(count%256),0xff,0xd9]),
+                         text:"[#1] AXButton \"Increment\" (press)\n[#2] AXStaticText \"Score \(count)\" (read)\n[#3] AXTextField \"Name\" value=\"\(value)\" (set)"+appendRows+(addOCR && watched>1 ? "\nOCR \"Newly read\" (read)":""),
                          size:.init(width:400,height:200))
         }
         func press(_ index:Int) async throws {
@@ -37,11 +51,446 @@ import Testing
         func close(){closed=true}
     }
     let target=WindowWorkspace.Choice(id:458,pid:451,name:"Scratch")
+    @Test func nativeButtonFinishesOnlyAfterAChangedControlAndNeverRepeats() async throws {
+        for ignored in [true,false] {
+            let surface=Surface()
+            surface.nativeFirst=true
+            surface.addOCR=true
+            surface.ignore=ignored
+            let job=WindowAgent(target:target,surface:surface,provider:"Local",profileID:AgentProfile.onDevice.id,external:false)
+            job.run("Press Increment") { input,_,_ in
+                guard let result=try LocalWindowPlanner(input).directButtonPlan() else {
+                    Issue.record("An exact press must not ask the model to press again")
+                    throw WindowPlanError.invalid
+                }
+                return result
+            }
+            await job.waitUntilDone()
+            #expect(surface.actions==["press"])
+            #expect(surface.watched>=2)
+            #expect(job.complete == !ignored)
+            #expect(job.calls==0)
+        }
+    }
+    @Test func agentDoesNotChooseADuplicatePastThePromptLimit() async {
+        let surface=Surface()
+        surface.appendRows=(4...34).map{"\n[#\($0)] AXStaticText \""+String(repeating:"x",count:180)+"\" (read)"}.joined()
+            + "\n[#35] AXButton \"Increment\" (press)"
+        let job=WindowAgent(target:target,surface:surface,provider:"Local",profileID:AgentProfile.onDevice.id,external:false)
+        job.run("Press Increment") { input,_,_ in
+            let view=try LocalWindowPlanner(input)
+            #expect(try view.directButtonPlan()==nil)
+            return try view.resolve("A")
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && surface.actions.isEmpty)
+    }
+
+    @Test func mcpNeverDeliversAnIndexBeyondTheLastCompleteRow() async throws {
+        let text="[#3] AXScrollBar (scrollUp,scrollDown)\n"+String(repeating:"x",count:6450)+"\n[#1] AXButton \"Increment\" (press)\n[#2] AXButton \"Hidden\" (press)"
+        let visible=WindowAgent.exposed(text)
+        #expect(visible.ids==[3])
+        #expect(!visible.text.contains("[#1]"))
+        let surface=Surface()
+        let batch=WindowBatch(surface:surface)
+        let id=try await batch.observe().id
+        await #expect(throws:WindowPlanError.expired) {
+            try await batch.apply([.scroll(3,true),.press(1)],snapshot:id,exposedRows:visible.ids)
+        }
+        #expect(surface.actions.isEmpty)
+        await #expect(throws:WindowPlanError.expired) {try await batch.apply([.press(1)],snapshot:id)}
+        batch.close()
+    }
     private func job(_ surface:Surface,vision:Bool=true,deadline:Duration = .seconds(10)) -> WindowAgent {
         WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:nil,external:false,vision:vision,deadline:deadline)
     }
     private let increase=#"{"actions":[{"type":"press","index":1}]}"#
     private let finish=#"{"finish":"done","message":"Score advanced."}"#
+
+    final class Board:WindowSurface {
+        var events=[String]()
+        var reads=0
+        var moved=true
+        var replyAt=4
+        var computerGame=false
+        var staleReads=Set<Int>()
+        var acceptAt=1
+        var lateTitle=false
+        var staleAtPress:Int?
+        func readWindow() async throws -> WindowSample {
+            reads+=1
+            events.append("observe")
+            if staleReads.contains(reads) {throw WindowWorkspace.Failure.stale}
+            var squares=[Int:String]()
+            for n in 0..<64 {squares[n+1] = String(UnicodeScalar(97+n/8)!)+String(n%8+1)}
+            let pawn=moved && reads>=acceptAt && events.contains("press 36") ? 36 : 34
+            squares[pawn]="White Pawn, "+squares[pawn]!
+            let opponent=reads>=replyAt ? 37 : 39
+            squares[opponent]="Black Pawn, "+squares[opponent]!
+            let rows=squares.keys.sorted().map {"[#\($0)] AXButton \"\(squares[$0]!)\" (press)"}
+            let color=pawn==36 && opponent==39 && !lateTitle ? "Black" : "White"
+            return .init(image:Data([UInt8(truncatingIfNeeded:reads)]),text:rows.joined(separator:"\n"),
+                         size:.init(width:400,height:400),squares:squares,
+                         chessTurn:computerGame ? ChessTurn("Game 1 | Player - Computer   (\(color) to Move)") : nil)
+        }
+        func press(_ index:Int) async throws {
+            if staleAtPress==index {
+                staleAtPress=nil
+                events.append("refused")
+                throw WindowWorkspace.Failure.stale
+            }
+            events.append("press \(index)")
+        }
+        func set(_ index:Int,value:String) async throws {Issue.record("Unexpected edit")}
+        func scroll(_ index:Int,down:Bool) async throws {Issue.record("Unexpected scroll")}
+        func close() {}
+    }
+
+    // Assign AX rows in reverse rank order, independently of the FEN scan.
+    // A refresh can replace every row, even when the position is unchanged.
+    private func chessSample(_ pieces:[String:String],lastRow:Int=4000) -> WindowSample {
+        var squares=[Int:String]()
+        for (column,file) in "abcdefgh".enumerated() {
+            for rank in 1...8 {
+                let name=String(file)+String(rank)
+                let index=lastRow-(rank-1)*8-column
+                squares[index]=(pieces[name].map{$0+", "} ?? "")+name
+            }
+        }
+        return WindowSample(image:Data(),text:"",size:CGSize(width:400,height:400),squares:squares)
+    }
+
+    @Test func localChessFENTracksBothSidesAndCapturesAcrossFreshRows() throws {
+        let back=["Rook","Knight","Bishop","Queen","King","Bishop","Knight","Rook"]
+        var pieces=[String:String]()
+        for (file,man) in zip("abcdefgh",back) {
+            pieces["\(file)1"]="White "+man
+            pieces["\(file)2"]="White Pawn"
+            pieces["\(file)7"]="Black Pawn"
+            pieces["\(file)8"]="Black "+man
+        }
+        var sample=chessSample(pieces)
+        var position=try LocalChess.Position(sample)
+        #expect(position.layout == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR")
+        #expect(position.rows.count == 64 && position.pieces.count == 32)
+        #expect(position.rows["a1"] == 4000 && position.rows["e2"] == 3988)
+        #expect(position.rows["e4"] == 3972 && position.pieces["e4"] == nil)
+        let moves=[
+            ("e2","e4","rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR",32),
+            ("d7","d5","rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR",32),
+            ("e4","d5","rnbqkbnr/ppp1pppp/8/3P4/8/8/PPPP1PPP/RNBQKBNR",31),
+            ("d8","d5","rnb1kbnr/ppp1pppp/8/3q4/8/8/PPPP1PPP/RNBQKBNR",30)
+        ]
+        for (i,move) in moves.enumerated() {
+            let (from,to,layout,count)=move
+            let source=try #require(position.rows[from])
+            let destination=try #require(position.rows[to])
+            let actions:[WindowOperation]=[.press(source),.press(destination)]
+            #expect(try sample.boardMove(actions))
+            let transfer=try #require(WindowSample.Transfer(actions,in:sample))
+            #expect(transfer.from == from && transfer.to == to)
+            let moving=try #require(position.pieces[from])
+            let piece=try #require(pieces[from])
+            pieces[from]=nil
+            pieces[to]=piece
+            sample=chessSample(pieces,lastRow:64*(i+1))
+            #expect(transfer.visible(in:sample))
+            position=try LocalChess.Position(sample)
+            #expect(position.layout == layout)
+            #expect(position.pieces.count == count)
+            #expect(position.pieces[from] == nil && position.pieces[to] == moving)
+            #expect(position.rows[to] != destination && position.rows["h8"] == 64*i+1)
+        }
+    }
+
+    @Test func localChessFENReflectsBothCastlingPiecesAndAnEnPassantCapture() throws {
+        var pieces=["e1":"White King","h1":"White Rook","e8":"Black King","e5":"White Pawn","d7":"Black Pawn"]
+        let initial=try LocalChess.Position(chessSample(pieces))
+        #expect(initial.layout == "4k3/3p4/8/4P3/8/8/8/4K2R")
+        pieces["e1"]=nil
+        pieces["h1"]=nil
+        pieces["g1"]="White King"
+        pieces["f1"]="White Rook"
+        pieces["d7"]=nil
+        pieces["d5"]="Black Pawn"
+        let reply=try LocalChess.Position(chessSample(pieces))
+        #expect(reply.layout == "4k3/8/8/3pP3/8/8/8/5RK1")
+        // The captured pawn disappears from a different square than the landing square.
+        pieces["e5"]=nil
+        pieces["d5"]=nil
+        pieces["d6"]="White Pawn"
+        let capture=try LocalChess.Position(chessSample(pieces))
+        #expect(capture.layout == "4k3/8/3P4/8/8/8/8/5RK1")
+        #expect(capture.pieces["d5"] == nil && capture.rows["d5"] != nil)
+    }
+
+    @Test func localChessFENKeepsEmptyRanksAndPromotedPiecesAfterACapture() throws {
+        var pieces=["a1":"White King","e8":"Black King","g7":"White Pawn","h8":"Black Rook"]
+        let before=chessSample(pieces)
+        let position=try LocalChess.Position(before)
+        #expect(position.layout == "4k2r/6P1/8/8/8/8/8/K7")
+        let source=try #require(position.rows["g7"])
+        let target=try #require(position.rows["h8"])
+        let capture=try #require(WindowSample.Transfer([.press(source),.press(target)],in:before))
+        pieces["g7"]=nil
+        pieces["h8"]="White Queen"
+        let after=chessSample(pieces,lastRow:64)
+        let promoted=try LocalChess.Position(after)
+        #expect(capture.visible(in:after))
+        #expect(promoted.layout == "4k2Q/8/8/8/8/8/8/K7")
+        #expect(promoted.pieces == ["a1":"K","e8":"k","h8":"Q"])
+    }
+
+    @Test func localChessRejectsInvalidSquaresRowsAndPieces() throws {
+        let valid=chessSample(["e1":"White King","e8":"Black King"])
+        let position=try LocalChess.Position(valid)
+        #expect(position.layout == "4k3/8/8/8/8/8/8/4K3")
+        func reject(_ sample:WindowSample,_ reason:String) throws {
+            do {
+                _=try LocalChess.Position(sample)
+                Issue.record("LocalChess accepted \(reason)")
+            } catch LocalChess.Failure.invalid {}
+        }
+        let a1=try #require(position.rows["a1"])
+        var short=valid
+        short.squares[a1]=nil
+        try reject(short,"missing square")
+        var extra=valid
+        extra.squares[1]="a1"
+        try reject(extra,"extra square")
+        for index in [0,4001] {
+            var invalid=short
+            invalid.squares[index]="a1"
+            try reject(invalid,"invalid AX index \(index)")
+        }
+        for (square,label) in [
+            ("a1","B1"),("a1","i1"),("a1","a9"),("a1",""),
+            ("e1","e1"),("e8","e8"),("a1","White King, a1"),("a8","Black King, a8"),
+            ("a1","Black Pawn, a1"),("a8","White Pawn, a8"),
+            ("c4","Blue Knight, c4"),("c4","White Dragon, c4"),("c4","Queen, c4")
+        ] {
+            var invalid=valid
+            let index=try #require(position.rows[square])
+            invalid.squares[index]=label
+            try reject(invalid,"\(square) labelled \(label)")
+        }
+    }
+
+    @Test func onlyConfirmedMinimizedNonmodalDocumentsCanBeIgnoredInTheDock() {
+        let flags:[Bool?]=[true,false,nil]
+        for subrole in [kAXStandardWindowSubrole,kAXDialogSubrole] {
+            for modal in flags {
+                for minimized in flags {
+                    let ignored=WindowWorkspacePolicy.inDock(role:kAXWindowRole,subrole:subrole,
+                                                             modal:modal,minimized:minimized)
+                    #expect(ignored == (modal == false && minimized == true))
+                }
+            }
+        }
+        for (role,subrole) in [(kAXSheetRole,kAXDialogSubrole),(kAXWindowRole,kAXSystemDialogSubrole),
+                               (kAXWindowRole,"")] {
+            #expect(!WindowWorkspacePolicy.inDock(role:role,subrole:subrole,modal:false,minimized:true))
+        }
+    }
+
+    @Test func windowGesturePreservesFractionalAXPointsAcrossDisplayOrigins() {
+        let primary=CGRect(x:0,y:0,width:1440,height:900)
+        let center=CGPoint(x:712.25,y:188.5)
+        #expect(WindowGesture.appKit(center,display:primary,screen:primary) == CGPoint(x:712.25,y:711.5))
+        let display=CGRect(x:-1600,y:-300,width:1600,height:1000)
+        let screen=CGRect(x:-1600,y:200,width:1600,height:1000)
+        let input=CGPoint(x:-1320.75,y:-120.25)
+        #expect(WindowGesture.appKit(input,display:display,screen:screen) == CGPoint(x:-1320.75,y:1020.25))
+        let local=CGRect(origin:.zero,size:display.size)
+        #expect(WindowGesture.appKit(input,display:display,screen:local) == CGPoint(x:279.25,y:820.25))
+    }
+
+    @Test func windowGestureUsesOnlyOverlappingLayersAheadOfTheExactWindow() throws {
+        typealias Layer=WindowGesture.Layer
+        let box=CGRect(x:100,y:80,width:400,height:320)
+        let pinned=WindowWorkspacePolicy.Window(id:10,pid:42,bounds:box)
+        let match=Layer(id:10,pid:42,level:0,bounds:box)
+        let mark=Layer(id:11,pid:51,level:3,bounds:box)
+        let sibling=Layer(id:12,pid:42,level:0,bounds:CGRect(x:50,y:50,width:100,height:100))
+        let menu=Layer(id:13,pid:43,level:24,bounds:CGRect(x:280,y:140,width:100,height:70))
+        let outside=Layer(id:14,pid:43,level:0,bounds:box.offsetBy(dx:500,dy:0))
+        let behind=Layer(id:15,pid:44,level:0,bounds:box)
+        let stack=[mark,sibling,outside,menu,match,behind]
+        let covers=try #require(WindowGesture.occluders(for:pinned,in:stack,excluding:[mark.id]))
+        #expect(covers == [sibling.bounds,menu.bounds])
+        #expect(covers.contains(where:{$0.contains(CGPoint(x:300,y:160))}))
+        #expect(!covers.contains(where:{$0.contains(CGPoint(x:300,y:300))}))
+        #expect(WindowGesture.occluders(for:pinned,in:[match,behind],excluding:[])?.isEmpty == true)
+        for stale in [behind,Layer(id:10,pid:43,level:0,bounds:box),
+                      Layer(id:10,pid:42,level:1,bounds:box),
+                      Layer(id:10,pid:42,level:0,bounds:box.offsetBy(dx:0.5,dy:0))] {
+            #expect(WindowGesture.occluders(for:pinned,in:[stale],excluding:[]) == nil)
+        }
+    }
+
+    @Test func windowGestureDocksOnlyWhereTheWholeBadgeFits() throws {
+        let screen=CGRect(x:-900,y:0,width:900,height:700)
+        let box=CGRect(x:-600,y:50,width:450,height:300)
+        let first=try #require(WindowGesture.dock(in:box,avoiding:[],displays:[screen]))
+        // Cover the rim only. A center-point check would leave the badge
+        // partly over another app.
+        let rim=CGRect(x:first.x+8,y:first.y-3,width:6,height:6)
+        let moved=try #require(WindowGesture.dock(in:box,avoiding:[rim],displays:[screen]))
+        let badge=CGRect(x:moved.x-12,y:moved.y-12,width:24,height:24)
+        #expect(moved != first && !badge.intersects(rim))
+        #expect(box.contains(badge) && screen.contains(badge))
+        #expect(WindowGesture.dock(in:box,avoiding:[box],displays:[screen]) == nil)
+        #expect(WindowGesture.dock(in:box,avoiding:[],displays:[]) == nil)
+        let sliver=CGRect(x:-20,y:50,width:450,height:300)
+        #expect(WindowGesture.dock(in:sliver,avoiding:[],displays:[screen]) == nil)
+        let small=CGRect(x:-200,y:50,width:31,height:80)
+        #expect(WindowGesture.dock(in:small,avoiding:[],displays:[screen]) == nil)
+    }
+
+    @Test func onlyComputerGamesAdvertiseAutomaticOpponentWaiting() {
+        #expect(ChessTurn("Game 1 | Player - Computer   (White to Move)")?.waiting == false)
+        #expect(ChessTurn("Game 1 | Player - Computer   (Black to Move)")?.waiting == true)
+        #expect(ChessTurn("Game 1 | Computer - Player (White to Move)")?.waiting == true)
+        #expect(ChessTurn("Game 1 | Player - Player (White to Move)") == nil)
+        #expect(ChessTurn("Game 1 | Player - Computer (White wins!)")?.result == "white")
+        #expect(ChessTurn("Game 1 | Player - Computer (Black wins!)")?.waiting == false)
+        #expect(ChessTurn("Game 1 | Player - Computer (Draw)")?.result == "draw")
+    }
+    @Test func automaticTurnRecoveryNeverSpendsAnotherCallDuringBlackOrReplaysPresses() async {
+        let surface=Board()
+        surface.computerGame=true
+        surface.staleReads=[2,5]
+        surface.acceptAt=4
+        surface.replyAt=7
+        let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:nil,external:false,
+                              vision:false,deadline:.seconds(9))
+        agent.run("Play and verify a reply") { input,_,_ in
+            #expect(input.contains("Current live turn: white"))
+            if agent.calls==1 {return #"{"actions":[{"type":"press","index":34},{"type":"press","index":36}]}"#}
+            #expect(input.contains("e2 to e4 verified") && input.contains("Black Pawn, e5"))
+            return #"{"finish":"done","message":"e4 e5"}"#
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==2 && agent.steps==2)
+        #expect(agent.verifiedMoves==1 && agent.lastMove=="e2 → e4")
+        #expect(surface.events.filter{$0.hasPrefix("press")}==["press 34","press 36"])
+        #expect(surface.reads==7)
+    }
+    @Test func unrelatedBoardChangesCannotConfirmOwnMove() async throws {
+        let surface=Board(), batch=WindowBatch(surface:surface,wait:.zero)
+        surface.moved=false
+        surface.replyAt=2
+        let first=try await batch.observe()
+        let result=try await batch.apply([.press(34),.press(36)],snapshot:first.id)
+        #expect(result.sample.positionChanged(from:first.sample))
+        #expect(batch.needsEvidence && batch.receipt.contains("not verified"))
+        _=try await batch.observe()
+        #expect(batch.needsEvidence)
+    }
+    @Test func staleFirstSquareRequiresFreshPlanAndOldTitleCannotSkipOpponent() async {
+        let surface=Board()
+        surface.computerGame=true
+        surface.lateTitle=true
+        surface.replyAt=5
+        surface.staleAtPress=34
+        let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:nil,external:false)
+        agent.run("Play a move") { input,_,_ in
+            if agent.calls==2 {#expect(input.contains("expired"))}
+            if agent.calls<=2 {return #"{"actions":[{"type":"press","index":34},{"type":"press","index":36}]}"#}
+            #expect(input.contains("Black Pawn, e5"))
+            return #"{"finish":"done","message":"Black has replied."}"#
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==3 && agent.verifiedMoves==1)
+        #expect(surface.events==["observe","refused","observe","press 34","press 36","observe","observe","observe"])
+    }
+    @Test func neverReplaysAnInterruptedHalfMove() async {
+        let surface=Board()
+        surface.computerGame=true
+        surface.staleAtPress=36
+        let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:nil,external:false)
+        agent.run("Play a move") { _,_,_ in
+            #"{"actions":[{"type":"press","index":34},{"type":"press","index":36}]}"#
+        }
+        await agent.waitUntilDone()
+        #expect(!agent.complete && agent.calls==1 && agent.verifiedMoves==0)
+        #expect(surface.events==["observe","press 34","refused"])
+    }
+    @Test func immediatelyVisibleReplyDoesNotRequireAnotherOpponentMove() async throws {
+        let surface=Board(), batch=WindowBatch(surface:surface,wait:.zero)
+        surface.computerGame=true
+        surface.replyAt=2
+        let first=try await batch.observe()
+        let result=try await batch.apply([.press(34),.press(36)],snapshot:first.id)
+        #expect(result.sample.chessTurn?.waiting == false)
+        #expect(!batch.needsEvidence && batch.receipt=="e2 to e4 verified")
+        #expect(surface.reads==2)
+    }
+    @Test func chessMoveStaysTogetherAndWaitsForAnOpponentEvenAtSlowPace() async {
+        let surface=Board()
+        let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:nil,external:false,vision:false)
+        agent.setPace(.slower)
+        agent.run("Play one move and wait for a reply") { input,_,_ in
+            #expect(input.contains("source then destination"))
+            switch agent.calls {
+            case 1:
+                #expect(input.contains("White Pawn, e2"))
+                return #"{"actions":[{"type":"press","index":34},{"type":"press","index":36}]}"#
+            case 2:
+                #expect(input.contains("White Pawn, e4"))
+                return #"{"actions":[{"type":"wait","text":"board change"}]}"#
+            default:
+                #expect(input.contains("Black Pawn, e5") && input.contains("board position changed"))
+                return #"{"finish":"done","message":"e4 e5"}"#
+            }
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==3)
+        #expect(surface.events == ["observe","press 34","press 36","observe","observe","observe"])
+    }
+
+    @Test func clockPixelsCannotProveAMoveOrAllowRepeatingIt() async throws {
+        let surface=Board(), batch=WindowBatch(surface:surface,wait:.zero)
+        surface.moved=false
+        surface.replyAt=100
+        let first=try await batch.observe()
+        for invalid:[WindowOperation] in [[.press(34)], [.press(34),.press(34)], [.press(34),.press(99)],
+                                          [.press(34),.press(4001)], [.press(4001),.press(34)]] {
+            await #expect(throws:WindowPlanError.invalid) {try await batch.apply(invalid,snapshot:first.id)}
+        }
+        #expect(surface.events==["observe"])
+        let move:[WindowOperation]=[.press(34),.press(36)]
+        let result=try await batch.apply(move,snapshot:first.id)
+        let later=try await batch.apply([.wait("board change")],snapshot:result.id)
+        #expect(batch.needsEvidence && batch.receipt.contains("still waiting"))
+        #expect(batch.receipt.contains("no change observed"))
+        await #expect(throws:WindowPlanError.noChange) {try await batch.apply(move,snapshot:later.id)}
+        #expect(surface.events==["observe","press 34","press 36","observe","observe"])
+    }
+
+    @Test func oneRemainingActionCannotStartHalfAMove() async throws {
+        let surface=Board(), batch=WindowBatch(surface:surface,limit:1)
+        let first=try await batch.observe()
+        await #expect(throws:WindowPlanError.limit) {
+            try await batch.apply([.press(34),.press(36)],snapshot:first.id)
+        }
+        #expect(surface.events == ["observe"] && batch.completed == 0)
+        try WindowPlan.check([.press(4001),.wait("Ready")])
+        for invalid:[WindowOperation] in [[.press(4001),.press(4002)], [.scroll(4001,true)], [.set(4001,"entry")]] {
+            #expect(throws:WindowPlanError.invalid) {try WindowPlan.check(invalid)}
+        }
+    }
+
+    @Test func waitSuffixDoesNotPermitAnUnchangedPressToReplay() async throws {
+        let surface=Surface(), batch=WindowBatch(surface:surface,wait:.zero)
+        surface.ignore=true
+        let initial=try await batch.observe()
+        let next=try await batch.apply([.press(1)],snapshot:initial.id)
+        await #expect(throws:WindowPlanError.noChange) {
+            try await batch.apply([.press(1),.wait("later")],snapshot:next.id)
+        }
+        #expect(surface.actions==["press"])
+    }
 
     @Test func redirectCutsOffTheRestOfAnAlreadyStartedBatch() async {
         let surface=Surface(), agent=job(surface)

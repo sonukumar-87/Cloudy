@@ -1,4 +1,4 @@
-Cloudy uses WeSpeaker ResNet34-LM trained on VoxCeleb, wrapped by pyannote and converted to Core ML by Fluid Inference. Fluid Inference fused the feature extractor, fixed the input dimensions and compressed the weights with 8-bit palettes. Cloudy bundles the unaltered wespeaker_v2 model from that conversion.
+Cloudy uses WeSpeaker ResNet34-LM trained on VoxCeleb, wrapped by pyannote and converted to Core ML by Fluid Inference. Fluid Inference fused the feature extractor, fixed the input dimensions and compressed the weights with 8-bit palettes. Run python3 -IB tools/fetch_speaker_model.py --fetch to restore the unaltered wespeaker_v2 model before building with voice matching.
 
 WeSpeaker    https://github.com/wenet-e2e/wespeaker
 pyannote     https://huggingface.co/pyannote/wespeaker-voxceleb-resnet34-LM/tree/837717dd
@@ -6,4 +6,4 @@ Conversion   https://huggingface.co/FluidInference/speaker-diarization-coreml/tr
 License      Creative Commons Attribution 4.0 International
              https://creativecommons.org/licenses/by/4.0/
 
-See LICENSE and the legacy model section of NOTICE.md. Only wespeaker_v2.mlmodelc is included. No upstream endorsement is implied.
+See LICENSE and the legacy model section of NOTICE.md. The source checkout contains no model weights. No upstream endorsement is implied.

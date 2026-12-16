@@ -4,13 +4,19 @@ import Foundation
 public actor LiveTranscription {
     private let connect: @Sendable () async throws -> any TranscriptionSocket
     private let timeout: Duration
+    private let allowed: @MainActor @Sendable () -> Bool
+    private let provisional: (@MainActor @Sendable (String) -> Void)?
     private var socket: (any TranscriptionSocket)?
     private var reader: Task<String, Error>?
     private var pcm = TranscriptionPCM()
     private var sending = false
     private var closed = false
 
-    public init(profile: UUID) {
+    public init(profile: UUID,
+                allowed: @escaping @MainActor @Sendable () -> Bool = { true },
+                provisional: (@MainActor @Sendable (String) -> Void)? = nil) {
+        self.allowed = allowed
+        self.provisional = provisional
         timeout = .seconds(12)
         connect = {
             let key = try await CredentialVault(profile: profile).load()
@@ -20,7 +26,11 @@ public actor LiveTranscription {
     }
 
     // Offline tests supply a complete transport, without loading a credential.
-    init(socket: any TranscriptionSocket, timeout: Duration = .seconds(12)) {
+    init(socket: any TranscriptionSocket, timeout: Duration = .seconds(12),
+         allowed: @escaping @MainActor @Sendable () -> Bool = { true },
+         provisional: (@MainActor @Sendable (String) -> Void)? = nil) {
+        self.allowed = allowed
+        self.provisional = provisional
         self.timeout = timeout
         connect = { socket }
     }
@@ -28,6 +38,12 @@ public actor LiveTranscription {
     deinit {
         reader?.cancel()
         socket?.close()
+    }
+
+    // Consent can change while a key loads, the socket connects or a send queues.
+    @MainActor private static func check(_ allowed: @MainActor @Sendable () -> Bool) throws {
+        try Task.checkCancellation()
+        guard allowed() else { throw CancellationError() }
     }
 
     public func append(_ samples: Data, rate: UInt32) async throws {
@@ -38,10 +54,13 @@ public actor LiveTranscription {
             try Task.checkCancellation()
             let chunk = try pcm.convert(samples, rate: rate)
             guard !chunk.isEmpty else { return }
+            let allowed = self.allowed
             let channel: any TranscriptionSocket
             if let socket {
                 channel = socket
             } else {
+                try await Self.check(allowed)
+                guard !closed else { throw CancellationError() }
                 channel = try await connect()
                 guard !closed else {
                     channel.close()
@@ -52,19 +71,29 @@ public actor LiveTranscription {
             let first = reader == nil
             try await channel.bounded(timeout) {
                 if first {
+                    try await Self.check(allowed)
                     channel.start()
                     try await channel.expect("session.created")
+                    try await Self.check(allowed)
                     try await channel.send(Self.update)
                     try await channel.expect("session.updated")
                 }
-                try Task.checkCancellation()
+                try await Self.check(allowed)
                 try await channel.send(#"{"type":"input_audio_buffer.append","audio":"\#(chunk.base64EncodedString())"}"#)
             }
             try Task.checkCancellation()
             guard !closed else { throw CancellationError() }
             if first {
-                // Drain deltas while the microphone is active, retaining only final results.
-                reader = Task { try await channel.transcript() }
+                let provisional = self.provisional
+                reader = Task {
+                    try await channel.transcript { text in
+                        guard let provisional else { return }
+                        try await MainActor.run {
+                            try Self.check(allowed)
+                            provisional(text)
+                        }
+                    }
+                }
             }
         } catch {
             stop()
@@ -78,11 +107,13 @@ public actor LiveTranscription {
         defer { stop() }
         try Task.checkCancellation()
         guard let socket, let reader else { throw ComposerFailure.paused }
+        let allowed = self.allowed
         let text = try await socket.bounded(timeout) {
+            try await Self.check(allowed)
             try await socket.send(#"{"type":"input_audio_buffer.commit"}"#)
             return try await reader.value
         }
-        try Task.checkCancellation()
+        try await Self.check(allowed)
         guard !closed else { throw CancellationError() }
         return text
     }
@@ -200,6 +231,7 @@ private struct TranscriptionEvent: Decodable {
     let item_id: String?
     let content_index: Int?
     let transcript: String?
+    let delta: String?
     var failure: ComposerFailure {
         let kind = ComposerFailure.fromAPI(code:error?.code,type:error?.type,defaultingTo:.transcript)
         return kind == .unsupported || kind == .model ? .voiceUnsupported : kind
@@ -244,7 +276,11 @@ private extension TranscriptionSocket {
         throw ComposerFailure.voiceUnsupported
     }
 
-    func transcript() async throws -> String {
+    func transcript(preview: @Sendable (String) async throws -> Void) async throws -> String {
+        // One fresh connection per utterance. A live delta may arrive before
+        // commit. Never combine different item IDs or promote a delta to final.
+        var previewID: String?
+        var partial = ""
         var committed: String?
         // Completion may precede its acknowledgement. Never return an unrelated item.
         var finals: [String: String] = [:]
@@ -252,16 +288,35 @@ private extension TranscriptionSocket {
         for _ in 0..<4096 {
             let message = try await event()
             switch message.type {
+            case "conversation.item.input_audio_transcription.delta":
+                guard message.content_index == 0, let id = message.item_id,
+                      (1...256).contains(id.utf8.count), finals[id] == nil, failed[id] == nil,
+                      committed == nil || committed == id,
+                      let delta = message.delta, !delta.isEmpty else { continue }
+                if previewID != id {
+                    guard previewID == nil || committed == id else { continue }
+                    previewID = id
+                    partial = ""
+                }
+                guard partial.utf8.count + delta.utf8.count <= 65_536 else { throw ComposerFailure.transcript }
+                partial += delta
+                try await preview(partial)
+                continue
             case "input_audio_buffer.committed":
-                guard committed == nil, let id = message.item_id, (1...256).contains(id.utf8.count)
-                else { throw ComposerFailure.transcript }
+                guard let id = message.item_id, (1...256).contains(id.utf8.count),
+                      committed == nil || committed == id else { throw ComposerFailure.transcript }
                 committed = id
             case "conversation.item.input_audio_transcription.completed":
                 if let id = message.item_id, let committed, id != committed { continue }
                 guard message.content_index == 0, let id = message.item_id, (1...256).contains(id.utf8.count),
-                      let text = message.transcript, text.utf8.count <= 65_536,
-                      finals.count < 4, finals[id] == nil else { throw ComposerFailure.transcript }
-                finals[id] = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                      let text = message.transcript, text.utf8.count <= 65_536 else { throw ComposerFailure.transcript }
+                let final = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let existing = finals[id] {
+                    guard existing == final else { throw ComposerFailure.transcript }
+                    continue
+                }
+                guard finals.count < 4 else { throw ComposerFailure.transcript }
+                finals[id] = final
             case "conversation.item.input_audio_transcription.failed":
                 guard let id = message.item_id, (1...256).contains(id.utf8.count), failed.count < 4 else { throw message.failure }
                 failed[id] = message.failure

@@ -71,7 +71,7 @@ struct AgentEvidence:Sendable {
         var prompt:String {
             switch self {
             case .changed:"The screen changed. Check whether the requested outcome is visible."
-            case .unchanged:"No change in the picture or AX state relevant to the target. Do not repeat the same input or claim a visible effect. Inspect the target and choose another method if needed."
+            case .unchanged:"No change in the picture or AX state relevant to the target. Do not claim a visible effect. Repeat only if the user explicitly requested repetitions and the previous delivery is certain. Otherwise inspect the target."
             case .placementVerified:"The same window now matches the requested bounds. Do not resize again."
             case .placementMissed:"The same window has different bounds from the requested placement. Do not claim success. Check constraints or use a different method."
             case .differentWindow:"A different window is active. The placement of the original window is unverified."
@@ -90,8 +90,9 @@ struct AgentEvidence:Sendable {
     private let expectedApp:String?
     private let expectedDisplay:UInt32
     private let uncertain:Bool
+    private var buttonGoal:Int?
 
-    init?(command:DesktopCommand,frame:AgentFrame,pointer:CGPoint?=nil,uncertain:Bool=false,endedGesture:Bool=false) {
+    init?(command:DesktopCommand,frame:AgentFrame,pointer:CGPoint?=nil,uncertain:Bool=false,endedGesture:Bool=false,goal:String?=nil) {
         guard endedGesture || [.click,.confirm,.drag,.press,.hotkey,.text,.scroll].contains(command.kind) else {return nil}
         lease=frame.ax.lease
         expectedDisplay=frame.space.displayID
@@ -99,7 +100,11 @@ struct AgentEvidence:Sendable {
         self.uncertain=uncertain
         let target=Self.target(command,frame:frame,pointer:pointer ?? frame.pointer)
         targetPath=target?.path
-        image=target == nil ? Self.fingerprint(frame.image) : 0
+        let namedButton = !uncertain && command.options["operation"]=="press" &&
+            !frame.ax.partial && frame.ax.lease.window != 0 &&
+            Self.singleButton(goal, target:target)
+        buttonGoal=namedButton ? goal?.hashValue : nil
+        image=target == nil || namedButton ? Self.fingerprint(frame.image) : 0
         tree=Self.structure(frame.ax,target:target?.path)
         if let raw=command.options["window"],let placement=WindowPlacement(rawValue:raw),
            let area=frame.workArea,let bounds=frame.ax.lease.bounds {
@@ -109,6 +114,37 @@ struct AgentEvidence:Sendable {
         menuID=menu?.identity
         menuPath=menu?.path
         checked=menu?.checked
+    }
+
+    // Require the complete request to name one button. Counts, continuations
+    // and open-ended instructions stay with the planner.
+    private static func singleButton(_ goal:String?,target:WindowText.Node?)->Bool {
+        guard let goal,let target,target.role=="AXButton",!target.path.isEmpty,
+              target.bounds?.isEmpty==false,target.state.split(separator:",").contains("AXPress"),
+              var words=NativeShortcut.words(goal),let verb=words.first,
+              ["open","close","show","hide","toggle","enable","disable","press","click"].contains(verb),
+              !hasMoreSteps(goal) else {return false}
+        words.removeFirst()
+        if words.first=="the" {words.removeFirst()}
+        let label=target.label.lowercased().split(whereSeparator:\.isWhitespace).map(String.init)
+        return !label.isEmpty && (words==label || words==label+["button"])
+    }
+
+    // A changed image cannot prove a targeted action succeeded, but it does
+    // invalidate the stronger claim that the whole observation stayed still.
+    mutating func observe(_ frame:AgentFrame)->Finding {
+        let finding=compare(to:frame)
+        if buttonGoal != nil && (finding != .unchanged || frame.ax.partial ||
+            frame.space.displayID != expectedDisplay || image != Self.fingerprint(frame.image)) {
+            buttonGoal=nil
+        }
+        return finding
+    }
+
+    func repeatsObservedButton(_ command:DesktopCommand,frame:AgentFrame,goal:String)->Bool {
+        guard let buttonGoal,command.options["operation"]=="press",goal.hashValue==buttonGoal,
+              let node=Self.target(command,frame:frame,pointer:frame.pointer) else {return false}
+        return node.path==targetPath
     }
     /// A finish declaration is conditional. Accept only a single operation
     /// followed by this exact terminal line, never an arbitrary answer,
@@ -151,13 +187,29 @@ struct AgentEvidence:Sendable {
             guard let app=InstalledApp.resolve(camera ? "Photo Booth":name) else {return false}
             return Bundle(url:app)?.bundleIdentifier==expectedApp
         }
-        guard let raw=command.options["window"],layout != nil,
-              var words=NativeShortcut.words(goal) else {return false}
+        guard let raw=command.options["window"],layout != nil else {return false}
+        return Self.matchesPlacement(raw,goal:goal,app:frame.app)
+    }
+
+    static func matchesPlacement(_ raw:String,goal:String,app:String)->Bool {
+        guard var words=NativeShortcut.words(goal) else {return false}
         let verbs=["move","put","place","position","fit","tile","snap","resize","make"]
         if let first=words.first,verbs.contains(first) {words.removeFirst()}
+        // Qualifying a request by app is valid only for the observed
+        // recipient. "Chrome tab" must never resize a different app.
+        let appName=app.lowercased().split(separator:" ").map(String.init)
+        if let noun=words.firstIndex(where:{$0=="window" || $0=="tab"}) {
+            let prefix=words[..<noun]
+            if !appName.isEmpty && prefix.suffix(appName.count).elementsEqual(appName) {
+                words.removeSubrange((noun-appName.count)..<noun)
+            } else if appName==["google","chrome"],prefix.last=="chrome" {
+                words.remove(at:noun-1)
+            }
+        }
         let filler:Set<String> = ["this","the","it","my","current","active","window","tab","to","on","in","of","screen","display"]
         let parts=words.filter{!filler.contains($0)}.joined(separator:" ").replacingOccurrences(of:"-",with:" ")
         let direction=raw.replacingOccurrences(of:"-",with:" ")
+        if parts=="half",words.contains("screen") || words.contains("display") {return raw=="left"}
         switch raw {
         case "center":return ["center","centre","middle"].contains(parts)
         case "fill":return ["fill","maximize","maximise"].contains(parts)

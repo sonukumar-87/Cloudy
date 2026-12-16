@@ -20,6 +20,23 @@ struct AgentProfile: Identifiable, Codable, Equatable, Sendable {
     var isLocal: Bool { (try? CompatibleEndpoint(baseURL: baseURL).isLocal) == true }
     var cloudTag: Bool {isLocal && CompatibleEndpoint.isExplicitOllamaCloudModel(model)}
     var runsLocally: Bool {isLocal && !cloudTag}
+    static let onDevice = AgentProfile(id:UUID(uuidString:"3DB7441C-FDD1-4F36-B13F-EF1198B52158")!,
+        name:"Qwen3.5 0.8B · On this Mac",baseURL:"http://127.0.0.1:18473/v1",model:"cloudy-qwen")
+
+    static let community=AgentProfile(id:UUID(uuidString:"72839FD5-914B-4510-AC02-B188BF6E6B56")!,
+        name:"Qwen3.5 0.8B · Uncensored",baseURL:"http://127.0.0.1:18474/v1",model:"cloudy-community")
+    // This is a first-party CLI destination. Never pass it to the HTTP
+    // adapter or create a per-provider key for a subscription login.
+    static let codex=AgentProfile(id:UUID(uuidString:"E4689A98-AE6F-432D-A2DB-AF9805178673")!,
+        name:"Codex · ChatGPT",baseURL:"codex://chatgpt",model:"codex-default")
+    static var qwenIDs:Set<UUID> {[onDevice.id,community.id]}
+    static var reservedIDs:Set<UUID> {qwenIDs.union([codex.id])}
+    var managedQwen:Bool {self == .onDevice || self == .community}
+    @MainActor var runtime:LocalModelServer? {
+        if self == .onDevice {return .shared}
+        if self == .community {return .variant}
+        return nil
+    }
 
     fileprivate func validated() throws -> Self {
         _ = try CompatibleEndpoint(baseURL: baseURL)
@@ -59,11 +76,18 @@ final class AgentProfiles {
     private struct Snapshot: Codable {
         var entries: [AgentProfile]
         var selectedID: UUID?
+        var localHelperID: UUID?
+        var localOnly: Bool?
+        var previousHost: UUID?
     }
 
     private let owner: UUID
     private let defaults: UserDefaults
     private let storageKey: String
+    private let includesLocalModel: Bool
+    private let installed:[AgentProfile]
+    private var previousHost: UUID?
+    private(set) var localOnly: Bool
     private let credentials: any AgentCredentialStore
     @ObservationIgnored private var lastRead: Data?
     @ObservationIgnored private var updating: Set<UUID> = []
@@ -71,17 +95,43 @@ final class AgentProfiles {
     private(set) var entries: [AgentProfile] = []
     private(set) var selectedID: UUID?
     var selected: AgentProfile? { entries.first { $0.id == selectedID } }
+    private(set) var localHelperID: UUID?
+    var localHelpers: [AgentProfile] { entries.filter(\.runsLocally) }
+    var available: [AgentProfile] {localOnly ? localHelpers : entries}
+    @ObservationIgnored private var unavailable: (entry: AgentProfile, until: ContinuousClock.Instant)?
 
-    convenience init(owner: UUID) {
-        self.init(owner: owner, defaults: .standard, credentials: AgentVault())
+    convenience init(owner: UUID, includesLocalModel:Bool = false) {
+        self.init(owner: owner, defaults: .standard, credentials: AgentVault(),includesLocalModel:includesLocalModel)
     }
 
-    init(owner: UUID, defaults: UserDefaults, credentials: any AgentCredentialStore) {
+    init(owner: UUID, defaults: UserDefaults, credentials: any AgentCredentialStore,includesLocalModel:Bool=false) {
         self.owner = owner
+        self.includesLocalModel=includesLocalModel
+        installed=includesLocalModel ? (LocalModelServer.variant.installed ? [.onDevice,.community,.codex]:[.onDevice,.codex]) : []
+        localOnly=includesLocalModel
         self.defaults = defaults
         self.credentials = credentials
         storageKey = "desktop.agent-profiles.v1." + owner.uuidString
+        if includesLocalModel {entries=installed;selectedID=AgentProfile.onDevice.id}
         reloadIfChanged()
+    }
+
+    func setLocalOnly(_ enabled:Bool) {
+        reloadIfChanged()
+        guard enabled != localOnly else {return}
+        localOnly=enabled
+        if enabled {
+            selectOnDevice()
+        } else if selected?.managedQwen == true {
+            selectedID=entries.first { $0.id==previousHost && !$0.runsLocally && $0.vision }?.id
+        }
+        persist()
+    }
+
+    private func selectOnDevice() {
+        if selected?.runsLocally == true && selected?.vision == true {return}
+        previousHost=selectedID
+        selectedID=localHelpers.first(where:\.vision)?.id
     }
 
     // Another settings window may have removed a profile since this view opened.
@@ -90,20 +140,30 @@ final class AgentProfiles {
         guard data != lastRead else { return }
         lastRead = data
         guard let data, let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) else {
-            selectedID = nil
-            entries = []
+            localOnly=includesLocalModel
+            previousHost=nil
+            selectedID = includesLocalModel ? AgentProfile.onDevice.id : nil
+            localHelperID = nil
+            entries = installed
             return
         }
-        var seen: Set<UUID> = []
+        var seen = AgentProfile.reservedIDs
         entries = snapshot.entries.compactMap { entry in
             guard let valid = try? entry.validated(), seen.insert(valid.id).inserted else { return nil }
             return valid
         }
+        entries.append(contentsOf:installed)
+        localOnly=snapshot.localOnly ?? includesLocalModel
+        previousHost=snapshot.previousHost
         selectedID = entries.first { $0.id == snapshot.selectedID }?.id
+        if localOnly {selectOnDevice()}
+        localHelperID = localHelpers.first { $0.id == snapshot.localHelperID }?.id
     }
 
     private func persist() {
-        let snapshot = Snapshot(entries: entries, selectedID: selectedID)
+        if localOnly {selectOnDevice()}
+        let snapshot = Snapshot(entries: entries.filter{!AgentProfile.reservedIDs.contains($0.id)}, selectedID: selectedID,
+                                localHelperID: localHelperID,localOnly:includesLocalModel ? localOnly:nil,previousHost:previousHost)
         if let data = try? JSONEncoder().encode(snapshot) {
             lastRead = data
             defaults.set(data, forKey: storageKey)
@@ -112,12 +172,39 @@ final class AgentProfiles {
 
     func select(_ id: UUID?) {
         reloadIfChanged()
+        guard !localOnly || localHelpers.contains(where:{$0.id==id && $0.vision}) else {return}
         guard id != selectedID, id == nil || entries.contains(where: { $0.id == id }) else { return }
         selectedID = id
         persist()
     }
 
+    /// Separate, explicit consent. Adding a loopback model never enables routing.
+    func selectLocalHelper(_ id: UUID?) {
+        reloadIfChanged()
+        guard id != localHelperID, id == nil || localHelpers.contains(where: { $0.id == id }) else { return }
+        localHelperID = id
+        unavailable = nil
+        persist()
+    }
+
+    func helper(owner: UUID, primary: AgentProfile?) -> AgentProfile? {
+        guard self.owner == owner, primary?.runsLocally != true, primary?.vision != false else { return nil }
+        reloadIfChanged()
+        guard selected == primary, let id = localHelperID, !updating.contains(id) else { return nil }
+        return entries.first { $0.id == id && $0.runsLocally }
+    }
+
+    func coolingDown(_ entry: AgentProfile) -> Bool {
+        guard let unavailable else { return false }
+        return unavailable.entry == entry && ContinuousClock.now < unavailable.until
+    }
+
+    func deferHelper(_ entry: AgentProfile) {
+        unavailable = (entry, .now.advanced(by: .seconds(30)))
+    }
+
     private func binding(_ entry: AgentProfile) throws -> AgentCredentialID? {
+        if entry == .codex {return nil}
         guard try !CompatibleEndpoint(baseURL: entry.baseURL).isLocal else { return nil }
         return AgentCredentialID(owner: owner, profile: entry.id, baseURL: entry.baseURL)
     }
@@ -128,6 +215,7 @@ final class AgentProfiles {
     }
 
     func save(_ entry: AgentProfile, newKey: String?) async throws {
+        guard !AgentProfile.reservedIDs.contains(entry.id) else {throw AgentProfileIssue.invalidDetails}
         let entry = try entry.validated()
         if let newKey { try entry.checkMetadata(against: newKey) }
         guard updating.insert(entry.id).inserted else { throw AgentProfileIssue.busy }
@@ -148,6 +236,10 @@ final class AgentProfiles {
 
         reloadIfChanged()
         if let index = entries.firstIndex(where: { $0.id == entry.id }) {
+            let old = entries[index]
+            if localHelperID == entry.id, old.baseURL != entry.baseURL || old.model != entry.model {
+                localHelperID = nil
+            }
             entries[index] = entry
         } else {
             entries.append(entry)
@@ -166,12 +258,14 @@ final class AgentProfiles {
     }
 
     func remove(_ id: UUID) async throws {
+        guard !AgentProfile.reservedIDs.contains(id) else {throw AgentProfileIssue.invalidDetails}
         guard updating.insert(id).inserted else { throw AgentProfileIssue.busy }
         defer { updating.remove(id) }
         if let previous = try savedBinding(id) { try await credentials.remove(previous) }
         reloadIfChanged()
         guard entries.contains(where: { $0.id == id }) else { return }
         if selectedID == id { selectedID = nil }
+        if localHelperID == id { localHelperID = nil }
         entries.removeAll { $0.id == id }
         persist()
     }

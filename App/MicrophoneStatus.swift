@@ -29,9 +29,11 @@ final class MicTrace: @unchecked Sendable {
         total = Int(try output.seekToEnd())
         stream = output
     }
-    func begin(_ permissions:[(Capability,AccessState)],requireName:Bool) {
+    func begin(_ permissions:[(Capability,AccessState)],requireName:Bool,liveAPI:Bool=false) {
         let states = permissions.map{"\($0.0.rawValue)=\($0.1.rawValue)"}.joined(separator:" ")
-        let line = "session \(states) requireName=\(requireName) source=mac_dictation vad=adaptive silence_ms=300"
+        let engine=LocalSpeechEngine.current(LiveSpeechLocale.preferred())
+        let source=liveAPI ? "gpt_live" : (engine == .apple ? "mac_dictation":engine.rawValue)
+        let line = "session \(states) requireName=\(requireName) source=\(source) vad=adaptive silence_ms=295"
         queue.async {
             do {try self.open(); self.append(line)} catch {self.stream = nil}
         }

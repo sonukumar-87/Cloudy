@@ -26,13 +26,14 @@ public struct CompatibleEndpoint: Hashable, Sendable {
     /// Only fixed messages leave the transport, including for non-HTTP failures.
     /// Raw errors, server messages and URLs may contain private request details.
     public enum Failure: LocalizedError, Sendable, Equatable {
-        case endpoint, request, localKey, access, unavailable, limited, tooLarge, malformed, incomplete, noOutput
+        case endpoint, request, localKey, localAccess, access, unavailable, limited, tooLarge, malformed, incomplete, noOutput
 
         public var errorDescription: String? {
             switch self {
             case .endpoint: "Use an HTTPS API address or a loopback HTTP address with a port."
             case .request: "Check the model, prompt and attached images."
             case .localKey: "Leave the API key empty for a loopback server."
+            case .localAccess: "The local server denied access. Choose a server that accepts unauthenticated requests from this Mac."
             case .access: "Check the provider key and model access."
             case .unavailable: "Couldn’t reach the model service. Check the API address and server."
             case .limited: "The model service reached a usage limit."
@@ -112,7 +113,8 @@ public struct CompatibleEndpoint: Hashable, Sendable {
     /// Each text delta is awaited immediately. Throwing from the consumer stops
     /// the request and propagates its error unchanged, even on the first command.
     public func stream(key: String?, model: String, instructions: String, input: String,
-                       images: [Data], onDelta: @escaping @Sendable (String) async throws -> Void) async throws -> String {
+                       images: [Data], localThinking:Bool? = nil,
+                       onDelta: @escaping @Sendable (String) async throws -> Void) async throws -> String {
         try Task.checkCancellation()
         var request = try request(key: key, streaming: true)
         guard input.utf8.count <= 128_000, instructions.utf8.count <= 128_000, images.count <= 16
@@ -125,7 +127,8 @@ public struct CompatibleEndpoint: Hashable, Sendable {
             guard image.count <= remaining else { throw Failure.tooLarge }
             remaining -= image.count
         }
-        let payload = CompatibleChat(model: model, instructions: instructions, input: input, images: images)
+        let payload = CompatibleChat(model: model, instructions: instructions, input: input, images: images,
+                                     thinking:isLocal ? localThinking:nil)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         guard let body = try? encoder.encode(payload) else { throw Failure.request }
@@ -216,7 +219,7 @@ public struct CompatibleEndpoint: Hashable, Sendable {
                 switch http.statusCode {
                 case 200: break
                 case 400, 422: throw Failure.request
-                case 401, 403: throw Failure.access
+                case 401, 403: throw isLocal ? Failure.localAccess : Failure.access
                 case 413: throw Failure.tooLarge
                 case 429: throw Failure.limited
                 default: throw Failure.unavailable
@@ -251,6 +254,8 @@ private struct CompatibleModels: Decodable {
 struct CompatibleErrorMarker: Decodable {}
 
 private struct CompatibleChat: Encodable {
+    let chat_template_kwargs:[String:Bool]?
+    let temperature:Double?
     let model: String
     let stream = true
     let messages: [Message]
@@ -280,7 +285,11 @@ private struct CompatibleChat: Encodable {
         var image_url: Image?
     }
 
-    init(model: String, instructions: String, input: String, images: [Data]) {
+    init(model: String, instructions: String, input: String, images: [Data],thinking:Bool?=nil) {
+        chat_template_kwargs=thinking.map{["enable_thinking":$0]}
+        // A managed planner chooses indexed controls. Sampling can yield
+        // different decisions for the same verified state across retries.
+        temperature=thinking == nil ? nil:0
         self.model = model
         var messages = [Message]()
         if !instructions.isEmpty { messages.append(Message(role: "system", content: .text(instructions))) }

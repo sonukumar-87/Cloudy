@@ -111,7 +111,7 @@ struct SpokenInstruction {
     private static let imperatives:Set<String> = [
         "open","launch","start","wait","close","quit","exit","stop","cancel","go","switch","new","next","previous",
         "back","scroll","move","click","press","focus","search","find","show","check","read","add","create","make",
-        "draw","label","write","type","put","copy","paste","cut","save","undo","redo","again","do","run","continue",
+        "draw","label","write","type","dictate","transcribe","compose","draft","put","copy","paste","cut","save","undo","redo","again","do","run","continue",
         "resume","play","pause","explain","tell","help","compare","summarize","summarise","translate","describe","set",
         "turn","take","look","use","bring","select","highlight","clear","erase","send","delete","remove","change",
         "fill","drag","give","repeat","navigate","list","expand","minimize","minimise","maximize","maximise","resize",

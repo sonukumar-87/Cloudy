@@ -5,6 +5,25 @@ import Carbon.HIToolbox
 import ServiceManagement
 import SwiftUI
 
+/// Two separate Escape presses within the composer's one-second window.
+/// Retain only timing and release state, never text from the active app.
+struct EscapeSequence {
+    private var first:TimeInterval?
+    private var held=false
+    mutating func reset() {first=nil;held=false}
+    mutating func accept(down:Bool,at time:TimeInterval) -> Bool {
+        guard down else {held=false;return false}
+        guard !held else {return false}
+        held=true
+        if let first,time>first,time-first<1 {
+            self.first=nil
+            return true
+        }
+        first=time
+        return false
+    }
+}
+
 @MainActor @Observable
 final class ShortcutController {
     private let store = "desktop.shortcuts.v1"
@@ -16,7 +35,11 @@ final class ShortcutController {
     private var client: ShortcutClient?
     private var connectionID = UUID()
     private var retried = false
-    private var pending: (ShortcutIntent, Int, UInt64)?
+    private enum Delivery {
+        case action(ShortcutIntent)
+        case opener(OpenerEdge)
+    }
+    @ObservationIgnored private var pending:[(Delivery,Int,UInt64)]=[]
     private(set) var plan: ShortcutPlan
     private(set) var changing = false
     private(set) var active = false
@@ -39,12 +62,185 @@ final class ShortcutController {
     @ObservationIgnored lazy var panel = ShortcutPanel()
     var reveal: ((UInt64) -> Void)?
 
-    init() {
-        if let blob = UserDefaults.standard.data(forKey: store),
+    // The host shows the panel on talk start. Only a tap calls reveal.
+    @ObservationIgnored var onTalkStart:(()->Void)?
+    @ObservationIgnored var onTalkEnd:(()->Void)?
+    @ObservationIgnored var onEmergencyStop:(()->Void)?
+    @ObservationIgnored private var openerDown:UInt64?
+    @ObservationIgnored private var holdTask:Task<Void,Never>?
+    @ObservationIgnored private var talking=false
+    @ObservationIgnored private var escapes=EscapeSequence()
+    @ObservationIgnored private var localEscape:Any?
+    @ObservationIgnored private var globalEscape:Any?
+    @ObservationIgnored private var sleepObservers:[NSObjectProtocol]=[]
+    @ObservationIgnored private var termination:NSObjectProtocol?
+
+    // Only the tap/hold distinction has a deadline. A hold can last indefinitely.
+    // The matching Carbon release is the only path that submits speech.
+    func opener(_ edge:OpenerEdge,sent:UInt64) {
+        switch edge {
+        case .down:
+            guard openerDown == nil else {return}
+            escapes.reset()
+            guard onTalkStart != nil,onTalkEnd != nil else {perform(.reveal,sent:sent);return}
+            openerDown=sent
+            holdTask=Task { @MainActor [weak self] in
+                do {try await Task.sleep(for:.milliseconds(200))} catch {return}
+                guard !Task.isCancelled else {return}
+                self?.qualifyHold(sent)
+            }
+        case .up:
+            guard let down=openerDown,sent>=down else {return}
+            if resetOpener() {
+                lastAction="Talk released"
+                onTalkEnd?()
+            } else {
+                perform(.reveal,sent:down)
+            }
+        }
+    }
+
+    func qualifyHold(_ down:UInt64) {
+        guard openerDown == down,!talking,let start=onTalkStart,onTalkEnd != nil else {return}
+        talking=true
+        received+=1
+        lastAction="Talk started"
+        start()
+    }
+
+    @discardableResult private func resetOpener() -> Bool {
+        holdTask?.cancel()
+        holdTask=nil
+        openerDown=nil
+        let wasTalking=talking
+        talking=false
+        return wasTalking
+    }
+
+    private func cancelOpener() {
+        // A lost registration cannot provide a trustworthy release. Cancel,
+        // never submit a partial recording or turn it into a tap.
+        if resetOpener() {perform(.stop)}
+    }
+
+    func installEmergencyStop() {
+        let mask:NSEvent.EventTypeMask=[.keyDown,.keyUp]
+        if localEscape == nil {
+            localEscape=NSEvent.addLocalMonitorForEvents(matching:mask) { [weak self] event in
+                let key=EscapeKey(event)
+                let consumed=MainActor.assumeIsolated {
+                    guard let self else {return false}
+                    if let button=NSApp?.keyWindow?.firstResponder as? ShortcutButton,button.armed {
+                        self.escapes.reset()
+                        return false
+                    }
+                    return self.handleEscape(key)
+                }
+                return consumed ? nil : event
+            }
+        }
+        if globalEscape == nil {
+            globalEscape=NSEvent.addGlobalMonitorForEvents(matching:mask) { [weak self] event in
+                let key=EscapeKey(event)
+                MainActor.assumeIsolated { _ = self?.handleEscape(key) }
+            }
+        }
+        guard termination == nil else {return}
+        for name in [NSWorkspace.willSleepNotification,NSWorkspace.sessionDidResignActiveNotification] {
+            sleepObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName:name,object:nil,queue:.main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.escapes.reset()
+                    self?.cancelOpener()
+                }
+            })
+        }
+        termination=NotificationCenter.default.addObserver(forName:NSApplication.willTerminateNotification,object:nil,queue:.main) { [weak self] _ in
+            MainActor.assumeIsolated {self?.removeEmergencyStop()}
+        }
+    }
+
+    // These monitors belong to the app, independent of helper reconnects.
+    func removeEmergencyStop() {
+        if let localEscape {NSEvent.removeMonitor(localEscape)}
+        if let globalEscape {NSEvent.removeMonitor(globalEscape)}
+        localEscape=nil
+        globalEscape=nil
+        if let termination {NotificationCenter.default.removeObserver(termination)}
+        termination=nil
+        for observer in sleepObservers {NSWorkspace.shared.notificationCenter.removeObserver(observer)}
+        sleepObservers.removeAll()
+        escapes.reset()
+    }
+
+    struct EscapeKey:Sendable {
+        let escape:Bool
+        let down:Bool
+        let repeated:Bool
+        let modified:Bool
+        let time:TimeInterval
+
+        init(escape:Bool,down:Bool,repeated:Bool=false,modified:Bool=false,time:TimeInterval) {
+            self.escape=escape
+            self.down=down
+            self.repeated=repeated
+            self.modified=modified
+            self.time=time
+        }
+
+        init(_ event:NSEvent) {
+            let down=event.type == .keyDown
+            self.init(escape:Int(event.keyCode)==kVK_Escape,down:down,repeated:down && event.isARepeat,
+                      modified:!event.modifierFlags.intersection([.command,.option,.control,.shift]).isEmpty,
+                      time:event.timestamp)
+        }
+    }
+
+    @discardableResult func handleEscape(_ key:EscapeKey) -> Bool {
+        guard key.escape else {
+            if key.down {escapes.reset()}
+            return false
+        }
+        // A user can still be holding Control while cancelling a voice hold.
+        if key.modified && openerDown == nil {escapes.reset();return false}
+        if key.repeated {return true}
+        guard escapes.accept(down:key.down,at:key.time) else {return false}
+        emergencyStop()
+        return true
+    }
+
+    private func emergencyStop() {
+        escapes.reset()
+        resetOpener()
+        pending.removeAll()
+        if let onEmergencyStop {
+            lastAction="Stop all requested"
+            onEmergencyStop()
+        } else {
+            perform(.stop)
+        }
+    }
+
+    isolated deinit {
+        holdTask?.cancel()
+        removeEmergencyStop()
+        foregroundKeys.end()
+        client?.invalidate()
+    }
+
+    init(plan initial:ShortcutPlan? = nil) {
+        if let initial {plan=initial}
+        else if let blob = UserDefaults.standard.data(forKey: store),
            let stored = try? JSONDecoder().decode(ShortcutPlan.self, from: blob), stored.valid {
             plan = stored
         } else { plan = ShortcutPlan() }
-        foregroundKeys.onPress = { [weak self] intent in self?.perform(intent) }
+        foregroundKeys.onPress = { [weak self] intent in
+            guard let self else {return}
+            if intent == .reveal {self.opener(.down,sent:DispatchTime.now().uptimeNanoseconds)}
+            else {self.perform(intent)}
+        }
+        foregroundKeys.onRelease = { [weak self] intent in
+            if intent == .reveal {self?.opener(.up,sent:DispatchTime.now().uptimeNanoseconds)}
+        }
     }
 
     func configureOnFirstUse() async {
@@ -72,6 +268,7 @@ final class ShortcutController {
             notice = "\(busy) is busy." + retained + " " + (next[target]?.conflictHint ?? "Try another combination.")
             return
         }
+        if let old=plan.open,next.open?.matches(old) != true {cancelOpener()}
         inProcess = true
         active = true
         notice = nil
@@ -80,6 +277,7 @@ final class ShortcutController {
     }
 
     private func endLocal() {
+        cancelOpener()
         foregroundKeys.end()
         inProcess = false
         active = false
@@ -110,7 +308,7 @@ final class ShortcutController {
         client?.invalidate()
         client = nil
         active = false
-        pending = nil
+        pending.removeAll()
     }
 
     private func dropped(_ id: UUID) {
@@ -125,11 +323,19 @@ final class ShortcutController {
         }
     }
 
-    private func receive(_ intent: ShortcutIntent, revision: Int, sent: UInt64, connection: UUID) {
-        guard connectionID == connection else { return }
-        if changing && revision != plan.revision { pending = (intent, revision, sent); return }
-        guard revision == plan.revision else { return }
-        perform(intent, sent: sent)
+    private func receive(_ event:Delivery, revision:Int, sent:UInt64, connection:UUID) {
+        guard connectionID == connection else {return}
+        if changing && revision == plan.revision+1 {
+            // Both edges can arrive before the registration acknowledgement.
+            pending.append((event,revision,sent))
+            return
+        }
+        guard revision == plan.revision else {return}
+        switch event {
+        case .action(let intent): perform(intent,sent:sent)
+        case .opener(let edge):
+            if plan.open != nil {opener(edge,sent:sent)}
+        }
     }
 
     func perform(_ intent: ShortcutIntent, sent: UInt64 = DispatchTime.now().uptimeNanoseconds) {
@@ -139,6 +345,8 @@ final class ShortcutController {
             lastAction = "Assistant opened"
             reveal?(sent)
         case .stop:
+            resetOpener()
+            escapes.reset()
             lastAction = "Stop requested"
             NotificationCenter.default.post(name: .init("desktop.task.stop"), object: nil)
         }
@@ -211,7 +419,9 @@ final class ShortcutController {
             connectionID = id
             do {
                 client = try ShortcutClient(receive: { [weak self] intent, revision, sent in
-                    self?.receive(intent, revision: revision, sent: sent, connection: id)
+                    self?.receive(.action(intent), revision: revision, sent: sent, connection: id)
+                }, opener: { [weak self] edge,revision,sent in
+                    self?.receive(.opener(edge),revision:revision,sent:sent,connection:id)
                 }, lost: { [weak self] in self?.dropped(id) })
             } catch {
                 notice = "Couldn’t verify the signed helper."
@@ -224,11 +434,14 @@ final class ShortcutController {
         guard id == connectionID else { return }
         switch result {
         case .applied:
+            if let old=plan.open,next.open?.matches(old) != true {cancelOpener()}
             plan = next
             active = true
             notice = nil
             if let blob = try? JSONEncoder().encode(next) { UserDefaults.standard.set(blob, forKey: store) }
-            if let (intent, revision, sent) = pending, revision == next.revision { perform(intent, sent: sent) }
+            for (event,revision,sent) in pending {
+                receive(event,revision:revision,sent:sent,connection:id)
+            }
         case .conflict:
             let name = editing ?? (next.open != nil ? .reveal : .stop)
             noticeTarget = name
@@ -242,14 +455,14 @@ final class ShortcutController {
             disconnect()
             notice = "The helper didn’t confirm the change. Check the connection and try again."
         }
-        pending = nil
+        pending.removeAll()
     }
 }
 
 private final class ShortcutButton: NSButton {
     var capture: ((Chord?) -> Void)?
     var saved = "Record shortcut"
-    private var armed = false
+    private(set) var armed = false
     override var acceptsFirstResponder: Bool { true }
 
     override init(frame: NSRect) {
@@ -347,7 +560,7 @@ struct ShortcutRow: View {
                     ChordRecorder(intent: intent, controller: controller).frame(width: 152, height: 28)
                 }
                 if id == "openKey" {
-                    Text("Press Escape to cancel or Delete to clear.")
+                    Text("Tap to open, hold to talk and release to send. While recording a shortcut, Escape cancels and Delete clears.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if let notice = controller.notice, controller.noticeTarget == intent {
@@ -384,7 +597,7 @@ struct QuickShortcut: View {
                     }
                 }
             } else if controller.active, let key = controller.plan.open {
-                Text("Press \(key.display) in any app" + (controller.plan.retain ? ", even after quitting." : " while Cloudy is open."))
+                Text("Tap \(key.display) to open" + (controller.plan.retain ? ", even after quitting." : ".") + " While Cloudy is running, hold to talk and release to send.")
                     .font(.system(size:11.5,design:.rounded)).foregroundStyle(.secondary).padding(.leading,40)
             }
         }.padding(.vertical,6)

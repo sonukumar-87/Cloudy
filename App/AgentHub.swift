@@ -1,5 +1,6 @@
 import AppKit
 import AssistantCore
+import AssistantControl
 import Observation
 
 /// Each background window is bound to its own independently chosen planner.
@@ -10,6 +11,23 @@ import Observation
     let owner:UUID
     var openPanel=0
     var pinned:WindowWorkspace.Choice?
+    // An automatic job is a voice-control target, never a permanent pin. A
+    // second, unrelated request must not replace a running background task.
+    private(set) weak var latestAutomatic:WindowAgent?
+    var controlledTask:WindowAgent? {
+        if pinned != nil {return pinnedTask}
+        return latestAutomatic?.active == true ? latestAutomatic:nil
+    }
+    @ObservationIgnored var findTarget:@MainActor (WindowDispatch) async throws -> WindowWorkspace.Choice = {request in
+        try await request.resolve()
+    }
+
+    @discardableResult func submitAutomatic(_ goal:String,to target:WindowWorkspace.Choice) throws -> WindowAgent {
+        let job=try submit(goal,to:target,using:profiles.selectedID)
+        latestAutomatic=job
+        MicTrace.shared.event("background_started",running)
+        return job
+    }
     private(set) var tasks:[WindowAgent]=[]
     @ObservationIgnored private var bridge:AgentBridge?
     @ObservationIgnored private var exitObserver:NSObjectProtocol?
@@ -79,14 +97,31 @@ import Observation
         return item
     }
 
+    func checkedRoute(using id:UUID?) throws -> AgentRoute {
+        let profile=profiles.entries.first {$0.id==id}
+        guard id==nil || profile != nil else {throw WindowPlanError.missing}
+        let route=AgentRoute(store:store,profiles:profiles,custom:profile)
+        try route.checkDispatch()
+        return route
+    }
+
+    var restrictedMode:Bool {["Guide","Private"].contains(store.value("workMode"))}
+    func permits(_ target:WindowWorkspace.Choice)->Bool {
+        !restrictedMode || (store.value("workMode")=="Private" && target==pinned)
+    }
+    func redirect(_ goal:String,to job:WindowAgent) throws {
+        guard permits(job.target) else {throw WindowPlanError.revised}
+        _ = try checkedRoute(using:job.profileID)
+        guard job.redirect(goal) else {throw WindowPlanError.invalid}
+    }
+
     func submit(_ goal:String,to target:WindowWorkspace.Choice,using id:UUID?) throws -> WindowAgent {
+        guard permits(target) else {throw WindowPlanError.revised}
         let request=goal.trimmingCharacters(in:.whitespacesAndNewlines)
         guard store.profile==owner,!request.isEmpty,request.utf8.count<=8192,LogRedactor.clean(request)==request else {
             throw WindowPlanError.invalid
         }
-        let profile=profiles.entries.first {$0.id==id}
-        guard id==nil || profile != nil else {throw WindowPlanError.missing}
-        let route=AgentRoute(store:store,profiles:profiles,custom:profile)
+        let route=try checkedRoute(using:id)
         let job=try attach(target,name:route.title,profile:id,external:false,vision:route.vision)
         job.run(request) { text,instructions,image in
             try await route.runWindow(text,instructions:instructions,image:image)
@@ -94,6 +129,7 @@ import Observation
         return job
     }
     func share(_ target:WindowWorkspace.Choice) throws -> WindowAgent {
+        guard !restrictedMode else {throw WindowPlanError.revised}
         guard store.profile==owner,active(for:target)==nil else {throw WindowPlanError.inUse}
         guard running<4 else {throw WindowPlanError.capacity}
         if bridge==nil {
@@ -115,7 +151,9 @@ import Observation
     private func attach(_ target:WindowWorkspace.Choice,name:String,profile:UUID?,external:Bool,vision:Bool) throws -> WindowAgent {
         guard active(for:target)==nil else {throw WindowPlanError.inUse}
         guard running<4 else {throw WindowPlanError.capacity}
-        let task=WindowAgent(target:target,surface:factory(target),provider:name,profileID:profile,external:external,
+        let surface=factory(target)
+        if restrictedMode {(surface as? WindowMenuSurface)?.excludeApplicationMenus()}
+        let task=WindowAgent(target:target,surface:surface,provider:name,profileID:profile,external:external,
                              vision:vision,limit:Int(Double(store.value("steps")) ?? 100))
         task.ended={ [weak self] in
             guard let self else {return}
@@ -234,5 +272,127 @@ import Observation
         for task in tasks {task.stop()}
         bridge?.stop()
         bridge=nil
+    }
+}
+
+/// Choose a workspace, never an action. The full goal goes to WindowAgent.
+/// App matches use complete words. A document title alone is not permission
+/// to guess between multiple windows or to launch an arbitrary application.
+struct WindowDispatch {
+    typealias Choice = WindowWorkspace.Choice
+    let terms:[String]
+    let game:URL?
+
+    enum Failure:LocalizedError {
+        case choose, missing
+        var errorDescription:String? {
+            switch self {
+            case .choose: "More than one window matches. Choose one in Agents & MCP."
+            case .missing: "Open the target in a separate window and choose it in Agents & MCP."
+            }
+        }
+    }
+
+    static func contains(_ words:[String],_ phrase:[String])->Bool {
+        !phrase.isEmpty && words.indices.contains {words[$0...].starts(with:phrase)}
+    }
+
+    static func installedGame(_ name:String)->URL? {
+        guard let url=InstalledApp.resolve(name),let app=Bundle(url:url),let id=app.bundleIdentifier,
+              let category=app.object(forInfoDictionaryKey:"LSApplicationCategoryType") as? String,
+              category.hasSuffix("-games") || category=="public.app-category.games",
+              InstantCommand.allowed(id) else {return nil}
+        return url
+    }
+
+    init?(_ text:String, automatic:Bool = false, lookup:(String)->URL? = Self.installedGame) {
+        let command=SpokenInstruction(text)
+        let words=command.body
+        guard !words.isEmpty,!command.reported,!Self.contains(words,["in","the","foreground"]),
+              !Self.contains(words,["on","my","desktop"]) else {return nil}
+        let requested=[["in","the","background"],["in","background"],["while","i","work"],
+                       ["while","i","keep","working"],["without","taking","over"],["as","a","background","task"]]
+            .contains { Self.contains(words,$0) }
+        var installed:URL?
+        // "Play <installed game>" should have its own agent. Music,
+        // videos and unrelated mentions of a game keep normal routing.
+        if words.first=="play",words.count>1 {
+            let name=words.dropFirst().prefix(while:{!["and","while","until","in","for","on","using","with"].contains($0)})
+            let tail=words.dropFirst(name.count+1)
+            let elsewhere=tail.contains("using") || (tail.contains("on") &&
+                !tail.starts(with:["on","my","mac"]) && !tail.starts(with:["on","your","own"]))
+            if (1...5).contains(name.count), !elsewhere {
+                installed=lookup(name.joined(separator:" "))
+            }
+        }
+        guard automatic || requested || installed != nil else {return nil}
+        terms=words
+        game=installed
+    }
+
+    func choose(_ choices:[Choice],isDocument:(Choice)->Bool = {_ in true}) throws -> Choice {
+        let hits=choices.filter { item in
+            let name=item.name.components(separatedBy:" · ").first ?? ""
+            let tokens=name.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber}).map(String.init)
+            guard !tokens.isEmpty else {return false}
+            if Self.contains(terms,tokens) {return true}
+            // Installed aliases such as Chrome for Google Chrome.
+            return tokens.count>1 && tokens.first=="google" && Self.contains(terms,Array(tokens.dropFirst()))
+        }.filter(isDocument)
+        guard hits.count<2 else {throw Failure.choose}
+        guard let item=hits.first else {throw Failure.missing}
+        return item
+    }
+
+    @MainActor static func isDocument(_ choice:Choice)->Bool {
+        guard let list=CGWindowListCopyWindowInfo(.optionIncludingWindow,choice.id) as? [[String:Any]],
+              list.count==1,let rect=list[0][kCGWindowBounds as String] as? NSDictionary,
+              let bounds=CGRect(dictionaryRepresentation:rect) else {return false}
+        let app=AXUIElementCreateApplication(choice.pid)
+        var values:CFTypeRef?
+        guard AXUIElementSetMessagingTimeout(app,0.15) == .success,
+              AXUIElementCopyAttributeValue(app,kAXWindowsAttribute as CFString,&values) == .success,
+              let windows=values as? [AXUIElement] else {return false}
+        return windows.filter { window in
+            var raw:CFArray?
+            let keys=[kAXSubroleAttribute,kAXPositionAttribute,kAXSizeAttribute]
+            guard AXUIElementCopyMultipleAttributeValues(window,keys as CFArray,[],&raw) == .success,
+                  let fields=raw as? [Any],fields.count==3,fields[0] as? String==kAXStandardWindowSubrole,
+                  CFGetTypeID(fields[1] as CFTypeRef)==AXValueGetTypeID(),
+                  CFGetTypeID(fields[2] as CFTypeRef)==AXValueGetTypeID() else {return false}
+            var point=CGPoint.zero, size=CGSize.zero
+            guard AXValueGetValue(fields[1] as! AXValue,.cgPoint,&point),
+                  AXValueGetValue(fields[2] as! AXValue,.cgSize,&size) else {return false}
+            return WindowWorkspacePolicy.matches(CGRect(origin:point,size:size),bounds)
+        }.count==1
+    }
+    @MainActor func resolve() async throws -> Choice {
+        if let game,let identifier=Bundle(url:game)?.bundleIdentifier {
+            let running=NSRunningApplication.runningApplications(withBundleIdentifier:identifier)
+            guard running.count<2 else {throw Failure.choose}
+            let app:NSRunningApplication
+            if let existing=running.first {app=existing}
+            else {
+                try Task.checkCancellation()
+                let config=NSWorkspace.OpenConfiguration()
+                config.activates=false
+                config.addsToRecentItems=false
+                app=try await NSWorkspace.shared.openApplication(at:game,configuration:config)
+            }
+            guard app.bundleURL?.standardizedFileURL==game.standardizedFileURL else {throw Failure.missing}
+            for attempt in 0..<20 {
+                try Task.checkCancellation()
+                // Games can have separate, tiny title widgets at layer zero.
+                // Match a standard document window, never the largest rectangle.
+                let matches=try await WindowWorkspace.choices().filter {
+                    $0.pid==app.processIdentifier && Self.isDocument($0)
+                }
+                guard matches.count<2 else {throw Failure.choose}
+                if let item=matches.first {return item}
+                if attempt != 19 {try await Task.sleep(for:.milliseconds(160))}
+            }
+            throw Failure.missing
+        }
+        return try choose(await WindowWorkspace.choices(),isDocument:{Self.isDocument($0)})
     }
 }

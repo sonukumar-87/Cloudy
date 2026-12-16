@@ -6,6 +6,15 @@ import Foundation
 enum WindowWorkspacePolicy {
     typealias Failure = WindowWorkspace.Failure
 
+    // Swift's debug strings can contain escapes (such as backslash-apostrophe)
+    // that are illegal in JSON. The local planner decodes exactly one string.
+    static func quoted(_ text:String)->String {
+        let encoder=JSONEncoder()
+        encoder.outputFormatting=[.withoutEscapingSlashes]
+        guard let data=try? encoder.encode(text) else {return "\"\""}
+        return String(decoding:data,as:UTF8.self)
+    }
+
     struct Window: Equatable, Sendable {
         let id: CGWindowID
         let pid: pid_t
@@ -60,6 +69,9 @@ enum WindowWorkspacePolicy {
     }
 
     static func background(pid: pid_t, bundle: String, active: Bool, frontPID: pid_t?, frontBundle: String?) throws {
+        // During a handoff between other apps, the workspace can briefly
+        // report no owner. Retry the read, never dispatch in that interval.
+        if !active && frontPID == nil && frontBundle == nil { throw Failure.stale }
         guard !active, let frontPID, frontPID > 0, pid != frontPID,
               frontBundle?.lowercased() != bundle.lowercased() else { throw Failure.foreground }
     }
@@ -119,6 +131,18 @@ enum WindowWorkspacePolicy {
               !privateField(text), LogRedactor.clean(text) == text else { throw Failure.blocked }
     }
 
+    // Chess can report a minimized document as a nonmodal AXDialog with
+    // exactly the same geometry as the next game. Do not count it twice.
+    static func inDock(role:String,subrole:String,modal:Bool?,minimized:Bool?)->Bool {
+        role==kAXWindowRole && (subrole==kAXStandardWindowSubrole || subrole==kAXDialogSubrole)
+            && modal==false && minimized==true
+    }
+
+    static func nonmodalSibling(role:String,subrole:String,modal:Bool?,frame:CGRect,selected:CGRect)->Bool {
+        role == kAXWindowRole && subrole == kAXDialogSubrole && modal == false &&
+        valid(frame) && valid(selected) && !matches(frame,selected)
+    }
+
     static func checkNode(role: String, subrole: String, protected: Bool, modal: Bool,
                           labels: [String]) throws {
         if protected || role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole ||
@@ -151,6 +175,14 @@ enum WindowWorkspacePolicy {
 
         var metadata: [String] { [title, detail, placeholder, identifier, help] }
         var label: String { [title,detail,placeholder].first { !$0.isEmpty } ?? "" }
+        var square: String? {
+            guard role == kAXButtonRole, subrole.isEmpty, title.count <= 48,
+                  let last = title.split(separator: ",", omittingEmptySubsequences: false).last else { return nil }
+            let name = last.trimmingCharacters(in: .whitespaces).lowercased()
+            guard name.utf8.count == 2, let file = name.utf8.first, (97...104).contains(file),
+                  let rank = name.utf8.last, (49...56).contains(rank) else { return nil }
+            return name
+        }
         var editable: Bool {
             (role == kAXTextFieldRole || role == kAXTextAreaRole) &&
                 (subrole.isEmpty || subrole == kAXSearchFieldSubrole)
@@ -189,12 +221,23 @@ enum WindowWorkspacePolicy {
             guard state.split(separator: ",").contains(Substring(required)) else { throw Failure.unsupported }
         }
 
+        private static func displayed(_ raw: String) -> String {
+            let flat = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                .replacingOccurrences(of: "[#", with: "［#")
+            return String(flat.prefix(180))
+        }
+
+        // Match the planner's press vocabulary and Target.name, including
+        // labels which become indistinguishable in the rendered row.
+        var pressName: String? {
+            guard enabled, value == nil, actions.contains(kAXPressAction), state == "press" else { return nil }
+            let name = Self.displayed(label).lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \"'“”‘’…"))
+            return name.isEmpty ? nil : name
+        }
+
         func row(_ index: Int) -> String {
-            func quote(_ raw: String) -> String {
-                let flat = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-                    .replacingOccurrences(of: "[#", with: "［#")
-                return String(reflecting: String(flat.prefix(180)))
-            }
+            func quote(_ raw: String) -> String { WindowWorkspacePolicy.quoted(Self.displayed(raw)) }
             let content = value.map { " value=" + quote($0) } ?? ""
             return "[#\(index)] \(role) \(quote(label))\(content) (\(state))"
         }
@@ -210,9 +253,50 @@ struct WindowWorkspaceRows<Identity: Hashable> {
     struct Entry: Equatable {
         let identity: Identity
         var control: Policy.Control
+        var parent: Identity? = nil
     }
 
+    // Some boards recreate the 64 virtual buttons every time AXChildren is
+    // read. Only a complete, unambiguous board under one retained parent
+    // can use square names. Ordinary controls always require object identity.
+    private static func board(_ entries: [Entry]) -> [String: Entry]? {
+        guard entries.count >= 64 else { return nil }
+        var result = [String: Entry]()
+        var parent: Identity?
+        var handles = Set<Identity>()
+        for entry in entries {
+            guard let square = entry.control.square else { continue }
+            guard let owner = entry.parent, parent == nil || parent == owner,
+                  result[square] == nil, handles.insert(entry.identity).inserted,
+                  Policy.valid(entry.control.bounds), entry.control.state == "press" else { return nil }
+            parent = owner
+            result[square] = entry
+        }
+        return result.count == 64 ? result : nil
+    }
+
+    static func consistent(_ before: [Entry], _ after: [Entry]) -> Bool {
+        if before == after { return true }
+        guard let old = board(before), let new = board(after),
+              before.filter({ $0.control.square == nil }) == after.filter({ $0.control.square == nil })
+        else { return false }
+        return old.allSatisfy { key, entry in
+            new[key]?.parent == entry.parent && new[key]?.control == entry.control
+        }
+    }
+
+    private(set) var squares: [Int: String] = [:]
     private var rows: [Int: Entry] = [:]
+    private var ambiguousPressNames = Set<String>()
+    // AX position and size are already global Quartz points. Derive these
+    // from the retained rows, after numbering, retirement and text clipping.
+    var centers: [Int: CGPoint] {
+        rows.compactMapValues { entry in
+            let frame = entry.control.bounds
+            guard Policy.valid(frame) else { return nil }
+            return CGPoint(x: frame.midX, y: frame.midY)
+        }
+    }
     private var next = 1
     private var remaining = 0
 
@@ -221,10 +305,18 @@ struct WindowWorkspaceRows<Identity: Hashable> {
         let previous = Dictionary(uniqueKeysWithValues: rows.map { ($0.value.identity, $0.key) })
         var seen = Set<Identity>()
         var available = next
-        for entry in entries {
+        let board = Self.board(entries)
+        let ordered = board.map { map in
+            map.keys.sorted().compactMap { map[$0] } + entries.filter { $0.control.square == nil }
+        } ?? entries
+        var offered = [Int: String]()
+        for entry in ordered {
             guard seen.insert(entry.identity).inserted else { throw Failure.stale }
             let index: Int
             if let old = previous[entry.identity], rows[old] == entry {
+                index = old
+            } else if board != nil, let old = squares.first(where: { $0.value == entry.control.title })?.key,
+                      rows[old]?.parent == entry.parent, rows[old]?.control == entry.control {
                 index = old
             } else {
                 // Retire old numbers rather than letting an expired reference
@@ -236,30 +328,69 @@ struct WindowWorkspaceRows<Identity: Hashable> {
             guard result.utf8.count + line.utf8.count + 1 <= 16_384 else { break }
             if index == available { available += 1 }
             refs[index] = entry
+            if board != nil, entry.control.square != nil { offered[index] = entry.control.title }
             if !result.isEmpty { result.append("\n") }
             result.append(line)
         }
+        // Count the complete scan, including entries beyond the byte limit.
+        // Retain only collisions, never extra AX handles or actionable indices.
+        var names = Set<String>(), duplicates = Set<String>()
+        for entry in entries {
+            if board != nil, entry.control.square != nil { continue }
+            if let name = entry.control.pressName, !names.insert(name).inserted {
+                duplicates.insert(name)
+            }
+        }
+        ambiguousPressNames = duplicates
         // Clear retired controls even for a read-only canvas.
         next = available
         rows = refs
+        squares = offered.count == 64 ? offered : [:]
         remaining = 8
         return result
+    }
+
+    private func plannedPressName(_ index: Int, _ operation: Policy.Operation, _ entry: Entry) -> String? {
+        // AgentBridge scopes a receipt to each explicit MCP act. Those clients
+        // address rows by ID. Complete boards have their own identity check.
+        guard case .press = operation, squares[index] == nil, WindowActionReceipt.current == nil else { return nil }
+        return entry.control.pressName
     }
 
     func lookup(_ index: Int, _ operation: Policy.Operation) throws -> Entry {
         guard let entry = rows[index] else { throw Failure.stale }
         guard remaining > 0 else { throw Failure.limit }
         try entry.control.authorize(operation)
+        if let name = plannedPressName(index, operation, entry), ambiguousPressNames.contains(name) {
+            throw Failure.stale
+        }
         return entry
     }
 
     func verify(_ index: Int, _ operation: Policy.Operation, fresh: [Entry]) throws -> Entry {
         let expected = try lookup(index, operation)
+        if squares[index] != nil {
+            guard let board = Self.board(fresh), let square = expected.control.square,
+                  let target = board[square] else { throw Failure.stale }
+            // A move planned against a previous position is no longer valid,
+            // even if its own destination still happens to be empty.
+            for number in squares.keys {
+                guard let prior = rows[number], let name = prior.control.square,
+                      let current = board[name], current.parent == prior.parent,
+                      current.control == prior.control else { throw Failure.stale }
+            }
+            try target.control.authorize(operation)
+            return target
+        }
         let matches = fresh.filter { $0.identity == expected.identity }
         guard matches.count == 1, let current = matches.first else { throw Failure.stale }
         if current.control.restricted { throw Failure.blocked }
         guard current == expected else { throw Failure.stale }
         try current.control.authorize(operation)
+        if let name = plannedPressName(index, operation, current),
+           fresh.contains(where: { $0.identity != current.identity && $0.control.pressName == name }) {
+            throw Failure.stale
+        }
         return current
     }
 

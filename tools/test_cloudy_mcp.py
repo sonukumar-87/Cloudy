@@ -409,6 +409,48 @@ class BridgeTests(unittest.TestCase):
             self.assertFalse(server.call("observe", {})["isError"])
             self.assertEqual(len(received.result()), len(bad) + 1)
 
+    def test_action_receipts_are_closed_bounded_and_failure_only(self):
+        server = session(self.path)
+        args = {"snapshot": SNAPSHOT, "actions": [PRESS, {"type": "wait", "text": "fixture only"}]}
+        valid = {"state": "partial", "attempted": 1, "acknowledged": 1}
+        with mock.patch.object(mcp, "exchange") as send:
+            for bad in (None, [], {}, {**valid, "extra": "discard me"},
+                        {**valid, "acknowledged": True}, {**valid, "attempted": 1.0},
+                        {**valid, "acknowledged": -1}, {**valid, "state": "done"},
+                        {**valid, "state": "refused"}, {**valid, "state": "uncertain"},
+                        {**valid, "attempted": 0}, {**valid, "acknowledged": 0},
+                        {**valid, "attempted": 2}):  # The second operation is only a wait.
+                with self.subTest(receipt=bad):
+                    send.return_value = {"ok": False, "text": "discard me", "receipt": bad}
+                    result = server.call("act", args)
+                    self.assertIs(result["isError"], True)
+                    self.assertNotIn("discard me", str(result))
+                    self.assertEqual(result["_meta"], {"cloudyAction": {
+                        "state": "uncertain", "requiresFreshObservation": True, "retrySafe": False}})
+            send.return_value = {"ok": True, "text": "Done", "receipt": valid}
+            self.assertTrue(server.call("act", args)["isError"])
+            send.return_value = {"ok": False, "text": "Stopped", "receipt": valid}
+            self.assertNotIn("_meta", server.call("observe", {}))
+            result = server.call("act", args)
+            self.assertEqual(result["_meta"], {"cloudyAction": {
+                **valid, "requiresFreshObservation": True, "retrySafe": False}})
+            self.assertIn("acknowledged 1 action", result["content"][0]["text"])
+            self.assertNotIn("fixture only", str(result))
+
+    def test_failed_actions_distinguish_local_refusal_from_lost_delivery(self):
+        server = session(self.path)
+        with mock.patch.object(mcp, "exchange") as send:
+            result = server.call("act", {"snapshot": SNAPSHOT, "actions": []})
+            self.assertEqual(result["_meta"]["cloudyAction"], {
+                "state": "refused", "attempted": 0, "acknowledged": 0,
+                "requiresFreshObservation": True, "retrySafe": False})
+            send.assert_not_called()
+            send.side_effect = OSError()
+            result = server.call("act", {"snapshot": SNAPSHOT, "actions": [PRESS]})
+            self.assertEqual(result["_meta"]["cloudyAction"], {
+                "state": "uncertain", "requiresFreshObservation": True, "retrySafe": False})
+            send.assert_called_once()
+
     def test_unavailable_timeout_and_no_action_retry(self):
         server = session(self.path)
         result = server.call("observe", {})
@@ -420,6 +462,7 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(stalled["isError"])
         self.assertIn("timed out", stalled["content"][0]["text"])
         self.assertIn("Observe again", stalled["content"][0]["text"])
+        self.assertEqual(stalled["_meta"]["cloudyAction"]["state"], "uncertain")
         connection, _ = listener.accept()
         with connection:
             connection.settimeout(1)

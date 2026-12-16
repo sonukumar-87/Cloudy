@@ -110,6 +110,18 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             Task {exit(await MotionSelfTest.run())}
             return
         }
+        if CommandLine.arguments.contains("--planner-benchmark") {
+            Task {exit(await WorkspaceSelfTest.benchmark())}
+            return
+        }
+        if CommandLine.arguments.contains("--local-model-check") {
+            Task {exit(await WorkspaceSelfTest.modelCheck())}
+            return
+        }
+        if CommandLine.arguments.contains("--board-self-test") {
+            Task {exit(await WorkspaceSelfTest.boardCheck())}
+            return
+        }
         if CommandLine.arguments.contains("--workspace-self-test") {
             Task {exit(await WorkspaceSelfTest.run())}
             return
@@ -120,8 +132,12 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         #endif
         rememberForeground()
-        let hub=AgentHub(store:preferences)
+        let hub=AgentHub(store:preferences,profiles:AgentProfiles(owner:preferences.profile,includesLocalModel:true))
         session.hub=hub
+        if hub.profiles.selected == .codex {CodexPlanner.prewarm()}
+        hub.profiles.selected?.runtime?.prewarm()
+        hub.profiles.localHelpers.first{$0.id==hub.profiles.localHelperID}?.runtime?.prewarm()
+        Task(priority:.utility) {await LocalWindowIntent.shared.prepare()}
         hub.onChange = { [weak self,weak hub] in
             let count=hub?.running ?? 0
             self?.statusItem.length = count>0 ? NSStatusItem.variableLength:NSStatusItem.squareLength
@@ -163,8 +179,21 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         shortcuts.reveal = { [weak self] time in
             guard let self else { return }
             if !session.autoAsk && !session.preparingVoice { display(time) }
-            session.voice(preferences)
         }
+        shortcuts.onTalkStart = { [weak self] in
+            guard let self,!session.busy,!session.preparingVoice else {return}
+            reveal()
+            session.beginHeldSpeech(preferences)
+        }
+        shortcuts.onTalkEnd = { [weak self] in
+            guard let self else {return}
+            session.endHeldSpeech(preferences)
+        }
+        shortcuts.onEmergencyStop = { [weak self] in
+            self?.session.stop()
+            self?.session.hub?.shutdown()
+        }
+        shortcuts.installEmergencyStop()
         session.fixPermission = { [weak self] item in
             self?.session.access.select(item)
             self?.presentPermissions()
@@ -210,12 +239,12 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
-    private var tourDone: String { "tour.cloud.v2." + preferences.profile.uuidString }
+    private var tourDone: String { "tour.cloud.v3." + preferences.profile.uuidString }
     @objc private func openTour() { showTour(restart:true) }
     private func showTour(restart: Bool = false) {
         guard !session.busy else { return }
         session.hide()
-        let page = restart ? 0 : UserDefaults.standard.integer(forKey:"tour.cloud.page.v2." + preferences.profile.uuidString)
+        let page = restart ? 0 : UserDefaults.standard.integer(forKey:"tour.cloud.page.v3." + preferences.profile.uuidString)
         let intro = Welcome(preferences:preferences,helper:helper,shortcuts:shortcuts,session:session,startAt:page) { [weak self] in
             guard let self else { return }
             UserDefaults.standard.set(true,forKey:tourDone)
@@ -248,10 +277,13 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         session.pointer.show(nil)
     }
     func applicationWillTerminate(_ notification: Notification) {
+        LocalModelServer.shared.stop()
+        LocalModelServer.variant.stop()
         session.hub?.shutdown()
         if let sleepObserver {NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)}
         if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
         session.stop()
+        CodexPlanner.discardIdle()
         shortcuts.disconnect()
         if let effects { NotificationCenter.default.removeObserver(effects) }
     }
@@ -371,7 +403,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     }
     @objc private func reveal() { display(DispatchTime.now().uptimeNanoseconds) }
     @objc private func dictate() {
-        guard !session.busy else { return }
+        guard session.allowsHostedRequests, !session.busy else { return }
         if !shortcuts.panel.isVisible { reveal() }
         session.voice(preferences,clip:true)
     }
@@ -411,6 +443,10 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         for item in menu.items where item.target === self {
+            if item.action == #selector(dictate) {
+                item.isHidden = !session.allowsHostedRequests
+                continue
+            }
             let intent: ShortcutIntent
             if item.action == #selector(reveal) { intent = .reveal }
             else if item.action == #selector(stop) { intent = .stop }
@@ -427,7 +463,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         menu.addItem(item("Stop", #selector(stop)))
         menu.addItem(.separator())
         menu.addItem(item("Welcome and practice…", #selector(openTour)))
-        menu.addItem(item("Agents & windows…", #selector(agents)))
+        menu.addItem(item("Agents & MCP…", #selector(agents)))
         menu.addItem(item("Settings…", #selector(settings), ","))
         menu.addItem(item("Permissions…", #selector(permissions)))
         menu.addItem(.separator())
@@ -455,7 +491,9 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         assistant.addItem(item("Show Cloudy", #selector(reveal)))
         assistant.addItem(item("Welcome and practice…", #selector(openTour)))
         assistant.addItem(item("Voice", #selector(voice), "d"))
-        assistant.addItem(item("Dictate into draft", #selector(dictate)))
+        let clip = item("Dictate into draft", #selector(dictate))
+        clip.isHidden = !session.allowsHostedRequests
+        assistant.addItem(clip)
         assistant.addItem(item("Voice check…", #selector(voiceCheck)))
         assistant.addItem(item("Show microphone log in Finder", #selector(showMicrophoneLog)))
         assistant.addItem(item("Stop", #selector(stop)))

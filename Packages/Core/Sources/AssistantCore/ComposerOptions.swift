@@ -4,7 +4,7 @@ import Foundation
 /// that panel before laying out any of the menu's hit targets.
 public enum ComposerOption: String, CaseIterable, Sendable, Identifiable {
     case standard = "Standard", fast = "Fast", ultra = "Ultrafast"
-    case screen = "Screen access…", agents = "Agents & windows…", settings = "Settings"
+    case screen = "Screen access…", agents = "Agents & MCP…", settings = "Settings"
     public var id: String { rawValue }
     public var speed: Bool { self == .standard || self == .fast || self == .ultra }
     public var symbol: String {

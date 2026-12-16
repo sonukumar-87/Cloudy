@@ -17,7 +17,7 @@ private final class TranscriptionFixture: TranscriptionSocket {
     init(_ replies: [String] = []) { self.replies = replies }
 
     func start() { emit(#"{"type":"session.created"}"#) }
-    private func emit(_ text: String) { incoming.continuation.yield(Data(text.utf8)) }
+    func emit(_ text: String) { incoming.continuation.yield(Data(text.utf8)) }
 
     func send(_ text: String) async throws {
         log.withLock { $0.append(text) }
@@ -92,6 +92,18 @@ struct LiveTranscriptionTests {
         #expect(text == "Open Amazon.")
         try #require(peer.sent.count == 3)
         #expect(peer.sent[1].contains(silence.base64EncodedString()))
+    }
+
+    @Test func duplicateEventsCannotRepeatAFinal() async throws {
+        for replies in [[final, final, ack], [ack, ack, final]] {
+            let peer = TranscriptionFixture(replies)
+            let live = LiveTranscription(socket: peer)
+            try await live.append(silence, rate: 24_000)
+            let text = try await live.finish()
+            #expect(text == "Open Amazon.")
+            await #expect(throws: CancellationError.self) { try await live.finish() }
+            #expect(peer.sent.count == 3)
+        }
     }
 
     @Test func splitPCMIsContinuousAndLittleEndian() throws {
@@ -187,3 +199,178 @@ struct LiveTranscriptionTests {
         #expect(peer.closed)
     }
 }
+
+#if SWIFT_PACKAGE
+@testable import DesktopAssistant
+
+/// Only the in-memory transport and silent PCM are used. No device, key or speech service.
+@MainActor struct CloudLiveCaptionTests {
+    @MainActor private final class Permit {
+        var value = true
+    }
+
+    private func make(_ peers: [TranscriptionFixture], _ permit: Permit = Permit()) -> CloudLiveCaption {
+        var remaining = peers[...]
+        return CloudLiveCaption(allowed: { permit.value }) { allowed, provisional in
+            LiveTranscription(socket: remaining.removeFirst(), timeout: .seconds(3),
+                              allowed: allowed, provisional: provisional)
+        }
+    }
+
+    private func wait(_ ready: () -> Bool) async throws {
+        let limit = ContinuousClock.now.advanced(by: .seconds(2))
+        while !ready(), ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(2)) }
+        try #require(ready())
+    }
+
+    private func complete(_ peer: TranscriptionFixture, _ text: String) {
+        peer.emit(#"{"type":"input_audio_buffer.committed","item_id":"turn"}"#)
+        peer.emit(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"turn","content_index":0,"transcript":"\#(text)"}"#)
+    }
+
+    @Test func onsetAndQuietAreSentOnceAndFinalReplacesPreview() async throws {
+        let peer = TranscriptionFixture()
+        let cloud = make([peer])
+        var audio = CaptionAudio()
+        var captions: [String] = []
+        cloud.output = { words, final, _, end in captions.append("\(final) \(end) \(words)") }
+        audio.append([Int16](repeating: 0, count: 1_280))
+        cloud.begin(320)
+        cloud.advance(&audio, signalEnd: 1_280)
+        cloud.advance(&audio, signalEnd: 1_280)
+        try await wait { peer.sent.count == 2 }
+        peer.emit(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"turn","content_index":0,"delta":"Open"}"#)
+        peer.emit(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"other","content_index":0,"delta":"Ignore"}"#)
+        peer.emit(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"turn","content_index":0,"delta":" App"}"#)
+        try await wait { captions.count == 2 }
+        audio.append([Int16](repeating: 0, count: 800))
+        cloud.advance(&audio, signalEnd: 1_280, final: true)
+        cloud.advance(&audio, signalEnd: 1_280, final: true)
+        try await wait { peer.sent.count == 4 }
+        complete(peer, "Open Amazon.")
+        try await cloud.drain()
+        try await cloud.drain()
+        #expect(captions == ["false 1280 Open", "false 1280 Open App", "true 1280 Open Amazon."])
+        let sizes = try peer.sent.compactMap { line -> Int? in
+            let object = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+            guard let audio = object?["audio"] as? String else { return nil }
+            return Data(base64Encoded: audio)?.count
+        }
+        #expect(sizes == [960 * 3, 800 * 3])
+        #expect(peer.sent.filter { $0.contains("input_audio_buffer.commit") }.count == 1)
+        #expect(peer.closed)
+    }
+
+    @Test func outOfOrderFinalsSurviveDiscardingLaterNoise() async throws {
+        let first = TranscriptionFixture(), second = TranscriptionFixture(), noise = TranscriptionFixture()
+        let cloud = make([first, second, noise])
+        var audio = CaptionAudio()
+        var results: [String] = []
+        cloud.output = { words, final, _, end in if final { results.append("\(end) \(words)") } }
+        for _ in 0..<2 {
+            cloud.begin(audio.end)
+            audio.append([Int16](repeating: 0, count: 3_200))
+            cloud.advance(&audio, signalEnd: audio.end, final: true)
+        }
+        try await wait { first.sent.count == 3 && second.sent.count == 3 }
+        complete(second, "Second")
+        try await wait { second.closed }
+        #expect(results.isEmpty)
+        cloud.begin(audio.end)
+        audio.append([Int16](repeating: 0, count: 960))
+        cloud.advance(&audio, signalEnd: audio.end)
+        try await wait { noise.sent.count == 2 }
+        cloud.discard(through: audio.end)
+        try await wait { noise.closed }
+        complete(first, "First")
+        try await cloud.drain()
+        #expect(results == ["3200 First", "6400 Second"])
+        #expect(!noise.sent.contains { $0.contains("input_audio_buffer.commit") })
+    }
+
+    @Test func revocationWhileAwaitingFinalRetiresEveryTurn() async throws {
+        let peer = TranscriptionFixture(), permit = Permit()
+        let cloud = make([peer], permit)
+        var audio = CaptionAudio()
+        var failed = 0
+        cloud.failure = { _ in failed += 1 }
+        cloud.output = { _, _, _, _ in Issue.record("Delivered a result after revocation") }
+        cloud.begin(0)
+        audio.append([Int16](repeating: 0, count: 3_200))
+        cloud.advance(&audio, signalEnd: audio.end, final: true)
+        try await wait { peer.sent.count == 3 }
+        permit.value = false
+        complete(peer, "Late result")
+        await #expect(throws: CancellationError.self) { try await cloud.drain() }
+        try await wait { failed == 1 && peer.closed }
+        #expect(failed == 1)
+    }
+
+    @Test func stopAndCancelledDrainSuppressLateResults() async throws {
+        let peer = TranscriptionFixture()
+        let cloud = make([peer])
+        var audio = CaptionAudio()
+        cloud.output = { _, _, _, _ in Issue.record("A cancelled turn escaped") }
+        cloud.failure = { _ in Issue.record("Cancellation was reported as a service error") }
+        cloud.begin(0)
+        audio.append([Int16](repeating: 0, count: 3_200))
+        cloud.advance(&audio, signalEnd: audio.end, final: true)
+        try await wait { peer.sent.count == 3 }
+        let waiting = Task { try await cloud.drain() }
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        try await wait { peer.closed }
+        cloud.stop()
+        complete(peer, "Late")
+        #expect(peer.closed)
+    }
+
+    @Test func deniedAtOnsetCreatesNoTransport() async throws {
+        let permit = Permit()
+        permit.value = false
+        let cloud = make([], permit)
+        cloud.begin(0)
+        await #expect(throws: CancellationError.self) { try await cloud.drain() }
+    }
+
+    @Test func revocationDuringSetupBlocksTheFirstAudioSend() async throws {
+        let peer = TranscriptionFixture()
+        let live = LiveTranscription(socket: peer, allowed: { peer.sent.isEmpty })
+        await #expect(throws: CancellationError.self) {
+            try await live.append(Data(count: 3_200), rate: 16_000)
+        }
+        #expect(peer.closed)
+        #expect(peer.sent.count == 1)
+        #expect(peer.sent.first?.contains("session.update") == true)
+    }
+
+    @Test func expiredOnsetNeverSendsATruncatedCommand() async throws {
+        let peer = TranscriptionFixture()
+        let cloud = make([peer])
+        var audio = CaptionAudio()
+        cloud.begin(0)
+        audio.append([Int16](repeating: 0, count: VoiceExcerpt.rate * 14 + 1))
+        cloud.advance(&audio, signalEnd: audio.end, final: true)
+        await #expect(throws: ComposerFailure.paused) { try await cloud.drain() }
+        #expect(peer.sent.isEmpty)
+    }
+
+    @Test func permissionMustStillHoldBeforeAppendAndCommit() async throws {
+        for final in [false, true] {
+            let peer = TranscriptionFixture(), permit = Permit()
+            let live = LiveTranscription(socket: peer, allowed: { permit.value })
+            try await live.append(Data(count: 3_200), rate: 16_000)
+            permit.value = false
+            if final {
+                await #expect(throws: CancellationError.self) { try await live.finish() }
+            } else {
+                await #expect(throws: CancellationError.self) {
+                    try await live.append(Data(count: 640), rate: 16_000)
+                }
+            }
+            #expect(peer.closed)
+            #expect(peer.sent.count == 2)
+        }
+    }
+}
+#endif

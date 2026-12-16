@@ -1,3 +1,4 @@
+import Speech
 import AssistantCore
 import AssistantSystem
 import SwiftUI
@@ -31,7 +32,7 @@ struct PreferencesView: View {
     @State private var voice = false
     @State private var agentPage = false
     private var searching: Bool { !term.isEmpty }
-    private var title: String { searching ? "Search results" : agentPage ? "Agents" : voice ? "Voice" : page.rawValue }
+    private var title: String { searching ? "Search results" : agentPage ? "Agents & MCP" : voice ? "Voice" : page.rawValue }
     private var moving: Bool { !reduceMotion && store.enabled("motionFX") }
     @Namespace private var selection
     private var colors: SurfaceColors { .init(store.scheme ?? systemScheme) }
@@ -157,7 +158,7 @@ struct PreferencesView: View {
 
     @ViewBuilder private func item(_ id: String) -> some View {
         if let row = SettingsRegistry.rows[id],id != "customEffort" || store.value("effort") == "Custom" {
-            SettingControl(store:store,row:row,run:run)
+            SettingControl(store:store,session:session,row:row,run:run)
         }
     }
 
@@ -174,7 +175,8 @@ struct PreferencesView: View {
             case "agent": "General Model"
             case "speed": "General Speed"
             case "effort", "customEffort": "Advanced model settings reasoning"
-            case "transcribe": "Advanced transcription settings Voice"
+            case "steps", "localFast": "Advanced model settings"
+            case "transcribe": "Advanced transcription settings Voice Dictate into draft"
             case "effectSound": "Appearance Sounds"
             case "motionFX": "Appearance Motion"
             case "theme", "compactTask": "Appearance"
@@ -215,55 +217,58 @@ struct PreferencesView: View {
         let general = searching || (!voice && page == .general)
         let audio = searching || voice
         let appearance = searching || (!voice && page == .appearance)
-        let account = general && matches("General OpenAI API key account profile test replace remove Keychain")
+        let hosted = session.allowsHostedRequests
+        let showOpenAI = general && hosted && (searching || session.hub?.profiles.selected == nil)
+        let account = showOpenAI && matches("General OpenAI API key account profile test replace remove Keychain")
         let shortcut = general && matches("General keyboard shortcut open Cloudy hotkey")
         let keyboard = general && matches("Advanced keyboard shortcuts and background helper open stop login items after quit")
-        let models = general ? matchingRows(["agent","speed"]) : []
-        let reasoning = general ? matchingRows(["effort","customEffort","steps","localFast"]) : []
+        let models = showOpenAI ? matchingRows(["agent","speed"]) : []
+        let advanced = general ? matchingRows(hosted ? ["effort","customEffort","steps","localFast"] : ["steps","localFast"]) : []
         let mic = audio && matches("Voice microphone review access")
-        let ask = audio && matches("Voice Hands-free voice Ask after a pause auto ask focus match speaker require Cloudy name office background people learn my voice local keychain")
-        let transcription = audio ? matchingRows(["transcribe"]) : []
+        let ask = audio && matches("Voice live speech Parakeet GPT Live input output spoken reply replies OpenAI language recognition dictation English India Hands-free voice Ask after a pause auto ask focus match speaker require Cloudy name office background people learn my voice local keychain")
+        let transcription = audio && hosted ? matchingRows(["transcribe"]) : []
         let style = appearance ? matchingRows(["theme","compactTask","motionFX","effectSound"]) : []
         let placement = appearance ? matchingRows(["offset","motion"]) : []
         let sample = appearance && matches("Appearance activity preview try on desktop check smoothness")
         let cursor = appearance && matches("Try cursor pointer preview")
         let access = searching && matches("Permissions microphone access accessibility screen recording privacy")
-        let agents=general && session.hub != nil && matches("Agents windows background multitask local server model Ollama Qwen LM Studio API provider key MCP video recent motion")
+        let agents=general && session.hub != nil && matches("Agents windows background multitask local server model Ollama Qwen LM Studio API provider key MCP video recent motion Codex ChatGPT CLI Guide Private mode")
         let basics = account || shortcut || !models.isEmpty || agents
-        let empty = !basics && !keyboard && reasoning.isEmpty && !mic && !ask && transcription.isEmpty
+        let empty = !basics && !keyboard && advanced.isEmpty && !mic && !ask && transcription.isEmpty
             && style.isEmpty && placement.isEmpty && !sample && !cursor && !access
 
         return ScrollView {
             VStack(alignment:.leading,spacing:14) {
                 if empty { ContentUnavailableView.search(text:term).frame(minHeight:200) }
                 if access { Button("Review permissions",action:permissions).buttonStyle(SoftButton()) }
+                if agents {
+                    SetupModeView(session:session,store:store).padding(.vertical,9).modifier(SoftCard())
+                }
                 if basics {
                     VStack(spacing:3) {
-                        if agents && (searching || session.hub?.profiles.selected != nil || session.hub?.pinned != nil) {
+                        if agents {
                             Button {showAgents()} label: {
                                 HStack {
                                     Image(systemName:"rectangle.stack")
-                                    Text("Agents & windows")
+                                    Text("Agents & MCP")
                                     Spacer()
                                     Text(session.hub?.destination ?? "").lineLimit(1)
                                     Image(systemName:"chevron.right")
                                 }.contentShape(Rectangle()).padding(.vertical,10)
                             }.buttonStyle(.plain)
                         }
-                        if account && (searching || session.hub?.profiles.selected == nil) {
+                        if account {
                             KeyPane(profile:store.profile,model:store.value("agent"),compact:true)
                                 .id(store.profile).padding(.vertical,9)
                         }
                         if shortcut { QuickShortcut(store:store) }
-                        if searching || session.hub?.profiles.selected == nil {
-                            ForEach(models,id: \.self) { item($0) }
-                        }
+                        ForEach(models,id: \.self) { item($0) }
                     }.modifier(SoftCard())
                 }
-                if !reasoning.isEmpty {
+                if !advanced.isEmpty {
                     SettingsDisclosure("Advanced model settings",searching:searching) {
-                        ForEach(reasoning,id: \.self) { item($0) }
-                        AgentBudgetPicker()
+                        ForEach(advanced,id: \.self) { item($0) }
+                        if hosted { AgentBudgetPicker() }
                     }
                 }
                 if keyboard {
@@ -275,11 +280,14 @@ struct PreferencesView: View {
                     VStack(alignment:.leading,spacing:4) {
                         if mic { microphoneRow }
                         if ask {
+                            SetupVoiceView(session:session,store:store)
+                            if !session.usesLiveAPI(store) && !session.usesHostedVoice(store) {LiveRecognitionPreference(session:session)}
                             VoiceFocusView(session:session,profile:store.profile)
                             item("addressVoice")
-                            item("spokenStatus")
                         }
-                        Text("Live voice uses Mac dictation. Your chosen model receives the request and screen context for desktop tasks. Say “stop listening” to end. Dictate into draft sends a clip to OpenAI.")
+                        Text(hosted
+                             ? "“Dictate into draft” sends recorded audio to OpenAI. The task model receives the request and applicable screen context."
+                             : "The task model gets the request and applicable screen context.")
                             .font(.callout).foregroundStyle(colors.footnote).fixedSize(horizontal:false,vertical:true)
                             .padding(.vertical,8)
                     }.modifier(SoftCard())
@@ -399,6 +407,7 @@ extension SettingsStore {
 
 private struct SettingControl: View {
     let store: SettingsStore
+    let session: ComposerSession
     let row: RowDescriptor
     let run: (String) -> Void
     @State private var draft: String?
@@ -431,6 +440,7 @@ private struct SettingControl: View {
         if let reason = store.disabledReason(row) { return reason }
         switch row.id {
         case "agent", "effort", "motion", "effectSound", "motionFX": return ""
+        case "transcribe": return "Used only for “Dictate into draft”."
         case "speed": return ""
         case "directory": return store.folder.path
         default: return row.hint
@@ -474,7 +484,8 @@ private struct SettingControl: View {
                         control.accessibilityElement(children:.contain).accessibilityIdentifier(row.id)
                     } else {
                         control.disabled(store.disabledReason(row) != nil)
-                            .accessibilityLabel(row.title).accessibilityIdentifier(row.id).accessibilityHint(row.hint)
+                            .accessibilityLabel(row.title).accessibilityIdentifier(row.id)
+                            .accessibilityHint(row.id == "transcribe" ? hint : row.hint)
                     }
                 }.frame(minHeight:32 * scale).padding(.vertical,7 * scale)
             }
@@ -495,7 +506,7 @@ private struct SettingControl: View {
                 .labelsHidden().toggleStyle(PearlSwitch())
         case .choice(let choices):
             if row.id == "speed" {
-                SpeedSelection(store:store)
+                if session.allowsHostedRequests { SpeedSelection(store:store) }
             } else if row.id == "motion" {
                 PearlSegment(items:choices,value:value,available:{ store.allowed($0,for:row.id) })
                     .frame(width:253 * scale)
@@ -503,7 +514,7 @@ private struct SettingControl: View {
                 PearlChoice(title:row.title,items:choices,selection:value,
                             available:{ store.allowed($0,for:row.id) })
             }
-        case .text: ModelPicker(store:store,role:row.id,selection:value)
+        case .text: ModelPicker(store:store,session:session,role:row.id,selection:value)
         case let .slider(range, step, unit):
             Slider(value: Binding(get: { numeric }, set: { number in
                 draft = nil
@@ -658,5 +669,59 @@ private struct SettingHighlight: ViewModifier {
                 .allowsHitTesting(false)
         }.contentShape(Rectangle())
             .onHover { if hovered != $0 { hovered = $0 } }
+    }
+}
+
+enum LiveSpeechLocale {
+    static let key="Cloudy.voiceRecognitionLocale"
+    static func preferred(_ selection:String = UserDefaults.standard.string(forKey:key) ?? "",current:Locale = .current)->Locale {
+        if !selection.isEmpty {return Locale(identifier:selection)}
+        if current.language.languageCode?.identifier=="en",current.region?.identifier=="IN" {
+            return Locale(identifier:"en_IN")
+        }
+        return current
+    }
+}
+
+private struct LiveRecognitionPreference:View {
+    let session:ComposerSession
+    @AppStorage(LocalSpeechEngine.key) private var recognitionEngine=LocalSpeechEngine.automatic.rawValue
+    @AppStorage(LiveSpeechLocale.key) private var selected=""
+    @State private var choices:[VoiceCaption.Recognition]=[]
+    @State private var current:VoiceCaption.Recognition?
+    @State private var loaded=false
+    var body:some View {
+        if LocalSpeechEngine.resolved(recognitionEngine,locale:LiveSpeechLocale.preferred(selected),installed:LocalSpeechEngine.installed) == .apple {
+        VStack(alignment:.leading,spacing:5) {
+            Picker("Apple language",selection:$selected) {
+                Text("Automatic").tag("")
+                if !selected.isEmpty && !choices.contains(where:{$0.locale.identifier==selected}) {
+                    Text("Unavailable · "+selected).tag(selected)
+                }
+                ForEach(choices,id:\.locale.identifier) { choice in
+                    Text(choice.localeLabel).tag(choice.locale.identifier)
+                }
+            }.disabled(session.autoAsk || session.preparingVoice || !loaded)
+                .accessibilityIdentifier("voice.liveLanguage")
+            if let current {
+                Text(current.modelLabel+" · "+current.localeLabel+" · On device")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if loaded {
+                Text("Install a speech language in macOS to use live voice.").font(.callout)
+            }
+        }
+        .task(id:selected) {
+            let locale=LiveSpeechLocale.preferred(selected)
+            let dictation=await DictationTranscriber.installedLocales
+            let speech=await SpeechTranscriber.installedLocales
+            let available=Set(dictation+speech)
+            let resolved=await VoiceCaption.installedRecognition(locale:locale)
+            guard !Task.isCancelled else {return}
+            choices=available.map {VoiceCaption.Recognition(model:dictation.contains($0) ? .dictation:.speech,locale:$0)}
+                .sorted{$0.localeLabel.localizedStandardCompare($1.localeLabel) == .orderedAscending}
+            current=resolved
+            loaded=true
+        }
+        }
     }
 }

@@ -390,9 +390,9 @@ final class VoiceRecorder: @unchecked Sendable {
         sample = nil
         stopHardware()
     }
-    @MainActor func finish(keep: Bool,reuse:Bool = false) -> Data? {
+    @MainActor func finish(keep: Bool,reuse:Bool = false,drainLive:Bool=false) -> Data? {
         guard let clip = sample else { return nil }
-        clip.finishInput(discard:!keep)
+        clip.finishInput(discard:!keep && !drainLive)
         sample = nil
         let key = reuse && !keep ? configured : nil
         _ = Self.hardware.run { [self] in

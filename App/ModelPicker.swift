@@ -5,6 +5,7 @@ import AssistantCore
 /// No request goes out on launch or just because Settings was opened.
 struct ModelPicker: View {
     let store: SettingsStore
+    let session: ComposerSession
     let role: String
     @Binding var selection: String
     @State private var visible = false
@@ -21,19 +22,23 @@ struct ModelPicker: View {
                 .background(.white.opacity(hover || visible ? 0.22 : 0.001),in:Capsule())
                 .contentShape(Capsule())
         }.buttonStyle(PearlControl()).frame(maxWidth:244,alignment:.trailing)
+            .disabled(!session.allowsHostedRequests)
             .onHover { hover = $0 }.animation(.smooth(duration:0.17),value:hover)
             .accessibilityLabel("Choose " + (SettingsRegistry.rows[role]?.title ?? "model"))
             .accessibilityValue(selection)
             .help("Find models with your saved OpenAI key")
             .popover(isPresented:$visible,arrowEdge:.bottom) {
-                ModelChoices(store:store,role:role,selection:$selection)
-                    .environment(\.colorScheme,scheme)
+                if session.allowsHostedRequests {
+                    ModelChoices(store:store,session:session,role:role,selection:$selection)
+                        .environment(\.colorScheme,scheme)
+                }
             }
     }
 }
 
 private struct ModelChoices: View {
     let store: SettingsStore
+    let session: ComposerSession
     let role: String
     @Binding var selection: String
     @State private var search = ""
@@ -99,11 +104,13 @@ private struct ModelChoices: View {
     }
     private func choose(_ id:String) { selection = id; dismiss() }
     private func discover() async {
+        guard session.allowsHostedRequests, !Task.isCancelled else { return }
         loading = true
         defer { if !Task.isCancelled { loading = false } }
         do {
             let result = try await CredentialVault(profile:store.profile).models()
             try Task.checkCancellation()
+            guard session.allowsHostedRequests else { return }
             if !result.ids.isEmpty {
                 list = result
                 message = nil

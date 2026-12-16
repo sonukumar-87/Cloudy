@@ -1,0 +1,33 @@
+#!/bin/sh
+# Cloudy owns the process. No daemon, PID file, automatic downloads or port fallback.
+set -eu
+umask 077
+PATH=/usr/bin:/bin
+export PATH
+unset CDPATH
+cd -P "$(/usr/bin/dirname "$0")"
+root="$PWD"
+server="$root/llama-b13368/llama-server"
+model="$root/Qwen3.5-0.8B-Q8_0.gguf"
+projector="$root/mmproj-Qwen3.5-0.8B-Q8_0.gguf"
+if [ ! -x "$server" ] || [ ! -s "$model" ] || [ ! -s "$projector" ]; then
+    echo 'Cloudy local model is incomplete. Check the server, GGUF and vision projector.' >&2
+    exit 1
+fi
+if [ ! -x /usr/bin/sandbox-exec ]; then
+    echo 'Cloudy local model needs the macOS network sandbox.' >&2
+    exit 1
+fi
+mkdir -p "$root/tmp" "$root/cache"
+# Clear inherited provider/proxy configuration and deny all outbound connects.
+# The HTTP listener can answer clients. Supply images inline as data URLs.
+exec /usr/bin/env -i PATH="$PATH" HOME="$root" CFFIXED_USER_HOME="$root" \
+    TMPDIR="$root/tmp/" XDG_CACHE_HOME="$root/cache" LLAMA_CACHE="$root/cache" \
+    /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound)' \
+    "$server" --offline --host 127.0.0.1 --port 18473 --alias cloudy-qwen \
+    --model "$model" --mmproj "$projector" --device MTL0 --gpu-layers all \
+    --flash-attn on --fit off --threads 4 --threads-batch 6 \
+    --ctx-size 32768 --parallel 2 --image-max-tokens 2048 \
+    --cache-ram 0 --predict 2048 --temp 0.2 --top-p 0.8 --top-k 20 \
+    --jinja --reasoning on --reasoning-budget 256 --chat-template-kwargs '{"enable_thinking":false}' \
+    --no-webui --no-slots --log-disable

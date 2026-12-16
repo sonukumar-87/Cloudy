@@ -1,0 +1,142 @@
+#!/usr/bin/python3 -I
+"""Offline end-to-end check. Synthetic pixels only. Never reads a user image."""
+import base64
+import http.client
+import json
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import time
+import zlib
+
+ROOT = Path(__file__).resolve().parent
+MODEL = 'cloudy-qwen'
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+def connection():
+    return http.client.HTTPConnection('127.0.0.1', 18473, timeout=90)
+
+def get(path):
+    client = connection()
+    try:
+        client.request("GET", path)
+        response = client.getresponse()
+        require(response.status == 200, f"{path}: HTTP {response.status}")
+        return json.load(response)
+    finally:
+        client.close()
+
+def shapes(circle_red):
+    # Same two shapes and question, swapped colours. Synthesized in this folder.
+    width, height = 256, 160
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+    white = bytes((255, 255, 255))
+    red, blue = bytes((245, 12, 10)), bytes((9, 31, 245))
+    circle, square = (red, blue) if circle_red else (blue, red)
+    rows = bytearray()
+    for y in range(height):
+        row = bytearray(white * width)
+        if 42 <= y < 118:
+            row[26*3:102*3] = square * 76
+        if abs(y - 80) <= 40:
+            dx = int((40**2 - (y - 80)**2)**0.5)
+            row[(192-dx)*3:(193+dx)*3] = circle * (2*dx+1)
+        rows.append(0)
+        rows.extend(row)
+    png = (b'\x89PNG\r\n\x1a\n' +
+           chunk(b'IHDR', struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+           chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
+    temp = ROOT / 'tmp'
+    temp.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=temp) as folder:
+        source = Path(folder) / 'shapes.png'
+        dest = Path(folder) / 'shapes.jpg'
+        source.write_bytes(png)
+        subprocess.run(['/usr/bin/sips', '-s', 'format', 'jpeg', str(source), '--out', str(dest)],
+                       check=True, stdout=subprocess.DEVNULL, cwd=ROOT,
+                       env={'HOME':str(ROOT), 'CFFIXED_USER_HOME':str(ROOT), 'PATH':'/usr/bin:/bin',
+                            'TMPDIR':str(temp) + '/'})
+        jpeg = dest.read_bytes()
+    require(jpeg.startswith(b'\xff\xd8') and jpeg.endswith(b'\xff\xd9'), "Invalid JPEG fixture")
+    return 'data:image/jpeg;base64,' + base64.b64encode(jpeg).decode('ascii')
+
+def stream(label, content):
+    client = connection()
+    body = json.dumps({'model':MODEL, 'stream':True, 'stream_options':{'include_usage':True},
+                       'temperature':0, 'max_tokens':64, 'messages':[
+        {'role':'system','content':'Answer briefly and follow the requested format.'},
+        {'role':'user','content':content}]})
+    timings, usage = {}, {}
+    parts = []
+    first = None
+    reason = None
+    done = False
+    started = time.perf_counter()
+    try:
+        client.request('POST','/v1/chat/completions',body,
+                       {'Content-Type':'application/json','Accept':'text/event-stream'})
+        response = client.getresponse()
+        require(response.status == 200, f'{label}: HTTP {response.status}')
+        require(response.headers.get_content_type()=='text/event-stream', 'Expected SSE')
+        for raw in response:
+            if not raw.startswith(b'data:'):
+                continue
+            payload = raw[5:].strip()
+            if payload == b'[DONE]':
+                done = True
+                break
+            event = json.loads(payload)
+            require('error' not in event, 'SSE returned an error')
+            timings.update(event.get('timings') or {})
+            usage.update(event.get('usage') or {})
+            if event.get('choices'):
+                require(event.get('model')==MODEL, 'Wrong model alias')
+            for choice in event.get('choices', []):
+                delta = choice.get('delta', {})
+                require(not delta.get('reasoning_content') and not delta.get('reasoning'), 'Reasoning emitted')
+                if delta.get('content'):
+                    if not parts:
+                        first = time.perf_counter()
+                    parts.append(delta['content'])
+                if choice.get('finish_reason'):
+                    reason = choice['finish_reason']
+        ended = time.perf_counter()
+    finally:
+        client.close()
+    answer = ''.join(parts).strip()
+    require(done and reason=='stop' and first and answer, 'Incomplete stream')
+    require('<think' not in answer and '</think' not in answer, 'Thinking markup emitted')
+    n = usage.get('completion_tokens', timings.get('predicted_n'))
+    require(n and n > 0, 'Server omitted token count')
+    require(not (usage.get('completion_tokens_details') or {}).get('reasoning_tokens'),
+            'Server reported reasoning tokens')
+    speed = timings.get('predicted_per_second')
+    rate = f'{speed:.1f} decode tok/s' if speed else f'{n/(ended-started):.1f} end-to-end tok/s'
+    print(f'{label}: first text {(first-started)*1000:.1f} ms, done {(ended-started)*1000:.1f} ms, '
+          f'{n} completion tokens, {rate}, {answer[:100]!r}', flush=True)
+    return answer.lower().rstrip('.!'), len(parts)
+
+if __name__ == '__main__':
+    require(get('/health').get('status') == 'ok', 'Model is not ready')
+    require(MODEL in [m['id'] for m in get('/v1/models')['data']], 'Model not listed')
+    print("Ready on 127.0.0.1:18473, model " + MODEL, flush=True)
+    answer, count = stream('text', 'Write the numbers from 1 to 10 as digits separated by spaces. Nothing else.')
+    require(answer.split()==[str(n) for n in range(1,11)] and count>1, 'Unexpected text or no streaming')
+    for expected in ['blue','red']:
+        image = {'type':'image_url','image_url':{'url':shapes(expected=='red')}}
+        question = {'type':'text','text':'What color is the circle? Answer with one English color word.'}
+        answer, _ = stream('JPEG '+expected, [question,image])
+        require(answer==expected, 'Incorrect image response')
+    for expected in ['blue', 'red']:
+        image = {'type':'image_url','image_url':{'url':shapes(expected=='red')}}
+        question = {'type':'text','text':'In one sentence, describe the shapes, colors and positions in this picture.'}
+        answer, _ = stream('description '+expected, [question,image])
+        other = 'red' if expected=='blue' else 'blue'
+        require(expected+' circle' in answer and other+' square' in answer, 'Unexpected shape description')
+    print('PASS: streamed text, colours and descriptions for two 256x160 JPEGs, no reasoning deltas or tags.')
+

@@ -28,6 +28,20 @@ import AssistantControl
         #expect(focus.assess("Stop it and open Chrome",features:nil,personal:false) == .unclearSpeaker)
         #expect(focus.assess("Stop listening",features:nil,personal:false) == .pass)
     }
+    @Test func aMatchedButAmbiguousRequestOnlyPromptsForAnAddress() {
+        let voice=VoiceSession()
+        voice.configureFocus(VoiceReference(center:unit(0),enrolled:true))
+        var misses=0,dispatches=0
+        voice.onMiss={misses+=1}
+        voice.onWords={_,_ in dispatches+=1}
+        let request="This isn't right, please resize this window"
+        voice.receiveCaption(request,final:true,features:clip(),personal:true,contextual:true)
+        #expect(misses == 1)
+        voice.receiveCaption(request,final:true,features:clip(1),personal:true,contextual:true)
+        voice.receiveCaption("She said open Notes",final:true,features:clip(),personal:true,contextual:true)
+        voice.receiveCaption("Are we going to lunch",final:true,features:clip(),personal:true)
+        #expect(misses == 1 && dispatches == 0)
+    }
     @Test func aSessionDoesNotLearnFromReportsOrReplaceItsReference() {
         var focus=VoiceFocus()
         let report=focus.learn("I told him to open Notes",features:clip(1))
@@ -68,7 +82,8 @@ import AssistantControl
         #expect(throws:(any Error).self) {try VoiceReferenceStore.decode(Data())}
         #expect(throws:(any Error).self) {try VoiceReferenceStore.encode(.init(center:a,enrolled:false))}
     }
-    @Test func realModelLoadsFromThePackagedResources() async throws {
+    @Test(.enabled(if: FileManager.default.fileExists(atPath: Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc").path), "Run python3 -IB tools/fetch_speaker_model.py --fetch for voice weights"))
+    func realModelLoadsFromThePackagedResources() async throws {
         let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
         try await encoder.prime()
     }
@@ -116,19 +131,57 @@ import AssistantControl
         await Task.yield()
         #expect(delivered.count==3)
     }
+    private func samples(_ name:String)throws->[Int16] {
+        let sources=Self.root.appendingPathComponent(".build/voice-control/office/libri-test")
+        let file=try AVAudioFile(forReading:sources.appendingPathComponent(name+".flac"))
+        let fmt=file.processingFormat
+        let pcm=try #require(AVAudioPCMBuffer(pcmFormat:fmt,frameCapacity:64_000))
+        try file.read(into:pcm,frameCount:min(64_000,AVAudioFrameCount(file.length)))
+        let x=try #require(pcm.floatChannelData?[0])
+        return (0..<Int(pcm.frameLength)).map{Int16(clamping:Int(x[$0]*32768))}
+    }
+
+    /// Replay public human recordings through the same VAD entry point as the mic.
+    /// A delayed callback may coalesce buffers, but must not change turn boundaries.
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
+    func recordedSpeechKeepsItsPauseBoundariesAcrossPacketSizes() throws {
+        func replay(_ audio:Data, packets:[Int]) -> [Int] {
+            let voice=VoiceSession()
+            var starts=0, offsets=[Int](), delivered=Data()
+            voice.onLocalSpeech={starts+=1}
+            var index=0, position=0
+            while position<audio.count {
+                let next=min(audio.count,position+2*packets[index%packets.count])
+                voice.consumeSpeech(audio[position..<next],rate:16000,submit:{ part in
+                    let first=delivered.count/2
+                    delivered.append(part)
+                    return first..<(delivered.count/2)
+                }, finalize:{offsets.append(delivered.count/2)})
+                index+=1
+                position=next
+            }
+            #expect(delivered==audio)
+            #expect(starts>0 && !offsets.isEmpty)
+            #expect(voice.activity.idle)
+            voice.stop()
+            return [starts]+offsets
+        }
+        for id in ["1089-134691-0000","1188-133604-0001","4970-29095-0034","4992-41797-0004"] {
+            let speech=try samples(id)
+            // Without a decoder preview, long recordings need a full 1.25 s
+            // of quiet plus a window for the last partially voiced packet.
+            let tailSamples = 16_000 * 13 / 10
+            let audio=speech.withUnsafeBytes{Data($0)}+Data(count:tailSamples * MemoryLayout<Int16>.stride)
+            let baseline=replay(audio,packets:[320])
+            #expect((baseline.last ?? Int.max) <= speech.count + 16_000 * 126 / 100)
+            #expect(replay(audio,packets:[4000])==baseline)
+            #expect(replay(audio,packets:[157,991,1024,3103,61])==baseline)
+        }
+    }
     /// A public, recorded, non-Mac speaker fixture exercises packetization
     /// and matching. Text labels exercise dispatch independently of ASR.
     @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
     func realRecordingsStayBoundToTheirOwnCaptionAndOneKeyboardAction() async throws {
-        let sources=Self.root.appendingPathComponent(".build/voice-control/office/libri-test")
-        func samples(_ name:String)throws->[Int16] {
-            let file=try AVAudioFile(forReading:sources.appendingPathComponent(name+".flac"))
-            let fmt=file.processingFormat
-            let pcm=try #require(AVAudioPCMBuffer(pcmFormat:fmt,frameCapacity:64_000))
-            try file.read(into:pcm,frameCount:min(64_000,AVAudioFrameCount(file.length)))
-            let x=try #require(pcm.floatChannelData?[0])
-            return (0..<Int(pcm.frameLength)).map{Int16(clamping:Int(x[$0]*32768))}
-        }
         let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
         var examples=[VoiceVector]()
         var askedAgain=0
@@ -196,7 +249,7 @@ import AssistantControl
         #expect(keys == [.newTab])
         voice.stop()
     }
-    private static var root:URL {
+    nonisolated private static var root:URL {
         URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     }
 }

@@ -110,6 +110,9 @@ public enum SettingsRegistry {
             .init("steps", "Maximum steps per task", .slider(1...100, 1, "steps"), "100", "Pauses after this many steps or ten minutes. Say Continue to resume the same task.")
         ]),
         .init(.general, "Focus and shortcuts", [
+            .init("workMode","How Cloudy helps",.choice(["Background","Guide","Private","Foreground"]),"Background"),
+            .init("speechInput","Speech recognition",.choice(["On this Mac","OpenAI","GPT Live"]),"On this Mac"),
+            .init("speechReply","Spoken reply voice",.choice(["On this Mac","OpenAI","Realtime API"]),"On this Mac"),
             .init("focus", "Focus on open", .choice(["Automatic", "Keep active app", "Focus assistant"]), "Automatic"),
             .init("hidden", "Keep working when hidden", .toggle, "0"),
             .init("voiceStart", "Start in voice mode", .toggle, "0"),

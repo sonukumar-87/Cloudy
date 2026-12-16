@@ -59,6 +59,80 @@ struct AgentProfileTests {
         AgentProfiles(owner: id ?? owner, defaults: defaults, credentials: credentials)
     }
 
+    @Test func noKeyInstallAndLegacyHostedSelectionStayOnDevice() async throws {
+        func launch()->AgentProfiles {
+            AgentProfiles(owner:owner,defaults:defaults,credentials:credentials,includesLocalModel:true)
+        }
+        let fresh=launch()
+        #expect(fresh.localOnly && fresh.selected == .onDevice)
+        #expect(try await fresh.key(for:.onDevice) == nil)
+        #expect(await credentials.calls==0)
+        let legacy=open()
+        try await legacy.save(hosted,newKey:token)
+        legacy.select(hosted.id)
+        let imported=launch()
+        #expect(imported.selected == .onDevice && imported.available.first == .onDevice && imported.available.allSatisfy(\.runsLocally))
+        imported.select(nil)
+        imported.select(hosted.id)
+        #expect(imported.selected == .onDevice)
+        imported.setLocalOnly(false)
+        #expect(launch().selected == hosted)
+        imported.setLocalOnly(true)
+        #expect(launch().selected == .onDevice)
+        #expect(launch().entries.filter{$0.id==AgentProfile.onDevice.id}.count==1)
+        var custom=local
+        custom.vision=true
+        try await imported.save(custom,newKey:nil)
+        imported.select(custom.id)
+        #expect(launch().selected == custom)
+        try await imported.remove(custom.id)
+        #expect(launch().selected == .onDevice)
+        #expect(await credentials.calls==1)
+    }
+
+    @Test func missingInstallDoesNotTryAnyExternalModel() async {
+        let server=LocalModelServer(bundle:URL(fileURLWithPath:"/no-install/Build/Cloudy.app"))
+        do {try await server.ready(); Issue.record("Started without weights")}
+        catch {#expect(error is LocalModelServer.Issue)}
+        #expect(!server.available && !server.starting)
+        #expect(server.status=="Setup needed")
+    }
+
+    @Test func localOnlyRejectsBuiltInHostedAndExplicitCloudModels() throws {
+        var cloud = local
+        cloud.model = "example:32b-cloud"
+        #expect(cloud.isLocal && !cloud.runsLocally)
+        for profile: AgentProfile? in [nil, hosted, cloud] {
+            #expect(throws: WindowPlanError.localOnly) {
+                try AgentRoute.requireProvider(profile, localOnly: true)
+            }
+            try AgentRoute.requireProvider(profile, localOnly: false)
+        }
+        try AgentRoute.requireProvider(local, localOnly: true)
+    }
+
+    @Test func removedProfileStopsCapturedAndNewWindowRoutesBeforeAttachment() async throws {
+        let settings = SettingsStore(defaults: defaults)
+        let profiles = open(settings.profile)
+        try await profiles.save(local, newKey: nil)
+        profiles.select(local.id)
+        let hub = AgentHub(store: settings, profiles: profiles) { _ in
+            Issue.record("An unavailable profile acquired a window")
+            return BackgroundDriveTests.Surface()
+        }
+        defer { hub.shutdown() }
+        let route = try hub.checkedRoute(using: local.id)
+        #expect(route.local)
+        try await profiles.remove(local.id)
+        #expect(throws: WindowPlanError.missing) { try route.checkDispatch() }
+        let target = WindowWorkspace.Choice(id: 42, pid: 43, name: "Fixture")
+        #expect(throws: WindowPlanError.missing) {
+            try hub.submit("Read the value", to: target, using: local.id)
+        }
+        #expect(hub.tasks.isEmpty)
+        #expect(await credentials.calls == 0)
+    }
+
     @Test func editingTheDestinationDoesNotReuseAnotherServicesConversation() {
         let settings=SettingsStore(defaults:defaults)
         let profiles=open()

@@ -1,0 +1,258 @@
+#!/usr/bin/python3 -IB
+"""Verify or explicitly install Cloudy's project-local macOS models. Never runs them."""
+import argparse
+import hashlib
+from http.client import HTTPException
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tarfile
+import tempfile
+
+TOOLS = Path(__file__).resolve().parent
+SOURCE = TOOLS / "local-models"
+BASE = TOOLS.parent / "Build" / "LocalModels"
+SERVER = "llama-b13368/llama-server"
+PROGRAMS = {"start", "smoke", SERVER, "stockfish-macos-universal"}
+# These three files accompany the SHA256SUMS payload.
+TEMPLATES = {
+    "SHA256SUMS": "fa093a2d31dfe259082c395620dd4ffc98beecc8096d84df84b9e2f4152d2db3",
+    "start": "9f5f781fbd0064f7310bfd15e075b1048e232e84428bb9011e7a1be4b5a2d52c",
+    "smoke": "51382ce64e8eb8081d42a977fb91947ad2b5b09b0ba93711e6e89ec22bbe9afa",
+}
+APACHE = "licenses/Qwen3.5-Apache-2.0.txt"
+TEXT_FILES = (*TEMPLATES, APACHE, "licenses/llama.cpp-MIT.txt")
+HF = ("https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/"
+      "1c0b5292de5ccd62235595d1557c0d70d46c3d9d/")
+MODELS = {
+    "Qwen3.5-0.8B-Q8_0.gguf": 833590240,
+    "mmproj-Qwen3.5-0.8B-Q8_0.gguf": 115923616,
+}
+LLAMA_ARCHIVE = (
+    "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-macos-arm64.tar.gz",
+    17629551, "615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c",
+)
+STOCKFISH_ARCHIVE = (
+    "https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-macos-universal.tar.gz",
+    82323876, "a1f0e3bcc5a6927a11fe6fc8e54a779754645f3c2bae2cf13420fd1957adaa77",
+)
+STOCKFISH = {
+    "stockfish-macos-universal": "8eed61129d1493c5d1f2fd9323f0c54c47ac49319911fbde18c6b9c87e8b13c5",
+    "Copying.txt": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+}
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def source_bytes(name):
+    # A clone may normalise line endings. Restore the upstream notice byte for byte.
+    data = (SOURCE / name).read_bytes().replace(b"\r\n", b"\n")
+    return data.replace(b"\n", b"\r\n") if name == APACHE else data
+
+
+def qwen_files():
+    # Only the checkout is trusted. Never learn checksums from the installation.
+    files = TEMPLATES.copy()
+    for line in source_bytes("SHA256SUMS").decode("ascii").splitlines():
+        entry = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)", line)
+        if not entry or ".." in entry[2].split("/") or entry[2] in files:
+            raise ValueError("Invalid entry in tools/local-models/SHA256SUMS")
+        files[entry[2]] = entry[1]
+    for name in TEXT_FILES:
+        if hashlib.sha256(source_bytes(name)).hexdigest() != files.get(name):
+            raise ValueError("Source checksum mismatch for " + name)
+    if set(MODELS) != {n for n in files if n.endswith(".gguf")} or SERVER not in files:
+        raise ValueError("Qwen manifest and pinned downloads disagree")
+    return files
+
+
+def library_links(files):
+    # Mirror the two relative aliases of each versioned dylib. No tar links are extracted.
+    links = {}
+    for name in files:
+        match = re.fullmatch(r"(llama-b13368/lib[\w-]+)\.(\d+)\.\d+\.\d+\.dylib", name)
+        if match:
+            stem, major = match.groups()
+            alias = f"{stem}.{major}.dylib"
+            links[alias] = Path(name).name
+            links[stem + ".dylib"] = Path(alias).name
+    return links
+
+
+def check_directories(folder, files):
+    paths = [BASE.parent, BASE, folder]
+    paths.extend(sorted({(folder / name).parent for name in files if "/" in name}))
+    if folder.name == "Qwen":
+        paths.extend([folder / "tmp", folder / "cache"])
+    for path in paths:
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ValueError(f"Expected a project directory, found a link or file at {path}")
+
+
+def problems(folder, files, links):
+    check_directories(folder, files)
+    bad = {}
+    for name, expected in files.items():
+        path = folder / name
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"Expected a regular file at {path}")
+        if not path.is_file():
+            bad[name] = "missing"
+        elif sha256(path) != expected:
+            bad[name] = "SHA-256 mismatch"
+        elif name in PROGRAMS and not os.access(path, os.X_OK):
+            bad[name] = "not executable"
+    for name, target in links.items():
+        path = folder / name
+        if path.is_symlink():
+            if os.readlink(path) != target:
+                bad[name] = "wrong link target"
+        elif path.exists():
+            raise ValueError(f"Expected a library link at {path}")
+        else:
+            bad[name] = "missing link"
+    return bad
+
+
+def download(path, url, size, expected):
+    import urllib.request
+
+    class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not newurl.startswith("https://"):
+                raise ValueError("Refusing a non-HTTPS redirect")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    print(f"Downloading {path.name} ({size:,} bytes)", flush=True)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), HTTPSRedirect())
+    with opener.open(url, timeout=90) as response, path.open("xb") as output:
+        remaining = size
+        while remaining:
+            data = response.read(min(1024 * 1024, remaining))
+            if not data:
+                break
+            output.write(data)
+            remaining -= len(data)
+        if response.status != 200 or remaining or response.read(1):
+            raise ValueError("Unexpected response or length for " + path.name)
+    if sha256(path) != expected:
+        raise ValueError("Download checksum mismatch for " + path.name)
+
+
+def unpack(archive, stage, members):
+    # Output paths come exclusively from the checked-in allowlist.
+    with tarfile.open(archive, "r:gz") as bundle:
+        for name, member in members.items():
+            item = bundle.getmember(member)
+            if not item.isfile():
+                raise ValueError("Unexpected archive entry for " + name)
+            with bundle.extractfile(item) as src, (stage / name).open("xb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+
+
+def install(folder, files, links, bad):
+    BASE.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".setup-", dir=BASE) as work:
+        stage = Path(work) / folder.name
+        stage.mkdir()
+        members = {}
+        for name in bad:
+            path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if name in links:
+                path.symlink_to(links[name])
+            elif bad[name] == "not executable":
+                shutil.copyfile(folder / name, path)
+            elif folder.name == "Stockfish-19":
+                members[name] = "stockfish/" + name
+            elif name.startswith("llama-b13368/"):
+                members[name] = name
+            elif name in MODELS:
+                download(path, HF + name, MODELS[name], files[name])
+            elif name in TEXT_FILES:
+                path.write_bytes(source_bytes(name))
+            else:
+                raise ValueError("No pinned source for " + name)
+        if members:
+            archive = STOCKFISH_ARCHIVE if folder.name == "Stockfish-19" else LLAMA_ARCHIVE
+            tar = Path(work) / archive[0].rsplit("/", 1)[1]
+            download(tar, *archive)
+            unpack(tar, stage, members)
+
+        # Verify all replacements before changing any installed file.
+        for name in bad:
+            if name not in links:
+                path = stage / name
+                if sha256(path) != files[name]:
+                    raise ValueError("Staged checksum mismatch for " + name)
+                path.chmod(0o755 if name in PROGRAMS or name.endswith(".dylib") else 0o644)
+        if folder.name == "Qwen":
+            (stage / "cache").mkdir()
+            (stage / "tmp").mkdir()
+        check_directories(folder, files)
+        if not folder.exists():
+            stage.rename(folder)
+        else:
+            # Preserve unrelated files and caches. Publish the launcher last.
+            for name in sorted(bad, key=lambda n: n == "start"):
+                target = folder / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                (stage / name).replace(target)
+
+
+def run(component, fetch):
+    files = qwen_files() if component == "Qwen" else STOCKFISH
+    links = library_links(files)
+    folder = BASE / component
+    bad = problems(folder, files, links)
+    if bad and fetch:
+        install(folder, files, links, bad)
+        bad = problems(folder, files, links)
+    if bad:
+        if not folder.exists():
+            print(f"Missing Build/LocalModels/{component}", file=sys.stderr)
+        else:
+            for name, issue in bad.items():
+                print(f"{component}/{name}: {issue}", file=sys.stderr)
+        return False
+    print(f"OK {component}: {len(files)} SHA-256 checks, {len(links)} library links", flush=True)
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="verify offline, read only (default)")
+    mode.add_argument("--download", action="store_true", help="install or repair selected files")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--with-stockfish", "--stockfish", action="store_true",
+                           help="include Stockfish 19 alongside Qwen")
+    selection.add_argument("--stockfish-only", action="store_true", help="skip Qwen and select Stockfish 19")
+    args = parser.parse_args()
+    components = [] if args.stockfish_only else ["Qwen"]
+    if args.with_stockfish or args.stockfish_only:
+        components.append("Stockfish-19")
+    ok = True
+    for component in components:
+        try:
+            if not run(component, args.download):
+                ok = False
+        except (OSError, ValueError, KeyError, tarfile.TarError, HTTPException) as error:
+            print(f"{component}: {error}", file=sys.stderr)
+            ok = False
+    if not ok and not args.download:
+        flag = " --stockfish-only" if args.stockfish_only else " --with-stockfish" if args.with_stockfish else ""
+        print("To install or repair, run tools/setup-local-models --download" + flag, file=sys.stderr)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

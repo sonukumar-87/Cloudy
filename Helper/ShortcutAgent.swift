@@ -76,7 +76,19 @@ import OSLog
     }
 
     func start() {
-        carbon.onPress = { [weak self] intent in self?.deliver(intent) }
+        carbon.onPress = { [weak self] intent in
+            guard let self else { return }
+            // A disconnected retained opener still launches immediately. Its
+            // eventual ready() notification is a tap, never a recording.
+            if intent == .reveal, self.connection != nil, self.carbon.bank.plan.openerEdges == true {
+                self.forward(.down)
+            } else {
+                self.deliver(intent)
+            }
+        }
+        carbon.onRelease = { [weak self] intent in
+            if intent == .reveal { self?.forward(.up) }
+        }
         UserDefaults.standard.removeObject(forKey: "shortcut.retained.v1")
         if let bytes = UserDefaults.standard.data(forKey: saved),
            let record = try? JSONDecoder().decode(Retained.self, from: bytes),
@@ -140,6 +152,12 @@ import OSLog
         return true
     }
     #endif
+
+    private func forward(_ edge: OpenerEdge) {
+        guard carbon.bank.plan.openerEdges == true, let connection,
+              let receiver = connection.remoteObjectProxyWithErrorHandler({ _ in }) as? ShortcutReceiver else { return }
+        receiver.receive(edge.rawValue, revision: carbon.bank.plan.revision, sent: DispatchTime.now().uptimeNanoseconds)
+    }
 
     private func deliver(_ intent: ShortcutIntent, sent: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         if let connection, let destination = connection.remoteObjectProxyWithErrorHandler({ _ in }) as? ShortcutReceiver {

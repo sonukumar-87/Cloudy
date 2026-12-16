@@ -6,6 +6,7 @@ import AssistantScreenText
 /// One observation and one streaming request per step. Incomplete lines never execute.
 @MainActor protocol AgentWorld:AnyObject {
     func observe() async throws -> AgentFrame
+    func inkGeometry(in space: PictureSpace) -> AgentInkGeometry?
     func shortcutHost(for frame:AgentFrame) -> NativeShortcut.Host?
     func validate(_ frame:AgentFrame) throws
     func execute(_ command:DesktopCommand,on frame:AgentFrame) async throws -> String
@@ -20,6 +21,7 @@ import AssistantScreenText
     var interrupted:Bool { get }
 }
 extension AgentWorld {
+    func inkGeometry(in space: PictureSpace) -> AgentInkGeometry? { nil }
     func shortcutHost(for frame:AgentFrame) -> NativeShortcut.Host? { nil }
     func prepareNext() {}
     func rankMenus(for query:String) {}
@@ -118,6 +120,7 @@ extension AgentJournal:AgentHistory {}
     private let speed:String
     private let preferLocal:Bool
     private let preferBindings:Bool
+    private let route:AgentRoute?
     private struct Compatibility:Hashable { let profile:UUID;let model:String;let speed:String }
     private var compatibility:Compatibility {.init(profile:profile,model:model,speed:speed)}
     private static var useLowEffort = Set<Compatibility>()
@@ -141,6 +144,7 @@ extension AgentJournal:AgentHistory {}
     private var stopped = false
     private var calls = 0
     private var steps = 0
+    private static let batchFeedbackLimit=1800
     var stepCount:Int { steps }
     var callCount:Int { calls }
     private var trace:[String] = []
@@ -153,6 +157,7 @@ extension AgentJournal:AgentHistory {}
         self.world = world; self.history = history
         self.limit = limit; self.maxCalls = maxCalls
         self.status = status; self.transport = transport
+        self.route=route
         profile = route?.context ?? store.profile; model = route?.model ?? store.value("agent"); speed = route?.speed ?? store.value("speed")
         self.preferLocal=preferLocal || store.enabled("localFast")
         preferBindings=route != nil
@@ -181,27 +186,60 @@ extension AgentJournal:AgentHistory {}
         if world.interrupted { throw AgentFailure.interrupted }
     }
 
+    /// Buffer the whole provisional response. An otherwise valid first line
+    /// followed by another command must never reach the streaming executor.
+    static func checkedProposal(_ reply:String,goal:String,frame:AgentFrame) -> String? {
+        guard reply.utf8.count<=128 else {return nil}
+        let line=reply.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !line.contains(where:\.isNewline) else {return nil}
+        // The model can infer a menu title from a paraphrase, never invent
+        // a key equivalent or execute the lookup as a command.
+        if line.hasPrefix("shortcut "),frame.menuComplete {
+            let title=String(line.dropFirst("shortcut ".count))
+            guard let answer=LiveMenu.shortcutAnswer("shortcut for "+title,catalog:frame.menuItems,
+                                                      pid:frame.ax.lease.pid,app:frame.app),
+                  !answer.contains(where:\.isNewline) else {return nil}
+            return "finish [answer] "+answer+"\n"
+        }
+        guard line.hasPrefix("window ") || line.hasPrefix("openApp "),
+              let batch=try? CommandParser.parse(line,size:frame.space.size,pointer:frame.pointer),
+              batch.count==1,let command=batch.first,
+              command.options["window"] != nil || command.options["openApp"] != nil,
+              AgentPolicy.decision(batch,frame:frame) == .ordinary,
+              let evidence=AgentEvidence(command:command,frame:frame,goal:goal),
+              evidence.coversGoal(goal,command:command,frame:frame,localMenu:nil)
+        else {return nil}
+        return line+"\nfinish [verify]\n"
+    }
+
     /// Compare an observed selection with a single selection goal. Do
     /// not finish a compound request while a second action is outstanding.
     static func selectedGoal(_ request:String,frame:AgentFrame,verification:String?) -> String? {
         let words = request.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber}).map(String.init)
         let verbs:Set<String> = ["select","switch","choose","use","activate"]
         guard words.contains(where:verbs.contains) else {return nil}
-        let filler:Set<String> = ["can","could","you","please","now","cloudy","my","the","to","in","on","a"]
-        let rest = words.filter{!verbs.contains($0) && !filler.contains($0)}
         if verification?.contains("Exact profile already active.") == true,
            words.last == "profile",words.filter({$0 == "and"}).count <= 1,
            !words.contains("then"),!words.contains("also"),!words.contains("not"),
            !words.contains("and") || words.contains("open") {
             return "The requested profile is already active."
         }
-        guard !rest.isEmpty,!rest.contains("and"),!rest.contains("then") else {return nil}
+        // Only a complete, single selection with an exact visible label can
+        // finish here. Dropping arbitrary words can collapse distinct labels.
+        guard !frame.ax.partial, !AgentEvidence.hasMoreSteps(request),
+              var name=NativeShortcut.words(request),let verb=name.first,verbs.contains(verb) else {return nil}
+        name.removeFirst()
+        if verb=="switch",name.first=="to" {name.removeFirst()}
+        guard !name.isEmpty,!name.contains(where:verbs.contains),!name.contains("not") else {return nil}
+        let withoutArticle=name.first=="the" ? Array(name.dropFirst()):name
         let matches = frame.ax.nodes.filter { row in
-            row.bounds?.intersects(frame.space.bounds) == true &&
-            row.label.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber}).map(String.init).filter{!filler.contains($0)} == rest
+            guard row.bounds?.intersection(frame.space.bounds).isEmpty == false else {return false}
+            let label=row.label.lowercased().split(whereSeparator:\.isWhitespace).map(String.init)
+            return !label.isEmpty && (label==name || label==withoutArticle)
         }
-        guard matches.count == 1,let node = matches.first,
-              node.state.split(separator:" ").contains("selected") else {return nil}
+        guard matches.count == 1,let node = matches.first else {return nil}
+        let states=node.state.split(separator:",")
+        guard states.contains("selected"),!states.contains("disabled") else {return nil}
         return "Already selected."
     }
 
@@ -286,7 +324,7 @@ extension AgentJournal:AgentHistory {}
             history = nil
         }
         var prior:WindowText?, drew = checkpoint.drew
-        var feedback = checkpoint.completed == 0 && checkpoint.recent.isEmpty
+        var feedback = !checkpoint.hasProgress
             ? "Task started. No input posted."
             : "Resuming the same goal after a pause. Verify prior effects. Continue from the latest screen without restarting."
         var retrying = false, compatibilityRetry = false
@@ -306,7 +344,7 @@ extension AgentJournal:AgentHistory {}
             do {
                 var frame = try await world.observeSettledWindow(check:check)
                 try check()
-                var finding=checkpoint.evidence?.compare(to:frame)
+                var finding=checkpoint.evidence?.observe(frame)
                 let waitingForMark = verify == revision && checkpoint.evidence?.awaitingMark(in:frame) == true
                 if finding == .unchanged || finding == .placementMissed || waitingForMark {
                     // Give a slow UI one local observation. Never post the
@@ -315,7 +353,7 @@ extension AgentJournal:AgentHistory {}
                     try check()
                     frame=try await world.observeSettledWindow(check:check)
                     try check()
-                    finding=checkpoint.evidence?.compare(to:frame)
+                    finding=checkpoint.evidence?.observe(frame)
                 }
                 checkpoint.lastApplication = frame.app
                 guard frame.image.starts(with:[0xff,0xd8]), frame.image.count > 4,
@@ -388,6 +426,10 @@ extension AgentJournal:AgentHistory {}
                     return Result(answer:answer,steps:steps,calls:calls,drew:drew,operations:operations,verification:verification)
                 }
                 if observingRevision != revision {frame.recent=[]}
+                // Rebuild from the current board on each follow-up. Never journal
+                // this snapshot or reuse geometry from a prefetched observation.
+                let followUp = previous != nil || !recent.isEmpty || checkpoint.drew
+                let ink = followUp ? world.inkGeometry(in: frame.space)?.prompt : nil
                 let body = """
                 Current user request \(String(reflecting:goal))
                 Previous request (context only) \(String(reflecting:previous ?? "none"))
@@ -402,8 +444,8 @@ extension AgentJournal:AgentHistory {}
                 \(menuText)
                 Browser verification \(verification ?? "unavailable")
                 Recent context \(String(reflecting:recent.suffix(5).map{AgentContext.excerpt($0,bytes:500)}))
-                Progress (past actions only) \(checkpoint.summary)
-                Last batch \(String(feedback.prefix(1800)))
+                \(ink.map { $0 + "\n" } ?? "")Progress (past actions only) \(checkpoint.summary)
+                Last batch \(String(feedback.prefix(Self.batchFeedbackLimit)))
                 \(checkpoint.partialGoal ? "Only an intermediate action ran. Continue the remaining request before finishing, or report the obstacle." : "")
                 \(checkpoint.uncertain.isEmpty ? "" : "An earlier input may have been delivered. Do not repeat it. Inspect its target before continuing.")
                 \(finding?.prompt ?? "")
@@ -422,22 +464,126 @@ extension AgentJournal:AgentHistory {}
                     }
                     return LiveMenu.direct(goal,catalog:frame.menuItems,offered:frame.offeredMenus,pid:pid,app:frame.app)
                 }()
-                let directMenu=localCandidate.flatMap { n in
+                let exactMenu=localCandidate.flatMap { n in
                     let item=frame.offeredMenus[n-1]
                     return !item.needsEditorContext && (preferLocal || item.keyLabel != nil) ? n:nil
                 }
                 let retryWithLow = compatibilityRetry
-                let input = TextTrial(model:model,text:body,speed:speed,effort:retryWithLow ? "low" : retrying ? "high" : effort,image:frame.image,
-                                      agentInstructions:Self.instructions,earlierImages:frame.recent.map(\.jpeg))
+                let localPrompt:LocalDesktopPrompt?
+                if route?.custom?.managedQwen == true {
+                    let context="""
+                    App \(String(reflecting:frame.app)). Image \(Int(space.size.width))×\(Int(space.size.height)). \(frame.motionNote)
+                    \(frame.layoutDescription) \(keyboard ?? "") \(verification ?? "")
+                    \(menuText)
+                    Previous request \(String(reflecting:previous ?? "")) \(unresolved ?? "")
+                    \(checkpoint.summary) \(feedback.prefix(500)) \(finding?.prompt ?? "")
+                    \(checkpoint.interruptedContext ?? "") \(pacing) \(ink ?? "")
+                    \(recent.suffix(2).map{AgentContext.excerpt($0,bytes:300)}) \(memory.prefix(400))
+                    Current controls
+                    \(snapshot)
+                    """
+                    localPrompt=LocalDesktopPrompt(goal:goal,frame:frame,context:context,
+                                                   first:steps==1 && !isRetry && !checkpoint.hasProgress && version==0,
+                                                   snapshot:snapshot)
+                } else {localPrompt=nil}
+                let input = TextTrial(model:model,text:localPrompt?.input ?? body,speed:speed,effort:retryWithLow ? "low" : retrying ? "high" : effort,image:frame.image,
+                                      agentInstructions:localPrompt?.instructions ?? Self.instructions,earlierImages:frame.recent.map(\.jpeg))
                 compatibilityRetry = false
                 try world.validate(frame)
                 status("Thinking")
+                let proposal:String?
+                var inferredMenu:Int?
+                var verificationGoal=goal
+                // Keep the normal parser, policy, live AX recheck and next-frame verification.
+                // A direct press replaces only the model's choice, never the outcome.
+                let button:String? = {
+                    guard exactMenu==nil,let row=localPrompt?.exactButtonRow,
+                          calls==0,revision==version,observingRevision==version,unresolved==nil,
+                          checkpoint.additions.isEmpty,checkpoint.interruptedContext==nil,
+                          !checkpoint.acted,!checkpoint.needsReadback,!checkpoint.partialGoal,
+                          frame.recent.isEmpty
+                    else {return nil}
+                    let line="press #\(row)\n"
+                    guard let batch=try? CommandParser.parse(line,size:space.size,pointer:frame.pointer),
+                          AgentPolicy.decision(batch,frame:frame) == .ordinary else {return nil}
+                    return line
+                }()
+                // Native shortcuts win. Try the helper at most once on a fresh
+                // goal, never on a recovery, a continuation or a motion query.
+                if let button {
+                    proposal=button
+                } else if exactMenu==nil,let route,steps==1,calls==0,maxCalls>0,
+                   !isRetry,version==0,unresolved==nil,!checkpoint.hasProgress,
+                   checkpoint.additions.isEmpty,checkpoint.interruptedContext==nil,
+                   !checkpoint.acted,!checkpoint.partialGoal,!checkpoint.needsReadback,!checkpoint.drew,
+                   frame.recent.isEmpty,frame.ax.lease.window != 0,
+                   !AgentEvidence.hasMoreSteps(goal),let words=NativeShortcut.words(goal),words.count<=14,
+                   AgentPolicy.decision([],frame:frame) == .ordinary {
+                    var reply:String?
+                    var alreadyActive=false
+                    if let helper=route.localHelper,!route.profiles.coolingDown(helper) {
+                        calls+=1
+                        reply=try await route.localProposal(goal)
+                    } else if route.localHelper==nil,frame.workArea != nil,
+                              words.contains("window") || words.contains("tab"),
+                              let placement=WindowPlacement.allCases.first(where:{
+                                  AgentEvidence.matchesPlacement($0.rawValue,goal:goal,app:frame.app)
+                              }),await LocalWindowIntent.shared.matches(words.joined(separator:" ")) {
+                        MicTrace.shared.event("local_window_intent")
+                        reply="window "+placement.rawValue
+                    } else if route.localHelper==nil,intent==nil,!SpokenInstruction(goal).reported,
+                              let plan=await LocalWindowIntent.shared.propose(words,menus:frame.menuComplete && !frame.menuItems.isEmpty) {
+                        let pid=frame.ax.lease.pid
+                        switch plan {
+                        case let .application(name,id):
+                            // Only this on-device, exact installed target may
+                            // normalize an activation verb for bundle readback.
+                            verificationGoal="open "+name
+                            alreadyActive=frame.bundleID==id
+                            reply="openApp "+name
+                        case .shortcut(let title):
+                            if let action=NativeShortcut.parse(title.lowercased().components(separatedBy:" ")),
+                               let i=LiveMenu.index(of:action,in:frame.menuItems,pid:pid) {
+                                reply="shortcut "+frame.menuItems[i].label
+                            } else {reply="shortcut "+title}
+                        case .menu(let action):
+                            if let i=LiveMenu.index(of:action,in:frame.menuItems,pid:pid) {
+                                let item=frame.menuItems[i]
+                                if !item.checked,!item.needsEditorContext,item.binding != nil,
+                                   let n=frame.offeredMenus.firstIndex(of:item) {
+                                    inferredMenu=n+1
+                                }
+                            }
+                        }
+                    }
+                    try await awaitSilence()
+                    guard revision==version else {
+                        try world.settle()
+                        retrying=true
+                        continue
+                    }
+                    try world.validate(frame)
+                    if alreadyActive {
+                        proposal="finish [already] App already active.\n"
+                    } else {
+                        proposal=reply.flatMap {Self.checkedProposal($0,goal:verificationGoal,frame:frame)}
+                    }
+                } else {proposal=nil}
+                let directMenu=exactMenu ?? inferredMenu
                 let (chunks,pipe) = AsyncThrowingStream<String,Error>.makeStream()
                 let producer = Task { @MainActor in
                     do {
                         if let directMenu {
                             MicTrace.shared.event("local_menu")
                             pipe.yield("menu #\(directMenu)\nfinish [verify]\n")
+                        } else if let proposal {
+                            pipe.yield(proposal)
+                        } else if let localPrompt,localPrompt.kind == .missing {
+                            pipe.yield(localPrompt.command(""))
+                        } else if let localPrompt,localPrompt.kind != .commands {
+                            var result=""
+                            try await invoke(input,retry:isRetry) { part,_ in result+=part }
+                            pipe.yield(localPrompt.command(result))
                         } else {
                             try await invoke(input,retry:isRetry) { part,_ in pipe.yield(part) }
                         }
@@ -549,6 +695,12 @@ extension AgentJournal:AgentHistory {}
                                 inspecting=true
                                 break
                             }
+                            if !changed,finding == .unchanged,
+                               checkpoint.evidence?.repeatsObservedButton(command,frame:frame,goal:goal)==true {
+                                final="[blocked] I pressed that button once but couldn’t verify the result."
+                                inspecting=true
+                                break
+                            }
                             switch AgentPolicy.decision([command],frame:frame,pointer:position) {
                             case .blocked:throw AgentFailure.blocked
                             case .review:
@@ -598,7 +750,7 @@ extension AgentJournal:AgentHistory {}
                                 let endedGesture = command.kind == .release && held.contains(where:{$0.hasPrefix("mouse.")})
                                 if command.kind == .release {held.removeAll();canDoubleClick=false}
                                 if let evidence=AgentEvidence(command:command,frame:frame,pointer:position,
-                                                              uncertain:unconfirmed,endedGesture:endedGesture) {
+                                                              uncertain:unconfirmed,endedGesture:endedGesture,goal:goal) {
                                     checkpoint.evidence=evidence
                                     checkpoint.acted=true
                                     checkpoint.partialGoal=false
@@ -661,7 +813,7 @@ extension AgentJournal:AgentHistory {}
                     } else if changed,sent.count==1,let evidence=checkpoint.evidence,let command=lastEffect,
                               command.options["window"] != nil || command.options["menu"] != nil || command.options["openApp"] != nil {
                         let requested=AgentEvidence.requestsVerification(prefixForCheck)
-                        if requested && evidence.coversGoal(goal,command:command,frame:frame,localMenu:directMenu) {
+                        if requested && evidence.coversGoal(verificationGoal,command:command,frame:frame,localMenu:directMenu) {
                             verifyRevision=version
                             // A locally routed command such as New Tab need
                             // not be a toggle. Keep visual fallback available.
@@ -747,7 +899,20 @@ extension AgentJournal:AgentHistory {}
                     }
                     retrying = true
                     let problem = Self.recoveryAdvice(for:pending,input:cause,error:error)
-                    feedback = results.joined(separator:"\n")+"\nStep failed near line \(consumed+1). \(problem) Skipped remaining lines. Verify the new image before retrying. Never repeat uncertain input."
+                    // A streamed chunk can fail before yielding any commands.
+                    // Only report known physical lines. Reserve space for the
+                    // failure first, then keep the most recent intact results.
+                    let line=(error as? DesktopInputFailure.AtLine)?.line ?? pending?.line
+                    let location=line.map{" at line \($0)"} ?? ""
+                    feedback="Step failed\(location). \(problem) Skipped remaining lines. Verify the new image before retrying. Never repeat uncertain input."
+                    var remaining=Self.batchFeedbackLimit-feedback.count
+                    var kept=0
+                    for result in results.reversed() {
+                        remaining-=result.count+1
+                        if remaining<0 {break}
+                        kept+=1
+                    }
+                    for result in results.suffix(kept) {feedback+="\n"+result}
                     trace.append("retry")
                     continue
                 }

@@ -129,7 +129,7 @@ public actor CredentialVault {
 public enum LogRedactor {
     public static func clean(_ text: String) -> String {
         var clean = text
-        for pattern in [#"(?i)\b(?:authorization|api[_-]?key)\s*["']?\s*[:=]\s*[^\r\n]*"#,
+        for pattern in [#"(?i)\b(?:authorization|api[ _-]?key)\s*["']?\s*[:=]\s*[^\r\n]*"#,
                         #"(?i)bearer\s+[^\s,;]+"#, #"(?i)sk-[^\s"'<>]*"#] {
             clean = clean.replacingOccurrences(of: pattern, with: "[redacted]", options: .regularExpression)
         }

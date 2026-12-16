@@ -4,6 +4,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import NaturalLanguage
 import Synchronization
 import Testing
 import UniformTypeIdentifiers
@@ -212,7 +213,7 @@ private actor ForbiddenCredentials: AgentCredentialStore {
         return entry
     }
 
-    func route(_ entry: AgentProfile) -> AgentRoute {
+    func route(_ entry: AgentProfile? = nil) -> AgentRoute {
         AgentRoute(store: store, profiles: profiles, custom: entry)
     }
 }
@@ -301,6 +302,257 @@ private extension LoopbackHTTP.Request {
 
 @MainActor @Suite(.serialized)
 struct LoopbackModelsTests {
+    @Test func builtInActivationUsesAnExactInstalledTargetAndNeverFuzzyMatches() async throws {
+        guard NLEmbedding.sentenceEmbedding(for: .english) != nil else { return }
+        let model = LocalWindowIntent.shared
+        let request = try #require(NativeShortcut.words("Please bring Calculator to the front"))
+        let expected = LocalWindowIntent.Proposal.application(name: "calculator", bundleID: "com.apple.calculator")
+        #expect(await model.propose(request, menus: false) == expected)
+        #expect(await model.propose(["switch", "over", "to", "calculator"], menus: false) == expected)
+        for goal in ["bring Calculatr to the front", "activate Terminal", "switch to Passwords",
+                     "do not open Calculator", "switch to Calculator and quit", "explain Calculator",
+                     "tell me how to activate Calendar", "switch to Calculator if available", "focus the other tab"] {
+            let words = try #require(NativeShortcut.words(goal))
+            #expect(await model.propose(words, menus: true) == nil, Comment(rawValue: goal))
+        }
+    }
+
+    @Test func builtInShortcutUsesTheActualBindingAndNeverSendsInput() async throws {
+        guard NLEmbedding.sentenceEmbedding(for: .english) != nil else { return }
+        let context = try ModelContext()
+        for (goal, title) in [("Which keys make this page bigger?", "Zoom In"),
+                              ("What shortcut lets me highlight all text?", "Select All"),
+                              ("Which keys shrink the page?", "Zoom Out"),
+                              ("What is the hotkey to move to the next tab?", "Show Next Tab")] {
+            let world = SimulatedDesktop()
+            world.catalog = [.init(pid: 89, indices: [2, 4], path: ["View", title],
+                                   binding: .init("j", modifiers: 3), checked: false, identity: 1, enabled: true)]
+            let loop = AgentLoop(world: world, store: context.store, route: context.route()) { _, _, emit in
+                emit("finish [ask] Primary", 0)
+                return nil
+            }
+            let result = try await loop.run(goal, spoken: false)
+            #expect(result.calls == 0 && result.answer.contains("⌥⇧⌘J") && result.answer.contains(title), Comment(rawValue: goal))
+            #expect(world.performed.isEmpty)
+        }
+        #expect(await context.credentials.calls == 0)
+    }
+
+    @Test func builtInZoomUsesOnlyTheMatchingLiveMenuAndVerifiesIt() async throws {
+        guard NLEmbedding.sentenceEmbedding(for: .english) != nil else { return }
+        let context = try ModelContext()
+        let world = SimulatedDesktop()
+        let item = LiveMenu.Item(pid: 89, indices: [2, 4], path: ["View", "Zoom In"],
+                                 binding: .init("j", modifiers: 3), checked: false, identity: 1, enabled: true)
+        world.catalog = [item]
+        world.afterCommand = { _, desktop in
+            desktop.catalog = [.init(pid: item.pid, indices: item.indices, path: item.path, binding: item.binding,
+                                     checked: true, identity: item.identity, enabled: true)]
+        }
+        let loop = AgentLoop(world: world, store: context.store, route: context.route()) { _, _, emit in
+            emit("finish [ask] Primary", 0)
+            return nil
+        }
+        let result = try await loop.run("Make the current page larger", spoken: false)
+        #expect(result.calls == 0 && result.completed && world.frames == 2)
+        #expect(world.performed.map { $0.options["menu"] } == ["1"])
+        #expect(await context.credentials.calls == 0)
+    }
+
+    @Test func builtInAbstainsOnUncertainUnsafeAndAmbiguousGoals() async throws {
+        let context = try ModelContext()
+        let item = LiveMenu.Item(pid: 89, indices: [2, 4], path: ["View", "Zoom In"],
+                                 binding: .init("j", modifiers: 3), checked: false, identity: 1, enabled: true)
+        for goal in ["Make this page bigger and copy it", "Make the font bigger", "Make the page bigger in Safari",
+                     "Don't enlarge this page", "Make this page bigger or smaller", "Enlarge this page twice",
+                     "Shrink the page", "Which keys shrink this page?", "Enlarge this page"] {
+            let world = SimulatedDesktop()
+            world.catalog = goal == "Enlarge this page" ? [item, item] : [item]
+            let loop = AgentLoop(world: world, store: context.store, route: context.route()) { _, trial, emit in
+                #expect(trial.text.contains(String(reflecting: goal)))
+                emit("finish [ask] Primary", 0)
+                return nil
+            }
+            let result = try await loop.run(goal, spoken: false)
+            #expect(result.calls == 1 && result.answer == "Primary" && world.performed.isEmpty, Comment(rawValue: goal))
+        }
+    }
+
+    @Test func localHelperRequiresExplicitPerOwnerOptInAndPinsTheDestination() async throws {
+        let server = try LoopbackHTTP([])
+        defer { server.stop() }
+        let context = try ModelContext()
+        let local = try await context.add("small", at: server, vision: false)
+        let tagged = try await context.add("large:8b-cloud", at: server, vision: true)
+        let profiles = context.profiles
+        #expect(profiles.localHelpers == [local])
+        profiles.selectLocalHelper(tagged.id)
+        #expect(context.route().localHelper == nil)
+        profiles.selectLocalHelper(local.id)
+        let route = context.route()
+        #expect(route.localHelper == local && route.context == context.store.profile)
+        #expect(profiles.selected == nil && context.route(local).localHelper == nil)
+        var revised = local
+        revised.model = "other"
+        try await profiles.save(revised, newKey: nil)
+        #expect(profiles.localHelperID == nil)
+        await #expect(throws: AgentFailure.cancelled) { try await route.localProposal("Tile left") }
+        profiles.selectLocalHelper(revised.id)
+        try await profiles.remove(revised.id)
+        #expect(profiles.localHelperID == nil && server.connections == 0)
+        #expect(await context.credentials.calls == 0)
+    }
+
+    @Test func localHelperVerifiesOneActionWithoutSendingThePrimaryTrial() async throws {
+        let server = try LoopbackHTTP([.chat("window ri", tail: "ght\n")])
+        defer { server.stop() }
+        let context = try ModelContext()
+        let helper = try await context.add("small", at: server, vision: true)
+        context.profiles.selectLocalHelper(helper.id)
+        let goal = "Please move this window to the right half"
+        let world = SimulatedDesktop()
+        world.fixedLabel = "Private observation"
+        world.workArea = CGRect(x: -1000, y: 0, width: 1000, height: 800)
+        world.afterCommand = { _, desktop in
+            desktop.windowBounds = CGRect(x: -500, y: 0, width: 500, height: 800)
+        }
+        let loop = AgentLoop(world: world, store: context.store, limit: 1, route: context.route()) { _, _, _ in
+            Issue.record("Verified helper action reached primary")
+            return nil
+        }
+        let result = try await loop.run(goal, spoken: false, recent: ["Private history"])
+        #expect(result.answer == "Window positioned" && result.completed)
+        #expect(result.calls == 1 && result.steps == 1 && world.frames == 2)
+        #expect(world.performed.map { $0.options["window"] } == ["right"])
+        try #require(server.requests.count == 1)
+        #expect(try server.requests[0].chatInput(model: helper.model, system: AgentRoute.helperInstructions) == goal)
+        #expect(await context.credentials.calls == 0)
+    }
+
+    @Test func localHelperMapsAParaphraseToTheActualRemappedBindingWithoutInput() async throws {
+        let server = try LoopbackHTTP([.chat("shortcut Zoom In")])
+        defer { server.stop() }
+        let context = try ModelContext()
+        let helper = try await context.add("small", at: server, vision: false)
+        context.profiles.selectLocalHelper(helper.id)
+        let world = SimulatedDesktop()
+        world.catalog = [.init(pid: 89, indices: [2, 4], path: ["View", "Zoom In"],
+                               binding: .init("j", modifiers: 3), checked: false, identity: 1, enabled: true)]
+        let loop = AgentLoop(world: world, store: context.store, route: context.route()) { _, _, _ in
+            Issue.record("A grounded shortcut answer reached the primary")
+            return nil
+        }
+        let goal = "Which keys make this page bigger?"
+        let result = try await loop.run(goal, spoken: false)
+        #expect(result.outcome == .answer && result.answer.contains("⌥⇧⌘J"))
+        #expect(world.performed.isEmpty && result.calls == 1)
+        try #require(server.requests.count == 1)
+        #expect(try server.requests[0].chatInput(model: helper.model, system: AgentRoute.helperInstructions) == goal)
+    }
+
+    @Test func localHelperCancellationDoesNotStartAPaidRequest() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let server = try LoopbackHTTP([.chat("window right", gate: gate)])
+        defer { gate.signal(); server.stop() }
+        let context = try ModelContext()
+        let helper = try await context.add("small", at: server, vision: false)
+        context.profiles.selectLocalHelper(helper.id)
+        let world = SimulatedDesktop()
+        let loop = AgentLoop(world: world, store: context.store, route: context.route()) { _, _, _ in
+            Issue.record("Cancelled task reached primary")
+            return nil
+        }
+        let task = Task { try await loop.run("Tile right", spoken: false) }
+        for _ in 0..<100 where server.requests.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(server.connections == 1 && world.performed.isEmpty)
+        #expect(!context.profiles.coolingDown(helper))
+    }
+
+    @Test func localHelperRejectsWrongGoalsTrailingCommandsAndClaimsBeforeActing() async throws {
+        let server = try LoopbackHTTP([.chat("window left"), .chat("window right\n", tail: "click\n"),
+                                       .chat("finish [done] moved"), .chat("pass")])
+        defer { server.stop() }
+        let context = try ModelContext()
+        let helper = try await context.add("small", at: server, vision: false)
+        context.profiles.selectLocalHelper(helper.id)
+        for _ in 0..<4 {
+            let world = SimulatedDesktop()
+            world.workArea = CGRect(x: -1000, y: 0, width: 1000, height: 800)
+            let loop = AgentLoop(world: world, store: context.store, route: context.route()) { id, trial, emit in
+                #expect(id == context.store.profile && trial.image != nil)
+                #expect(trial.model == context.store.value("agent"))
+                #expect(!trial.text.contains("finish [done] moved"))
+                emit("finish [ask] Which window?", 0)
+                return nil
+            }
+            let result = try await loop.run("Tile this window to the right", spoken: false)
+            #expect(result.calls == 2 && result.outcome == .ask)
+            #expect(world.frames == 1 && world.performed.isEmpty)
+        }
+        #expect(server.connections == 4 && server.failures.isEmpty)
+    }
+
+    @Test func localHelperSkipsCompoundLongAndResumedTasks() async throws {
+        let server = try LoopbackHTTP([])
+        defer { server.stop() }
+        let context = try ModelContext()
+        let helper = try await context.add("small", at: server, vision: false)
+        context.profiles.selectLocalHelper(helper.id)
+        for goal in ["Tile left then open Notes", String(repeating: "long ", count: 42), "Tile left"] {
+            let world = SimulatedDesktop()
+            let loop = AgentLoop(world: world, store: context.store, route: context.route()) { _, _, emit in
+                emit("finish [ask] Which?", 0)
+                return nil
+            }
+            if goal == "Tile left" { loop.checkpoint.completed = 1 }
+            let result = try await loop.run(goal, spoken: false)
+            #expect(result.calls == 1 && result.outcome == .ask)
+        }
+        #expect(server.connections == 0)
+    }
+
+    @Test func localHelperTimeoutDiscardsAPartialCommandAndSkipsTheNextProbe() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let server = try LoopbackHTTP([.chat("window right\n", gate: gate)])
+        defer { gate.signal(); server.stop() }
+        let context = try ModelContext()
+        let helper = try await context.add("small", at: server, vision: false)
+        context.profiles.selectLocalHelper(helper.id)
+        for expected in [2, 1] {
+            let world = SimulatedDesktop()
+            world.workArea = CGRect(x: -1000, y: 0, width: 1000, height: 800)
+            let loop = AgentLoop(world: world, store: context.store, route: context.route()) { _, _, emit in
+                emit("finish [ask] Which?", 0)
+                return nil
+            }
+            let result = try await loop.run("Tile this window right", spoken: false)
+            #expect(result.calls == expected && world.performed.isEmpty)
+        }
+        #expect(server.connections == 1 && context.profiles.coolingDown(helper))
+    }
+
+    @Test func localHelperNeverReplacesALocalPrimary() async throws {
+        let primary = try LoopbackHTTP([.chat("finish [answer] Primary only")])
+        let helper = try LoopbackHTTP([])
+        defer { primary.stop(); helper.stop() }
+        let context = try ModelContext()
+        let main = try await context.add("primary", at: primary, vision: true)
+        let small = try await context.add("small", at: helper, vision: false)
+        context.profiles.selectLocalHelper(small.id)
+        context.profiles.select(main.id)
+        let route = context.route(main)
+        #expect(route.local && route.localHelper == nil)
+        let loop = AgentLoop(world: SimulatedDesktop(), store: context.store, route: route) { _, trial, emit in
+            try await route.compatible(trial, delta: emit)
+        }
+        let result = try await loop.run("What is here?", spoken: false)
+        #expect(result.answer == "Primary only" && result.calls == 1)
+        #expect(primary.connections == 1 && helper.connections == 0)
+        #expect(await context.credentials.calls == 0)
+    }
+
     @Test func aPinnedVoiceTaskCanPauseChangeGoalAndQueueTheNextRequest() async throws {
         let server=try LoopbackHTTP([
             .chat(#"{"finish":"answer","message":"Zero."}"#),

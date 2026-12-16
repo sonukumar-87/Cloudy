@@ -1,6 +1,8 @@
+import AppKit
 import AssistantCore
 import ApplicationServices
 import Foundation
+import QuartzCore
 
 /// A menu belongs to the process, not to a particular text field. Attach
 /// commands only to a confirmed main window, and never post keys into the
@@ -13,9 +15,20 @@ import Foundation
     static let menuStart=4001
     init(_ target:WindowWorkspace.Choice) {
         self.target=target
-        self.driver=WindowWorkspace(target)
+        self.driver=WindowWorkspace(target,gesture:WindowGesture())
     }
+    private var firstRead=true
     func focusSearch(_ request:String) {goal=request}
+    func computerThinking() async throws ->Bool {try await driver.computerThinking()}
+    var usesCompactPictures:Bool {driver.compactPicture}
+    func compactPictures() {driver.compactPicture=true}
+    private var playing=false
+    private var windowOnly=false
+    func excludeApplicationMenus() {windowOnly=true;offered=[]}
+    #if DEBUG
+    var onAcknowledged:(()->Void)?
+    #endif
+    func startLocalMatch() {playing=true;driver.startLocalMatch()}
     static func options(_ items:[LiveMenu.Item],pid:pid_t,goal:String)->[LiveMenu.Item] {
         let valid=items.filter { $0.pid==pid && $0.backgroundEligible }
         let best=LiveMenu.choices(valid,pid:pid,goal:goal,includeBindings:true)
@@ -24,26 +37,46 @@ import Foundation
     }
     func readWindow() async throws -> WindowSample {
         offered=[]
+        if playing || windowOnly {return try await driver.readWindow()}
         let terms=goal
+        let native=firstRead && driver.compactPicture && !target.appleChess && LocalWindowPlanner.canLookUpButton(terms)
+        firstRead=false
+        if native {
+            let lookup=try await read(terms:terms,native:true)
+            if terms==goal,lookup.squares.isEmpty,
+               LocalWindowPlanner.hasUniqueButton(goal:terms,rows:lookup.text) {return lookup}
+            offered=[]
+        }
+        return try await read(terms:goal,native:false)
+    }
+    private func read(terms:String,native:Bool) async throws ->WindowSample {
         async let inventory=LiveMenu.read(pid:target.pid,goal:terms)
-        let snapshot=try await driver.readWindow()
+        let frame=try await driver.snapshot(nativeLookup:native)
+        let snapshot=WindowSample(image:frame.image,text:frame.text,size:frame.size,squares:frame.squares,chessTurn:frame.chessTurn)
         let menu=await inventory
         try Task.checkCancellation()
         guard driver.hasMainMenu else {return snapshot}
         offered=Self.options(menu,pid:target.pid,goal:goal)
         guard !offered.isEmpty else {return snapshot}
         let labels=offered.enumerated().map { i,item in
-            "[#\(Self.menuStart+i)] Menu "+String(reflecting:item.route)+(item.checked ? " checked":"")+" (press)"
+            "[#\(Self.menuStart+i)] Menu "+WindowWorkspacePolicy.quoted(item.route)+(item.checked ? " checked":"")+" (press)"
         }.joined(separator:"\n")
-        return .init(image:snapshot.image,text:labels+"\n"+snapshot.text,size:snapshot.size)
+        let text = snapshot.squares.isEmpty ? labels+"\n"+snapshot.text : snapshot.text+"\n"+labels
+        return .init(image:snapshot.image,text:text,size:snapshot.size,squares:snapshot.squares,chessTurn:snapshot.chessTurn)
     }
     func press(_ index:Int) async throws {
-        if index<Self.menuStart {return try await driver.press(index)}
+        if index<Self.menuStart {
+            try await driver.press(index)
+            #if DEBUG
+            onAcknowledged?()
+            #endif
+            return
+        }
         let num=index-Self.menuStart
         guard offered.indices.contains(num) else {throw WindowPlanError.expired}
         let item=offered[num]
         try await driver.performMainWindowMenu {
-            try LiveMenu.pressBehind(item,pid:self.target.pid)
+            try LiveMenu.pressBehind(item,for:self.target)
         }
         offered=[]
     }
@@ -56,4 +89,425 @@ import Foundation
         try await driver.scroll(index,down:down)
     }
     func close() {offered=[];goal="";driver.close()}
+}
+
+/// Presentation only. A job owns its mark until WindowBatch.close(), including
+/// the time spent planning, waiting for a board change or reading another view.
+@MainActor final class WindowGesture {
+    typealias Window = WindowWorkspacePolicy.Window
+    struct Layer:Sendable {
+        let id:CGWindowID
+        let pid:pid_t
+        let level:Int
+        let bounds:CGRect
+    }
+
+    // WindowServer lists front to back. A sibling, sheet, menu or floating
+    // utility can cover the point even when most of the document is visible.
+    nonisolated static func occluders(for target:Window,in stack:[Layer],excluding marks:Set<CGWindowID>) -> [CGRect]? {
+        var covers=[CGRect]()
+        for item in stack {
+            if item.id == target.id {
+                guard item.pid == target.pid,item.level == 0,item.bounds == target.bounds else {return nil}
+                return covers
+            }
+            if !marks.contains(item.id),item.bounds.intersects(target.bounds) {covers.append(item.bounds)}
+        }
+        return nil
+    }
+
+    /// Keep the exact AX hotspot, including fractional points, on mixed-scale
+    /// displays. The JPEG sent to the planner has an unrelated resolution.
+    nonisolated static func appKit(_ p:CGPoint,display:CGRect,screen:CGRect) -> CGPoint {
+        CGPoint(x:screen.minX+p.x-display.minX,y:screen.maxY-(p.y-display.minY))
+    }
+
+    private static let live=NSHashTable<WindowGesture>.weakObjects()
+    private static var watcher:Task<Void,Never>?
+    private var number=0
+    var allowWatchingMatch=false
+    private var window:Window?
+    private var owner:NSRunningApplication?
+    private var panel:WindowGesturePanel?
+    private var covers:[CGRect]?
+    private var edge:CGPoint?
+    private var destination:CGPoint?
+    private var point:CGPoint?
+    private var flight:Task<Void,Never>?
+    private var closed=false
+
+    func observe(_ target:Window,centers:[Int:CGPoint],owner:NSRunningApplication) {
+        guard !closed else {return}
+        if window != target {reset()}
+        if number == 0 {
+            let used=Set(Self.live.allObjects.map(\.number))
+            number=(1...(used.count+1)).first{!used.contains($0)} ?? used.count+1
+            Self.live.add(self)
+        }
+        self.owner=owner
+        window=target
+        // Row numbers can retire between consecutive Chess observations.
+        // Retain the location only while the new view still has that center.
+        if let destination,!centers.values.contains(destination) {park()}
+        Self.watch()
+    }
+
+    nonisolated static func travelSeconds(from start:CGPoint,to target:CGPoint,reduced:Bool) -> Double {
+        let length=hypot(target.x-start.x,target.y-start.y)
+        guard !reduced,length>2 else {return 0}
+        return min(0.120,0.065+length/7500)
+    }
+
+    func approach(_ center:CGPoint?) {
+        guard !closed,let window else {return}
+        guard let target=center,window.bounds.contains(target) else {park();return}
+        flight?.cancel()
+        let start=edge ?? point ?? target
+        destination=target
+        let seconds=Self.travelSeconds(from:start,to:target,reduced:NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        guard seconds>0 else {land();return}
+        let began=CACurrentMediaTime()
+        flight=Task { [weak self] in
+            while let self,!Task.isCancelled {
+                let t=(CACurrentMediaTime()-began)/seconds
+                if t>=1 || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {point=target;present();break}
+                point=CursorFlight.returning(from:start,to:target,fraction:t)
+                present()
+                do {try await Task.sleep(for:.milliseconds(8))} catch {return}
+            }
+        }
+    }
+
+    func land() {
+        flight?.cancel()
+        flight=nil
+        guard let destination else {return}
+        point=destination
+        present()
+    }
+
+    func acknowledge() {
+        guard !closed,destination != nil else {return}
+        present(pulse:true)
+    }
+
+    // One metadata read for all jobs. No window titles, image capture or AX
+    // requests. Never wait on WindowServer from a control's dispatch path.
+    @concurrent nonisolated private static func stack() async -> [Layer] {
+        guard let rows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],
+                                                  kCGNullWindowID) as? [[String:Any]] else {return []}
+        let cursorLevel=Int(CGWindowLevelForKey(.cursorWindow))
+        return rows.compactMap { row in
+            guard let id=row[kCGWindowNumber as String] as? CGWindowID,
+                  let pid=row[kCGWindowOwnerPID as String] as? pid_t,
+                  let level=row[kCGWindowLayer as String] as? Int,level>=0,level<cursorLevel,
+                  row[kCGWindowIsOnscreen as String] as? Bool == true,
+                  (row[kCGWindowAlpha as String] as? Double ?? 1)>0,
+                  let box=row[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds=CGRect(dictionaryRepresentation:box),!bounds.isEmpty else {return nil}
+            return Layer(id:id,pid:pid,level:level,bounds:bounds)
+        }
+    }
+
+    private static func watch() {
+        guard watcher == nil else {return}
+        watcher=Task {
+            while !Task.isCancelled {
+                let layers=await stack()
+                guard !Task.isCancelled else {return}
+                let jobs=live.allObjects
+                if jobs.isEmpty {watcher=nil;return}
+                // Cloudy's annotations can have a transparent, display-sized
+                // backing. Exempt our decorative panels, not our actual UI.
+                let marks=Set((NSApp?.windows ?? []).compactMap { panel -> CGWindowID? in
+                    guard panel.ignoresMouseEvents,!panel.isOpaque,
+                          panel.level.rawValue>NSWindow.Level.normal.rawValue else {return nil}
+                    return CGWindowID(exactly:panel.windowNumber)
+                })
+                for job in jobs {job.refresh(layers,marks:marks)}
+                do {try await Task.sleep(for:.milliseconds(90))} catch {return}
+            }
+        }
+    }
+
+    private func refresh(_ layers:[Layer],marks:Set<CGWindowID>) {
+        guard let window,let owner,!owner.isTerminated,!owner.isHidden,allowWatchingMatch || !owner.isActive,
+              let visible=Self.occluders(for:window,in:layers,excluding:marks) else {
+            covers=nil
+            edge=nil
+            panel?.conceal()
+            return
+        }
+        covers=visible
+        present()
+    }
+
+    nonisolated static let badgeRadius:CGFloat=10
+    nonisolated static let badgeOffset:CGFloat=22
+    // Reserve the shadow as well as the visible circle, even when docked.
+    private nonisolated static let clearance:CGFloat=badgeRadius+6
+
+    struct Placement {
+        let anchor:CGPoint
+        let direction:CGPoint?  // A docked number has no pointer or press feedback.
+        let allowsPulse:Bool
+    }
+
+    private nonisolated static func fits(_ rect:CGRect,in bounds:CGRect,avoiding covers:[CGRect],
+                                         displays:[CGRect]) -> Bool {
+        bounds.contains(rect) && displays.contains(where:{$0.contains(rect)})
+            && !covers.contains(where:{$0.intersects(rect)})
+    }
+
+    nonisolated static func placement(at point:CGPoint?,destination:CGPoint?,in bounds:CGRect,
+                                      avoiding covers:[CGRect],displays:[CGRect]) -> Placement? {
+        func exposed(_ p:CGPoint) -> Bool {
+            bounds.contains(p) && displays.contains(where:{$0.contains(p)}) && !covers.contains(where:{$0.contains(p)})
+        }
+        if let point,exposed(point),destination.map(exposed) ?? true {
+            // The arrow tip overhangs the hotspot. Reserve both sides of it
+            // and extend the chosen quadrant through the badge's far rim.
+            let reach=badgeOffset+clearance
+            let tip:CGFloat=16
+            // (20 pt ring radius + 1.2 pt half stroke) × 1.1 peak scale.
+            let pulse=CGRect(x:point.x-24,y:point.y-24,width:48,height:48)
+            let signs:[CGFloat]=[1,-1]
+            for dy in signs {
+                for dx in signs {
+                    let rect=CGRect(x:point.x-dx*tip,y:point.y-dy*tip,
+                                    width:dx*(reach+tip),height:dy*(reach+tip)).standardized
+                    guard fits(rect,in:bounds,avoiding:covers,displays:displays) else {continue}
+                    // The ring expands in all directions. Recheck on every
+                    // refresh so an old pulse cannot outlive a new occluder.
+                    return Placement(anchor:point,direction:CGPoint(x:dx,y:dy),
+                                     allowsPulse:fits(pulse,in:bounds,avoiding:covers,displays:displays))
+                }
+            }
+        }
+        guard let edge=dock(in:bounds,avoiding:covers,displays:displays) else {return nil}
+        return Placement(anchor:edge,direction:nil,allowsPulse:false)
+    }
+
+    // A covered click gets only a small numbered tab on an exposed edge.
+    // Never draw that tab on the covering app, or guess an alternate hit.
+    nonisolated static func dock(in bounds:CGRect,avoiding covers:[CGRect],displays:[CGRect]) -> CGPoint? {
+        let radius=clearance
+        guard bounds.width>=2*radius,bounds.height>=2*radius else {return nil}
+        let r=bounds.insetBy(dx:radius,dy:radius)
+        let offsets:[CGFloat]=[0.12,0.5,0.85,0,1,0.3,0.7]
+        for t in offsets {
+            let x=r.maxX-r.width*t,y=r.minY+r.height*t
+            for p in [CGPoint(x:x,y:r.minY),CGPoint(x:r.maxX,y:y),CGPoint(x:r.minX,y:y),CGPoint(x:x,y:r.maxY)] {
+                let badge=CGRect(x:p.x-radius,y:p.y-radius,width:2*radius,height:2*radius)
+                if fits(badge,in:bounds,avoiding:covers,displays:displays) {return p}
+            }
+        }
+        return nil
+    }
+
+    private func present(pulse:Bool=false) {
+        guard let covers,let window else {panel?.conceal();return}
+        let screens=NSScreen.screens.compactMap {screen -> (NSScreen,CGRect)? in
+            guard let id=AgentCapture.displayID(screen) else {return nil}
+            return (screen,CGDisplayBounds(id))
+        }
+        guard let placement=Self.placement(at:point,destination:destination,in:window.bounds,
+                                            avoiding:covers,displays:screens.map{$0.1}),
+              let (screen,display)=screens.first(where:{$0.1.contains(placement.anchor)}) else {
+            edge=nil
+            panel?.conceal()
+            return
+        }
+        // Only the decoration can dock. Keep point and destination in AX coordinates.
+        edge=placement.direction == nil ? placement.anchor : nil
+        let anchor=Self.appKit(placement.anchor,display:display,screen:screen.frame)
+        let mark=panel ?? WindowGesturePanel(number:number)
+        panel=mark
+        mark.show(at:anchor,screen:screen,placement:placement,pulse:pulse)
+    }
+
+    func park() {
+        flight?.cancel()
+        flight=nil
+        destination=nil
+        point=nil
+        panel?.conceal()
+    }
+    func reset() {
+        park()
+        window=nil
+        owner=nil
+        covers=nil
+        edge=nil
+    }
+    func close() {
+        guard !closed else {return}
+        closed=true
+        reset()
+        panel?.close()
+        panel=nil
+        Self.live.remove(self)
+        if Self.live.allObjects.isEmpty {Self.watcher?.cancel();Self.watcher=nil}
+    }
+    isolated deinit {close()}
+}
+
+/// The same hotspot and morph paths as the foreground Cloudy cursor. This
+/// panel is purely decorative and has no connection to the input driver.
+@MainActor private final class WindowGesturePanel:NSPanel {
+    override var canBecomeKey:Bool {false}
+    override var canBecomeMain:Bool {false}
+    override func constrainFrameRect(_ frameRect:NSRect,to screen:NSScreen?) -> NSRect {frameRect}
+
+    private let body=CALayer()
+    private let arrow=CAShapeLayer()
+    private let ring=CAShapeLayer()
+    private let hit=CAShapeLayer()
+    private let badge=CALayer()
+    private let digit=CATextLayer()
+    private let rest=CursorFlight.outline(contact:false)
+    private let contact=CursorFlight.outline(contact:true)
+
+    init(number:Int) {
+        let frame=CGRect(x:0,y:0,width:96,height:96)
+        super.init(contentRect:frame,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        ignoresMouseEvents=true
+        hidesOnDeactivate=false
+        isReleasedWhenClosed=false
+        isOpaque=false
+        hasShadow=false
+        backgroundColor = .clear
+        animationBehavior = .none
+        level = .floating
+        collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary,.transient,.ignoresCycle]
+        let host=NSView(frame:frame)
+        host.wantsLayer=true
+        host.setAccessibilityElement(false)
+        contentView=host
+        let palette=[
+            NSColor(srgbRed:0.29,green:0.27,blue:0.91,alpha:1),
+            NSColor(srgbRed:0.00,green:0.48,blue:0.45,alpha:1),
+            NSColor(srgbRed:0.84,green:0.22,blue:0.17,alpha:1),
+            NSColor(srgbRed:0.69,green:0.16,blue:0.56,alpha:1)
+        ]
+        let tint=palette[(number-1)%palette.count].cgColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer {CATransaction.commit()}
+        body.bounds=CGRect(x:-48,y:-48,width:96,height:96)
+        host.layer?.addSublayer(body)
+        for layer in [hit,ring,arrow] {
+            layer.bounds=body.bounds
+            layer.position = .zero
+            body.addSublayer(layer)
+        }
+        hit.path=CGPath(ellipseIn:CGRect(x:-16,y:-16,width:32,height:32),transform:nil)
+        hit.fillColor=NSColor.white.withAlphaComponent(0.08).cgColor
+        hit.strokeColor=NSColor.white.withAlphaComponent(0.88).cgColor
+        hit.lineWidth=1.35
+        hit.shadowOpacity=0.5
+        hit.shadowRadius=1.5
+        hit.shadowOffset=CGSize(width:0,height:-1)
+        hit.opacity=0
+        ring.path=CGPath(ellipseIn:CGRect(x:-20,y:-20,width:40,height:40),transform:nil)
+        ring.lineWidth=2.4
+        ring.fillColor=nil
+        ring.strokeColor=tint
+        ring.opacity=0
+        arrow.path=rest
+        arrow.fillColor=tint
+        arrow.strokeColor=NSColor.white.cgColor
+        arrow.lineWidth=1.35
+        arrow.lineJoin = .round
+        arrow.lineCap = .round
+        let radius=WindowGesture.badgeRadius
+        badge.bounds=CGRect(x:0,y:0,width:2*radius,height:2*radius)
+        badge.cornerRadius=radius
+        badge.borderWidth=1.5
+        badge.borderColor=NSColor.white.cgColor
+        badge.backgroundColor=tint
+        body.addSublayer(badge)
+        let raised:[CALayer]=[arrow,badge]
+        for layer in raised {
+            layer.shadowColor=NSColor.black.cgColor
+            layer.shadowOpacity=0.32
+            layer.shadowRadius=2
+            layer.shadowOffset=CGSize(width:0,height:-1)
+        }
+        let font=NSFont.monospacedDigitSystemFont(ofSize:11.5,weight:.bold)
+        digit.string=NSAttributedString(string:String(number),attributes:[.font:font,.foregroundColor:NSColor.white])
+        digit.alignmentMode = .center
+        digit.frame=CGRect(x:0,y:3,width:badge.bounds.width,height:14)
+        badge.addSublayer(digit)
+    }
+
+    func show(at p:CGPoint,screen:NSScreen,placement:WindowGesture.Placement,pulse:Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer {CATransaction.commit()}
+        // Compensate for AppKit rounding the panel origin on a Retina grid.
+        let origin=CGPoint(x:floor(p.x)-48,y:floor(p.y)-48)
+        if frame.origin != origin {setFrameOrigin(origin)}
+        body.position=CGPoint(x:p.x-frame.minX,y:p.y-frame.minY)
+        let layers:[CALayer]=[arrow,ring,hit,badge,digit]
+        for layer in layers {layer.contentsScale=screen.backingScaleFactor}
+        arrow.isHidden=placement.direction == nil
+        if let direction=placement.direction {
+            let offset=WindowGesture.badgeOffset
+            arrow.setAffineTransform(CGAffineTransform(scaleX:1.42*direction.x,y:1.42*direction.y))
+            badge.position=CGPoint(x:offset*direction.x,y:-offset*direction.y)
+        } else {
+            badge.position = .zero
+        }
+        ring.isHidden = !placement.allowsPulse
+        hit.isHidden = !placement.allowsPulse
+        let reduced=NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !placement.allowsPulse {clearPulse()}
+        else {
+            if reduced {
+                arrow.removeAnimation(forKey:"press")
+                ring.removeAnimation(forKey:"bloom")
+            }
+            if pulse {press(reduced:reduced)}
+        }
+        if !isVisible {orderFrontRegardless()}
+    }
+
+    private func press(reduced:Bool) {
+        if !reduced {
+            let morph=CABasicAnimation(keyPath:"path")
+            morph.fromValue=rest
+            morph.toValue=contact
+            morph.duration=0.105
+            morph.autoreverses=true
+            morph.timingFunction=CAMediaTimingFunction(name:.easeInEaseOut)
+            arrow.add(morph,forKey:"press")
+            let bloom=CABasicAnimation(keyPath:"transform.scale")
+            bloom.fromValue=0.26
+            bloom.toValue=1.1
+            bloom.duration=0.23
+            bloom.timingFunction=CAMediaTimingFunction(name:.easeOut)
+            ring.add(bloom,forKey:"bloom")
+        }
+        let pulse=CAKeyframeAnimation(keyPath:"opacity")
+        pulse.values=[0.98,0.9,0]
+        pulse.keyTimes=[0,0.34,1]
+        pulse.duration=0.23
+        ring.add(pulse,forKey:"pulse")
+        let linger=CAKeyframeAnimation(keyPath:"opacity")
+        linger.values=[1,1,0]
+        linger.keyTimes=[0,0.5,1]
+        linger.duration=0.76
+        hit.add(linger,forKey:"landing")
+    }
+
+    private func clearPulse() {
+        arrow.removeAllAnimations()
+        ring.removeAllAnimations()
+        hit.removeAllAnimations()
+    }
+    func conceal() {
+        clearPulse()
+        if isVisible {orderOut(nil)}
+    }
 }

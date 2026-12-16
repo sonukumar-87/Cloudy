@@ -18,7 +18,9 @@ import AssistantCore
     @State private var groupIDs:[UUID]=[]
     @State private var sharingGroup=false
     @State private var groupNotice:String?
-    @State private var sessions=false
+    enum Section:Int {case tasks,mcp,models}
+    @State private var section:Section = .tasks
+    private var preview:Bool {CommandLine.arguments.contains("--preview-agent-controls")}
     @State private var reload:Task<Void,Never>?
     private var target:WindowWorkspace.Choice? {windows.first {$0.id==window}}
     private var colors:SurfaceColors {SurfaceColors(scheme)}
@@ -26,13 +28,29 @@ import AssistantCore
         Binding(get:{hub.profiles.selectedID},set:{id in
             guard session.mayChangeDestination else {return}
             hub.profiles.select(id)
-            selected=id
+            selected=hub.profiles.selectedID
+            hub.profiles.selected?.runtime?.prewarm()
             session.resetDestination()
         })
     }
     private var motion:Animation? {reduceMotion || !hub.store.enabled("motionFX") ? nil : .smooth(duration:0.19)}
     var body:some View {
         VStack(alignment:.leading,spacing:13) {
+            Picker("Agents",selection:$section) {
+                Text("Background").tag(Section.tasks)
+                Text("MCP").tag(Section.mcp)
+                Text("Models").tag(Section.models)
+            }.pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("agents.sections")
+            if section == .models {
+                SetupProviderView(session:session,store:hub.store).padding(.vertical,9).modifier(SoftCard())
+                DisclosureGroup("Advanced model settings") {modelCard}
+                    .font(.body.weight(.medium))
+            }
+            else if hub.restrictedMode {
+                Text("Switch to Background in General for separate window tasks and MCP sessions.")
+                    .font(.callout).foregroundStyle(colors.footnote).fixedSize(horizontal:false,vertical:true)
+            }
+            else {backgroundCard}
             if !hub.tasks.isEmpty {
                 VStack(alignment:.leading,spacing:8) {
                     HStack {
@@ -76,9 +94,7 @@ import AssistantCore
                 }.padding(.vertical,9).modifier(SoftCard())
                     .onChange(of:hub.sharedWindows.map(\.id)) {_,_ in groupNotice=nil}
             }
-            modelCard
-            backgroundCard
-            if hub.profiles.selected?.vision != false {
+            if section == .models && hub.profiles.selected?.vision != false {
                 VStack(alignment:.leading,spacing:6) {
                     Toggle("Include recent motion",isOn: Binding(get:{hub.watchMotion},set:{hub.motion($0)}))
                         .toggleStyle(.switch).font(.headline)
@@ -89,24 +105,43 @@ import AssistantCore
                 }.padding(.vertical,9).modifier(SoftCard())
             }
         }
-        .onAppear {selected=hub.profiles.selectedID}
+        .onAppear {
+            selected=hub.profiles.selectedID
+            if preview {
+                section=hub.tasks.isEmpty ? .models:.mcp
+            } else {refresh()}
+        }
         .onDisappear {reload?.cancel()}
+        .onChange(of:hub.profiles.selectedID) {_,id in selected=id}
         .onChange(of:hub.profiles.entries) {_,entries in
             if !entries.contains(where:{$0.id==selected}) {selected=hub.profiles.selectedID}
         }
         .sheet(isPresented:$editor) { AgentEditor(hub:hub,session:session,saved:edited) }
         .animation(motion,value:hub.tasks.map(\.id))
-        .animation(motion,value:sessions)
+        .animation(motion,value:section)
     }
 
     private var modelCard:some View {
         VStack(alignment:.leading,spacing:9) {
+            Toggle("Local only",isOn:Binding(get:{hub.profiles.localOnly},set:{local in
+                guard session.mayChangeDestination,hub.running == 0 else {return}
+                hub.profiles.setLocalOnly(local)
+                selected=hub.profiles.selectedID
+                hub.profiles.selected?.runtime?.prewarm()
+                session.resetDestination()
+            })).toggleStyle(.switch).font(.headline)
+                .disabled(!session.mayChangeDestination || hub.running>0)
+                .accessibilityIdentifier("agents.localOnly")
+            hint(hub.profiles.localOnly
+                 ? "No API key needed. If a local model stops, Cloudy won’t switch to a paid service."
+                 : "Hosted models can receive task text and screen images. Your provider may charge for use.")
+            Divider()
             HStack {
                 Label("Main bar",systemImage:"sparkle.magnifyingglass").font(.headline)
                 Spacer(minLength:6)
                 Picker("Main bar model",selection:selection) {
-                    Text("OpenAI · "+hub.store.value("agent")).tag(UUID?.none)
-                    ForEach(hub.profiles.entries.filter(\.vision)) {entry in
+                    if !hub.profiles.localOnly {Text("OpenAI · "+hub.store.value("agent")).tag(UUID?.none)}
+                    ForEach(hub.profiles.available.filter(\.vision)) {entry in
                         Text(entry.name).tag(Optional(entry.id))
                     }
                 }.labelsHidden().frame(maxWidth:250).disabled(!session.mayChangeDestination)
@@ -114,19 +149,30 @@ import AssistantCore
             }
             if !session.mayChangeDestination {
                 hint("Finish the current task or end listening to change the main bar.")
+            } else if let runtime=hub.profiles.selected?.runtime {
+                if runtime.canInstall {
+                    Button("Download Qwen and Stockfish · 1.05 GB") {runtime.install()}
+                        .buttonStyle(SoftButton(primary:true))
+                } else if runtime.status=="Setup needed" {
+                    hint("Run tools/setup-local-models --download in the Cloudy project or add a local vision model below.")
+                } else {
+                    hint("8-bit · Text and images · No paid fallback")
+                }
+            } else if hub.profiles.selected == .codex {
+                hint("Uses Codex with your ChatGPT plan. Choose speech separately in Voice.")
             } else if let current=hub.profiles.selected {
                 hint(current.model+" · "+current.baseURL)
             } else {
                 hint("Use the OpenAI model in General or add a vision model here.")
             }
             if !hub.profiles.entries.isEmpty {
-                ForEach(hub.profiles.entries) { item in
+                ForEach(hub.profiles.available) { item in
                     Divider()
                     HStack(spacing:9) {
                         Image(systemName:item.runsLocally ? "laptopcomputer":"cloud.fill").foregroundStyle(colors.accent)
                         VStack(alignment:.leading,spacing:2) {
                             Text(item.name).font(.body.weight(.medium)).lineLimit(1)
-                            Text((item.cloudTag ? "Cloud · " : "")+(item.vision ? "Vision · ":"Text only · ")+item.model)
+                            Text(item.runtime?.status ?? ((item.cloudTag ? "Cloud · " : "")+(item.vision ? "Vision · ":"Text only · ")+item.model))
                                 .font(.caption).foregroundStyle(colors.footnote).lineLimit(1).truncationMode(.middle)
                         }
                         Spacer(minLength:5)
@@ -134,10 +180,31 @@ import AssistantCore
                             Image(systemName:"checkmark.circle.fill").foregroundStyle(colors.accent)
                                 .accessibilityLabel("In use on the main bar")
                         }
-                        Button("Edit") {edited=item;editor=true}.buttonStyle(SoftButton())
-                            .accessibilityLabel("Edit "+item.name)
+                        if !AgentProfile.reservedIDs.contains(item.id) {
+                            Button("Edit") {edited=item;editor=true}.buttonStyle(SoftButton())
+                                .accessibilityLabel("Edit "+item.name)
+                        } else if let runtime=item.runtime,runtime.installed && !runtime.available && !runtime.starting {
+                            Button("Start") {runtime.prewarm()}.buttonStyle(SoftButton())
+                        }
                     }
                 }
+            }
+            Divider()
+            Text("Small actions on this Mac").font(.headline)
+            hint("Built-in by default. When Apple’s English sentence embeddings are installed, Cloudy can focus a named app, arrange a window or check a menu shortcut without an API key.")
+            if hub.profiles.selected?.runsLocally == true {
+                hint("Your main model already runs locally.")
+            } else if hub.profiles.localHelpers.isEmpty {
+                hint("Complex or uncertain requests go to your main model. A separate local server is optional.")
+            } else {
+                Picker("Local helper",selection:Binding(get:{hub.profiles.localHelperID},set:{id in
+                    hub.profiles.selectLocalHelper(id)
+                    hub.profiles.localHelpers.first{$0.id==id}?.runtime?.prewarm()
+                })) {
+                    Text("Built-in only").tag(UUID?.none)
+                    ForEach(hub.profiles.localHelpers) { entry in Text(entry.name).tag(Optional(entry.id)) }
+                }.disabled(!session.mayChangeDestination).accessibilityIdentifier("agents.localHelper")
+                hint("The helper gets the short request only. Complex tasks and uncertain results go to your main model with screen context.")
             }
             Button {edited=nil;editor=true} label: {Label("Add model",systemImage:"plus")}
                 .buttonStyle(SoftButton()).accessibilityIdentifier("agents.add")
@@ -149,26 +216,26 @@ import AssistantCore
     }
     private var backgroundCard:some View {
         VStack(alignment:.leading,spacing:11) {
-            Button {
-                sessions.toggle()
-                if sessions {refresh()}
-            } label: {
-                HStack {
-                    Label("Work in the background",systemImage:"macwindow.on.rectangle").font(.headline)
-                    Spacer()
-                    Image(systemName:"chevron.right").rotationEffect(.degrees(sessions ? 90:0))
-                }.frame(minHeight:28).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityIdentifier("agents.windows")
+            HStack {
+                Label(section == .mcp ? "Connect an MCP client" : "Work in the background",
+                      systemImage:section == .mcp ? "cable.connector" : "macwindow.on.rectangle").font(.headline)
+                Spacer()
+                Text("\(hub.running) of 4 active").font(.caption).foregroundStyle(colors.footnote)
+            }.accessibilityIdentifier("agents.windows")
             if let pinned=hub.pinned {
                 HStack {
                     Text("Main bar → "+pinned.name).font(.callout.weight(.medium)).lineLimit(2)
                     Spacer()
-                    Button("Use desktop") {hub.pinned=nil;session.resetDestination()}
+                    Button("Use desktop") {hub.pinned=nil;session.resetDestination()}.disabled(hub.restrictedMode)
                         .disabled(!session.mayChangeDestination).buttonStyle(SoftButton())
                 }
             }
-            hint("Give each agent one open window. Keep working in a different app. Cloudy uses the window’s controls without taking your mouse or keyboard.")
-            if sessions {
+            if section == .tasks {
+                hint("Say “Play Chess” or name an open app and say “in the background”. For several tasks, choose one window per app. Use another app while Cloudy works.")
+            } else {
+                hint("Choose a window. Create a session, then copy its configuration into your MCP client.")
+            }
+            Group {
                 VStack(alignment:.leading,spacing:10) {
                     HStack {
                         Picker("Window",selection:$window) {
@@ -180,9 +247,10 @@ import AssistantCore
                         Button(action:refresh) {Image(systemName:"arrow.clockwise")}
                             .accessibilityLabel("Refresh windows").buttonStyle(SoftButton()).disabled(loading)
                     }
+                    if section == .tasks {
                     Picker("Run with",selection:$selected) {
-                        Text("OpenAI · "+hub.store.value("agent")).tag(UUID?.none)
-                        ForEach(hub.profiles.entries) {entry in Text(entry.name).tag(Optional(entry.id))}
+                        if !hub.profiles.localOnly {Text("OpenAI · "+hub.store.value("agent")).tag(UUID?.none)}
+                        ForEach(hub.profiles.available) {entry in Text(entry.name).tag(Optional(entry.id))}
                     }.accessibilityIdentifier("agents.planner")
                     TextField("What should the agent do?",text:$task,axis:.vertical)
                         .lineLimit(2...6).textFieldStyle(.plain).padding(10)
@@ -195,13 +263,12 @@ import AssistantCore
                         HStack { windowButtons }
                         VStack(alignment:.leading) { windowButtons }
                     }
-                    if let status {hint(status)}
-                    Divider()
+                    } else {
                     HStack {
                         Text("External agents").font(.body.weight(.medium))
                         Spacer()
                         Button("Connect MCP…"){sharing=true}.buttonStyle(SoftButton())
-                            .disabled(target==nil).accessibilityIdentifier("agents.share")
+                            .disabled(target==nil || hub.restrictedMode).accessibilityIdentifier("agents.share")
                     }
                     .confirmationDialog("Share this window with an MCP client?",isPresented:$sharing) {
                         Button("Create session"){share()}
@@ -209,7 +276,9 @@ import AssistantCore
                     } message: {
                         Text("An agent you configure can read the picture and text of \(target?.name ?? "this window") and operate its controls for up to ten minutes. Its service may receive what is visible. Stop the session here at any time.")
                     }
-                    hint("Create one session per app. Copy them separately or connect multiple windows to one client. Cloudy keeps your API key private.")
+                    hint("Only that window is shared. Access expires after ten minutes or when you stop the session.")
+                    }
+                    if let status {hint(status)}
                 }
                 .onChange(of:window) {_,_ in status=nil}
             }
@@ -225,15 +294,15 @@ import AssistantCore
                 window=nil
                 status=nil
             } catch {status=WindowAgent.reason(error)}
-        }.buttonStyle(SoftButton(primary:true)).disabled(target==nil || task.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+        }.buttonStyle(SoftButton(primary:true)).disabled(target.map(hub.permits) != true || task.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
             .accessibilityIdentifier("agents.run")
         Button("Use with main bar") {
-            guard let target,session.mayChangeDestination else {return}
+            guard let target,session.mayChangeDestination,!hub.restrictedMode else {return}
             hub.profiles.select(selected)
             hub.pinned=target
             session.resetDestination()
             status="Voice and typing now use the chosen window. Return here to switch to your desktop."
-        }.buttonStyle(SoftButton()).disabled(target==nil || !session.mayChangeDestination ||
+        }.buttonStyle(SoftButton()).disabled(target==nil || hub.restrictedMode || !session.mayChangeDestination ||
             hub.profiles.entries.first(where:{$0.id==selected})?.vision == false)
             .accessibilityIdentifier("agents.pin")
     }
@@ -271,9 +340,13 @@ private struct WindowAgentRow:View {
                 Image(systemName:job.active ? "circle.dotted" : job.complete ? "checkmark.circle.fill":"stop.circle")
                     .symbolEffect(.pulse,options:.repeating,isActive:job.active)
                 VStack(alignment:.leading,spacing:3) {
-                    Text(job.target.name).font(.headline).lineLimit(1)
+                    Text(job.verifiedMoves>0 ? String(job.target.name.prefix(while:{$0 != "("})).trimmingCharacters(in:.whitespaces) : job.target.name).font(.headline).lineLimit(1)
+                    if job.verifiedMoves>0 {
+                        Text("\(job.verifiedMoves) verified \(job.verifiedMoves == 1 ? "move":"moves") · \(job.lastMove)")
+                            .font(.caption).monospacedDigit()
+                    }
                     Text(job.external && job.active ? job.status :
-                         "\(job.provider) · \(job.steps) \(job.external ? "actions":"steps")")
+                         "\(job.provider) · \(job.steps) \(job.external ? (job.steps==1 ? "action":"actions"):(job.steps==1 ? "step":"steps"))")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()

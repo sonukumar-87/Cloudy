@@ -13,6 +13,15 @@ struct LiveMenuTests {
               binding:.init(key,modifiers:mods),checked:checked,identity:identity,enabled:enabled)
     }
 
+    @Test func localizedSaveAndPasteStayOffBackgroundMenus() {
+        for title in ["すべてを保存","変更を保存"] {
+            #expect(!option(title,key:"s").offered)
+        }
+        for title in ["ペーストしてスタイルを合わせる","ペーストしてスタイルを一致させる","Colar e Ajustar Estilo","Colar sem Formatação"] {
+            let action=option(title,key:"v")
+            #expect(!action.backgroundEligible && action.needsEditorContext)
+        }
+    }
     @Test func currentMenuRecheckPrefersAXForNewConflictsOrIncompleteScans() {
         let item=option("Make Symbol",key:"k")
         let other=option("Other Command",key:"k",index:3)

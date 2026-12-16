@@ -1,0 +1,38 @@
+#!/bin/sh
+# Optional 8-bit vision variant. Install Cloudy's local runtime first.
+set -eu
+cd "$(dirname "$0")/.."
+tools/setup-local-models --check
+cd Build/LocalModels/Qwen
+case "${1:---check}" in
+  --download) mkdir -p Community ;;
+  --check) test -d Community || { echo 'Optional community model is not installed.';exit 1; } ;;
+  *) echo 'Usage: tools/setup-local-variant [--check|--download]' >&2; exit 2 ;;
+esac
+cd Community
+url=https://huggingface.co/mradermacher/Qwen3.5-0.8B-Uncensored-Final-GGUF/resolve/6614f0a9e4db163e902b685539b1e4bf33d65100
+while read -r sum name;do
+    if [ ! -f "$name" ] && [ "${1:---check}" = --download ]; then
+        curl --proto '=https' --proto-redir '=https' --connect-timeout 12 --max-time 720 -C - --retry 4 -fLsS -o "$name.part" "$url/$name"
+        printf '%s  %s\n' "$sum" "$name.part" | shasum -a 256 -c -
+        mv "$name.part" "$name"
+    fi
+    printf '%s  %s\n' "$sum" "$name" | shasum -a 256 -c -
+done <<'WEIGHTS'
+d73ec097bac1d87a510e780a54bc7a6c20ea47b8e390543182d60557d358e02f  Qwen3.5-0.8B-Uncensored-Final.Q8_0.gguf
+28477968ab18c23ad96b4d3b3c530d78a2ee551e3e3d2f36390529c537db8675  Qwen3.5-0.8B-Uncensored-Final.mmproj-Q8_0.gguf
+WEIGHTS
+cd ..
+launcher() {
+    sed -e 's@^model=.*@model="$root/Community/Qwen3.5-0.8B-Uncensored-Final.Q8_0.gguf"@' \
+        -e 's@^projector=.*@projector="$root/Community/Qwen3.5-0.8B-Uncensored-Final.mmproj-Q8_0.gguf"@' \
+        -e 's/18473 --alias cloudy-qwen/18474 --alias cloudy-community/' start
+}
+if [ "${1:---check}" = --download ]; then
+    launcher > start-community.new
+    chmod 755 start-community.new
+    mv start-community.new start-community
+fi
+test -x start-community
+launcher | cmp - start-community
+echo "Community launcher verified."

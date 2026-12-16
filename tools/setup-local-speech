@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Prepare Cloudy's local Parakeet recognition files without using personal audio."""
+import argparse, hashlib, os, shutil, subprocess, sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCES = ROOT / "tools/local-speech"
+SPEECH = ROOT / "Build/LocalSpeech"
+MODEL = SPEECH / "parakeet"
+WORK = ROOT / ".build/VoiceModelQA"
+BASE = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/36f28a2de19134f6ff12d6fe9da639041b92ae7f/"
+FILES = {
+    "config.json":"7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd",
+    "vocab.txt":"d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+    "decoder_joint-model.int8.onnx":"eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
+    "encoder-model.int8.onnx":"6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
+}
+
+def digest(path):
+    if path.is_symlink() or not path.is_file():
+        return None
+    h=hashlib.sha256()
+    with path.open("rb") as f:
+        for data in iter(lambda:f.read(1024*1024),b""):
+            h.update(data)
+    return h.hexdigest()
+
+args=argparse.ArgumentParser(description=__doc__)
+action=args.add_mutually_exclusive_group(required=True)
+action.add_argument("--download",action="store_true")
+action.add_argument("--check",action="store_true")
+download=args.parse_args().download
+for path in (MODEL,WORK, SPEECH/"tmp", SPEECH/"runtime"):
+    if path.resolve()!=path:
+        sys.exit("Expected project-local speech directories")
+    if download:
+        path.mkdir(parents=True,exist_ok=True)
+for name,expected in FILES.items():
+    dest=MODEL/name
+    if digest(dest)!=expected:
+        if not download:
+            sys.exit("Missing or incorrect "+name)
+        temp=WORK/(name+".partial")
+        if temp.is_symlink():
+            sys.exit("Unexpected temporary link")
+        subprocess.run(["/usr/bin/curl","--proto","=https","--fail","--location","--retry","3","-o",temp,BASE+name],check=True)
+        if digest(temp)!=expected:
+            sys.exit("Incorrect SHA-256 for "+name)
+        temp.replace(dest)
+if download:
+    os.environ.update(UV_CACHE_DIR=str(WORK/"uv"),TMPDIR=str(SPEECH/"tmp"),UV_PYTHON_DOWNLOADS="never")
+    python=SPEECH/"runtime/bin/python"
+    if not python.exists():
+        subprocess.run(["uv","venv","--no-project","--python","3.12",SPEECH/"runtime"],check=True)
+    subprocess.run(["uv","pip","install","--python",python,"--only-binary",":all:","--require-hashes","-r",SOURCES/"requirements.txt"],check=True)
+for name in ("recognize.py","start","NOTICE.md"):
+    dest=SPEECH/name
+    if download:
+        temp=WORK/(name+".stage")
+        temp.unlink(missing_ok=True)
+        shutil.copy2(SOURCES/name,temp)
+        temp.replace(dest)
+    if not digest(dest) or digest(dest)!=digest(SOURCES/name):
+        sys.exit("Reinstall local speech to update "+name)
+if subprocess.check_output([SPEECH/"start"],input=b"",timeout=30)!=b"PAR3":
+    sys.exit("Could not initialize local speech")
+print("Verified Parakeet TDT v3 int8 and offline runtime.")

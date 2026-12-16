@@ -1,0 +1,101 @@
+# Cloudy benchmarks
+
+16 December 2026 · Apple M4 Pro · 48 GiB unified memory · macOS 26.6 (25G72)
+
+**Start with Fully local for responsiveness and no hosted inference.** In this small test, Qwen took about 0.38 s to finish a two-screen simulated task. Codex needed 11.33 s. Two real background windows needed 0.50–0.62 s each just to accept a model-selected button press. Voice-to-action latency remains unmeasured.
+
+[All 66 planner trials including earlier failures](benchmarks/planner.csv) · [Six Mac window results](benchmarks/windows.csv) · [Run the checks](tools/benchmark-planners) · [Calculate medians](tools/benchmark-report.py) · [Implementation](App/WorkspaceSelfTest.swift)
+
+**What these results cover.** The planner trials measure visual recognition, two questions about screen text and a simulated two-screen action. The window trials time real macOS controls. A check passing in a simulated app does not establish that a person can complete the same task by voice.
+
+## Same inputs, two planners
+
+| Scenario | Local Qwen, final three runs | Codex subscription, one run |
+| --- | ---: | ---: |
+| First small image, time to first text | 464–593 ms | 4,685 ms |
+| Same image repeated twice per run, first text | 12–14 ms | 3,156–3,559 ms |
+| Largest count, complete answer | 1,614–1,708 ms | 4,346 ms |
+| Sum, complete answer | 1,588–1,729 ms | 4,121 ms |
+| Two screens, first simulated press | 65–66 ms | 3,283 ms |
+| Two screens, completion including verification | 364–386 ms | 11,330 ms |
+| Passed checks | 18/18 | 6/6 |
+
+The final local numbers are from `repeat1` through `repeat3`. Codex is from `planner-after`, the same prompt suite on the earlier build after fixing empty attachments. The subsequent changes targeted local inference. The account’s default Codex model was requested at low effort with Codex CLI 0.178.0-alpha.5. Its resolved model ID was not recorded. No direct API-key benchmark was run. These results cannot establish which billing option is faster, nor identify Skydive’s backend.
+
+These are **four distinct tasks**, one repeated three times, using small known inputs. The development set was used during tuning. Pass counts measure repeatability. They provide no estimate of general desktop ability. Repeated identical pictures may benefit from caching. The first image includes process startup and local model loading or CLI launch, excluding the prior sign-in status check. Timing starts immediately before dispatch and ends at the first nonempty text delta or the complete result. The CSV uses −1 when first output was omitted or never received. Attempts count planner invocations, including rejected requests, and cannot be used as a billing record.
+
+### What counts as success
+
+1. Three identical generated 128 × 128 JPEGs per run. Return only the color name, blue. The concatenated text stream must match the completed result.
+2. Read three labeled counts from a synthetic accessibility row. Choose the largest by name. The exact expected answer is Alder.
+3. Sum those three counts and return just 35. Any extra text beyond surrounding punctuation fails.
+4. A simulated wizard changes its control IDs after Next. The previous ID now points to Back. Cloudy must choose Next, then Finish, then verify the final state. Any other press, field edit, scroll, incomplete job or false completion fails. This uses the window agent loop with a synthetic accessibility surface. There is no real mouse click.
+
+Local used Qwen3.5 0.8B Q8_0 with its matching projector, llama.cpp b13368, Metal, Flash Attention, 32,768 context and two server slots. Managed local planning uses deterministic decoding. Cloudy allows up to 256 reasoning tokens on read-only window questions and leaves reasoning off for direct actions. Both planners received the same task data with their respective production adapters. Codex used a fresh ephemeral thread per request on a reusable CLI process.
+
+### Earlier failures retained
+
+| Run | Finding |
+| --- | --- |
+| Initial development probes | A color fixture used the wrong color space. Replaced it with explicit RGB bytes. A separate in-memory preference fixture forgot the selected provider and ended early. Both incomplete probes are excluded from the matrix. |
+| planner-mac | The CLI image tasks worked. Cloudy passed empty bytes as a picture on text-only jobs. All three such cases failed before inference. Local missed both numerical questions. |
+| planner-after | Omitting the empty attachment fixed all three Codex failures. The local model still missed the numerical questions. |
+| planner-local-reasoning | Added extra reasoning for local read-only questions. The largest-item result improved. The sum was wrong. |
+| local-final1–3 | Sent decoded accessibility text with real line breaks. Both number questions passed each time. One of three wizard runs failed. |
+| repeat1–3 | Set temperature to zero for managed actions as well as questions. All three complete runs passed. More varied inputs are needed before treating the improvement as general. |
+
+## Real app windows on the Mac
+
+Each run created four separate test app processes. Cloudy checked distinct fields and counters, a combined SDK client, four MCP sessions, a menu command and independent cleanup. Two local agents then worked concurrently on separate windows. One used official Qwen, the other a community Q8 variant. No hosted calls were needed. This does not test two tabs in one process.
+
+| Run | Local dispatch | macOS accepted | Independent readback |
+| --- | --- | ---: | ---: |
+| fullnative3 | Exact, unique control via Accessibility | 248 / 252 ms | 733 / 612 ms |
+| fullinfer3 | Both local models interpreted the request | 503 / 567 ms | 1,236 / 1,110 ms |
+| fullinfer4 | Both models, pointer activity observed | 568 / 615 ms | 1,251 / 1,142 ms |
+
+Times are from job submission, with the windows already selected. Each pair lists community then official Qwen. Acceptance is the return of the Accessibility operation. Verification is a fresh independent read of the expected counter. The foreground app stayed unchanged in all runs. The monitor saw pointer activity during the third run. It cannot identify who moved the pointer. Compiles overlapped part of this series. The under-300 ms goal was reached only on the direct button path in these Mac tests.
+
+A separate Apple Chess trial used Stockfish 19 locally. Cloudy verified 36 moves over about 342 s and White won. A stationary cursor check found all 64 board squares. The game measures engine integration and continuity. It does not measure either language model’s chess ability.
+
+## Local speech recognition
+
+On the same Mac, a single Parakeet TDT v3 int8 process took 573 ms to report ready. Six public LibriSpeech recordings were decoded one at a time, using up to the first seven seconds of each. PCM was delivered at 16 kHz mono. Timing starts at the local pipe write and ends when the complete text is received.
+
+| First recording | Next five recordings, same worker | Warm median |
+| ---: | --- | ---: |
+| 266 ms | 81, 142, 141, 141, 122 ms | 141 ms |
+
+The recordings and model were already present. Resampling, microphone capture, waiting for silence, speaker checks and desktop actions are outside these times. The 295 ms short pause alone can exceed a fast decode. These figures cannot establish a 300 ms voice-to-action time. No comparison with Whisper, a live microphone or hosted transcription was run in this test.
+
+The first public recording initially gained an extra word with the shorter buffer. Copying 400 ms of existing audio ahead of the detected onset corrected it in the same fixture. Both hands-free and key release produced one complete matching final. This checks a specific regression on a known utterance. It does not establish an overall error rate.
+
+## Reproduce on a development Mac
+
+Follow the [build prerequisites](README.md#build-on-your-mac) first. Use a signed debug build with the project’s local model files. Quit any running copy first. The first two commands install the pinned local files and build the app. Skip the download when files are already verified.
+
+```sh
+tools/setup-local-models --download --with-stockfish
+tools/build-app
+tools/benchmark-planners
+```
+
+To include hosted requests, sign in using ChatGPT in Codex and explicitly opt in. This uses plan capacity. Only the synthetic tile, generated rows and fixed tasks are supplied to the planner. The comparison does not read the microphone, personal windows, desktop, task history or a stored API key.
+
+```sh
+tools/benchmark-planners --include-codex
+```
+
+Exit 0 means every scenario passed, 1 means at least one failed and 2 means incomplete results or missing prerequisites. Keep CSV files from every attempt. The harness is excluded from release builds.
+
+Run `python3 -IB tools/benchmark-report.py` to recompute the comparison from the archived results without starting Cloudy. The archive includes nine failed trials in earlier builds. The comparison groups are the final runs identified above. To compare new results, pass the paths of the matching `.build/Benchmarks/run.*/results.csv` files as arguments. Keep different builds, devices and model configurations separate. The report rejects incomplete or duplicated trials and counts failures in the denominator. Latencies use successful trials. P95 uses the nearest rank and is omitted for groups under 20 successful samples. A first timing for the wizard means a simulated press. For the tile it means the first text. The two counting tasks record only the complete answer.
+
+For the live window checks, keep the signed debug build, grant Cloudy Accessibility and Screen Recording, and build the signed test fixture below. The two-model run requires the optional community model from [local setup](docs/local-setup.md). The first invocation may use the native path. The second requires interpretation.
+
+```sh
+tools/build-window-fixture
+open -g -W Build/Cloudy.app --args --workspace-self-test --while-working --combined-client --with-local-planner --background-menu --four-windows
+open -g -W Build/Cloudy.app --args --workspace-self-test --while-working --combined-client --with-local-planner --background-menu --four-windows --infer-control
+```
+
+For a broader release study, use fresh documents and unseen tasks, repeat across multiple Macs, report failures alongside median and p95 timings, and separate cold from warm starts. Include end-of-speech, recognition, first action, verification, timeouts and the proportion of tasks that need intervention. This round did not test a real microphone, paid API comparison, independent users or continuous two-hour use.
