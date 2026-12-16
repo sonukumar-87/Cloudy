@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Package Cloudy and the helper with the Apple Command Line Tools."""
+from pathlib import Path
+import argparse, os, plistlib, re, shutil, subprocess, tempfile, sys
+
+root = Path(__file__).resolve().parents[1]
+os.chdir(root)
+toolchain = Path("/Library/Developer/CommandLineTools")
+if not (toolchain/"usr/bin/swift").exists():
+    sys.exit("Install Apple Command Line Tools to use this build.")
+os.environ["DEVELOPER_DIR"] = str(toolchain)
+os.environ["SDKROOT"] = str(toolchain / "SDKs/MacOSX.sdk")
+os.environ["CLANG_MODULE_CACHE_PATH"] = str(root/".build/local/modules")
+cfg = root/"Configuration"
+parser = argparse.ArgumentParser()
+parser.add_argument("--release", action="store_true")
+parser.add_argument("--unsigned", action="store_true", help="Build and verify the layout only")
+args = parser.parse_args()
+configuration = "release" if args.release else "debug"
+if args.unsigned:
+    out = root/".build"/"UnsignedApp"
+    out.mkdir(parents=True,exist_ok=True)
+    if out.resolve() != out: sys.exit("Use a local output directory.")
+else:
+    out = root/"Build"
+    out.mkdir(exist_ok=True)
+    if out.resolve() != out: sys.exit("Use a local output directory.")
+    if not (cfg/"Team.local.xcconfig").is_file():
+        sys.exit("Set your development team in Configuration/Team.local.xcconfig or use --unsigned.")
+    team = re.search(r"(?m)^\s*DEVELOPMENT_TEAM\s*=\s*([A-Z0-9]{10})\s*$", (cfg/"Team.local.xcconfig").read_text())
+    if not team:
+        sys.exit("Local development team missing.")
+    identities = subprocess.check_output(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"], text=True)
+    choices = re.findall(r'([A-Fa-f0-9]{40})\s+"Apple Development:', identities)
+    if len(choices) != 1:
+        sys.exit("Expected exactly one Apple Development signing identity for this local build.")
+diagnostics = ["-Xswiftc", "-DCLOUDY_MEASURE"] if os.environ.get("CLOUDY_MEASURE") == "1" else []
+subprocess.run(["tools/swift-local", "build", "--jobs", "4", "--scratch-path", ".build/CLI", "-c", configuration]+diagnostics, check=True)
+products = root/".build/CLI"/configuration
+def bundle(app, role, identifier):
+    contents = app/"Contents"
+    (contents/"MacOS").mkdir(parents=True)
+    source = "DesktopAssistant" if role == "App" else "DesktopAssistantHelper"
+    shutil.copy2(products/source, contents/"MacOS"/app.stem)
+    values = dict(EXECUTABLE_NAME=app.stem, PRODUCT_NAME=app.stem,
+                  PRODUCT_BUNDLE_IDENTIFIER=identifier, MARKETING_VERSION="0.1.0",
+                  CURRENT_PROJECT_VERSION="1", MACOSX_DEPLOYMENT_TARGET="26.0")
+    xml = (cfg/(role+"-Info.plist")).read_text()
+    for key, value in values.items():
+        xml = xml.replace("$("+key+")", value)
+    if "$(" in xml:
+        sys.exit("Unresolved bundle configuration")
+    (contents/"Info.plist").write_bytes(plistlib.dumps(plistlib.loads(xml.encode())))
+def sign(app, role):
+    subprocess.run(["/usr/bin/codesign","--force","--options","runtime","--timestamp=none",
+                    "--sign",choices[0],"--entitlements",cfg/(role+".entitlements"),app],check=True)
+    info = subprocess.check_output(["/usr/bin/codesign","-dvv",app],stderr=subprocess.STDOUT,text=True)
+    if "TeamIdentifier="+team.group(1) not in info:
+        sys.exit("Unexpected local team.")
+with tempfile.TemporaryDirectory(prefix=".staging-",dir=out) as location:
+    app = Path(location)/"Cloudy.app"
+    helper = app/"Contents/SharedSupport/DesktopAssistantHelper.app"
+    base = "local.desktopassistant.app"
+    bundle(app,"App",base)
+    bundle(helper,"Helper",base+".agent")
+    resources = app/"Contents/Resources"
+    resources.mkdir()
+    shutil.copy2(root/"App/Resources/Assistant.icns", resources)
+    shutil.copy2(root/"tools/cloudy-mcp",resources/"cloudy-mcp")
+    for component in ("cloudy-windows.mjs","CloudyWindowNotices.txt"):
+        shutil.copy2(root/"tools/WindowMCP"/component,resources/component)
+    for name in ("CloudReactions.png", "MoonReactions.png", "CloudMark.png", "MoonMark.png"):
+        shutil.copy2(root/"App/Resources"/name, resources)
+    subprocess.run([sys.executable,"-I","tools/fetch_speaker_model.py"],check=True)
+    shutil.copytree(root/"App/Resources/VoiceMatch",resources/"VoiceMatch",ignore=shutil.ignore_patterns('.DS_Store'))
+    shutil.copy2(root/"Packages/Core/Sources/AssistantCore/Resources/ModelDefaults.json",resources)
+    agents = app/"Contents/Library/LaunchAgents"
+    agents.mkdir(parents=True)
+    shutil.copy2(cfg/(base+".agent.plist"),agents)
+    if not args.unsigned:
+        sign(helper,"Helper")
+        sign(app,"App")
+    subprocess.run([sys.executable,"-I","tools/verify_project.py","--layout" if args.unsigned else "--app",app],check=True)
+    current = out/app.name
+    if current.exists():
+        if current.is_symlink() or not (current/"Contents/Info.plist").is_file() or plistlib.loads((current/"Contents/Info.plist").read_bytes()).get("CFBundleIdentifier") != base:
+            sys.exit("Unexpected item in Build. Existing item left intact.")
+        previous = Path(location)/"Previous.app"
+        current.rename(previous)
+        try:
+            app.rename(current)
+        except BaseException:
+            previous.rename(current)
+            raise
+    else:
+        app.rename(current)
+    print("Verified unsigned layout" if args.unsigned else "Verified signed build",current)

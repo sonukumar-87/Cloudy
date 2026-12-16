@@ -1,0 +1,203 @@
+#if SWIFT_PACKAGE
+import Foundation
+import AVFoundation
+import CoreMedia
+import NaturalLanguage
+import Testing
+import AssistantControl
+@testable import AssistantCore
+@testable import DesktopAssistant
+
+@MainActor struct OfficeVoiceTests {
+    private func unit(_ index:Int)->VoiceVector {
+        var v=[Float](repeating:0,count:256)
+        v[index]=1
+        return VoiceVector(v)!
+    }
+    private func clip(_ person:Int=0,_ end:Int?=nil,_ seconds:Double=1.5)->VoiceFeatures {
+        let v=unit(person)
+        return VoiceFeatures(whole:v,leading:v,trailing:unit(end ?? person),seconds:seconds)
+    }
+    @Test func aWakeWordDoesNotAllowSomeoneElseToIssueARequest() {
+        let focus=VoiceFocus(VoiceReference(center:unit(0),enrolled:true))
+        #expect(focus.assess("Cloudy open the new tab",features:clip(1),personal:false) == .otherSpeaker)
+        #expect(focus.assess("Cloudy open the new tab",features:clip(),personal:true) == .pass)
+        #expect(focus.assess("Could you bring me a coffee?",features:clip(),personal:true) == .conversation)
+        #expect(focus.assess("Cloudy open Notes",features:clip(0,1),personal:false) == .multipleSpeakers)
+        #expect(focus.assess("Open the new tab",features:nil,personal:false) == .unclearSpeaker)
+        #expect(focus.assess("Stop it and open Chrome",features:nil,personal:false) == .unclearSpeaker)
+        #expect(focus.assess("Stop listening",features:nil,personal:false) == .pass)
+    }
+    @Test func aSessionDoesNotLearnFromReportsOrReplaceItsReference() {
+        var focus=VoiceFocus()
+        let report=focus.learn("I told him to open Notes",features:clip(1))
+        #expect(!report)
+        let address=focus.learn("Cloudy",features:clip(1))
+        #expect(!address)
+        let fragment=focus.learn("Open Notes and",features:clip(1))
+        #expect(!fragment)
+        let deferred=focus.learn("After that open a tab",features:clip(1))
+        #expect(!deferred)
+        let mixed=focus.learn("Open a new tab",features:clip(1,0))
+        #expect(!mixed)
+        #expect(focus.reference==nil)
+        let first=focus.learn("Open the new tab",features:clip())
+        #expect(first)
+        let subsequent=focus.learn("Open Chrome",features:clip(1))
+        #expect(!subsequent)
+        #expect(focus.assess("Open Notes",features:clip(1),personal:false) == .otherSpeaker)
+        focus.changeInput()
+        #expect(focus.reference==nil)
+        var persistent=VoiceFocus(VoiceReference.enrolled([unit(0),unit(0),unit(0)]))
+        persistent.changeInput()
+        #expect(persistent.reference?.center==unit(0))
+    }
+    @Test func threeConsistentReadingsAndAnExplicitSaveAreRequired() throws {
+        let a=unit(0),b=unit(1)
+        #expect(VoiceVector([])==nil)
+        #expect(VoiceVector(Array(repeating:.infinity,count:256))==nil)
+        #expect(VoiceVector(Array(repeating:0,count:256))==nil)
+        #expect(!VoiceReference.consistent(clip(1),with:[a]))
+        #expect(!VoiceReference.consistent(clip(0,0,0.4),with:[a]))
+        #expect(VoiceReference.enrolled([a,b,a])==nil)
+        #expect(VoiceReference.enrolled([a,a])==nil)
+        let value=try #require(VoiceReference.enrolled([a,a,a]))
+        let bytes=try VoiceReferenceStore.encode(value)
+        let restored=try VoiceReferenceStore.decode(bytes)
+        #expect(restored.center==a && restored.enrolled)
+        #expect(throws:(any Error).self) {try VoiceReferenceStore.decode(Data())}
+        #expect(throws:(any Error).self) {try VoiceReferenceStore.encode(.init(center:a,enrolled:false))}
+    }
+    @Test func realModelLoadsFromThePackagedResources() async throws {
+        let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
+        try await encoder.prime()
+    }
+    @Test func conversationalQuestionsAreDifferentFromRequestsToUseTheComputer() async {
+        let classifier=SpeechAudience.shared
+        let negative=["Are we meeting for lunch today?", "I told her I was busy", "Do you want the window open?",
+                      "Are you free for a chat?", "You guys can sit here","What time are we meeting?"]
+        for phrase in negative {
+            #expect(await classifier.soundsPersonal(phrase),Comment(rawValue:phrase))
+        }
+        if NLEmbedding.sentenceEmbedding(for:.english) != nil {
+            for phrase in ["Please bring me some coffee","Could you join the call after lunch?",
+                           "Can you close the door?","Can you come to the conference room?",
+                           "Are you coming to the cafeteria?", "Can you send me those slides by noon?"] {
+                #expect(await classifier.soundsPersonal(phrase),Comment(rawValue:phrase))
+            }
+        }
+        for phrase in ["Open the new tab","Switch to my River profile","Go faster","Cloudy, get me some coffee",
+                       "Cloudy close this window","Open the webcam","Play chess and win","Close it and open Chrome",
+                       "Open Notes and write a shopping list","After this open a tab", "Show the weather",
+                       "Type are you going to lunch","Draw a cup of coffee","What time is it?","Where is my calendar?",
+                       "Can you explain what this says?","Undo", "Can you tell me what is showing on my screen?"] {
+            #expect(!(await classifier.soundsPersonal(phrase)),Comment(rawValue:phrase))
+        }
+    }
+    @Test func stalePartialsAndDiscardedMicrophonesNeverDispatch() async {
+        let voice=VoiceSession()
+        var delivered=[String](),previews=[String]()
+        voice.onWords={_,words in delivered.append(words)}
+        voice.onDisplay={_,words,_ in if !words.isEmpty {previews.append(words)}}
+        voice.personalSpeech={_ in try? await Task.sleep(for:.milliseconds(15));return false}
+        voice.enqueueCaption("Open",final:false,audio:nil)
+        voice.enqueueCaption("Open a tab",final:true,audio:nil)
+        voice.enqueueCaption("Draw a star",final:true,audio:nil)
+        await voice.waitForCaptions()
+        #expect(delivered==["Open a tab","Draw a star"])
+        #expect(previews.isEmpty)
+        voice.enqueueCaption("Old device",final:true,audio:nil)
+        voice.suspendInput()
+        voice.enqueueCaption("New device",final:true,audio:nil)
+        await voice.waitForCaptions()
+        #expect(delivered==["Open a tab","Draw a star","New device"])
+        voice.enqueueCaption("Expired",final:true,audio:nil)
+        voice.stop()
+        await Task.yield()
+        #expect(delivered.count==3)
+    }
+    /// A public, recorded, non-Mac speaker fixture exercises packetization
+    /// and matching. Text labels exercise dispatch independently of ASR.
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
+    func realRecordingsStayBoundToTheirOwnCaptionAndOneKeyboardAction() async throws {
+        let sources=Self.root.appendingPathComponent(".build/voice-control/office/libri-test")
+        func samples(_ name:String)throws->[Int16] {
+            let file=try AVAudioFile(forReading:sources.appendingPathComponent(name+".flac"))
+            let fmt=file.processingFormat
+            let pcm=try #require(AVAudioPCMBuffer(pcmFormat:fmt,frameCapacity:64_000))
+            try file.read(into:pcm,frameCount:min(64_000,AVAudioFrameCount(file.length)))
+            let x=try #require(pcm.floatChannelData?[0])
+            return (0..<Int(pcm.frameLength)).map{Int16(clamping:Int(x[$0]*32768))}
+        }
+        let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
+        var examples=[VoiceVector]()
+        var askedAgain=0
+        for id in ["0004","0012","0013","0014","0016","0020"] {
+            if examples.count==3 {break}
+            let raw=try samples("4970-29095-"+id)
+            let segment=try #require(VoiceExcerpt(raw.map{Float($0)/32768}))
+            let info=try await encoder.extract(segment)
+            if !VoiceReference.consistent(info,with:examples) {
+                askedAgain+=1
+                continue
+            }
+            examples.append(info.whole)
+        }
+        #expect(askedAgain>0) // A 0.78 s clip cannot train an enrollment.
+        let reference=try #require(VoiceReference.enrolled(examples))
+        let first=try samples("4992-41797-0004")
+        let second=try samples("4970-29095-0034")
+        var audio=CaptionAudio()
+        var pipeline=VoiceResampler()
+        let recorded=first+second
+        for start in stride(from:0,to:recorded.count,by:547) {
+            let packet=Array(recorded[start..<min(recorded.count,start+547)])
+            let pcm=packet.withUnsafeBytes{Data($0)}
+            let resampled=pipeline.convert(pcm,rate:16000)
+            #expect(resampled==packet)
+            audio.append(resampled)
+        }
+        func span(_ start:Int,_ end:Int)->CMTimeRange {
+            .init(start:.init(value:Int64(start),timescale:16000),end:.init(value:Int64(end),timescale:16000))
+        }
+        let one=audio.excerpt(span(0,first.count),final:true)
+        let two=audio.excerpt(span(0,recorded.count),final:true)
+        let other=try #require(one),owner=try #require(two)
+        let correctRange=owner.samples == VoiceExcerpt(second.map{Float($0)/32768})?.samples
+        #expect(correctRange)
+        #expect(audio.through==recorded.count)
+        let old=audio.excerpt(span(0,recorded.count),final:true)
+        #expect(old==nil)
+        let voice=VoiceSession()
+        let session=ComposerSession(respond:{_,_,_ in Issue.record("Unexpected desktop model call");return nil})
+        let id="cloudy.tests.offline."+UUID().uuidString
+        let defaults=UserDefaults(suiteName:id)!
+        defer {defaults.removePersistentDomain(forName:id)}
+        let store=SettingsStore(defaults:defaults)
+        _=store.set("effectSound","0")
+        session.canRecord={true}
+        session.connectVoicePolicy(voice,store:store)
+        voice.recognizeVoice={try await encoder.extract($0)}
+        voice.configureFocus(reference)
+        var keys=[InstantCommand](),barge=0,held=0,displays=[String]()
+        session.runInstant={action in keys.append(action);return .init("Shortcut sent")}
+        voice.onWords={n,text in session.acceptLocalFinal(text,turn:n,store:store)}
+        voice.onBarge={barge+=1}
+        voice.onDisplay={_,value,_ in if !value.isEmpty {displays.append(value)}}
+        voice.holdChanged={if $0 {held+=1}}
+        voice.enqueueCaption("Cloudy close the tab",final:false,audio:other)
+        await voice.waitForCaptions()
+        #expect(barge==0 && held==0 && displays.isEmpty)
+        voice.enqueueCaption("Cloudy close the tab",final:true,audio:other)
+        voice.enqueueCaption("Would you come over to my desk for a minute",final:true,audio:owner)
+        voice.enqueueCaption("Open the new tab",final:true,audio:owner)
+        await voice.waitForCaptions()
+        await session.waitForTask()
+        #expect(keys == [.newTab])
+        voice.stop()
+    }
+    private static var root:URL {
+        URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    }
+}
+#endif

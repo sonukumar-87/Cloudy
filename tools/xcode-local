@@ -1,0 +1,38 @@
+#!/bin/bash
+# Keep build products in this project and leave the system developer directory alone.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+if [[ ! -x "$DEVELOPER_DIR/usr/bin/xcodebuild" ]]; then
+    echo "Full Xcode is required. Use tools/swift-local test for command-line checks." >&2
+    exit 2
+fi
+case "${1:-}" in
+    build|test|list|compile) action=$1 ;;
+    *) echo "Usage: tools/xcode-local list | compile | build | test" >&2; exit 2 ;;
+esac
+python3 -I tools/verify_project.py
+builder="$DEVELOPER_DIR/usr/bin/xcodebuild"
+project=("-project" DesktopAssistant.xcodeproj)
+if [[ "$action" == list ]]; then
+    exec "$builder" "${project[@]}" -list
+fi
+output="$PWD/.build/Xcode"
+if [[ "$action" == compile ]]; then output="$PWD/.build/UnsignedCheck"; fi
+args=("${project[@]}" -quiet -jobs 4 -scheme DesktopAssistant -destination "platform=macOS,arch=arm64"
+      -configuration Debug -derivedDataPath "$output" -clonedSourcePackagesDirPath "$output/SourcePackages"
+      -disableAutomaticPackageResolution -skipPackageUpdates)
+if [[ "$action" == compile ]]; then
+    # Isolated compiler and layout check. Never launch or register this product.
+    "$builder" "${args[@]}" "CONFIGURATION_BUILD_DIR=$output/CompileOnly" CODE_SIGNING_ALLOWED=NO build-for-testing
+    exec python3 -I tools/verify_project.py --layout "$output/CompileOnly/Cloudy.app"
+fi
+if ! grep -Eq '^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*=[[:space:]]*[A-Z0-9]{10}[[:space:]]*$' Configuration/Team.local.xcconfig 2>/dev/null; then
+    echo "Set the selected Personal Team in Configuration/Team.local.xcconfig before a signed build." >&2
+    exit 2
+fi
+"$builder" "${args[@]}" build
+python3 -I tools/verify_project.py --app "$output/Build/Products/Debug/Cloudy.app"
+if [[ "$action" == test ]]; then
+    "$builder" "${args[@]}" test
+fi

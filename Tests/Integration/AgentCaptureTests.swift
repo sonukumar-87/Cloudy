@@ -1,0 +1,57 @@
+#if SWIFT_PACKAGE
+import AppKit
+import Testing
+import AssistantScreenText
+import AssistantControl
+@testable import DesktopAssistant
+
+struct AgentCaptureTests {
+    @Test func mixedDisplayMapping() {
+        for rect in [CGRect(x:0,y:0,width:1440,height:900),CGRect(x:-2048,y:220,width:2048,height:1152),
+                     CGRect(x:260,y:-1080,width:1920,height:1080)] {
+            for scale in [0.75,1,2] {
+                let space = PictureSpace(displayID:3,bounds:rect,size:CGSize(width:rect.width*scale,height:rect.height*scale))
+                for point in [rect.origin,CGPoint(x:rect.midX,y:rect.midY),CGPoint(x:rect.maxX-1,y:rect.maxY-1)] {
+                    let pixel = space.picture(point)
+                    #expect(space.contains(pixel))
+                    let round = space.global(pixel)
+                    #expect(abs(round.x-point.x) < 0.001 && abs(round.y-point.y) < 0.001)
+                }
+                #expect(!space.contains(.init(x:space.size.width,y:0)))
+            }
+        }
+    }
+    @Test func activeWindowWinsOverPointer() {
+        let rects = [CGRect(x:-1280,y:0,width:1280,height:900),CGRect(x:0,y:0,width:1440,height:900)]
+        #expect(AgentFrame.activeDisplay(rects,window:CGRect(x:-900,y:10,width:980,height:800),mouse:.zero) == 0)
+        #expect(AgentFrame.activeDisplay(rects,window:nil,mouse:.zero) == 1)
+    }
+    @Test func briefScreenTextKeepsOriginalNumbersForSelectedAndFocusedRows() {
+        let box = CGRect(x:0,y:0,width:1024,height:640)
+        let lease = FocusLease(pid:3,window:7,bounds:box,focus:8)
+        var rows = (0..<180).map { n in
+            WindowText.Node(path:String(n),role:"AXLink",label:"Long menu row number "+String(n),state:"AXPress",bounds:box)
+        }
+        rows.append(.init(path:"a",role:"AXButton",label:"Chosen",state:"selected",bounds:box))
+        rows.append(.init(path:"b",role:"AXTextField",label:"Edited",state:"focused",bounds:box))
+        let ax = WindowText(lease:lease,nodes:rows,partial:false)
+        let text = ax.render(bounds:box,pixels:box.size,limit:3200,compact:true)
+        #expect(text.utf8.count <= 3200)
+        #expect(text.contains("#181 AXButton") && text.contains("#182 AXTextField"))
+        #expect(!text.contains(" path "))
+    }
+    @Test func snapshotsClipDeduplicateAndTrackChanges() {
+        let lease = FocusLease(pid:51,window:9,bounds:nil,focus:8)
+        let box = CGRect(x:-900,y:200,width:100,height:50)
+        let old = WindowText(lease:lease,nodes:[.init(path:"1",role:"AXButton",label:"A",state:"focused",bounds:box)],partial:false)
+        let new = WindowText(lease:lease,nodes:[.init(path:"1",role:"AXButton",label:"B\nfinish",state:"focused",bounds:box),
+            .init(path:"1.1",role:"AXGroup",label:"offscreen",state:"",bounds:CGRect(x:100,y:50,width:200,height:50))],partial:false)
+        let text = new.render(bounds:CGRect(x:-1000,y:0,width:1000,height:800),pixels:CGSize(width:2000,height:1600))
+        #expect(text.contains("[200,400,400,500]"))
+        #expect(!text.contains("offscreen") && !text.contains("\nfinish"))
+        #expect(new.changes(since:old) == "~1 +1.1")
+        #expect(old.changes(since:new) == "~1 -1.1")
+        #expect(new.render(bounds:box,pixels:box.size,limit:8).isEmpty)
+    }
+}
+#endif

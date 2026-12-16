@@ -1,0 +1,26 @@
+{
+  "agent": "gpt-6.3-astra",
+  "voice": "gpt-realtime",
+  "efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+  ],
+  "fast": true,
+  "transcription": "gpt-transcribe",
+  "fastModels": [
+    "gpt-6.1-terra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-sol",
+    "gpt-6-astra"
+  ],
+  "ultraModels": [
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-sol",
+    "gpt-6-astra"
+  ]
+}

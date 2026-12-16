@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cache="$PWD/.build/local"
+mkdir -p "$cache"/{modules,cache,config,security,tmp}
+export CLANG_MODULE_CACHE_PATH="$cache/modules"
+export SWIFTPM_MODULECACHE_OVERRIDE="$cache/modules"
+export TMPDIR="$cache/tmp"
+command="$1"
+shift
+devroot="${DEVELOPER_DIR:-$(xcode-select --print-path)}"
+if [[ "$command" == test && "$devroot" == */CommandLineTools ]]; then
+    frameworks="$devroot/Library/Developer/Frameworks"
+    # CLT ships Swift Testing without XCTest or the default framework search path.
+    set -- --disable-xctest --enable-swift-testing -Xswiftc "-F$frameworks" \
+        -Xswiftc -plugin-path -Xswiftc "$devroot/usr/lib/swift/host/plugins/testing" \
+        -Xlinker -rpath -Xlinker "$frameworks" \
+        -Xlinker -rpath -Xlinker "$devroot/Library/Developer/usr/lib" "$@"
+fi
+exec /usr/bin/swift "$command" --cache-path "$cache/cache" --config-path "$cache/config" --security-path "$cache/security" --manifest-cache local "$@"

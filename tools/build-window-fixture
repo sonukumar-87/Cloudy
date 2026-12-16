@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Build the signed test-only WindowFixture. Never install or launch it."""
+import os
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+out = root / ".build/Fixtures"
+name = "WindowFixture"
+identifier = "local.desktopassistant.fixture.window"
+target = out / (name + ".app")
+if out.resolve() != out or target.is_symlink():
+    raise SystemExit("Use a project-local fixture directory.")
+out.mkdir(parents=True, exist_ok=True)
+if target.exists():
+    info = target / "Contents/Info.plist"
+    if not info.is_file() or plistlib.loads(info.read_bytes()).get("CFBundleIdentifier") != identifier:
+        raise SystemExit("Unexpected bundle at the fixture path.")
+
+dev = Path("/Library/Developer/CommandLineTools")
+os.environ.update(DEVELOPER_DIR=str(dev), SDKROOT=str(dev / "SDKs/MacOSX.sdk"))
+listing = subprocess.check_output(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"], text=True)
+identities = re.findall(r'([A-Fa-f0-9]{40})\s+"Apple Development:', listing)
+if len(identities) != 1:
+    raise SystemExit("Expected one local Apple Development identity.")
+
+with tempfile.TemporaryDirectory(dir=out, prefix=".window-") as tmp:
+    os.environ["TMPDIR"] = tmp
+    bundle = Path(tmp) / target.name
+    contents = bundle / "Contents"
+    binary = contents / "MacOS" / name
+    binary.parent.mkdir(parents=True)
+    subprocess.run(["/usr/bin/swiftc", "-swift-version", "6", "-target", "arm64-apple-macosx26.0",
+                    "-module-cache-path", root / ".build/local/modules", root / "tools/WindowFixture.swift",
+                    "-o", binary], check=True)
+    (contents / "Info.plist").write_bytes(plistlib.dumps(dict(
+        CFBundleIdentifier=identifier, CFBundleExecutable=name, CFBundleName=name, CFBundlePackageType="APPL",
+        CFBundleVersion="1", LSMinimumSystemVersion="26.0", NSPrincipalClass="NSApplication",
+        LSMultipleInstancesProhibited=False, NSHighResolutionCapable=True)))
+    subprocess.run(["/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp=none",
+                    "--sign", identities[0], bundle], check=True)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", bundle], check=True)
+    previous = Path(tmp) / "Previous.app"
+    if target.exists():
+        target.rename(previous)
+    try:
+        bundle.rename(target)
+    except BaseException:
+        if previous.exists():
+            previous.rename(target)
+        raise
+print("Built signed WindowFixture.app in .build/Fixtures.")

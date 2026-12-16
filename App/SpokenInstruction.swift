@@ -1,0 +1,242 @@
+import Foundation
+import AssistantControl
+import AssistantCore
+
+/// This is session control, never desktop routing. Keep the actual request
+/// intact for the screen agent. Only a final caption can commit an intent.
+struct SpokenInstruction {
+    enum Plan:Equatable {
+        case ordinary, later(String), clarify, replace, cancel, clear, end, pause, resume
+        case pace(TaskPace)
+    }
+    let raw:String
+    let body:[String]
+    let addressed:Bool
+    let correction:Bool
+    let immediate:Bool
+    private let ranges:[Range<String.Index>]
+
+    init(_ text:String) {
+        raw = text
+        let pieces = text.split { !$0.isLetter && !$0.isNumber }
+        let all = pieces.map{ $0.lowercased() }
+        var i = 0
+        var named = false, replacing = false, urgent = false
+        func take(_ phrase:[String]) -> Bool {
+            guard all[i...].starts(with:phrase) else {return false}
+            i += phrase.count
+            return true
+        }
+        // Apple Dictation can split on punctuation or restart a phrase.
+        while i < all.count {
+            if take(["cloudy"]) {named = true}
+            else if take(["instead","of"]) {i -= 2; break}
+            else if take(["instead"]) || take(["actually"]) || take(["on","second","thought"]) ||
+                     take(["you","know","what"]) || take(["change","of","plans"]) {replacing = true}
+            else if take(["right","now"]) || take(["now"]) {urgent = true}
+            else if take(["please"]) || take(["hey"]) || take(["hi"]) || take(["okay"]) ||
+                    take(["ok"]) || take(["uh"]) || take(["um"]) || take(["so"]) ||
+                    take(["just"]) || take(["can","you"]) || take(["could","you"]) ||
+                    take(["would","you"]) || take(["will","you"]) || take(["i","want","you","to"]) ||
+                    take(["i","need","you","to"]) || take(["go","ahead","and"]) {continue}
+            else if i+1 < all.count, all[i] == all[i+1] {i += 1}
+            else {break}
+        }
+        addressed = named
+        correction = replacing
+        immediate = urgent
+        var end = all.count
+        while end > i && ["please","thanks"].contains(all[end-1]) {end -= 1}
+        body = Array(all[i..<end])
+        ranges = pieces[i..<end].map { $0.startIndex..<$0.endIndex }
+    }
+    private var phrase:String {body.joined(separator:" ")}
+    /// A cancellation rationale can be the second half of a redirection.
+    /// Only consider the named, abandoned activity. A bare Stop always wins.
+    var declinedActivity:String? {
+        for lead in [["i","don","t","want","to"],["i","do","not","want","to"],
+                     ["i","dont","want","to"],["i","no","longer","want","to"]] {
+            if body.starts(with:lead),let verb=body.dropFirst(lead.count).first,
+               !["do","keep","continue","go","use","have"].contains(verb) {return verb}
+        }
+        return nil
+    }
+    var reported:Bool {
+        let speech = body.drop(while:{["and","but","then","so"].contains($0)})
+        // "I asked you to ..." may be the owner correcting Cloudy. Keep it
+        // eligible for the local audience check, never a report about others.
+        if speech.starts(with:["i","asked","you"]) || speech.starts(with:["i","told","you"]) ||
+           speech.starts(with:["i","was","telling","you"]) {return false}
+        let leads = [["i","told"],["i","asked"],["i","said"],["i","was","telling"],["he","said"],
+                     ["she","said"],["they","said"],["we","said"],["i","was","talking"],
+                     ["did","you","tell"],["did","you","ask"],["what","did","he"],["what","did","she"],
+                     ["do","you","want"],["you","should"],["we","should"],["tell","him"],["tell","her"],
+                     ["tell","them"],["let","him"],["let","her"],["are","you","coming"],["are","you","going"]]
+        if leads.contains(where:{speech.starts(with:$0)}) {return true}
+        if speech.count < body.count,let first = speech.first,["he","she","we","they"].contains(first) {return true}
+        return false
+    }
+    /// Independent of the action vocabulary. A speaker often describes a
+    /// problem first and only then asks for help. Preserve the entire turn
+    /// for the agent, including the setup, constraints and any corrections.
+    var requestClauses:[String] {
+        guard !body.isEmpty,!reported else {return []}
+        let terms=SpeechPhrase.terms(raw)
+        var candidates=[String]()
+        for index in terms.indices {
+            let tail=terms[index...]
+            let lead=terms[index]
+            let before=terms[..<index].suffix(7)
+            let asks=lead=="please" || lead=="cloudy" ||
+                (["can","could","would","will"].contains(lead) && tail.dropFirst().first=="you") ||
+                (lead=="i" && ["want","need","asked","told"].contains(tail.dropFirst().first ?? "") &&
+                 tail.dropFirst(2).starts(with:["you","to"]))
+            guard asks,tail.count>1 else {continue}
+            let reported=before.contains(where:{["said","asked","told","says","wondered","quoted"].contains($0)})
+            if reported {continue}
+            candidates.append(tail.prefix(26).joined(separator:" "))
+        }
+        // Include a later imperative even when Dictation omits punctuation.
+        // This only proposes a clause to the local audience classifier.
+        if terms.count>=6 {
+            for i in terms.indices where Self.imperatives.contains(terms[i]) && i+1<terms.count {
+                let prior=terms[..<i].suffix(6)
+                if prior.contains(where:{["said","asked","told","says","tells","should","would","usually","could","will","often","always","never"].contains($0)}) {continue}
+                if let prev=prior.last,["i","you","he","she","they","we","to","don","not","t"].contains(prev) {continue}
+                candidates.append(terms[i...].prefix(22).joined(separator:" "))
+            }
+        }
+        return Array(candidates.suffix(5))
+    }
+    private static let imperatives:Set<String> = [
+        "open","launch","start","wait","close","quit","exit","stop","cancel","go","switch","new","next","previous",
+        "back","scroll","move","click","press","focus","search","find","show","check","read","add","create","make",
+        "draw","label","write","type","put","copy","paste","cut","save","undo","redo","again","do","run","continue",
+        "resume","play","pause","explain","tell","help","compare","summarize","summarise","translate","describe","set",
+        "turn","take","look","use","bring","select","highlight","clear","erase","send","delete","remove","change",
+        "fill","drag","give","repeat","navigate","list","expand","minimize","minimise","maximize","maximise","resize",
+        "show","hide","finish","choose","pick","try","keep","switch","retry","draw","organize","organise","plan",
+        "pull","return","refresh","reload","solve","watch","score","track","calculate","locate","prepare","sort","build",
+        "mark","fix","adjust","reduce","increase","connect","skip","download","mute","unmute","pin","pinch","zoom",
+        "answer","win","faster","slower","speed","slow","hurry","hold","replace","arrange","split","browse","print",
+        "annotate","underline","format","bold","italicize","italicise","align","center","centre","indent","outline",
+        "circle","point","mark","sketch","illustrate","shade","color","colour","rotate","crop","pinpoint","activate"
+    ]
+    private static let questions:Set<String> = ["what","when","where","which","why","who","how","is","are","does","have"]
+    /// A fronted location ("In this window, ...") belongs to the instruction.
+    /// Leave the entire request intact, including the app and all targets.
+    /// Don't turn reported speech into an imperative by skipping the speaker.
+    private var followsLocation:Bool {
+        guard ["in","on","inside","within","under","above","below","beside"].contains(body.first ?? "") else {return false}
+        for word in body.dropFirst().prefix(10) {
+            if ["i","we","he","she","they","told","said","asked","was","were","is","are","should","will","says"].contains(word) {return false}
+            if Self.imperatives.contains(word) {return true}
+        }
+        return false
+    }
+    /// A new foreground request can interrupt an established activity. Its
+    /// destination is still resolved by the ordinary task execution path.
+    var changesForeground:Bool {
+        guard plan == .ordinary else {return false}
+        return ["open","switch","launch","activate"].contains(body.first ?? "") ||
+            body.starts(with:["go","to"]) || body.starts(with:["bring","up"]) ||
+            body.starts(with:["take","me","to"]) || body.starts(with:["new","tab"])
+    }
+    private func suffix(after n:Int) -> String {
+        guard ranges.indices.contains(n) else {return ""}
+        return String(raw[ranges[n].lowerBound...])
+    }
+    /// Only strip a leading scheduling clause. A date or the word “after”
+    /// inside content to be written must never change execution order.
+    private var deferred:String? {
+        var i = body.first == "and" ? 1 : 0
+        if body.indices.contains(i), body[i] == "then" { return suffix(after:i+1) }
+        guard body.indices.contains(i),["after","once","when","later"].contains(body[i]) else {return nil}
+        if body[i] == "later" { return suffix(after:i+1) }
+        let isAfter = body[i] == "after"
+        i += 1
+        guard i < body.count else {return isAfter ? "" : nil}
+        if !isAfter && !body[i...].prefix(9).contains(where:{["done","finished","finish","complete","completed","over","ends","end"].contains($0)}) {return nil}
+        // "After this", "when you're done", "after you finish the match".
+        // If no task follows yet, retain the unfinished scheduling clause.
+        for n in i..<min(i+14,body.count) {
+            if ["finish","complete","end","play","win","close"].contains(body[n]) &&
+                (n == i || ["you","we","i"].contains(body[n-1])) { continue }
+            if Self.imperatives.contains(body[n]) || ["what","how","where"].contains(body[n]) {
+                return suffix(after:n)
+            }
+        }
+        return ""
+    }
+    private var pace: TaskPace? {
+        let fillers:Set<String> = ["a","bit","little","much","more","even","lot","very","really","way","slightly","please","now","it","that","this","the","task","things","move","play","do","work","go","get","be","make","try","to","as","possible","your","pace","speed","up","down","quickly","slowly","fast","normal","back","at","regular","faster","quicker","slower","slow","hurry","can","you","asap"]
+        guard !body.isEmpty,body.allSatisfy(fillers.contains) else {return nil}
+        if body.contains("normal") || body.contains("regular") {return .normal}
+        if body.contains("slower") || body.contains("slowly") || body.starts(with:["slow","down"]) ||
+            (body.contains("speed") && body.contains("down")) {return .slower}
+        if body.contains(where:{["faster","quicker","hurry","quickly"].contains($0)}) ||
+            (body.contains("speed") && body.contains("up")) || (body.contains("fast") && body.contains("go")) {return .faster}
+        return nil
+    }
+    var plan:Plan {
+        guard let head = body.first else {return .ordinary}
+        if let next = deferred {return .later(next)}
+        switch phrase {
+        case "stop listening","end voice","hang up","turn off the microphone","turn off the mic":return .end
+        case "stop everything","cancel everything","cancel all","cancel all tasks","clear the queue":return .clear
+        case "stop","stop it","stop now","stop that","stop this","stop the task","stop the current task","cancel",
+             "cancel that","cancel this","cancel it","cancel the task","never mind","nevermind","forget it","forget that",
+             "no stop","no cancel","i m done","that s enough","enough":return .cancel
+        case "pause","pause that","pause it","pause the task","hold on","wait","wait a second","wait a moment":return .pause
+        case "resume","resume task","resume the task","continue","continue task","continue the task","keep going","carry on":return .resume
+        default:break
+        }
+        if let pace {return .pace(pace)}
+        var action = body[...]
+        while let h = action.first,["no","and","but","please","just","now","actually"].contains(h) {action = action.dropFirst()}
+        if action.starts(with:["don","t"]) || action.starts(with:["do","not"]) || action.starts(with:["never"]) {return .clarify}
+        let abandoning = action.starts(with:["i","don","t","want","to"]) ||
+            action.starts(with:["i","do","not","want","to"]) || action.starts(with:["i","no","longer","want"]) ||
+            action.starts(with:["i","dont","want","to"])
+        let quitting = ["cancel","stop","forget","abandon","skip","quit","exit","close","dismiss"].contains(action.first ?? "")
+            || action.starts(with:["shut","it"]) || action.starts(with:["shut","this"]) || action.starts(with:["shut","the","app"])
+        if abandoning || quitting {
+            if abandoning || ["cancel","stop","abandon","forget"].contains(action.first ?? "") {
+                let second = action.dropFirst().contains(where:{["close","quit","exit","open","launch","switch","instead","and","then"].contains($0)})
+                if !second {return .cancel}
+            }
+            return .replace
+        }
+        if body.starts(with:["instead","of"]) || body.last == "instead" ||
+           ((correction || immediate || head == "no") && Self.imperatives.contains(action.first ?? "")) {
+            return .replace
+        }
+        if SpeechPhrase.continuation(raw) || ["also","keep","continue","don","without","only"].contains(head) {return .clarify}
+        return .ordinary
+    }
+    /// Partial words may freeze a pending action but can never start one.
+    var holdDuringSpeech:Bool {
+        switch plan {
+        case .replace,.cancel,.clear,.end,.pause,.clarify:return true
+        case .ordinary:return correction || ["no","instead","actually","wait"].contains(body.first ?? "")
+        case .later,.pace,.resume:return false
+        }
+    }
+    var direct: Bool {
+        guard let head = body.first else {return false}
+        if addressed {return true}
+        // Speech reported to someone else is not a command addressed to us.
+        guard !reported else {return false}
+        switch plan {
+        case .ordinary:
+            if Self.imperatives.contains(head) || followsLocation {return true}
+            if Self.questions.contains(head) {return body.count>1}
+            if body.starts(with:["i","want"]) || body.starts(with:["i","need"]) ||
+                body.starts(with:["let","s"]) || body.starts(with:["let","us"]) {return true}
+            if ["can","could","would","will"].contains(head) {return body.count == 1 || body.dropFirst().first == "you"}
+            return raw.unicodeScalars.contains { $0.value > 0x02ff && CharacterSet.letters.contains($0) }
+        case .clarify: return body.count>1
+        default: return true
+        }
+    }
+}

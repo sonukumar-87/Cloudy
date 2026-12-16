@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+import os, plistlib, re, subprocess, sys
+from pathlib import Path
+root = Path(__file__).resolve().parents[1]
+os.chdir(root)
+os.environ.update(DEVELOPER_DIR="/Library/Developer/CommandLineTools", SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
+fixture = "PointerTarget" if "--pointer" in sys.argv else "SpaceCheck"
+bundle = root/".build/Fixtures"/(fixture+".app")
+contents = bundle/"Contents"
+(contents/"MacOS").mkdir(parents=True,exist_ok=True)
+identities = subprocess.check_output(["/usr/bin/security","find-identity","-v","-p","codesigning"],text=True)
+available = re.findall(r'([A-Fa-f0-9]{40})\s+"Apple Development:',identities)
+if len(available) != 1:
+    raise SystemExit("Could not select the local development identity.")
+subprocess.run(["/usr/bin/swiftc","-swift-version","6","-module-cache-path",".build/local/modules","tools/"+fixture+".swift","-o",contents/"MacOS"/fixture],check=True)
+if fixture == "PointerTarget":
+    (contents/"Resources").mkdir(exist_ok=True)
+    (contents/"Resources/PointerPage.html").write_bytes(Path("tools/PointerPage.html").read_bytes())
+(contents/"Info.plist").write_bytes(plistlib.dumps(dict(CFBundleName=fixture,CFBundlePackageType="APPL",
+    CFBundleExecutable=fixture,CFBundleIdentifier="local.desktopassistant.fixture."+("pointer" if fixture=="PointerTarget" else "space"),CFBundleVersion="1",
+    NSPrincipalClass="NSApplication",LSMinimumSystemVersion="26.0")))
+subprocess.run(["/usr/bin/codesign","--force","--options","runtime","--timestamp=none","--sign",available[0],bundle],check=True)
+subprocess.run(["/usr/bin/codesign","--verify","--strict",bundle],check=True)

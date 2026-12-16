@@ -1,0 +1,395 @@
+import AppKit
+import ApplicationServices
+import AssistantScreenText
+
+nonisolated enum WindowPlacement: String, CaseIterable, Sendable {
+    case left, right, top, bottom
+    case topLeft = "top-left", topRight = "top-right"
+    case bottomLeft = "bottom-left", bottomRight = "bottom-right"
+    case fill, center
+
+    // AppKit's visibleFrame is bottom-up. Convert the insets on this particular
+    // display to top-down, global AX points, independent of the capture scale.
+    static func visibleArea(display: CGRect, screen: CGRect, visible: CGRect) -> CGRect? {
+        guard valid(display), valid(screen), valid(visible), screen.contains(visible) else { return nil }
+        let sx = display.width / screen.width, sy = display.height / screen.height
+        let area = CGRect(x: display.minX + (visible.minX - screen.minX) * sx,
+                          y: display.minY + (screen.maxY - visible.maxY) * sy,
+                          width: visible.width * sx, height: visible.height * sy)
+        return valid(area) ? area : nil
+    }
+
+    static func target(_ placement: Self, in area: CGRect, current: CGRect) -> CGRect? {
+        guard valid(area), valid(current) else { return nil }
+        // Share a single cut so odd dimensions leave neither seams nor overlaps.
+        let leftWidth = floor(area.width / 2), topHeight = floor(area.height / 2)
+        var size = area.size
+        switch placement {
+        case .left, .topLeft, .bottomLeft: size.width = leftWidth
+        case .right, .topRight, .bottomRight: size.width -= leftWidth
+        case .center: size.width = min(current.width, area.width)
+        default: break
+        }
+        switch placement {
+        case .top, .topLeft, .topRight: size.height = topHeight
+        case .bottom, .bottomLeft, .bottomRight: size.height -= topHeight
+        case .center: size.height = min(current.height, area.height)
+        default: break
+        }
+        let result = CGRect(origin: placement.origin(for: size, in: area), size: size)
+        return valid(result) ? result : nil
+    }
+
+    private func origin(for size: CGSize, in area: CGRect) -> CGPoint {
+        let dx = max(0, area.width - size.width), dy = max(0, area.height - size.height)
+        var point = area.origin
+        switch self {
+        case .right, .topRight, .bottomRight: point.x += dx
+        case .center: point.x += floor(dx / 2)
+        default: break
+        }
+        switch self {
+        case .bottom, .bottomLeft, .bottomRight: point.y += dy
+        case .center: point.y += floor(dy / 2)
+        default: break
+        }
+        return point
+    }
+
+    private static func valid(_ box: CGRect) -> Bool {
+        !box.isInfinite && box.size.width > 0 && box.size.height > 0 &&
+        box.origin.x.isFinite && box.origin.y.isFinite && box.maxX.isFinite && box.maxY.isFinite
+    }
+
+    static func matches(_ actual: CGRect, target: CGRect) -> Bool {
+        valid(actual) && valid(target) &&
+        abs(actual.minX - target.minX) <= 1 && abs(actual.minY - target.minY) <= 1 &&
+        abs(actual.maxX - target.maxX) <= 1 && abs(actual.maxY - target.maxY) <= 1
+    }
+
+    // Only readback may differ in geometry. Before a write, require the exact
+    // bounds from the original observation or the immediately preceding read.
+    static func verifiedBounds(_ fresh: FocusLease, for lease: FocusLease, expected: CGRect? = nil) -> CGRect? {
+        guard lease.pid > 0, lease.window != 0, fresh.pid == lease.pid,
+              fresh.window == lease.window, fresh.focus == lease.focus,
+              let bounds = fresh.bounds, valid(bounds), expected == nil || expected == bounds else { return nil }
+        return bounds
+    }
+
+    @MainActor
+    func apply(to frame: AgentFrame, validate: @MainActor () throws -> Void,
+               checkActivity: @MainActor () throws -> Void = {}) async throws -> String {
+        try Task.checkCancellation()
+        let lease = frame.ax.lease
+        @MainActor func workArea() throws -> CGRect {
+            try Task.checkCancellation()
+            guard try AgentCapture.foreground().processIdentifier == lease.pid,
+                  CGDisplayIsActive(frame.space.displayID) != 0 else { throw AgentFailure.stale }
+            guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { throw AgentFailure.permissions }
+            let screen = try AgentCapture.screen(frame.space)
+            guard let area = Self.visibleArea(display: frame.space.bounds, screen: screen.frame,
+                                             visible: screen.visibleFrame) else { throw AgentFailure.stale }
+            return area
+        }
+
+        // The caller's original lease includes geometry. It is only valid up
+        // to the first write. Subsequent writes are pinned to the AX object.
+        try validate()
+        try checkActivity()
+        let area = try workArea()
+        guard let start = Self.verifiedBounds(lease, for: lease),
+              !start.intersection(frame.space.bounds).isEmpty else { throw AgentFailure.stale }
+        let window = PlacementWindow(lease: lease, display: frame.space.bounds)
+        do {
+            try await window.prepare()
+            let result = try await place(in: area, current: start, write: { change, before in
+                try await window.write(change, from: before) {
+                    guard try workArea() == area else { throw AgentFailure.stale }
+                    try checkActivity()
+                }
+            }, read: {
+                try await window.settledBounds(checkActivity:checkActivity)
+            }, checkActivity: checkActivity)
+            guard try workArea() == area else { throw AgentFailure.stale }
+            try checkActivity()
+            return result
+        } catch let reason as PlacementWindow.Unavailable {
+            try Task.checkCancellation()
+            try checkActivity()
+            return "Window \(rawValue) unavailable. \(reason.rawValue)"
+        }
+    }
+
+    enum Change: Equatable, Sendable {
+        case resize(CGSize), move(CGPoint)
+
+        func observed(in bounds: CGRect) -> Bool {
+            switch self {
+            case .resize(let size): bounds.size == size
+            case .move(let point): bounds.origin == point
+            }
+        }
+    }
+
+    /// Read after each distinct operation. A slow or ambiguous write is never
+    /// replayed. The next operation uses the size the app actually accepted.
+    @MainActor
+    func place(in area: CGRect, current: CGRect,
+               write: (Change, CGRect) async throws -> AXError,
+               read: () async throws -> CGRect,
+               checkActivity: @MainActor () throws -> Void = {},
+               wait: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) async throws -> String {
+        func check() throws {
+            try Task.checkCancellation()
+            try checkActivity()
+        }
+        try check()
+        guard let target = Self.target(self, in: area, current: current) else { throw AgentFailure.stale }
+        var actual = current
+        func receipt() -> String {
+            func describe(_ rect: CGRect) -> String {
+                String(format: "%.8g×%.8g at (%.8g,%.8g) pt", rect.width, rect.height, rect.minX, rect.minY)
+            }
+            let result = "Window \(rawValue)"
+            if Self.matches(actual, target: target) { return "\(result) verified. Actual \(describe(actual))." }
+            return "\(result) did not fit. Actual \(describe(actual)). Target \(describe(target))."
+        }
+        if Self.matches(actual, target: target) { return receipt() }
+
+        func perform(_ change: Change) async throws -> Bool {
+            if change.observed(in: actual) { return true }
+            try check()
+            let before = actual
+            let status = try await write(change, before)
+            #if DEBUG
+            if CommandLine.arguments.contains("--layout-observe") {print("Layout requested",change,status.rawValue)}
+            #endif
+            // Allow delayed application and animations to settle. A fixed
+            // minimum size can stabilize short of the requested dimensions.
+            for delay in [0, 20, 40, 80, 120, 160] {
+                try check()
+                if delay > 0 {
+                    try await wait(.milliseconds(delay))
+                    try check()
+                }
+                let previous = actual
+                actual = try await read()
+                #if DEBUG
+                if CommandLine.arguments.contains("--layout-observe"),delay==0 || actual != previous {print("Layout read",actual)}
+                #endif
+                try check()
+                guard Self.valid(actual) else { throw AgentFailure.stale }
+                if change.observed(in: actual) { return true }
+                if status != .success && status != .cannotComplete { return false }
+                if delay >= 80 && actual == previous && actual != before { break }
+            }
+            return status == .success
+        }
+
+        // Defer growth that would run past an edge at the old position. This
+        // avoids asking macOS to grow a window through the Dock or another display.
+        let growX = target.width > current.width && current.minX + target.width > area.maxX
+        let growY = target.height > current.height && current.minY + target.height > area.maxY
+        let movingBeforeGrowth = (growX || growY) && current.width<=target.width && current.height<=target.height
+        let first = movingBeforeGrowth ? current.size : CGSize(width: growX ? current.width : target.width,
+                                                              height: growY ? current.height : target.height)
+        guard try await perform(.resize(first)) else { return receipt() }
+        let final = movingBeforeGrowth ? target.size : CGSize(width: growX ? target.width : actual.width,
+                                                             height: growY ? target.height : actual.height)
+        let point = origin(for: final, in: area)
+        guard try await perform(.move(point)) else { return receipt() }
+        if (growX || growY) && abs(actual.minX - point.x) <= 1 && abs(actual.minY - point.y) <= 1 {
+            let moved = actual.origin
+            guard try await perform(.resize(final)) else { return receipt() }
+            // An app may cap the deferred growth or reposition on resize.
+            let aligned = origin(for: actual.size, in: area)
+            if aligned != point || actual.origin != moved {
+                _ = try await perform(.move(aligned))
+            }
+        }
+        return receipt()
+    }
+}
+
+/// The retrieved AX objects stay on this executor.
+private actor PlacementWindow {
+    enum Unavailable: String, Error {
+        case unsuitable = "The focused window is modal, minimized or nonstandard."
+        case sheet = "A sheet is open."
+        case fullScreen = "The window is full screen."
+    }
+
+    private let lease: FocusLease
+    private let display: CGRect
+    private let app: AXUIElement
+    private var pinned: AXUIElement?
+    private var trackedWindow:CGWindowID?
+
+    // AX can report the animation's destination while the compositor is
+    // still moving the actual window. Sending the next resize at that moment
+    // can cancel the previous move. Pin one matching geometry, never a title.
+    private func presentation(_ id:CGWindowID?,matching rect:CGRect? = nil)->(CGWindowID,CGRect)? {
+        let options:CGWindowListOption = id == nil ? [.optionOnScreenOnly,.excludeDesktopElements] : .optionIncludingWindow
+        guard let rows=CGWindowListCopyWindowInfo(options,id ?? kCGNullWindowID) as? [[String:Any]] else {return nil}
+        var match:(CGWindowID,CGRect)?
+        for row in rows {
+            guard row[kCGWindowOwnerPID as String] as? Int==Int(lease.pid),
+                  row[kCGWindowLayer as String] as? Int==0,
+                  let number=row[kCGWindowNumber as String] as? UInt32,
+                  id==nil || id==number,
+                  let data=row[kCGWindowBounds as String] as? [String:Any],
+                  let box=CGRect(dictionaryRepresentation:data as CFDictionary),
+                  rect.map({WindowPlacement.matches(box,target:$0)}) ?? true else {continue}
+            // A pile of identically sized windows has no unambiguous
+            // correspondence with the AX object. Keep using the pinned AX
+            // object in that case instead of tracking a neighbouring window.
+            if match != nil {return nil}
+            match=(number,box)
+        }
+        return match
+    }
+
+    private func observedBounds() async throws -> CGRect {
+        // A browser may retire its AX focused child during resize. A transient
+        // read failure can be retried without repeating an input. A different
+        // window or an actual focus change still invalidates the observation.
+        for delay in [20,55,100] {
+            do {return try bounds()}
+            catch WindowReader.Failure.stale {try await Task.sleep(for:.milliseconds(delay))}
+        }
+        return try bounds()
+    }
+    func settledBounds(checkActivity:@MainActor ()throws->Void) async throws -> CGRect {
+        var actual=try await observedBounds()
+        guard let id=trackedWindow else {
+            try await Task.sleep(for:.milliseconds(20))
+            try await checkActivity()
+            return try await observedBounds()
+        }
+        let deadline=ContinuousClock.now.advanced(by:.milliseconds(650))
+        var previous:CGRect?
+        var stable=0
+        while let (_,visible)=presentation(id) {
+            let aligned=WindowPlacement.matches(visible,target:actual)
+            if aligned,let previous,WindowPlacement.matches(previous,target:actual) {
+                let latest=try await observedBounds()
+                if WindowPlacement.matches(visible,target:latest) {return latest}
+                actual=latest
+            }
+            #if DEBUG
+            if !aligned,CommandLine.arguments.contains("--layout-observe") {print("Settling visible",visible,"to",actual)}
+            #endif
+            guard ContinuousClock.now < deadline else {
+                #if DEBUG
+                if CommandLine.arguments.contains("--layout-observe") {print("Geometry still moving after settling budget")}
+                #endif
+                throw AgentFailure.stale
+            }
+            try await checkActivity()
+            try await Task.sleep(for:.milliseconds(20))
+            stable=previous==visible ? stable+1 : 0
+            previous=visible
+            // Read the AX end state again once an animation settles. Avoid a
+            // competing AX traversal on every animation frame.
+            if stable>=2 {actual=try await observedBounds();stable=0}
+        }
+        throw AgentFailure.stale
+    }
+
+    init(lease: FocusLease, display: CGRect) {
+        self.lease = lease
+        self.display = display
+        self.app = AXUIElementCreateApplication(lease.pid)
+    }
+
+    private func value(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
+        try Task.checkCancellation()
+        var result: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(element, key as CFString, &result) {
+        case .success: return result
+        case .attributeUnsupported, .noValue: return nil
+        case .cannotComplete: throw WindowReader.Failure.stale
+        default: throw AgentFailure.stale
+        }
+    }
+
+    private func focused() throws -> AXUIElement {
+        guard try value(app, kAXFrontmostAttribute) as? Bool == true,
+              let raw = try value(app, kAXFocusedWindowAttribute),
+              CFGetTypeID(raw) == AXUIElementGetTypeID(),
+              Int(bitPattern: CFHash(raw)) == lease.window else { throw AgentFailure.stale }
+        let window = raw as! AXUIElement
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(window, &owner) == .success, owner == lease.pid,
+              pinned.map({ CFEqual($0, window) }) ?? true else { throw AgentFailure.stale }
+        return pinned ?? window
+    }
+
+    func bounds(expected: CGRect? = nil) throws -> CGRect {
+        try Task.checkCancellation()
+        let fresh = try WindowReader.lease(pid: lease.pid)
+        #if DEBUG
+        if CommandLine.arguments.contains("--layout-observe"), WindowPlacement.verifiedBounds(fresh, for:lease,expected:expected)==nil {
+            print("Window mismatch",fresh.window != lease.window,"focus changed",fresh.focus != lease.focus,"new bounds",fresh.bounds ?? .zero,"expected",expected ?? .zero)
+        }
+        #endif
+        guard let bounds = WindowPlacement.verifiedBounds(fresh, for: lease, expected: expected)
+        else { throw AgentFailure.stale }
+        _ = try focused()
+        return bounds
+    }
+
+    func prepare() throws {
+        guard AXUIElementSetMessagingTimeout(app, 0.12) == .success else { throw AgentFailure.stale }
+        let window = try focused()
+        guard AXUIElementSetMessagingTimeout(window, 0.15) == .success else { throw AgentFailure.stale }
+        pinned = window
+        let original = try bounds(expected: lease.bounds)
+        trackedWindow=presentation(nil,matching:original)?.0
+        try checkStandard(window, bounds: original)
+    }
+
+    private func checkStandard(_ window: AXUIElement, bounds: CGRect) throws {
+        guard try value(window, kAXRoleAttribute) as? String == kAXWindowRole,
+              try value(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+              try value(window, kAXModalAttribute) as? Bool != true,
+              try value(window, kAXMinimizedAttribute) as? Bool != true else { throw Unavailable.unsuitable }
+        let fullScreen = try value(window, "AXFullScreen") as? Bool
+        guard fullScreen != true, fullScreen != nil || bounds != display else { throw Unavailable.fullScreen }
+        if let sheets = try value(window, "AXSheets") as? [AXUIElement] {
+            guard sheets.isEmpty else { throw Unavailable.sheet }
+        } else if let children = try value(window, kAXChildrenAttribute) as? [AXUIElement] {
+            // Some native apps expose an attached sheet only as a direct child.
+            for child in children {
+                guard AXUIElementSetMessagingTimeout(child, 0.06) == .success else { throw AgentFailure.stale }
+                if try value(child, kAXRoleAttribute) as? String == kAXSheetRole { throw Unavailable.sheet }
+            }
+        }
+    }
+
+    func write(_ change: WindowPlacement.Change, from before: CGRect,
+               authorize: @MainActor () throws -> Void) async throws -> AXError {
+        guard let window = pinned else { throw AgentFailure.stale }
+        try checkStandard(window, bounds: before)
+        let key: String, payload: AXValue?
+        switch change {
+        case .move(var point):
+            key = kAXPositionAttribute
+            payload = AXValueCreate(.cgPoint, &point)
+        case .resize(var size):
+            key = kAXSizeAttribute
+            payload = AXValueCreate(.cgSize, &size)
+        }
+        guard let payload else { throw AgentFailure.invalid }
+        var writable: DarwinBoolean = false
+        let status = AXUIElementIsAttributeSettable(window, key as CFString, &writable)
+        guard status == .success else { return status }
+        guard writable.boolValue else { return .attributeUnsupported }
+        // Recheck the live input monitor after the potentially slow sheet and
+        // writability lookups, then verify the pinned window before dispatch.
+        try await authorize()
+        _ = try bounds(expected: before)
+        try Task.checkCancellation()
+        return AXUIElementSetAttributeValue(window, key as CFString, payload)
+    }
+}

@@ -1,0 +1,41 @@
+<!DOCTYPE html><html><head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+:root { color-scheme:light dark }
+body { margin:0; user-select:none }
+button {position:absolute; width:24px; height:24px; border:1px solid #5781ca; background:#7ca2ec; border-radius:50%}
+#a{ left:78px;top:55px } #b{ left:187px;top:97px }
+#a:hover{ background:rgb(59,182,143) }
+#level{position:absolute;left:82px;top:12px;height:24px;width:125px;margin:0}
+</style></head>
+<body><button id=a aria-label="Start"></button><button id=b aria-label="End"></button>
+<input id=level type=range min=0 max=100 value=0 aria-label="Level">
+<script>
+const note = name=>window.webkit?.messageHandlers?.local ? window.webkit.messageHandlers.local.postMessage(name) : console.log("fixture:"+name);
+const near = (e,x,y)=>Math.abs(e.clientX-x)<2 && Math.abs(e.clientY-y)<2;
+let dragged=false, hovered=false,holding=false;
+const start=document.getElementById("a"), level=document.getElementById("level");
+function checkSlider() {
+    if (Number(level.value)>90) note("slider");
+    else requestAnimationFrame(checkSlider);
+}
+requestAnimationFrame(checkSlider);
+window.addEventListener("mousedown",e=>{if(e.clientY>42){holding=true;note(near(e,90,67)?"down":"missDown")}});
+window.addEventListener("mouseup",e=>{if(holding){holding=false;note(near(e,90,67)?"up":near(e,199,109)?"drop":"missUp")}});
+start.onclick=()=>note("clicked");
+function checkHover() {
+    if (!hovered && !holding && start.matches(":hover") && getComputedStyle(start).backgroundColor==="rgb(59, 182, 143)") {
+        hovered=true;note("hover");
+    }
+    if (!hovered) requestAnimationFrame(checkHover)
+}
+requestAnimationFrame(checkHover);
+window.addEventListener("mousemove",e=>{
+   if(holding && !dragged && e.clientX>91 && e.clientX<199) { dragged=true;note("drag") }
+});
+window.addEventListener("wheel",e=>{
+   e.preventDefault();
+   note(near(e,90,67)&&e.deltaY!==0?"scroll":"missScroll");
+}, {passive:false});
+requestAnimationFrame(()=>requestAnimationFrame(()=>note("ready")));
+</script></body></html>

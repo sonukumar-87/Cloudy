@@ -1,0 +1,187 @@
+#if SWIFT_PACKAGE
+import Foundation
+import Testing
+import AssistantCore
+import AssistantControl
+@testable import DesktopAssistant
+
+@MainActor struct ComposerFlowTests {
+    @Test func statusAvoidsEdgesAndClearsAfterTerminalStates() {
+        for height in [38.0,74.0,138.0] {
+            let underBar = CursorCue.placement(compact:false,editorHeight:height,extra:0)
+            #expect(underBar.x == 0 && underBar.y > height)
+            let beside = CursorCue.placement(compact:true,editorHeight:height,extra:0)
+            #expect(beside.x > 110 && beside.x+97 < 252)
+            let answer = CursorCue.placement(compact:false,editorHeight:height,extra:300)
+            #expect(answer.y+68 < 510)
+        }
+        #expect(CursorCue.listening.lifetime == nil)
+        #expect(CursorCue.thinking.lifetime == nil)
+        #expect(CursorCue.done.lifetime != nil)
+        #expect(CursorCue.missing.lifetime != nil)
+        #expect(CursorCue.error("No network").lifetime != nil)
+    }
+
+    @Test func noRelayoutDuringHover() {
+        let session = ComposerSession()
+        var layouts = 0
+        var tips:[String?] = []
+        session.relayout = { layouts += 1 }
+        session.showHint = { tips.append($0) }
+        for _ in 0..<100 {
+            session.hint("Voice")
+            session.hint("Voice")
+            session.hint("Speed")
+            session.hint(nil)
+        }
+        #expect(layouts == 0 && tips.count == 300)
+        session.mode = .recording
+        session.hint("Voice")
+        #expect(session.hoverTip == nil)
+    }
+    private func isolated(_ body:(SettingsStore) async -> Void) async {
+        let name = "local.desktopassistant.composer." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:name)!
+        defer { defaults.removePersistentDomain(forName:name) }
+        let store = SettingsStore(defaults:defaults)
+        _ = store.set("effectSound","0")
+        _ = store.set("localFast","1")
+        await body(store)
+    }
+
+    @Test func typedActionSkipsNetworkAndOpensOnlyOnce() async {
+        await isolated { store in
+            var count = 0
+            let session = ComposerSession(run:{ request in
+                count += 1
+                #expect(request == .app("Calculator"))
+                return .init("Opened Calculator")
+            },respond:{ _,_,_ in Issue.record("Unexpected network path"); return nil })
+            session.draft = "Open Calculator"
+            var states:[CursorCue?] = []
+            session.cue = { states.append($0) }
+            session.send(store)
+            #expect(session.typedProgress && session.mode == .acting)
+            session.send(store)
+            await session.waitForTask()
+            #expect(count == 1)
+            #expect(session.draft.isEmpty && session.mode == .draft)
+            #expect(session.actionSummary == "Opened Calculator")
+            #expect(session.timing.contains("ms"))
+            #expect(states == [.working,.done])
+            session.clearTray()
+            #expect(states == [.working,.done,nil])
+        }
+    }
+
+    @Test(arguments:["Can you open Photo Booth?", "Can you open the webcam?", "Hey Cloudy, could you open PhotoBooth for me, please?", "Can you please open up the Photo Booth app on my Mac?", "Can you open Photo Booth for me?", "Can you open the web cam?", "Can you open Photo Booth on my screen?", "Can you open Photo Booth, please?", "Can you open Photo Booth for me please?", "Can you open photo booth", "Can you open Photo Booth?\n"])
+    func photoBoothResolvesInstalledBundle(_ sentence:String) async {
+        await isolated { store in
+            for spoken in [false,true] {
+                var actions:[LocalRequest] = []
+                let session = ComposerSession(run:{ action in
+                    actions.append(action)
+                    if case let .app(name) = action {
+                        #expect(InstalledApp.resolve(name).flatMap { Bundle(url:$0)?.bundleIdentifier } == "com.apple.PhotoBooth")
+                    }
+                    return .init("Opened Photo Booth")
+                },respond:{ _,_,_ in Issue.record("Sent a direct launch to text"); return nil })
+                session.canRecord = { true }
+                if spoken {
+                    session.mode = .transcribing
+                    session.acceptTranscript(sentence,ask:true,preferences:store,start:DispatchTime.now().uptimeNanoseconds)
+                } else {
+                    session.draft = sentence
+                    session.send(store)
+                }
+                await session.waitForTask()
+                #expect(actions.count == 1)
+                #expect(session.draft.isEmpty)
+            }
+        }
+    }
+
+    @Test func spokenActionRunsFromTranscriptWithoutReturn() async {
+        await isolated { store in
+            var requests:[LocalRequest] = []
+            let session = ComposerSession(run:{ action in
+                requests.append(action)
+                return .init("Opened matching video")
+            },respond:{ _,_,_ in Issue.record("Unexpected chatbot"); return nil })
+            session.canRecord = { true }
+            session.mode = .transcribing
+            session.acceptTranscript("Hello, can you hear me? Play Sunrise by Example Studio on YouTube.",ask:true,preferences:store,start:DispatchTime.now().uptimeNanoseconds)
+            #expect(session.voiceTask && session.isCompact(store))
+            await session.waitForTask()
+            #expect(requests == [.youtube("Sunrise by Example Studio",play:true)])
+            #expect(session.draft.isEmpty)
+        }
+    }
+
+    @Test func editAndExistingDraftNeverRunCommands() async {
+        await isolated { store in
+            for (draft,ask,visible) in [("",false,true),("Notes",true,true),("",true,false)] {
+                let session = ComposerSession(run:{ _ in Issue.record("Unexpected action"); throw CancellationError() },
+                                              respond:{ _,_,_ in Issue.record("Unexpected model request"); return nil })
+                session.canRecord = { visible }
+                session.mode = .transcribing
+                session.draft = draft
+                session.acceptTranscript("Open Calculator",ask:ask,preferences:store,start:DispatchTime.now().uptimeNanoseconds)
+                await session.waitForTask()
+                #expect(session.mode == .draft)
+                #expect(session.draft == (draft.isEmpty ? "" : "Notes ") + "Open Calculator")
+            }
+        }
+    }
+
+    @Test func finalAnswerIsNeverReinterpretedAsAnAction() async {
+        await isolated { store in
+            let world = SimulatedDesktop()
+            let session = ComposerSession(run:{ _ in Issue.record("Reinterpreted reply"); throw CancellationError() },
+                respond:{ _,input,delta in
+                    #expect(input.image != nil)
+                    #expect(input.agentInstructions != nil)
+                    delta("finish Open ",15)
+                    delta("Calculator",25)
+                    return "default"
+                })
+            session.injectedWorld = world
+            session.draft = "What should I type?"
+            session.send(store)
+            await session.waitForTask()
+            #expect(world.performed.isEmpty)
+            #expect(session.answer == "Open Calculator" && session.draft.isEmpty)
+        }
+    }
+
+    @Test func stopCancelsQueuedAction() async {
+        await isolated { store in
+            let session = ComposerSession(run:{ _ in Issue.record("Action after stop"); throw CancellationError() },
+                                          respond:{ _,_,_ in Issue.record("Unexpected model request"); return nil })
+            session.draft = "Open Calculator"
+            session.send(store)
+            session.stop()
+            await Task.yield()
+            #expect(session.draft == "Open Calculator" && !session.busy)
+        }
+    }
+
+    @Test func lostConnectionRetainsTextAndNotice() async {
+        await isolated { store in
+            let session = ComposerSession(respond:{ _,_,delta in
+                delta("click",10)
+                throw URLError(.networkConnectionLost)
+            })
+            let world = SimulatedDesktop()
+            session.injectedWorld = world
+            session.draft = "Explain gravity"
+            session.send(store)
+            await session.waitForTask()
+            #expect(session.connectionIssue == "Connection lost")
+            #expect(session.draft == "Explain gravity")
+            session.expand(true)
+            #expect(session.answer.isEmpty && !session.notice.isEmpty && world.performed.isEmpty)
+        }
+    }
+}
+#endif

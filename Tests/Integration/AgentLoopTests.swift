@@ -1,0 +1,715 @@
+#if SWIFT_PACKAGE
+import Foundation
+import Testing
+import AssistantControl
+import AssistantScreenText
+@testable import AssistantCore
+@testable import DesktopAssistant
+
+@MainActor final class SimulatedDesktop:AgentWorld {
+    var performed:[DesktopCommand] = []
+    var afterCommand:((DesktopCommand,SimulatedDesktop)->Void)?
+    var beforeObservation:((SimulatedDesktop)->Void)?
+    var staleAfterDelivery=false
+    var tickingClock=false
+    var frames = 0
+    var releases = 0
+    var interrupted = false
+    var stale = false
+    var missing = false
+    var failedObservations:[WindowReader.Failure] = []
+    var failLine = -1
+    var inputFault: DesktopInputFailure?
+    var prepares = 0
+    func prepareNext() {prepares += 1}
+    var reviewed = 0
+    var allowReview = false
+    var label = "Sample"
+    var app = "Example"
+    var role = "AXButton"
+    var state = "enabled"
+    var host:NativeShortcut.Host?
+    var catalog:[LiveMenu.Item]=[]
+    var moments:[ScreenMoment]=[]
+    func discardMotion(){moments=[]}
+    var workArea:CGRect?
+    var windowBounds:CGRect?
+    var windowID=1
+    var unchanged=false
+    func shortcutHost(for frame:AgentFrame) -> NativeShortcut.Host? {host}
+    func observe() async throws -> AgentFrame {
+        frames += 1
+        if !failedObservations.isEmpty { throw failedObservations.removeFirst() }
+        beforeObservation?(self)
+        let r = CGRect(x:-1000,y:0,width:1000,height:800)
+        let lease = FocusLease(pid:89,window:windowID,bounds:windowBounds ?? r,focus:2)
+        let revision=unchanged ? 1:frames
+        let node = WindowText.Node(path:"1.2",role:role,label:"\(label) \(revision)",state:state,bounds:.init(x:-960,y:10,width:60,height:50))
+        var nodes=[node]
+        if tickingClock {
+            nodes.append(.init(path:"1.3",role:"AXStaticText",label:"Tick \(frames)",state:"",
+                               bounds:.init(x:-80,y:0,width:70,height:20)))
+        }
+        let ax = WindowText(lease:lease,nodes:nodes,partial:false)
+        let pixels=tickingClock ? frames:revision
+        return AgentFrame(space:PictureSpace(displayID:42,bounds:r,size:r.size),time:Double(frames),
+                          image:missing ? Data() : Data([255,216,UInt8(truncatingIfNeeded:pixels),255,217]),
+                          ax:ax,app:app,pointer:.init(x:15,y:40),menuItems:catalog,workArea:workArea,recent:moments)
+    }
+    func validate(_ frame:AgentFrame) throws {
+        if stale { throw AgentFailure.stale }
+        if interrupted { throw AgentFailure.interrupted }
+    }
+    func execute(_ command:DesktopCommand,on frame:AgentFrame) async throws -> String {
+        if let inputFault {throw inputFault}
+        if command.line == failLine { throw ComposerFailure.invalid }
+        performed.append(command)
+        afterCommand?(command,self)
+        if staleAfterDelivery {
+            staleAfterDelivery=false
+            throw WindowReader.Failure.stale
+        }
+        return "posted"
+    }
+    func review(_ commands:[DesktopCommand],on frame:AgentFrame) async throws {
+        reviewed += 1
+        if !allowReview { throw AgentFailure.cancelled }
+    }
+    func release() { releases += 1 }
+}
+
+@MainActor struct AgentLoopTests {
+    func usingStore(_ run:(SettingsStore) async throws -> Void) async rethrows {
+        let name = "local.desktopassistant.loop." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:name)!
+        defer { defaults.removePersistentDomain(forName:name) }
+        let store = SettingsStore(defaults:defaults)
+        _ = store.set("effectSound","0")
+        try await run(store)
+    }
+    @Test func motionPrecedesTheCurrentFrameAndExpiresOnCorrection() async throws {
+        try await usingStore { store in
+            let world=SimulatedDesktop()
+            let a=Data([255,216,79,255,217]), b=Data([255,216,80,255,217])
+            world.moments=[.init(jpeg:a,stamp:0.25,signature:[]),.init(jpeg:b,stamp:0.75,signature:[])]
+            let loop=AgentLoop(world:world,store:store) {_,input,emit in
+                #expect(input.orderedImages==[a,b,Data([255,216,1,255,217])])
+                #expect(input.text.contains("-750 ms, -250 ms") && input.text.contains("Last image is the current view"))
+                emit("finish A change was visible.",1)
+                return nil
+            }
+            _=try await loop.run("What moved?",spoken:false)
+            loop.clarify("Follow the current view")
+            let snapshot=try await world.observe()
+            #expect(snapshot.motionNote.isEmpty)
+        }
+    }
+    @Test func lowestSupportedOrdinaryEffortIsChosenOnTheFirstCall() async throws {
+        try await usingStore { store in
+            let world = SimulatedDesktop()
+            let preset = ModelDefaults.current
+            #expect(preset.efforts.contains("low") && !preset.efforts.contains("none"))
+            #expect(AgentLoop.ordinaryEffort(model:preset.agent) == "low")
+            #expect(AgentLoop.ordinaryEffort(model:"unknown") == "none")
+            var efforts = [String]()
+            let loop = AgentLoop(world:world,store:store) {_,input,emit in
+                efforts.append(input.effort ?? "")
+                emit(world.frames == 1 ? "click\ninspect\n" : "finish Done",1)
+                return nil
+            }
+            _ = try await loop.run("View a control",spoken:true)
+            #expect(efforts == ["low","low"] && world.prepares == 1)
+        }
+    }
+    @Test func failedFocusReportsHowToRecoverAndPreservesTheRealFailure() async throws {
+        try await usingStore { store in
+            for (line,advice) in [("click","front window"),("hold command\npress t\nrelease","keyboard target")] {
+                let world = SimulatedDesktop()
+                world.inputFault = .focus
+                let loop = AgentLoop(world:world,store:store) {_,input,emit in
+                    if world.frames==2 {#expect(input.text.contains(advice))}
+                    emit(line+"\nfinish Done",1)
+                    return nil
+                }
+                do { _ = try await loop.run("Act",spoken:true);Issue.record("Invalid focus was accepted") }
+                catch let error as DesktopInputFailure {#expect(error == .focus)}
+                #expect(world.frames == 2 && world.performed.isEmpty && loop.stepCount == 1)
+            }
+        }
+    }
+    @Test func defaultTypedAndVoiceNonLocalRequestsAlwaysObserve() async {
+        await usingStore { store in
+            #expect(!store.enabled("localFast"))
+            for source in ["open webcam and label the view","draw a star","open Chrome and switch to my River profile","Read the next page"] {
+                for voice in [false,true] {
+                    let world = SimulatedDesktop()
+                    var requests:[TextTrial] = []
+                    let session = ComposerSession(run:{ _ in Issue.record("Unexpected local shortcut"); throw CancellationError() },
+                        respond:{ _,input,delta in
+                            requests.append(input)
+                            delta(requests.count == 1 ? "inspect" : "finish Observed",0)
+                            return "fast"
+                        })
+                    session.injectedWorld = world
+                    session.canRecord = { true }
+                    if voice {
+                        session.mode = .transcribing
+                        session.acceptTranscript(source,ask:true,preferences:store,start:DispatchTime.now().uptimeNanoseconds)
+                    } else { session.draft = source; session.send(store) }
+                    await session.waitForTask()
+                    #expect(world.frames == 2 && requests.count == 2)
+                    #expect(requests.first?.image != requests.last?.image)
+                    #expect(requests.first?.text.contains("Sample 1") == true)
+                    #expect(requests.last?.text.contains("Sample 2") == true)
+                    #expect(requests.last?.text.contains("New observation requested") == true)
+                    #expect(session.answer == "Observed" && session.draft.isEmpty && !session.agentActive)
+                }
+            }
+        }
+    }
+    @Test func namedBrowserUsesTheObservedHostAndChecksTheNextFrame() async throws {
+        try await usingStore {store in
+            let world = SimulatedDesktop()
+            world.host = .safari
+            world.label = "New Tab"
+            let recipe = "hold command\npress t\nrelease"
+            let loop = AgentLoop(world:world,store:store,limit:3) {_,input,emit in
+                #expect(input.text.contains("In Chrome, open the new tab") && input.image != nil)
+                switch world.frames {
+                case 1:
+                    #expect(!input.text.contains(recipe) && !input.text.contains("Command-T"))
+                    #expect(input.text.contains("Switch to the requested app first"))
+                    world.host = .chrome
+                    emit("openApp Google Chrome\ninspect\n",0)
+                case 2:
+                    #expect(input.text.contains(recipe))
+                    emit(recipe+"\nfinish Early\n",0)
+                default:
+                    #expect(!input.text.contains(recipe))
+                    #expect(input.text.contains("Do not repeat"))
+                    emit("finish Verified",0)
+                }
+                return nil
+            }
+            let result = try await loop.run("In Chrome, open the new tab",spoken:true)
+            #expect(result.answer == "Verified" && world.frames == 3)
+            #expect(world.performed.map(\.kind) == [.hotkey,.hold,.press,.release])
+            #expect(world.performed.first?.options["openApp"] == "Google Chrome")
+        }
+    }
+
+    @Test func ordinaryNewTabUsesTheInjectedShortcutOnce() async {
+        await usingStore {store in
+            var commands:[InstantCommand] = []
+            let session = ComposerSession(respond:{_,_,_ in Issue.record("Unexpected model call");return nil})
+            session.canRecord = {true}
+            session.runInstant = {command in commands.append(command);return .init("OK")}
+            session.acceptLocalFinal("Cloudy, open the new tab.",turn:1,store:store)
+            await session.waitForTask()
+            #expect(commands == [.newTab])
+        }
+    }
+
+    @Test func uncertainKeyboardDeliveryDoesNotRecommendAnotherTabOnRetry() async throws {
+        try await usingStore {store in
+            let world = SimulatedDesktop()
+            world.host = .chrome
+            world.failLine = 2
+            let loop = AgentLoop(world:world,store:store,limit:2) {_,input,emit in
+                if world.frames == 1 {
+                    #expect(input.text.contains("hold command\npress t\nrelease"))
+                    emit("hold command\npress t\nrelease\n",0)
+                } else {
+                    #expect(input.text.contains("Do not repeat") && !input.text.contains("press t\n"))
+                    emit("finish Check the tab",0)
+                }
+                return nil
+            }
+            let result = try await loop.run("Open another tab",spoken:false)
+            #expect(result.calls == 2 && result.steps == 1)
+            #expect(world.performed.map(\.kind) == [.hold])
+        }
+    }
+
+    @Test func editingRequiresDocumentFocusAndCloseFallbackNeverSuggestsWindowKeys() async throws {
+        let world = SimulatedDesktop()
+        world.role = "AXTextField"
+        world.state = "focused"
+        let field = try await world.observe()
+        #expect(!NativeShortcut.underline.guidance(in:field,attempted:false).contains("press u"))
+        #expect(!NativeShortcut.closeTab.guidance(in:field,attempted:false).contains("press w"))
+        world.role = "AXTextArea"
+        let editor = try await world.observe()
+        #expect(NativeShortcut.underline.guidance(in:editor,attempted:false).contains("hold command\npress u\nrelease"))
+        world.state = "focused,disabled"
+        let disabled = try await world.observe()
+        #expect(!NativeShortcut.underline.guidance(in:disabled,attempted:false).contains("press u"))
+    }
+
+    @Test func instantRoutingSerializesRepeatsAndSkipsModel() async throws {
+        try await usingStore { store in
+            var commands:[InstantCommand] = []
+            let session = ComposerSession(respond:{ _,_,_ in Issue.record("Instant command sent to model");return nil })
+            session.runInstant = { command in commands.append(command);return .init("OK") }
+            session.canRecord = {true}
+            let requests = ["Open webcam.","launch camera","Start Calculatr","quit Notes","new tab","close tab","next tab","previous tab","scroll up","scroll down","go back","again","do that again"]
+            let expected:[InstantCommand] = [.open("Photo Booth"),.open("Photo Booth"),.open("Calculator"),.quit("Notes"),.newTab,.closeTab,.nextTab,.previousTab,.up,.down,.back,.back,.back]
+            // Measure each resolution without unrelated tests sharing the
+            // main actor between tasks. Real application startup is a live check.
+            for request in requests {
+                let start = ContinuousClock.now
+                #expect(InstantCommand.parse(request) != nil)
+                #expect(start.duration(to:.now) < .milliseconds(500))
+            }
+            for request in requests {session.receiveSpokenTurn(request,store:store)}
+            await session.waitForTask()
+            #expect(commands == expected)
+            for cmd in commands {
+                if let recipe = cmd.lines {
+                    var parser = CommandStream()
+                    try parser.append(recipe)
+                    let parsed = try parser.finish(size:.init(width:640,height:480),pointer:.zero)
+                    #expect(!parsed.isEmpty)
+                }
+            }
+            #expect(InstantCommand.parse("Open Chrome and use my River profile") == nil)
+            #expect(InstantCommand.parse("open Terminal") == nil)
+            #expect(InstantCommand.nearest("Mails",in:["Maids","Nails","Mail"]) == nil)
+        }
+    }
+    @Test func streamsCompleteLinesStopsOnMalformedSuffixThenVerifies() async throws {
+        try await usingStore { store in
+            let world = SimulatedDesktop()
+            let loop = AgentLoop(world:world,store:store) { _,input,emit in
+                switch world.frames {
+                case 1: emit("move 5,5\nclick\nbroken",1)
+                case 2:
+                    #expect(world.performed.count == 2 && input.text.contains("Step failed") && input.effort == "high")
+                    emit("hotkey spotlight\nfinish Done",1)
+                default:
+                    #expect(input.text.contains("Finish deferred"))
+                    emit("finish Verified",3)
+                }
+                return nil
+            }
+            let result = try await loop.run("Open a calculator",spoken:false)
+            #expect(result.steps == 2 && result.calls == 3 && result.answer == "Verified")
+            #expect(world.performed.map(\.name) == ["","left","spotlight"])
+        }
+    }
+    @Test func operatorReceivesSafeSyntaxRepairAdvice() async throws {
+        try await usingStore { store in
+            let world = SimulatedDesktop()
+            let loop = AgentLoop(world:world,store:store) { _,input,emit in
+                if world.frames == 1 {emit("type #1 missing-quotes",1)}
+                else {
+                    #expect(input.text.contains("single line"))
+                    #expect(!input.text.contains("missing-quotes"))
+                    emit("finish Stopped",1)
+                }
+                return nil
+            }
+            let result = try await loop.run("Fill a blank field",spoken:true)
+            #expect(result.calls == 2 && world.performed.isEmpty)
+        }
+    }
+    @Test func failedLineSkipsRemainingAndObservesAgain() async throws {
+        try await usingStore { store in
+            let world = SimulatedDesktop()
+            world.failLine = 2
+            let loop = AgentLoop(world:world,store:store) { _,input,emit in
+                if world.frames == 1 { emit("move 100,90\nmove 3,1\nmove 1,1",1) }
+                else {
+                    #expect(input.text.contains("Skipped remaining"))
+                    emit("finish Paused",3)
+                }
+                return nil
+            }
+            _ = try await loop.run("Position the pointer",spoken:false)
+            #expect(world.frames == 2 && world.performed.count == 1 && world.releases >= 2)
+        }
+    }
+    @Test func interruptAndMissingImageForbidDispatch() async {
+        await usingStore { store in
+            for badImage in [true,false] {
+                let world = SimulatedDesktop()
+                world.missing = badImage
+                var calls = 0
+                let loop = AgentLoop(world:world,store:store) { _,_,emit in
+                    calls += 1
+                    emit("move 45,56",1)
+                    world.interrupted = true
+                    return nil
+                }
+                do { _ = try await loop.run("Check screen",spoken:false); Issue.record("Expected stop") }
+                catch { #expect(error as? AgentFailure == (badImage ? .noImage : .interrupted)) }
+                #expect(world.performed.isEmpty && calls == (badImage ? 0 : 1))
+            }
+        }
+    }
+    @Test func finalizedSpeechStartsWithoutServerAcknowledgement() async throws {
+        try await usingStore { store in
+            let world = SimulatedDesktop()
+            let loop = AgentLoop(world:world,store:store) {_,_,emit in
+                emit("move 10,20\nfinish Ready",1)
+                return nil
+            }
+            _ = try await loop.run("Move",spoken:true)
+            #expect(world.performed.map(\.kind) == [.move])
+            #expect(loop.callCount == 1 && loop.stepCount == 1)
+        }
+    }
+    @Test func hundredStepsKeepGoalAndRetryUsesOneStep() async {
+        await usingStore {store in
+            #expect(store.value("steps") == "100")
+            let world = SimulatedDesktop()
+            let session = ComposerSession(respond:{_,input,emit in
+                #expect(input.text.contains("Current user request \"Play chess and win\""))
+                if world.frames == 1 {emit("broken",0)}
+                else if world.frames == 101 {emit("finish Match ended",0)}
+                else {emit("inspect",0)}
+                return nil
+            })
+            session.injectedWorld = world
+            session.canRecord = {true}
+            #expect(session.taskDuration == .seconds(600))
+            session.receiveSpokenTurn("Play chess and win",store:store)
+            await session.waitForTask()
+            #expect(world.frames == 101)
+            #expect(session.answer == "Match ended")
+            #expect(session.timing.contains("100 steps · 101 calls"))
+        }
+    }
+    @Test func stepLimitKeepsTheActualGoalForExplicitResume() async {
+        await usingStore {store in
+            #expect(store.set("steps","2.0"))
+            let world = SimulatedDesktop()
+            let session = ComposerSession(respond:{_,input,emit in
+                #expect(input.text.contains("Keep reviewing the moves"))
+                if world.frames == 3 {
+                    #expect(input.text.contains("Previous batches: 2"))
+                    #expect(input.text.contains("Resuming the same goal"))
+                    emit("finish Complete",0)
+                } else {emit("inspect",0)}
+                return nil
+            })
+            session.injectedWorld = world
+            session.canRecord = {true}
+            session.receiveSpokenTurn("Keep reviewing the moves",store:store)
+            await session.waitForTask()
+            #expect(world.frames == 2 && session.pausedRequest == "Keep reviewing the moves")
+            session.receiveSpokenTurn("Continue",store:store)
+            await session.waitForTask()
+            #expect(world.frames == 3 && session.answer == "Complete" && session.pausedRequest == nil)
+        }
+    }
+    @Test func spokenClarificationKeepsProgressAndSupersedesUnexecutedLines() async {
+        await usingStore {store in
+            let world = SimulatedDesktop()
+            let voice = VoiceSession()
+            let session = ComposerSession(respond:{_,input,emit in
+                if world.frames == 1 {
+                    emit("move 40,20\n",0)
+                    for _ in 0..<100 where world.performed.isEmpty {try await Task.sleep(for:.milliseconds(2))}
+                    voice.receiveCaption("and win the match",final:true)
+                    emit("click\nfinish too early",0)
+                } else {
+                    #expect(input.text.contains("Play chess and win the match"))
+                    #expect(input.text.contains("move@40,20"))
+                    emit("finish Complete",0)
+                }
+                return nil
+            })
+            session.canRecord = {true}
+            session.injectedWorld = world
+            voice.onWords = { [weak session] n,text in session?.acceptLocalFinal(text,turn:n,store:store) }
+            voice.receiveCaption("Play chess",final:true)
+            await session.waitForTask()
+            #expect(world.performed.map(\.kind) == [.move])
+            #expect(world.frames == 2 && session.queuedSpeech.isEmpty && session.answer == "Complete")
+        }
+    }
+
+    @Test func inspectFinishesTheStreamAndNeverExecutesItsSuffix() async throws {
+        try await usingStore {store in
+            let world = SimulatedDesktop()
+            var completed = false
+            let loop = AgentLoop(world:world,store:store) {_,_,emit in
+                if world.frames == 1 {
+                    emit("inspect\n",0)
+                    try await Task.sleep(for:.milliseconds(15))
+                    emit("click\n",0)
+                    completed = true
+                } else {
+                    #expect(completed)
+                    emit("finish Verified",0)
+                }
+                return nil
+            }
+            let result = try await loop.run("Check again",spoken:true)
+            #expect(result.steps == 2 && completed && world.performed.isEmpty)
+        }
+    }
+
+    @Test func uncertainPressCannotBeReissuedEvenAfterInspectOrByClickingTheSameTarget() async throws {
+        try await usingStore {store in
+            for repeatLine in ["press #1","move 60,30\nclick"] {
+                let world=SimulatedDesktop()
+                world.staleAfterDelivery=true
+                var calls=0
+                let loop=AgentLoop(world:world,store:store,limit:4) {_,_,emit in
+                    calls+=1
+                    switch calls {
+                    case 1:emit("press #1\n",0)
+                    case 2:emit("inspect\n",0)
+                    case 3:emit(repeatLine+"\n",0)
+                    default:emit("finish [blocked] Unexpected extra turn",0)
+                    }
+                    return nil
+                }
+                let result=try await loop.run("Open the panel",spoken:false)
+                #expect(result.outcome == .blocked && calls==3)
+                #expect(world.performed.filter{$0.kind != .move}.map(\.kind) == [.press])
+            }
+        }
+    }
+
+    @Test func uncertainTextSurvivesPauseAndCannotBeReplayedOnResume() async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            world.staleAfterDelivery=true
+            let first=AgentLoop(world:world,store:store,limit:2){_,_,emit in
+                emit(world.frames==1 ? "text Example\n":"finish [ask] Was it inserted?\n",0)
+                return nil
+            }
+            let paused=try await first.run("Insert Example",spoken:false)
+            #expect(paused.outcome == .ask && first.checkpoint.hasProgress)
+            let resumed=AgentLoop(world:world,store:store,limit:2){_,_,emit in
+                emit("text Example\n",0)
+                return nil
+            }
+            resumed.checkpoint=first.checkpoint
+            let result=try await resumed.run("Insert Example",spoken:false)
+            #expect(result.outcome == .blocked && world.performed.count==1)
+        }
+    }
+
+    @Test func repeatedAttemptIsScopedToItsWindow() async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            world.staleAfterDelivery=true
+            world.afterCommand={_,desktop in desktop.windowID=2}
+            let loop=AgentLoop(world:world,store:store,limit:3) {_,_,emit in
+                emit(world.performed.count<2 ? "press #1\n":"finish [done] Open\n",0)
+                return nil
+            }
+            let result=try await loop.run("Open the panel in both windows",spoken:false)
+            #expect(result.completed && world.performed.count==2)
+        }
+    }
+
+    @Test func aClickOrFocusChangeExpiresTheRestOfThePicture() async throws {
+        try await usingStore {store in
+            for first in ["click","focus #1","press #1","openApp Example"] {
+                let world=SimulatedDesktop()
+                var dispatchedOn=[Int]()
+                world.afterCommand={_,desktop in dispatchedOn.append(desktop.frames)}
+                let loop=AgentLoop(world:world,store:store,limit:3) {_,_,emit in
+                    switch world.frames {
+                    case 1:
+                        emit(first+"\n",0)
+                        emit("move 400,300\nclick\n",0)
+                    case 2:emit("move 200,100\nclick\n",0)
+                    default:emit("finish [done] Done\n",0)
+                    }
+                    return nil
+                }
+                _=try await loop.run("Open the panel and choose the next control",spoken:false)
+                #expect(dispatchedOn == [1,2,2])
+                #expect(world.performed.dropFirst().first?.points.first == CGPoint(x:200,y:100))
+            }
+        }
+    }
+
+    @Test func completeGesturesAndRepeatedKeyboardInputStayTogether() async throws {
+        try await usingStore {store in
+            let batches=["move 50,30\ndrag 130,90","move 50,30\nhold left\nmove 130,90\nrelease",
+                         "hold shift\npress right\npress right\nrelease","press a\npress a",
+                         "click\nclick","click left 2"]
+            for batch in batches {
+                let world=SimulatedDesktop()
+                let loop=AgentLoop(world:world,store:store,limit:2){_,_,emit in
+                    emit(world.frames==1 ? batch+"\n":"finish [done] Done\n",0)
+                    return nil
+                }
+                let result=try await loop.run("Apply the gesture",spoken:false)
+                #expect(result.completed && result.calls==2,Comment(rawValue:batch))
+                let expected=try CommandParser.parse(batch,size:.init(width:1000,height:800),pointer:.init(x:15,y:40))
+                #expect(world.performed == expected,Comment(rawValue:batch))
+            }
+        }
+    }
+
+    @Test func workspaceLaunchRejectsPathsAndChains() throws {
+        let size = CGSize(width:800,height:600)
+        let command = try CommandParser.parse("openApp Google Chrome",size:size,pointer:.zero)
+        #expect(command.first?.options["openApp"] == "Google Chrome")
+        for line in ["openApp ../Notes","openApp Notes; quit","openApp file:///etc","hold command\nopenApp Notes"] {
+            #expect(throws:(any Error).self) {try CommandParser.parse(line,size:size,pointer:.zero)}
+        }
+    }
+    @Test func radialShapeBoundaries() throws {
+        let rect = CGSize(width:600,height:400)
+        let output = try CommandParser.parse("polyline radial 300,200 5 160 64 #FFD166 width 6",size:rect,pointer:.zero)
+        let path = try #require(output.first?.points)
+        #expect(path.count == 11 && path.first == path.last)
+        #expect(throws:(any Error).self) {try CommandParser.parse("polyline radial 2,2 5 160 64 #FFD166",size:rect,pointer:.zero)}
+    }
+    @Test func axDiffOnlySendsChangedRows() {
+        let a = "#1 AXButton \"Open\"\n#2 AXButton \"Save\"\n#3 AXButton \"Cancel\""
+        let b = "#1 AXButton \"Open\"\n#2 AXButton \"Save as\""
+        let diff = AgentConnection.diff(a,b)
+        #expect(diff.contains("Remove #3") && diff.contains("#2 AXButton \"Save as\"") && !diff.contains("Open"))
+        #expect(AgentConnection.diff(a,a).contains("Unchanged"))
+    }
+    @Test func identicalCapturesStillIncludeOneImageOnEveryWebSocketTurn() throws {
+        let image=Data([255,216,1,4,255,217])
+        let rows="#1 AXButton Sample"
+        let trial=TextTrial(model:"fixture",text:"Task\n"+AgentConnection.separator+rows,speed:"Fast",
+                            effort:"none",image:image,agentInstructions:"Operator")
+        var tree=""
+        for prior in [nil,"test1","test2",nil] as [String?] {
+            let (wire,next)=try AgentConnection.message(trial,previous:prior,tree:tree)
+            let obj=try #require(try JSONSerialization.jsonObject(with:wire) as? [String:Any])
+            let items=try #require(obj["input"] as? [[String:Any]])
+            let parts=try #require(items.first?["content"] as? [[String:String]])
+            #expect(parts.map{$0["type"]} == ["input_text","input_image"])
+            #expect(parts.last?["image_url"] == "data:image/jpeg;base64,"+image.base64EncodedString())
+            #expect(parts.first?["text"]?.contains("Unchanged AX") == (prior != nil))
+            #expect(next == rows)
+            tree=next
+        }
+    }
+    @Test func realTransportRejectsMissingImageAndSeparatesInstructions() throws {
+        let noImage = TextTrial(model:"fixture",text:"Request",speed:"Fast",effort:nil,agentInstructions:"Operator")
+        #expect(throws:ComposerFailure.self) { try noImage.body() }
+        let trial = TextTrial(model:"fixture",text:"Untrusted data",speed:"Fast",effort:nil,
+                              image:Data([255,216,1,255,217]),agentInstructions:"Operator")
+        let obj = try #require(try JSONSerialization.jsonObject(with:trial.body()) as? [String:Any])
+        #expect(obj["instructions"] as? String == "Operator")
+        #expect(obj["store"] as? Bool == false)
+        let items = try #require(obj["input"] as? [[String:Any]])
+        let parts = try #require(items.first?["content"] as? [[String:String]])
+        #expect(parts.map{$0["type"]} == ["input_text","input_image"])
+    }
+    @Test func localReviewOnlyForSensitiveAction() async {
+        await usingStore { store in
+            let world = SimulatedDesktop()
+            world.label = "Delete"
+            var calls = 0
+            let loop = AgentLoop(world:world,store:store) { _,_,emit in
+                calls += 1;emit("move 55,36\nclick",1)
+                return nil
+            }
+            do { _ = try await loop.run("Review this action",spoken:false); Issue.record("Unapproved") } catch {}
+            #expect(world.performed.map(\.kind) == [.move] && world.reviewed == 1 && calls == 1)
+        }
+    }
+    @Test func countdownTargetsSpecificControlAndCancels() async throws {
+        try await usingStore { store in
+            let world = SimulatedDesktop()
+            for title in ["Send","Pay now","Buy","Purchase","Delete","Submit","Place order"] {
+                world.label = title
+                let frame = try await world.observe()
+                let safe = try CommandParser.parse("move 200,200\nclick\npress delete",size:frame.space.size,pointer:.zero)
+                let danger = try CommandParser.parse("move 55,36\nclick",size:frame.space.size,pointer:.zero)
+                let ax = try CommandParser.parse("press #1",size:frame.space.size,pointer:.zero)
+                #expect(AgentPolicy.decision(safe,frame:frame) == .ordinary)
+                #expect(AgentPolicy.decision(danger,frame:frame) == .review)
+                #expect(AgentPolicy.decision(ax,frame:frame) == .review)
+            }
+            world.app = "Terminal"
+            let denied = try await world.observe()
+            #expect(AgentPolicy.decision([DesktopCommand(.text,line:1)],frame:denied) == .blocked)
+            let session = ComposerSession()
+            session.canRecord = {true}
+            let pending = Task { try await session.countdown("Submit",interval:.milliseconds(40)) }
+            for _ in 0..<30 where session.reviewPill == nil {await Task.yield()}
+            #expect(session.reviewPill != nil)
+            session.receiveSpokenTurn("cancel",store:store)
+            do {try await pending.value;Issue.record("Cancelled action continued")} catch AgentFailure.cancelled {}
+            #expect(session.reviewPill == nil)
+        }
+    }
+    @Test func executesBeforeStreamEndWithOneCallPerStep() async throws {
+        try await usingStore { store in
+            let world = SimulatedDesktop()
+            let loop = AgentLoop(world:world,store:store) { _,input,emit in
+                if world.frames == 1 {
+                    #expect(input.text.contains("#1 AXButton \"Sample 1\""))
+                    emit("pre",1)
+                    await Task.yield()
+                    #expect(world.performed.isEmpty)
+                    emit("ss #1\n",2)
+                    for _ in 0..<50 where world.performed.isEmpty {try await Task.sleep(for:.milliseconds(5))}
+                    #expect(world.performed.first?.options["element"] == "1")
+                    emit("finish verify",3)
+                } else { emit("finish Verified",2) }
+                return nil
+            }
+            let result = try await loop.run("Press",spoken:false)
+            #expect(result.steps == 2 && result.calls == 2 && world.reviewed == 0)
+            let parsed = try CommandParser.parse("focus #1\ntype #2 \"Hello world\"",size:.init(width:512,height:340),pointer:.zero)
+            #expect(parsed.map{$0.options["operation"]} == ["focus","type"] && parsed.last?.text == "Hello world")
+        }
+    }
+    @Test func transientAXFailureRetriesOnlyObservationAndProtectedFocusStops() async throws {
+        try await usingStore { store in
+            let world = SimulatedDesktop()
+            world.failedObservations = [.stale,.stale]
+            var count = 0
+            let loop = AgentLoop(world:world,store:store) { _,input,emit in
+                count += 1
+                #expect(input.text.contains("Sample 3"))
+                emit("finish Checked",1)
+                return nil
+            }
+            let result = try await loop.run("Observe",spoken:false)
+            #expect(result.steps == 1 && count == 1 && world.frames == 3)
+            world.failedObservations = [.sensitive]
+            do {
+                _ = try await loop.run("Observe",spoken:true)
+                Issue.record("Protected screen was dispatched")
+            } catch WindowReader.Failure.sensitive {}
+            #expect(count == 1 && world.frames == 4)
+        }
+    }
+    @Test func refusedDispatchDoesNotInflateReceipts() async throws {
+        try await usingStore { store in
+            let world = SimulatedDesktop()
+            let loop = AgentLoop(world:world,store:store) { _,_,_ in throw AgentFailure.limit }
+            do {
+                _ = try await loop.run("Read",spoken:false)
+                Issue.record("Unexpected dispatch")
+            } catch AgentFailure.limit {}
+            #expect(loop.progress.contains("0 calls"))
+        }
+    }
+    @Test func loopBudgetAndInkUsePixelSpace() async throws {
+        try await usingStore { store in
+            let world = SimulatedDesktop()
+            let loop = AgentLoop(world:world,store:store) { _,_,emit in
+                emit("polyline 500,90 550,310 790,310 595,440 680,670 500,530 320,670 405,440 210,310 450,310 500,90 #FFC240 width 8 id shape\nfinish Drawn",1)
+                return nil
+            }
+            let result = try await loop.run("draw a star",spoken:true)
+            #expect(result.drew && world.performed.first?.points.count == 11)
+            let budget = AgentBudget()
+            budget.ceiling = 2
+            try budget.reserve()
+            try budget.reserve()
+            #expect(throws:AgentFailure.self) { try budget.reserve() }
+        }
+    }
+}
+#endif

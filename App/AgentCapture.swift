@@ -1,0 +1,172 @@
+import AppKit
+import Carbon
+import AssistantCapture
+import AssistantControl
+import AssistantCore
+import AssistantScreenText
+
+enum AgentFailure:LocalizedError,Equatable {
+    case interrupted, stale, blocked, noImage, privateInput, cancelled, limit, invalid, inactive, permissions, review, paused
+    var errorDescription:String? {
+        switch self {
+        case .interrupted: "Input changed or monitoring stopped. Cloudy released the controls."
+        case .stale: "The active window or display changed. Cloudy paused."
+        case .blocked: "Cloudy stopped before a protected action. Complete it yourself."
+        case .noImage: "I couldn’t capture the display. Nothing was sent."
+        case .privateInput: "Private input is active. Complete this step yourself."
+        case .cancelled: "Task cancelled."
+        case .limit: "Paused at the task limit. Check the result before continuing."
+        case .invalid: "I couldn’t get valid commands. No further actions were taken."
+        case .inactive: "Bring the app you want to use to the front and try again."
+        case .permissions: "Check Screen Recording, Accessibility, Input Monitoring and pointer access in Permissions."
+        case .review: "The next action needs your approval."
+        case .paused: "Task paused."
+        }
+    }
+}
+
+struct AgentFrame:Sendable {
+    let space:PictureSpace
+    let time:Double
+    let image:Data
+    let ax:WindowText
+    let app:String
+    var pointer:CGPoint
+    var menuItems:[LiveMenu.Item] = []
+    var menuComplete=true
+    var offeredMenus:[LiveMenu.Item] = []
+    var workArea:CGRect?
+    var bundleID:String?
+    var recent:[ScreenMoment]=[]
+    var motionEnabled=false
+    var motionNote:String {
+        guard !recent.isEmpty else {
+            return motionEnabled ? "Current image only. If movement matters, try sleep 250 then inspect once. If still no history, say movement couldn't be verified." : ""
+        }
+        let times=recent.map { String(Int((($0.stamp-time)*1000).rounded()))+" ms" }.joined(separator:", ")
+        return "Earlier views at "+times+". Last image is the current view at 0 ms. Act only on current coordinates. Never treat old controls as still present."
+    }
+    var layoutDescription:String {
+        guard let window=ax.lease.bounds,let area=workArea,!area.isEmpty,!window.isEmpty else {return ""}
+        func box(_ r:CGRect)->String {
+            [r.minX,r.minY,r.width,r.height].map{String(format:"%.0f",$0)}.joined(separator:",")
+        }
+        let matches=WindowPlacement.allCases.filter { placement in
+            guard let goal=WindowPlacement.target(placement,in:area,current:window) else {return false}
+            return WindowPlacement.matches(window,target:goal)
+        }.map(\.rawValue)
+        return "Window \(box(window)) in work area \(box(area)) (global x,y,w,h in points, not image pixels). Placement \(matches.isEmpty ? "custom" : matches.joined(separator:","))."
+    }
+    var text:String { LogRedactor.clean(ax.render(bounds:space.bounds,pixels:space.size,limit:3200,compact:true)) }
+    static func activeDisplay(_ displays:[CGRect], window:CGRect?, mouse:CGPoint) -> Int? {
+        if let window,!window.isEmpty {
+            let overlaps = displays.map{ d -> CGFloat in
+                let visible = d.intersection(window)
+                return visible.isEmpty ? 0 : visible.width*visible.height
+            }
+            if let area = overlaps.max(),area > 0 {
+                if let index = displays.indices.first(where:{overlaps[$0] == area && displays[$0].contains(mouse)}) { return index }
+                return overlaps.firstIndex(of:area)
+            }
+        }
+        return displays.firstIndex(where:{$0.contains(mouse)})
+    }
+}
+
+@MainActor final class AgentCapture {
+    let settings:SettingsStore
+    var longest = 1024
+    var menuGoal=""
+    let windowAccessibility = WindowAccessibilitySession()
+    var last:AgentFrame?
+    private var lastTick:ContinuousClock.Instant?
+    init(_ settings:SettingsStore) { self.settings = settings }
+
+    static func displayID(_ screen:NSScreen) -> CGDirectDisplayID? {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+    static func screen(_ space:PictureSpace) throws -> NSScreen {
+        guard let found = NSScreen.screens.first(where:{displayID($0) == space.displayID}),
+              CGDisplayBounds(space.displayID) == space.bounds else { throw AgentFailure.stale }
+        return found
+    }
+    static func foreground() throws -> NSRunningApplication {
+        guard !IsSecureEventInputEnabled() else { throw AgentFailure.privateInput }
+        return try checkedTarget(DesktopFocus.target())
+    }
+    private static func checkedTarget(_ target:NSRunningApplication?) throws -> NSRunningApplication {
+        guard !IsSecureEventInputEnabled() else {throw AgentFailure.privateInput}
+        guard let app = target,!app.isTerminated,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { throw AgentFailure.inactive }
+        guard InstantCommand.allowed(app.bundleIdentifier ?? ""),!["com.apple.loginwindow","com.apple.SecurityAgent","com.apple.Passwords",
+                "com.apple.keychainaccess","com.agilebits.onepassword7","com.1password.1password"]
+            .contains(app.bundleIdentifier ?? "") else { throw AgentFailure.privateInput }
+        return app
+    }
+    @concurrent private nonisolated static func readLease(_ pid:pid_t) async throws -> FocusLease {
+        try Task.checkCancellation()
+        let lease = try WindowReader.lease(pid:pid)
+        try Task.checkCancellation()
+        return lease
+    }
+    func validateObservation(_ frame:AgentFrame) async throws {
+        let pid = frame.ax.lease.pid
+        let current = try await Self.readLease(pid)
+        let active = try Self.checkedTarget(await DesktopFocus.observationTarget())
+        guard CGPreflightScreenCaptureAccess(),AXIsProcessTrusted() else {throw AgentFailure.permissions}
+        guard active.processIdentifier == pid, current == frame.ax.lease,CGDisplayIsActive(frame.space.displayID) != 0,
+              CGDisplayBounds(frame.space.displayID) == frame.space.bounds else {throw AgentFailure.stale}
+    }
+
+    func validate(_ frame:AgentFrame,focus:Bool = true) throws {
+        try Task.checkCancellation()
+        let active = try Self.foreground()
+        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else { throw AgentFailure.permissions }
+        guard active.processIdentifier == frame.ax.lease.pid,
+              CGDisplayIsActive(frame.space.displayID) != 0, CGDisplayBounds(frame.space.displayID) == frame.space.bounds else { throw AgentFailure.stale }
+        let current = try WindowReader.lease(pid:active.processIdentifier)
+        guard current.sameWindow(as:frame.ax.lease), !focus || current.focus == frame.ax.lease.focus
+        else { throw AgentFailure.stale }
+    }
+    func next() async throws -> AgentFrame {
+        let fps = settings.value("fpsMode") == "Fixed" ? Int(settings.value("fps")) ?? 10 : 60
+        if let lastTick {
+            try await Task.sleep(until:lastTick.advanced(by:.milliseconds(1000/max(1,min(60,fps)))),clock:.continuous)
+        }
+        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else { throw AgentFailure.permissions }
+        let application = try Self.checkedTarget(await DesktopFocus.observationTarget())
+        let pid = application.processIdentifier
+        try Task.checkCancellation()
+        windowAccessibility.select(pid)
+        let start = try await Self.readLease(pid)
+        let screens = NSScreen.screens.compactMap { screen -> (NSScreen,CGRect)? in
+            guard let id = Self.displayID(screen) else { return nil }
+            return (screen,CGDisplayBounds(id))
+        }
+        let mouse = CGEvent(source:nil)?.location ?? .zero
+        guard let index = AgentFrame.activeDisplay(screens.map{$0.1},window:start.bounds,mouse:mouse) else { throw AgentFailure.noImage }
+        let screen = screens[index].0
+        if settings.enabled("oneDisplay"),let prior = last?.space.displayID, prior != Self.displayID(screen) {
+            throw AgentFailure.stale
+        }
+        lastTick = .now
+        async let text = WindowReader.snapshot(pid:pid)
+        let query=menuGoal
+        async let commands = LiveMenu.scan(pid:pid,goal:query)
+        let shot = try await ScreenAttachment.frame(on:screen,longest:longest,
+                         quality:0.64,cursor:false)
+        let snapshot = try await text
+        guard snapshot.lease == start else { throw AgentFailure.stale }
+        let space = PictureSpace(displayID:shot.id,bounds:shot.bounds,size:shot.size)
+        let position = space.picture(mouse)
+        let pointer = space.contains(position) ? position : CGPoint(x:space.size.width/2,y:space.size.height/2)
+        let area=WindowPlacement.visibleArea(display:space.bounds,screen:screen.frame,visible:screen.visibleFrame)
+        let inventory = await commands
+        let value = AgentFrame(space:space,time:shot.time,image:shot.jpeg,ax:snapshot,
+                       app:application.localizedName ?? "Active application",pointer:pointer,
+                       menuItems:inventory.items,menuComplete:inventory.complete,workArea:area,bundleID:application.bundleIdentifier)
+        try await validateObservation(value)
+        last = value
+        return value
+    }
+}

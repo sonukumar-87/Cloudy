@@ -1,0 +1,278 @@
+import Foundation
+import AssistantControl
+import AssistantScreenText
+
+/// Short-lived evidence of the last action. No screenshot, caption or AX
+/// label is persisted. A change is a reason to inspect, never proof by itself.
+struct AgentEvidence:Sendable {
+    /// Only unresolved attempts survive in the checkpoint. Use a window-relative
+    /// AX path instead of the transient row number. Never store typed content.
+    struct Attempt:Hashable,Sendable {
+        private let pid:pid_t
+        private let window:Int
+        private let operation:Int
+
+        init?(_ command:DesktopCommand,frame:AgentFrame,pointer:CGPoint,held:Set<String>) {
+            guard [.click,.confirm,.drag,.press,.hotkey,.text,.scroll,.hold].contains(command.kind) else {return nil}
+            pid=frame.ax.lease.pid
+            window=frame.ax.lease.window
+            var hash=Hasher()
+            let node=AgentEvidence.target(command,frame:frame,pointer:pointer)
+            let point=command.points.first ?? pointer
+            if let id=command.options["menu"],
+               let item=try? LiveMenu.select(id,in:frame.offeredMenus,pid:frame.ax.lease.pid) {
+                hash.combine("menu")
+                hash.combine(item.path)
+            } else if command.kind == .text {
+                hash.combine("text")
+                // Explicit and unnumbered text may be the same retry.
+                hash.combine(command.text)
+            } else if command.options["operation"]=="press" || command.kind == .confirm ||
+                        (command.kind == .click && command.name=="left") {
+                hash.combine("activate")
+                if let node {
+                    hash.combine(node.path)
+                    hash.combine(node.role)
+                } else {
+                    let hit=frame.space.global(point)
+                    hash.combine(hit.x)
+                    hash.combine(hit.y)
+                }
+            } else {
+                hash.combine(command.kind.rawValue)
+                hash.combine(command.name)
+                hash.combine(command.options["operation"])
+                hash.combine(command.options["openApp"]?.lowercased())
+                hash.combine(command.options["window"])
+                hash.combine(node?.path)
+                hash.combine(held)
+                if AgentPolicy.targetsPointer(command) || command.kind == .scroll {
+                    let start=frame.space.global(pointer), end=frame.space.global(point)
+                    hash.combine(start.x)
+                    hash.combine(start.y)
+                    hash.combine(end.x)
+                    hash.combine(end.y)
+                    if command.kind == .scroll {hash.combine(command.numbers)}
+                }
+            }
+            operation=hash.finalize()
+        }
+    }
+
+    private static func target(_ command:DesktopCommand,frame:AgentFrame,pointer:CGPoint)->WindowText.Node? {
+        if let raw=command.options["element"],let n=Int(raw),n>0,n<=frame.ax.nodes.count {
+            return frame.ax.nodes[n-1]
+        }
+        return AgentPolicy.target(command,frame:frame,pointer:pointer)
+    }
+
+    enum Finding:Equatable {
+        case changed, unchanged, placementVerified, placementMissed, differentWindow
+        var prompt:String {
+            switch self {
+            case .changed:"The screen changed. Check whether the requested outcome is visible."
+            case .unchanged:"No change in the picture or AX state relevant to the target. Do not repeat the same input or claim a visible effect. Inspect the target and choose another method if needed."
+            case .placementVerified:"The same window now matches the requested bounds. Do not resize again."
+            case .placementMissed:"The same window has different bounds from the requested placement. Do not claim success. Check constraints or use a different method."
+            case .differentWindow:"A different window is active. The placement of the original window is unverified."
+            }
+        }
+        var contradictsLayout:Bool {self == .placementMissed || self == .differentWindow}
+    }
+    private let lease:FocusLease
+    private let image:Int
+    private let tree:Int
+    private let targetPath:String?
+    private let layout:CGRect?
+    private let menuID:Int?
+    private let checked:Bool?
+    private let menuPath:[String]?
+    private let expectedApp:String?
+    private let expectedDisplay:UInt32
+    private let uncertain:Bool
+
+    init?(command:DesktopCommand,frame:AgentFrame,pointer:CGPoint?=nil,uncertain:Bool=false,endedGesture:Bool=false) {
+        guard endedGesture || [.click,.confirm,.drag,.press,.hotkey,.text,.scroll].contains(command.kind) else {return nil}
+        lease=frame.ax.lease
+        expectedDisplay=frame.space.displayID
+        expectedApp=command.options["openApp"].flatMap(InstalledApp.resolve).flatMap {Bundle(url:$0)?.bundleIdentifier}
+        self.uncertain=uncertain
+        let target=Self.target(command,frame:frame,pointer:pointer ?? frame.pointer)
+        targetPath=target?.path
+        image=target == nil ? Self.fingerprint(frame.image) : 0
+        tree=Self.structure(frame.ax,target:target?.path)
+        if let raw=command.options["window"],let placement=WindowPlacement(rawValue:raw),
+           let area=frame.workArea,let bounds=frame.ax.lease.bounds {
+            layout=WindowPlacement.target(placement,in:area,current:bounds)
+        } else {layout=nil}
+        let menu=command.options["menu"].flatMap { try? LiveMenu.select($0,in:frame.offeredMenus,pid:frame.ax.lease.pid) }
+        menuID=menu?.identity
+        menuPath=menu?.path
+        checked=menu?.checked
+    }
+    /// A finish declaration is conditional. Accept only a single operation
+    /// followed by this exact terminal line, never an arbitrary answer,
+    /// a partly delivered stream, a compound batch or a later observation.
+    static func requestsVerification(_ raw:String)->Bool {
+        guard raw.utf8.count<=360 else {return false}
+        let lines=raw.split(whereSeparator:\.isNewline).map{$0.trimmingCharacters(in:.whitespaces)}
+        return lines.count==2 && lines.last=="finish [verify]"
+    }
+
+    static func hasMoreSteps(_ goal:String)->Bool {
+        let connectors:Set<Substring> = ["and","then","also","after","before","afterwards"]
+        return goal.lowercased().split(whereSeparator:{!$0.isLetter}).contains(where:connectors.contains)
+    }
+
+    /// Match the entire instruction. A correct intermediate action can still
+    /// leave work outstanding. Unknown wording goes back to the planner.
+    func coversGoal(_ goal:String,command:DesktopCommand,frame:AgentFrame,localMenu:Int?)->Bool {
+        if let number=command.options["menu"],let id=Int(number) {
+            if localMenu==id {return true}
+            if LiveMenu.direct(goal,catalog:frame.menuItems,offered:frame.offeredMenus,
+                               pid:lease.pid,app:frame.app)==id {return true}
+            guard var words=NativeShortcut.words(goal),let label=menuPath?.last,
+                  let before=checked,let verb=words.first else {return false}
+            if words.starts(with:["turn",before ? "off":"on"]) {words.removeFirst(2)}
+            else if verb=="toggle" || (before ? ["hide","disable"]:["show","enable"]).contains(verb) {words.removeFirst()}
+            else {return false}
+            if words.first=="the" {words.removeFirst()}
+            return words.joined(separator:" ")==label.lowercased() &&
+                frame.menuItems.filter{$0.offered && $0.label.lowercased()==label.lowercased()}.count==1
+        }
+        if let expectedApp,var words=NativeShortcut.words(goal),
+           let verb=words.first,["open","launch","start"].contains(verb) {
+            words.removeFirst()
+            if words.first=="up" {words.removeFirst()}
+            if words.first=="the" {words.removeFirst()}
+            if words.last=="app" {words.removeLast()}
+            let name=words.joined(separator:" ")
+            let camera=["camera","webcam","web cam","photobooth"].contains(name)
+            guard let app=InstalledApp.resolve(camera ? "Photo Booth":name) else {return false}
+            return Bundle(url:app)?.bundleIdentifier==expectedApp
+        }
+        guard let raw=command.options["window"],layout != nil,
+              var words=NativeShortcut.words(goal) else {return false}
+        let verbs=["move","put","place","position","fit","tile","snap","resize","make"]
+        if let first=words.first,verbs.contains(first) {words.removeFirst()}
+        let filler:Set<String> = ["this","the","it","my","current","active","window","tab","to","on","in","of","screen","display"]
+        let parts=words.filter{!filler.contains($0)}.joined(separator:" ").replacingOccurrences(of:"-",with:" ")
+        let direction=raw.replacingOccurrences(of:"-",with:" ")
+        switch raw {
+        case "center":return ["center","centre","middle"].contains(parts)
+        case "fill":return ["fill","maximize","maximise"].contains(parts)
+        case "left","right","top","bottom":return [direction,direction+" half",direction+" side"].contains(parts)
+        default:return [direction,direction+" corner",direction+" quarter"].contains(parts)
+        }
+    }
+
+    func awaitingMark(in frame:AgentFrame)->Bool {
+        menuID != nil && frame.space.displayID==expectedDisplay && frame.ax.lease.pid==lease.pid &&
+            frame.ax.lease.window==lease.window && confirmedResult(in:frame)==nil
+    }
+    func confirmedResult(in frame:AgentFrame)->String? {
+        if let expectedApp {
+            guard frame.bundleID==expectedApp,frame.ax.lease.window != 0 else {return nil}
+            return "App opened"
+        }
+        guard frame.space.displayID==expectedDisplay,frame.ax.lease.pid==lease.pid,
+              frame.ax.lease.window==lease.window,lease.window != 0 else {return nil}
+        if let layout,let current=frame.ax.lease.bounds,WindowPlacement.matches(current,target:layout) {
+            return "Window positioned"
+        }
+        if let menuID,let checked,
+           let match=frame.menuItems.first(where:{$0.pid==lease.pid && $0.identity==menuID && $0.path==menuPath && $0.offered}),
+           checked != match.checked {
+            return match.checked ? "Turned on" : "Turned off"
+        }
+        return nil
+    }
+    private static func fingerprint(_ data:Data)->Int {
+        var hash=Hasher()
+        data.withUnsafeBytes { (buffer:UnsafeRawBufferPointer) in hash.combine(bytes:buffer) }
+        return hash.finalize()
+    }
+    private static func structure(_ ax:WindowText,target:String?)->Int {
+        var hash=Hasher()
+        for row in ax.nodes {
+            // A clock, spinner or caret elsewhere is not evidence for a
+            // specific AX action. Keep changes to the target and new controls.
+            if let target,row.path != target {
+                if row.role != "AXStaticText" {
+                    hash.combine(row.path)
+                    hash.combine(row.role)
+                }
+                continue
+            }
+            hash.combine(row.path)
+            hash.combine(row.role)
+            hash.combine(row.label)
+            hash.combine(row.state)
+            hash.combine(row.bounds?.minX)
+            hash.combine(row.bounds?.minY)
+            hash.combine(row.bounds?.width)
+            hash.combine(row.bounds?.height)
+        }
+        return hash.finalize()
+    }
+    func compare(to frame:AgentFrame)->Finding {
+        if let layout {
+            guard expectedDisplay==frame.space.displayID,lease.pid==frame.ax.lease.pid,lease.window==frame.ax.lease.window,
+                  let current=frame.ax.lease.bounds else {return .differentWindow}
+            return WindowPlacement.matches(current,target:layout) ? .placementVerified : .placementMissed
+        }
+        if lease != frame.ax.lease {return .changed}
+        if menuID != nil,confirmedResult(in:frame) != nil {return .changed}
+        let sameImage=targetPath != nil || image==Self.fingerprint(frame.image)
+        return sameImage && tree==Self.structure(frame.ax,target:targetPath) ? .unchanged : .changed
+    }
+    func wouldRepeat(_ command:DesktopCommand,frame:AgentFrame)->Bool {
+        guard let menuID,let number=command.options["menu"],
+              let next=try? LiveMenu.select(number,in:frame.offeredMenus,pid:frame.ax.lease.pid),
+              next.identity==menuID,lease.pid==frame.ax.lease.pid,lease.window==frame.ax.lease.window else {return false}
+        return uncertain || compare(to:frame) == .unchanged
+    }
+}
+
+struct AgentConclusion:Equatable,Sendable {
+    enum Kind:String,Sendable {case done,already,answer,ask,blocked,legacy}
+    let kind:Kind
+    let message:String
+    init(_ raw:String) {
+        let line=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+        let head=line.prefix(while:{!$0.isWhitespace})
+        if head.first=="[",head.last=="]",let typed=Kind(rawValue:String(head.dropFirst().dropLast()).lowercased()),typed != .legacy {
+            kind=typed
+            message=String(line.dropFirst(head.count)).trimmingCharacters(in:.whitespaces)
+        } else {
+            kind=line.hasSuffix("?") ? .ask : .legacy
+            message=line
+        }
+    }
+    func conflict(finding:AgentEvidence.Finding?,acted:Bool,partial:Bool=false,missingProof:Bool=false)->String? {
+        if kind == .blocked || kind == .ask {return nil}
+        if let finding,finding.contradictsLayout {
+            return finding == .placementMissed ? "The window didn’t reach the requested size." : "I couldn’t verify that window’s position."
+        }
+        if partial {return "I couldn’t verify the whole request."}
+        if missingProof {return "I couldn’t verify the last action."}
+        if kind == .done && !acted {return "No action ran."}
+        if finding == .unchanged && (kind == .done || kind == .legacy || kind == .already) {return "I couldn’t verify a change on screen."}
+        return nil
+    }
+}
+
+/// Keep both instructions and trailing limits when shortening recent context.
+/// The current request and its last full voice turn remain intact.
+enum AgentContext {
+    static func excerpt(_ text:String,bytes:Int) -> String {
+        guard text.utf8.count>bytes else {return text}
+        guard bytes>12 else {return ""}
+        let cut=" … "
+        let count=(bytes-cut.utf8.count)/2
+        var head=text.utf8.prefix(count),tail=text.utf8.suffix(count)
+        while String(bytes:head,encoding:.utf8)==nil && !head.isEmpty {head=head.dropLast()}
+        while String(bytes:tail,encoding:.utf8)==nil && !tail.isEmpty {tail=tail.dropFirst()}
+        return String(decoding:head,as:UTF8.self)+cut+String(decoding:tail,as:UTF8.self)
+    }
+}

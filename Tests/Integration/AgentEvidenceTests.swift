@@ -1,0 +1,289 @@
+#if SWIFT_PACKAGE
+import Foundation
+import Testing
+import AssistantControl
+@testable import AssistantCore
+@testable import DesktopAssistant
+
+@MainActor struct AgentEvidenceTests {
+    @Test func aSinglePlacementCanFinishFromANewPictureWithoutAnotherPaidTurn() async throws {
+        try await AgentLoopTests().usingStore {store in
+            for split in 1...33 {
+                let world=SimulatedDesktop()
+                world.workArea = .init(x:-1000,y:0,width:1000,height:800)
+                let loop=AgentLoop(world:world,store:store,limit:1){_,_,emit in
+                    let plan="window right\nfinish [verify]\n"
+                    emit(String(plan.prefix(split)),0)
+                    world.windowBounds = .init(x:-500,y:0,width:500,height:800)
+                    emit(String(plan.dropFirst(split)),0)
+                    return nil
+                }
+                let result=try await loop.run("Move this to the right half",spoken:true)
+                #expect(result.completed && result.answer=="Window positioned")
+                #expect(result.steps==1 && result.calls==1 && world.frames==2)
+                #expect(world.performed.count==1)
+            }
+        }
+    }
+
+    @Test func aVerificationDeclarationNeverCompletesAnUnobservedOrDifferentGoal() async throws {
+        try await AgentLoopTests().usingStore {store in
+            // An extra line after finish in the same received chunk makes
+            // the entire chunk invalid before it can post even one action.
+            for (reply,expected) in [("window left\nfinish [verify]\n",1),("window left\nclick\nfinish [verify]\n",1),
+                          ("window left\nfinish [verify]\nclick\n",0),("window left\nfinish [verify] take my word for it\n",1)] {
+                let world=SimulatedDesktop()
+                world.workArea = .init(x:-1000,y:0,width:1000,height:800)
+                var dispatched=0
+                let loop=AgentLoop(world:world,store:store){_,_,emit in
+                    dispatched+=1
+                    if dispatched==1 {
+                        if !AgentEvidence.requestsVerification(reply) {
+                            world.windowBounds = .init(x:-1000,y:0,width:500,height:800)
+                        }
+                        emit(reply,0)
+                    } else {emit("finish [blocked] Other condition unresolved",0)}
+                    return nil
+                }
+                let result=try await loop.run("Fit the window on the left",spoken:true)
+                #expect(!result.completed && result.calls==2 && world.performed.count==expected,Comment(rawValue:reply))
+            }
+        }
+    }
+
+    @Test func aVerifiedPlacementAloneCannotCompleteADifferentOrCompoundGoal() async throws {
+        try await AgentLoopTests().usingStore {store in
+            for goal in ["Put this on the right half","Move left and open the panel",
+                         "Put the window on the left. Open the panel","Do not move this left"] {
+                let world=SimulatedDesktop()
+                world.workArea = .init(x:-1000,y:0,width:1000,height:800)
+                let loop=AgentLoop(world:world,store:store,limit:2){_,_,emit in
+                    if world.frames==1 {
+                        world.windowBounds = .init(x:-1000,y:0,width:500,height:800)
+                        emit("window left\nfinish [verify]\n",0)
+                    } else {emit("finish [done] All done\n",0)}
+                    return nil
+                }
+                let result=try await loop.run(goal,spoken:false)
+                #expect(result.outcome == .blocked && result.calls==2,Comment(rawValue:goal))
+                #expect(world.performed.count==1 && world.frames==2)
+            }
+        }
+    }
+
+    @Test func intermediatePlacementReusesItsFreshObservationAndContinues() async throws {
+        try await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            world.workArea = .init(x:-1000,y:0,width:1000,height:800)
+            let loop=AgentLoop(world:world,store:store,limit:3){_,input,emit in
+                switch world.frames {
+                case 1:
+                    world.windowBounds = .init(x:-1000,y:0,width:500,height:800)
+                    emit("window left\nfinish [verify]\n",0)
+                case 2:
+                    #expect(input.text.contains("intermediate action"))
+                    emit("press #1\n",0)
+                default:emit("finish [done] Panel open\n",0)
+                }
+                return nil
+            }
+            let result=try await loop.run("Move left then open the panel",spoken:false)
+            #expect(result.completed && result.calls==3 && result.answer=="Panel open")
+            #expect(world.performed.map(\.kind) == [.hotkey,.press])
+        }
+    }
+
+    @Test func unrelatedClockAndPixelChangesCannotVerifyAnUnchangedButton() async throws {
+        try await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            world.unchanged=true
+            world.tickingClock=true
+            let loop=AgentLoop(world:world,store:store,limit:2){_,_,emit in
+                emit(world.frames==1 ? "press #1\n":"finish [done] Open\n",0)
+                return nil
+            }
+            let result=try await loop.run("Open the panel",spoken:false)
+            #expect(result.outcome == .blocked && result.calls==2)
+            #expect(world.frames==3 && world.performed.count==1)
+        }
+    }
+
+    @Test func watchTheRequestedCheckmarkEvenWhenUnrelatedPixelsChange() async throws {
+        try await AgentLoopTests().usingStore {store in
+            for settles in [true,false] {
+                let world=SimulatedDesktop()
+                world.unchanged=true
+                world.tickingClock=true
+                world.beforeObservation={desktop in
+                    desktop.catalog=[LiveMenu.Item(pid:89,indices:[3,1],path:["View","Grid"],binding:nil,
+                        checked:settles && desktop.frames>=3,identity:12,enabled:true)]
+                }
+                let loop=AgentLoop(world:world,store:store,limit:2){_,_,emit in
+                    emit(world.frames==1 ? "menu #1\nfinish [verify]\n":"finish [done] Grid on\n",0)
+                    return nil
+                }
+                let result=try await loop.run("Show grid",spoken:false)
+                #expect(world.frames==3 && world.performed.count==1)
+                #expect(result.completed==settles && result.calls==(settles ? 1:2))
+            }
+        }
+    }
+
+    @Test func isolatedMenuCanVerifyLocallyButOnlyAnExactCheckedPathCounts() async throws {
+        try await AgentLoopTests().usingStore {store in
+            _=store.set("localFast","1")
+            let world=SimulatedDesktop()
+            let item=LiveMenu.Item(pid:89,indices:[3,2,2],path:["View","Canvas","Snap Shapes"],binding:nil,
+                                   checked:false,identity:783,enabled:true)
+            world.catalog=[item]
+            world.afterCommand={ _,world in
+                world.catalog=[LiveMenu.Item(pid:89,indices:item.indices,path:item.path,binding:nil,
+                                            checked:true,identity:783,enabled:true)]
+            }
+            let loop=AgentLoop(world:world,store:store){_,_,_ in throw CredentialIssue.missing}
+            let result=try await loop.run("Cloudy, please snap shapes",spoken:true)
+            #expect(result.completed && result.calls==0 && result.answer=="Turned on")
+            #expect(world.performed.count==1 && world.frames==2)
+            #expect(LiveMenu.direct("Snap Shapes",catalog:world.catalog,offered:world.catalog,pid:89)==nil)
+            #expect(LiveMenu.direct("Snap Shapes",catalog:[item,item],offered:[item],pid:89)==nil)
+            #expect(LiveMenu.direct("Snap Shapes and copy",catalog:[item],offered:[item],pid:89)==nil)
+            #expect(LiveMenu.direct("Do not snap shapes",catalog:[item],offered:[item],pid:89)==nil)
+        }
+    }
+
+    @Test func falseSuccessIsRejectedForUnmovedAndSubstitutedWindows() async throws {
+        try await AgentLoopTests().usingStore {store in
+            for changedWindow in [false,true] {
+                let world=SimulatedDesktop()
+                world.workArea = .init(x:-1000,y:0,width:1000,height:800)
+                let loop=AgentLoop(world:world,store:store){_,input,emit in
+                    if world.frames==1 {
+                        if changedWindow {
+                            world.windowBounds = .init(x:-500,y:0,width:500,height:800)
+                            world.windowID=2
+                        }
+                        emit("window right\n",0)
+                    } else {
+                        #expect(input.text.contains(changedWindow ? "different window" : "different bounds"))
+                        emit("finish [done] Verified",0)
+                    }
+                    return nil
+                }
+                let result=try await loop.run("Put this window on the right half",spoken:true)
+                #expect(!result.completed && result.outcome == .blocked)
+                #expect(result.answer != "Verified" && world.performed.count==1 && result.calls==2)
+            }
+        }
+    }
+    @Test func noVisibleEffectCannotBeConvertedToSuccessByAModelClaim() async throws {
+        try await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            world.unchanged=true
+            let loop=AgentLoop(world:world,store:store){_,input,emit in
+                if world.frames==1 {emit("press #1\n",0)}
+                else {
+                    #expect(input.text.contains("No change in the picture"))
+                    emit("finish [done] Open",0)
+                }
+                return nil
+            }
+            let result=try await loop.run("Open the panel",spoken:false)
+            #expect(world.frames==3 && result.calls==2 && world.performed.count==1)
+            #expect(!result.completed && result.answer.contains("couldn’t verify"))
+        }
+    }
+    @Test func aRepeatedMenuActionIsNotReplayedWhenNothingChanged() async throws {
+        try await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            world.catalog=[LiveMenu.Item(pid:89,indices:[3,1],path:["Arrange","Group Objects"],binding:nil,checked:false,identity:99,enabled:true)]
+            world.unchanged=true
+            var calls=0
+            let loop=AgentLoop(world:world,store:store){_,_,emit in
+                calls+=1
+                emit(calls<3 ? "menu #1\n" : "finish [blocked] Selection did not change.",0)
+                return nil
+            }
+            let result=try await loop.run("Group the objects",spoken:true)
+            #expect(!result.completed && result.calls==3 && world.performed.count==1)
+            #expect(result.answer=="Selection did not change.")
+        }
+    }
+    @Test func oneRecoveryWithoutAnActionAndNoExtraStepCharge() async throws {
+        try await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            let loop=AgentLoop(world:world,store:store,limit:2){_,input,emit in
+                switch world.frames {
+                case 1:emit("finish [done] Already fixed",0)
+                case 2:
+                    #expect(input.text.contains("No action ran"))
+                    emit("press #1\n",0)
+                default:emit("finish [done] Now open",0)
+                }
+                return nil
+            }
+            let result=try await loop.run("Please fix it",spoken:true)
+            #expect(result.answer=="Now open" && result.completed)
+            #expect(result.calls==3 && result.steps==2 && world.performed.count==1)
+        }
+    }
+    @Test func genuineQuestionsAndAlreadySatisfiedGoalsRequireNoAction() async throws {
+        try await AgentLoopTests().usingStore {store in
+            for (marker,answer,completed) in [("[already]","Left half",true),("[answer]","Here is the total",true),
+                                               ("[ask]","Which side?",false),("[blocked]","The app is closed",false)] {
+                let world=SimulatedDesktop()
+                let loop=AgentLoop(world:world,store:store){_,_,emit in
+                    emit("finish "+marker+" "+answer,0)
+                    return nil
+                }
+                let result=try await loop.run("Check this window",spoken:true)
+                #expect(result.completed==completed && result.answer==answer)
+                #expect(world.frames==1 && world.performed.isEmpty)
+            }
+        }
+    }
+    @Test func aLongCorrectionKeepsItsEndAndDoesNotDropUnicode() {
+        let words=String(repeating:"यह वाक्य परीक्षण के लिए है। ",count:75)+"Keep only the existing document."
+        var cp=AgentLoop.Checkpoint()
+        cp.append(words)
+        #expect(cp.goal("Edit").hasSuffix(words))
+        let snippet=AgentContext.excerpt(words,bytes:410)
+        #expect(snippet.hasPrefix("यह") && snippet.hasSuffix("Keep only the existing document."))
+        #expect(snippet.utf8.count<=410 && !snippet.contains("\u{fffd}"))
+    }
+    @Test func geometryAcrossScreenSizesOriginsInsetsAndStartingPositions() async throws {
+        var tested=0
+        for size in [CGSize(width:1728,height:1117),CGSize(width:1440,height:900),CGSize(width:1921,height:1081),
+                     CGSize(width:3024,height:1964),CGSize(width:1080,height:1920)] {
+            for origin in [CGPoint.zero,CGPoint(x:-1921,y:-170),CGPoint(x:90,y:-1950),CGPoint(x:1440,y:101)] {
+                for inset in [CGPoint(x:0,y:33),CGPoint(x:64,y:26),CGPoint(x:0,y:79)] {
+                    let area=CGRect(x:origin.x+inset.x,y:origin.y+inset.y,width:size.width-inset.x,height:size.height-inset.y)
+                    for initial in [area,area.insetBy(dx:203,dy:111),CGRect(x:area.midX-174,y:area.maxY-400,width:630,height:380)] {
+                        for mode in WindowPlacement.allCases {
+                            var box=initial
+                            var writes=0
+                            let expected=try #require(WindowPlacement.target(mode,in:area,current:initial))
+                            let result=try await mode.place(in:area,current:box,write:{change,before in
+                                guard box==before else {throw AgentFailure.stale}
+                                writes+=1
+                                switch change {
+                                case .move(let p):box.origin=p
+                                case .resize(let size):box.size=size
+                                }
+                                return .success
+                            },read:{box},wait:{_ in})
+                            #expect(box==expected && area.contains(box) && result.contains("verified") && writes<=3)
+                            let second=try await mode.place(in:area,current:box,write:{_,_ in
+                                Issue.record("Already placed window received another write")
+                                return .failure
+                            },read:{box},wait:{_ in})
+                            #expect(second==result)
+                            tested+=1
+                        }
+                    }
+                }
+            }
+        }
+        #expect(tested==1800)
+    }
+}
+#endif

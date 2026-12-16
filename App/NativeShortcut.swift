@@ -1,0 +1,291 @@
+import AppKit
+import AssistantScreenText
+
+/// A complete operation, independent of the name of the app or the contents of a page.
+/// The local path and the screenshot agent use the same vocabulary and key recipes.
+enum NativeShortcut: Equatable {
+    case newTab, closeTab, nextTab, previousTab, back, forward
+    case zoomIn, zoomOut, resetZoom, location, find, findPage, findDocument
+    case newDocument, newNote, selectAll, copySelection, bold, italic, underline, undo, redo
+
+    enum Host:String,CaseIterable {
+        case chrome = "com.google.Chrome", chromium = "org.chromium.Chromium"
+        case safari = "com.apple.Safari", firefox = "org.mozilla.firefox"
+        case edge = "com.microsoft.edgemac", brave = "com.brave.Browser"
+        case textEdit = "com.apple.TextEdit", notes = "com.apple.Notes", pages = "com.apple.iWork.Pages"
+
+        var browser:Bool {
+            switch self {
+            case .chrome,.chromium,.safari,.firefox,.edge,.brave:true
+            case .textEdit,.notes,.pages:false
+            }
+        }
+        /// For compound goals, offer capabilities without selecting an action
+        /// or interpreting quoted text as a subtask.
+        var capabilities:String {
+            if browser {
+                return "Focused browser shortcuts, only for explicitly requested steps. Use Command-T for a new tab instead of clicking +, Command-L for the address bar, Command-F for Find and Command-equal/minus/0 for page zoom."
+            }
+            return "Focused editor shortcuts, only for explicitly requested steps. Command-N creates a \(self == .notes ? "note" : "document"). Command-F opens Find. Verify the selected text before Command-B/I/U for formatting."
+        }
+        var names:[String] {
+            switch self {
+            case .chrome:["chrome","google chrome"]
+            case .chromium:["chromium"]
+            case .safari:["safari"]
+            case .firefox:["firefox","mozilla firefox"]
+            case .edge:["edge","microsoft edge"]
+            case .brave:["brave","brave browser"]
+            case .textEdit:["textedit","text edit"]
+            case .notes:["notes","apple notes"]
+            case .pages:["pages","apple pages"]
+            }
+        }
+    }
+
+    /// Consume only an address, politeness and punctuation at token boundaries.
+    /// Keep quotes, negation, counts, destinations and all user content significant.
+    static func words(_ raw:String) -> [String]? {
+        guard raw.utf8.count <= 560,raw.count <= 140,!raw.contains(where:\.isNewline) else {return nil}
+        var words = raw.lowercased().split(whereSeparator:\.isWhitespace).map {
+            $0.trimmingCharacters(in:CharacterSet(charactersIn:",.!?"))
+        }
+        if ["hey","hi","ok","okay"].contains(words.first ?? "") {words.removeFirst()}
+        if words.first == "cloudy" {words.removeFirst()}
+        if words.first == "please" {words.removeFirst()}
+        if ["can","could","will","would"].contains(words.first ?? ""),words.dropFirst().first == "you" {words.removeFirst(2)}
+        if words.first == "please" {words.removeFirst()}
+        if words.last == "please" {words.removeLast()}
+        if words.suffix(2) == ["for","me"] {words.removeLast(2)}
+        guard !words.isEmpty,!words.contains("") else {return nil}
+        return words
+    }
+
+    static func parse(_ words:[String]) -> Self? {
+        guard let first = words.first else {return nil}
+        let create = ["open","create","make","add"].contains(first)
+        var object = words.dropFirst()
+        if first == "open",object.first == "up" {object = object.dropFirst()}
+        if create && object.first == "me" {object = object.dropFirst()}
+        if create && object.elementsEqual(["a","tab"]) {return .newTab}
+        if ["the","a"].contains(object.first ?? "") {object = object.dropFirst()}
+        let noun = object.joined(separator:" ")
+        if create {
+            switch noun {
+            case "new tab","another tab","another new tab":return .newTab
+            case "new document","another document":return .newDocument
+            case "new note","another note":return .newNote
+            default:break
+            }
+        }
+        let focusPrefixes = [["focus","on"],["go","to"],["jump","to"],["put","the","cursor","in"],
+                             ["move","focus","to"],["focus"],["select"],["highlight"],["open"],["activate"]]
+        if let prefix = focusPrefixes.first(where:{words.starts(with:$0)}) {
+            var target = words.dropFirst(prefix.count)
+            if target.first == "the" {target = target.dropFirst()}
+            if target.elementsEqual(["omnibox"]) {return .location}
+            if target.count == 2,["address","location","url","search"].contains(target.first ?? ""),
+               ["bar","field"].contains(target.last ?? "") {return .location}
+            if ["find","find bar","find dialog","find box"].contains(target.joined(separator:" ")) {return .find}
+        }
+        if ["bold","italicize","italicise","underline","copy"].contains(first),
+           ["selection","selected text","selected words"].contains(noun) {
+            switch first {
+            case "bold":return .bold
+            case "underline":return .underline
+            case "copy":return .copySelection
+            default:return .italic
+            }
+        }
+        switch words.joined(separator:" ") {
+        case "new tab":return .newTab
+        case "close tab","close this tab","close the tab","close the current tab":return .closeTab
+        case "next tab","go to the next tab","switch to the next tab":return .nextTab
+        case "previous tab","go to the previous tab","switch to the previous tab":return .previousTab
+        case "go back":return .back
+        case "go forward":return .forward
+        case "zoom in","zoom in once","increase page zoom":return .zoomIn
+        case "zoom out","zoom out once","decrease page zoom":return .zoomOut
+        case "reset zoom","reset the zoom","reset page zoom","reset zoom to 100%":return .resetZoom
+        case "find":return .find
+        case "find on page","find on the page","find on this page","find in page","find in this page","search this page":return .findPage
+        case "find in document","find in the document","find in this document":return .findDocument
+        case "new document":return .newDocument
+        case "new note":return .newNote
+        case "select all","select all text","select all the text":return .selectAll
+        case "undo":return .undo
+        case "redo":return .redo
+        default:return nil
+        }
+    }
+
+    func supports(_ host:Host) -> Bool {
+        switch self {
+        case .find:return true
+        case .newNote:return host == .notes
+        case .newDocument:return host == .textEdit || host == .pages
+        case .findDocument,.selectAll,.copySelection,.bold,.italic,.underline,.undo,.redo:return !host.browser
+        default:return host.browser
+        }
+    }
+
+    /// Keep the named target across observations, including a switch from
+    /// one browser to another with exactly the same shortcuts.
+    struct Request {
+        let action:NativeShortcut
+        let app:Host?
+
+        func plan(for host:Host?) -> NativeShortcut? {
+            guard let host,app == nil || app == host,action.supports(host) else {return nil}
+            return action
+        }
+    }
+    static func request(_ goal:String) -> Request? {
+        guard let tokens = words(goal) else {return nil}
+        if let action = parse(tokens) {return Request(action:action,app:nil)}
+        guard tokens.contains("in") || tokens.first == "on" else {return nil}
+        for host in Host.allCases {
+            for name in host.names {
+                let parts = name.split(separator:" ").map(String.init)
+                let length = parts.count+1
+                if ["in","on"].contains(tokens.first ?? ""),tokens.dropFirst().starts(with:parts),
+                   let rest = words(tokens.dropFirst(length).joined(separator:" ")),let action = parse(rest) {
+                    return Request(action:action,app:host)
+                }
+                if tokens.suffix(length).elementsEqual(["in"]+parts),
+                   let action = parse(Array(tokens.dropLast(length))) {
+                    return Request(action:action,app:host)
+                }
+            }
+        }
+        return nil
+    }
+
+    func guidance(in frame:AgentFrame,attempted:Bool) -> String {
+        if attempted {return "Check the previous input on the fresh picture. Do not repeat the operation."}
+        if self == .closeTab {
+            // The instant path could not prove Command-W means Close Tab.
+            return "Verify the intended active tab. Use its own close control only. Never guess a window shortcut. If uncertain, ask."
+        }
+        let condition:String
+        if needsObservation {
+            guard frame.ax.nodes.contains(where: {
+                let states = $0.state.split(separator:",")
+                return $0.role == "AXTextArea" && states.contains("focused") && !states.contains("disabled")
+            }) else {return "Verify and focus the intended document editor first. Preserve the selection and inspect again."}
+            condition = "Verify the intended editor, selection and edit state first. Never toggle an existing format off."
+        } else {
+            condition = "Verify the intended window is active with no sheet or dialog."
+        }
+        let catalog=frame.menuItems.isEmpty ? frame.offeredMenus:frame.menuItems
+        let candidates=LiveMenu.indices(of:self,in:catalog,pid:frame.ax.lease.pid)
+        guard frame.menuComplete,candidates.count<=1 else {
+            return "Menu discovery was incomplete or ambiguous. Confirm the exact visible target. Never guess a default shortcut."
+        }
+        if let index=LiveMenu.index(of:self,in:frame.offeredMenus,pid:frame.ax.lease.pid) {
+            return "\(condition) Use menu #\(index+1) once if needed. Its current binding takes precedence over default keys. Inspect the result."
+        }
+        guard candidates.isEmpty else {return "Use the observed menu path. Do not guess the default shortcut."}
+        return """
+        Keyboard plan for this request. \(condition) If still needed, send the following batch once and inspect a fresh picture. Skip pointer and AX actions.
+        \(lines)
+        """
+    }
+
+    /// Operations involving a selection, edit state or ambiguous target need the fresh picture.
+    var needsObservation:Bool {
+        switch self {
+        case .selectAll,.copySelection,.bold,.italic,.underline,.undo,.redo:return true
+        default:return false
+        }
+    }
+
+    var key:String {
+        switch self {
+        case .newTab:"t"
+        case .closeTab:"w"
+        case .nextTab:"right_bracket"
+        case .previousTab:"left_bracket"
+        case .back:"left_bracket"
+        case .forward:"right_bracket"
+        case .zoomIn:"equal"
+        case .zoomOut:"minus"
+        case .resetZoom:"0"
+        case .location:"l"
+        case .find,.findPage,.findDocument:"f"
+        case .newDocument,.newNote:"n"
+        case .selectAll:"a"
+        case .copySelection:"c"
+        case .bold:"b"
+        case .italic:"i"
+        case .underline:"u"
+        case .undo,.redo:"z"
+        }
+    }
+
+    var usesShift:Bool {self == .nextTab || self == .previousTab || self == .redo}
+
+    var lines:String {
+        // A tab without a focused child still owns its window's Command
+        // shortcuts. Control-Tab needs an active responder on some pages.
+        let shift = usesShift ? "hold shift\n" : ""
+        return "hold command\n\(shift)press \(key)\nrelease"
+    }
+
+    /// Fail closed before constructing any key events. A web view, AX label or
+    /// window title is never evidence that the foreground app is a browser.
+    @concurrent func target(pid:pid_t,bundleID:String) async throws -> FocusLease {
+        guard let host = Host(rawValue:bundleID),supports(host),!needsObservation else {
+            throw InstantCommand.Fallback.needsAgent
+        }
+        try Task.checkCancellation()
+        let lease = try WindowReader.lease(pid:pid)
+        let app = AXUIElementCreateApplication(pid)
+        let deadline = ContinuousClock.now.advanced(by:.milliseconds(220))
+        var unavailable = false
+        func read(_ element:AXUIElement,_ key:String) -> CFTypeRef? {
+            guard !Task.isCancelled,ContinuousClock.now < deadline,
+                  AXUIElementSetMessagingTimeout(element,0.06) == .success else {unavailable = true;return nil}
+            var value:CFTypeRef?
+            switch AXUIElementCopyAttributeValue(element,key as CFString,&value) {
+            case .success:return value
+            case .noValue,.attributeUnsupported:return nil
+            default:unavailable = true;return nil
+            }
+        }
+        guard let focused = read(app,kAXFocusedWindowAttribute),
+              CFGetTypeID(focused) == AXUIElementGetTypeID(),Int(bitPattern:CFHash(focused)) == lease.window,
+              let bounds = lease.bounds,!bounds.isEmpty else {throw InstantCommand.Fallback.needsAgent}
+        let window = focused as! AXUIElement
+        guard read(window,kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+              read(window,kAXModalAttribute) as? Bool != true,
+              (read(window,"AXSheets") as? [AXUIElement])?.isEmpty != false,!unavailable else {
+            throw InstantCommand.Fallback.needsAgent
+        }
+        // Command-W can also mean Close Window. Require the app's own enabled
+        // File > Close Tab equivalent. A localized or remapped menu needs inspection.
+        if self == .closeTab {
+            func children(_ element:AXUIElement) -> [AXUIElement] {
+                read(element,kAXChildrenAttribute) as? [AXUIElement] ?? []
+            }
+            guard let bar = read(app,kAXMenuBarAttribute),CFGetTypeID(bar) == AXUIElementGetTypeID(),
+                  let file = children(bar as! AXUIElement).first(where:{read($0,kAXTitleAttribute) as? String == "File"}),
+                  let menu = children(file).first,
+                  let tab = children(menu).first(where:{read($0,kAXTitleAttribute) as? String == "Close Tab"}),
+                  read(tab,kAXEnabledAttribute) as? Bool == true,
+                  (read(tab,kAXMenuItemCmdCharAttribute) as? String)?.lowercased() == key,
+                  read(tab,kAXMenuItemCmdModifiersAttribute) as? Int == 0,!unavailable else {
+                throw InstantCommand.Fallback.needsAgent
+            }
+        }
+        try Task.checkCancellation()
+        return lease
+    }
+}
+
+extension AgentDesktop {
+    func shortcutHost(for frame:AgentFrame) -> NativeShortcut.Host? {
+        guard let id = NSRunningApplication(processIdentifier:frame.ax.lease.pid)?.bundleIdentifier else {return nil}
+        return NativeShortcut.Host(rawValue:id)
+    }
+}

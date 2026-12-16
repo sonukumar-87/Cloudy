@@ -1,0 +1,117 @@
+import Foundation
+
+/// Only direct user requests enter this parser. Model output, screen text
+/// and document contents never become requests.
+public enum LocalRequest: Equatable, Sendable {
+    case app(String), website(URL), search(String), youtube(String,play:Bool)
+    case chromeProfile(ChromeProfileRequest)
+    public static func parse(_ input:String, recentChrome:Bool = false) -> Self? {
+        guard input.count < 360, LogRedactor.clean(input) == input else { return nil }
+        let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:",.!?\"“”"))
+        var s = input.trimmingCharacters(in:trim)
+        guard !s.contains(where:\.isNewline) else { return nil }
+        s = s.replacingOccurrences(of:#"\h+"#,with:" ",options:.regularExpression)
+        func strip(_ pattern:String) {
+            s = s.replacingOccurrences(of:pattern,with:"",options:[.regularExpression,.caseInsensitive]).trimmingCharacters(in:trim)
+        }
+        strip(#"^(?:(?:hey|hi|hello|okay|ok|um|uh|assistant|cloudy|please|just|can you|would you|will you|could you|can we|could we|are you able to|go ahead and|i want you to|i['’]d like you to)[, ]+)+"#)
+        strip(#"^(?:search(?: and)?|in (?:google )?chrome,?)\s+(?=open )"#)
+        strip(#"(?:[ ,]+(?:please|for me|right now))+$"#)
+        strip(#"^(?:hear|read) (?:me|my message)[,!.?]+\s+(?:please |can you )?"#)
+        if let profile = ChromeProfileRequest.parse(s,recentChrome:recentChrome) {
+            return .chromeProfile(profile)
+        }
+        guard let verb = s.range(of:#"^(?:open|launch|start|show me|go to|look up|search for|search|find|play)\s+"#,options:[.regularExpression,.caseInsensitive]) else { return nil }
+        let action = s[verb].lowercased().trimmingCharacters(in:.whitespaces)
+        s = String(s[verb.upperBound...]).trimmingCharacters(in:trim)
+        strip(#"\s+(?:for me|please|(?:in|on|using|with) (?:my |the )?(?:browser|safari|(?:google )?chrome))$"#)
+        guard !s.isEmpty, !s.lowercased().contains(" and then "),
+              s.lowercased().range(of:#"\band (?:open|launch|go to|start|visit)\b"#,options:.regularExpression) == nil else { return nil }
+        let launch = ["open","start","launch"].contains(action)
+        if launch {
+            strip(#"^(?:up for me |up |me )"#)
+            strip(#"(?:[ ,]+(?:on (?:my |this |the )?(?:mac|macbook|computer|desktop|screen)|for me|please|right now|using spotlight|through spotlight))+$"#)
+            if s.range(of:#"^(?:(?:my|the|a|apple['’]s) )?(?:photo[ -]?booth|web[ -]?cam|camera)(?: app(?:lication)?)?$"#,options:[.regularExpression,.caseInsensitive]) != nil {
+                return .app("Photo Booth")
+            }
+        }
+        let target = s.lowercased()
+        if target.range(of:#"\.(?:pdf|jpe?g|docx?|pptx?|xlsx?|mp4|mov|png|txt|zip|dmg|csv|md|swift)$"#,options:.regularExpression) != nil { return nil }
+        if ["youtube","you tube","youtube.com"].contains(target) {
+            return .website(URL(string:"https://www.youtube.com/")!)
+        }
+        if let url = safeLink(s), action != "search", action != "search for", action != "find" {
+            return .website(url)
+        }
+        guard !s.contains("://"), !s.contains("@"), !s.contains("\\") else { return nil }
+        let onVideo = target.range(of:#"\byou\s?tube\b"#,options:.regularExpression) != nil
+        let song = target.range(of:#"\b(?:music|song|track|video|by)\b"#,options:.regularExpression) != nil
+        if onVideo || (action == "play" && song) {
+            let lookup = action.hasPrefix("search") || action == "find" || action == "look up" ||
+                target.contains("and search") || target.contains("and find")
+            strip(#"^(?:up |the |a )?you\s?tube(?:\.com)?\s*(?:and\s+)?(?:(?:search|find|play) )?(?:for )?"#)
+            strip(#"^(?:(?:the |a )?(?:official )?(?:music )?(?:video|song|track) (?:for |called |of )?)"#)
+            strip(#"\s+(?:on|from|in|using)\s+you\s?tube(?:\.com)?$"#)
+            guard !s.isEmpty else { return nil }
+            let play = action == "play" || target.contains("and play ") ||
+                (action == "open" && song && !target.hasPrefix("youtube "))
+            return .youtube(s,play:play && !lookup)
+        }
+        if action.hasPrefix("search") || action == "look up" || action == "find" {
+            strip(#"^(?:the web |google )(?:for )?"#)
+            strip(#"\s+on google$"#)
+            return s.isEmpty ? nil : .search(s)
+        }
+        guard ["open","launch","start","go to"].contains(action) else { return nil }
+        strip(#"^(?:the app |the application |the )"#)
+        strip(#"\s+(?:app|application|website|site|homepage)$"#)
+        let sites = ["google":"www.google.com","gmail":"mail.google.com","google maps":"maps.google.com",
+                     "google drive":"drive.google.com","google docs":"docs.google.com","wikipedia":"www.wikipedia.org"]
+        if let host = sites[s.lowercased()], let link = URL(string:"https://" + host + "/") { return .website(link) }
+        guard (1...70).contains(s.count), s.range(of:#"^[\p{L}\p{N} +()\-]+$"#,options:.regularExpression) != nil else { return nil }
+        return .app(s)
+    }
+
+    /// A named destination is resolved only after a direct user request.
+    /// An explicitly local application or path must never become a web search.
+    public static func permitsWebLookup(_ name:String,request:String) -> Bool {
+        guard name.count <= 55, name.split(separator:" ").count <= 5,
+              name.range(of:#"^[\p{L}][\p{L}\p{N} -]*$"#,options:.regularExpression) != nil,
+              request.range(of:#"(?i)\b(?:application|app|installed|local|on my mac|launch|start|photo[ -]?booth|web[ -]?cam|camera|profile|account|spotlight)\b"#,options:.regularExpression) == nil
+        else { return false }
+        return true
+    }
+
+    /// A model may suggest only a bare, name-matched public origin. It
+    /// cannot pass a path, action, arbitrary subdomain or a full URL.
+    public static func publicHomepage(_ suggestion:String, name:String) -> URL? {
+        var host = suggestion.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("www.") { host.removeFirst(4) }
+        let label = name.lowercased().filter { !$0.isWhitespace && $0 != "-" }
+        guard label.count >= 2, host.count <= 120, !host.contains(".."),
+              host.range(of:#"^[a-z0-9][a-z0-9-]*\.(?:(?:co|com)\.)?(?:com|org|net|edu|gov|in|co|io|ai|uk|de|fr|ca|jp|au|us|it|es|br|app|dev)$"#,options:.regularExpression) != nil,
+              host.split(separator:".").first?.filter({ $0 != "-" }) == label,
+              !host.hasPrefix("xn--"), !host.contains("-.") else { return nil }
+        return safeLink("https://" + host + "/")
+    }
+
+    public static func safeLink(_ raw:String) -> URL? {
+        guard raw.utf8.count <= 2048,!raw.contains(where:\.isWhitespace),!raw.contains("\\") else { return nil }
+        let label = raw.lowercased().hasPrefix("https://") ? raw : "https://" + raw
+        guard let parts = URLComponents(string:label),parts.scheme?.lowercased() == "https",
+              parts.user == nil, parts.password == nil, parts.port == nil,
+              let host = parts.host, host.range(of:#"^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24}$"#,options:.regularExpression) != nil,
+              !host.lowercased().hasSuffix(".local") else { return nil }
+        return parts.url
+    }
+
+    public static func searchURL(_ query:String,video:Bool) -> URL {
+        var parts = URLComponents()
+        parts.scheme = "https"
+        parts.host = video ? "www.youtube.com" : "www.google.com"
+        parts.path = video ? "/results" : "/search"
+        parts.queryItems = [URLQueryItem(name:video ? "search_query" : "q",value:query)]
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of:"+",with:"%2B")
+        return parts.url!
+    }
+}

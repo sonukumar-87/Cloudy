@@ -1,0 +1,267 @@
+#if SWIFT_PACKAGE
+import AssistantCore
+import Foundation
+import Testing
+@testable import DesktopAssistant
+
+/// Keep even the isolated suite's reads and writes in memory.
+private final class ProfileDefaults: UserDefaults {
+    var records: [String: Data] = [:]
+    var writes = 0
+
+    override func data(forKey defaultName: String) -> Data? { records[defaultName] }
+    override func set(_ value: Any?, forKey defaultName: String) {
+        writes += 1
+        records[defaultName] = value as? Data
+    }
+}
+
+private actor ProfileCredentials: AgentCredentialStore {
+    private(set) var keys: [AgentCredentialID: String] = [:]
+    private(set) var calls = 0
+    private var locked = false
+
+    func setLocked(_ value: Bool) { locked = value }
+
+    private func check() throws {
+        calls += 1
+        if locked { throw CredentialIssue.locked }
+    }
+
+    func load(_ id: AgentCredentialID) throws -> String {
+        try check()
+        guard let key = keys[id] else { throw CredentialIssue.missing }
+        return key
+    }
+
+    func save(_ value: String, for id: AgentCredentialID, replacing previous: AgentCredentialID?) throws {
+        try check()
+        if let previous { keys[previous] = nil }
+        keys[id] = value
+    }
+
+    func remove(_ id: AgentCredentialID) throws {
+        try check()
+        keys[id] = nil
+    }
+}
+
+@MainActor
+struct AgentProfileTests {
+    private let defaults = ProfileDefaults(suiteName: "local.desktopassistant.test.agents." + UUID().uuidString)!
+    private let credentials = ProfileCredentials()
+    private let owner = UUID()
+    private let hosted = AgentProfile(name: "Hosted", baseURL: "https://provider.example/team/v1", model: "org/model:free")
+    private let local = AgentProfile(name: "Local", baseURL: "http://127.0.0.1:11434/v1", model: "local:7b", vision: false)
+    private let token = "synthetic-" + UUID().uuidString
+
+    private func open(_ id: UUID? = nil) -> AgentProfiles {
+        AgentProfiles(owner: id ?? owner, defaults: defaults, credentials: credentials)
+    }
+
+    @Test func editingTheDestinationDoesNotReuseAnotherServicesConversation() {
+        let settings=SettingsStore(defaults:defaults)
+        let profiles=open()
+        func route(_ entry:AgentProfile?) -> AgentRoute {
+            AgentRoute(store:settings,profiles:profiles,custom:entry)
+        }
+        #expect(route(nil).context==settings.profile)
+        let key=route(hosted).context
+        var revised=hosted
+        revised.name="Renamed only"
+        #expect(route(revised).context==key)
+        revised.baseURL=local.baseURL
+        #expect(route(revised).context != key && route(revised).local)
+        let localKey=route(revised).context
+        revised.model="example:32b-cloud"
+        #expect(!route(revised).local && revised.cloudTag && revised.isLocal)
+        #expect(route(revised).context != localKey)
+    }
+
+    @Test func switchingAndRestartKeepOnlyMetadataInDefaults() async throws {
+        let store = open()
+        #expect(store.entries.isEmpty && store.selected == nil)
+        store.select(UUID())
+        #expect(defaults.writes == 0)
+        try await store.save(hosted, newKey: token)
+        try await store.save(local, newKey: nil)
+        #expect(store.selectedID == nil)
+        store.select(hosted.id)
+        let writes = defaults.writes
+        store.select(UUID())
+        #expect(defaults.writes == writes)
+        #expect(store.selected == hosted)
+        let restored = open()
+        #expect(restored.entries == [hosted, local])
+        #expect(restored.selected == hosted && hosted.vision && !local.vision)
+        #expect(try await restored.key(for: hosted) == token)
+        restored.select(local.id)
+        #expect(open().selected == local)
+        restored.select(nil)
+        #expect(open().selectedID == nil)
+        #expect(defaults.records.count == 1)
+        let data = try #require(defaults.records.values.first)
+        #expect(data.range(of: Data(token.utf8)) == nil)
+        #expect(defaults.records.keys.first?.contains(owner.uuidString) == true)
+    }
+
+    @Test func distinctOwnersAndAgentsNeverShareKeys() async throws {
+        let first = open()
+        try await first.save(hosted, newKey: token)
+        first.select(hosted.id)
+        var another = hosted
+        another.id = UUID()
+        another.name = "Second"
+        await #expect(throws: CredentialIssue.missing) { try await first.save(another, newKey: nil) }
+        try await first.save(another, newKey: "second-fixture")
+        let otherOwner = UUID()
+        let second = open(otherOwner)
+        #expect(second.entries.isEmpty && second.selectedID == nil)
+        await #expect(throws: CredentialIssue.missing) { try await second.key(for: hosted) }
+        try await second.save(hosted, newKey: "other-owner-fixture")
+        #expect(try await first.key(for: hosted) == token)
+        #expect(try await first.key(for: another) == "second-fixture")
+        #expect(try await open(otherOwner).key(for: hosted) == "other-owner-fixture")
+        try await first.remove(another.id)
+        #expect(open().selected == hosted)
+        try await first.remove(hosted.id)
+        #expect(open().selectedID == nil && open().entries.isEmpty)
+        #expect(await credentials.keys.count == 1)
+        #expect(try await second.key(for: hosted) == "other-owner-fixture")
+    }
+
+    @Test func settingsIdentityIsPreservedAndMissingKeysAreNotReused() async throws {
+        let settings = SettingsStore(defaults: defaults)
+        let original = defaults.records
+        let store = open(settings.profile)
+        try await store.save(hosted, newKey: token)
+        store.select(hosted.id)
+        try await store.save(hosted, newKey: "rotated-fixture")
+        let owner = SettingsStore(defaults: defaults).profile
+        #expect(owner == settings.profile)
+        #expect(original.allSatisfy { defaults.records[$0.key] == $0.value })
+        #expect(try await open(owner).key(for: hosted) == "rotated-fixture")
+
+        let missing = AgentProfiles(owner: owner, defaults: defaults, credentials: ProfileCredentials())
+        let writes = defaults.writes
+        await #expect(throws: CredentialIssue.missing) { try await missing.save(hosted, newKey: nil) }
+        await #expect(throws: CredentialIssue.missing) { try await missing.key(for: hosted) }
+        #expect(missing.selected == hosted && defaults.writes == writes)
+    }
+
+    @Test func invalidStoredEndpointsAndDanglingSelectionsAreDropped() async throws {
+        let store = open()
+        try await store.save(local, newKey: nil)
+        let key = try #require(defaults.records.keys.first)
+        let data = try #require(defaults.records[key])
+        var record = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let invalid = ["id": hosted.id.uuidString, "baseURL": "http://example.org/v1",
+                       "name": "Invalid", "model": "model", "vision": true] as [String: Any]
+        let valid = try #require(record["entries"] as? [[String: Any]])
+        record["entries"] = valid + [invalid] + valid
+        record["selectedID"] = hosted.id.uuidString
+        defaults.records[key] = try JSONSerialization.data(withJSONObject: record)
+        let restored = open()
+        #expect(restored.entries == [local] && restored.selectedID == nil)
+        let writes = defaults.writes
+        restored.select(hosted.id)
+        #expect(defaults.writes == writes)
+        #expect(await credentials.calls == 0)
+    }
+
+    @Test func staleSelectionCannotResurrectARemovedAgent() async throws {
+        let first = open()
+        try await first.save(local, newKey: nil)
+        let second = open()
+        try await first.remove(local.id)
+        let writes = defaults.writes
+        second.select(local.id)
+        #expect(defaults.writes == writes)
+        #expect(second.entries.isEmpty && second.selectedID == nil)
+        #expect(open().entries.isEmpty)
+    }
+
+    @Test func editedOriginPortOrPathRequiresANewKey() async throws {
+        let store = open()
+        try await store.save(hosted, newKey: token)
+        store.select(hosted.id)
+        var edited = hosted
+        edited.name = "Renamed"
+        edited.model = "other/model"
+        edited.vision = false
+        try await store.save(edited, newKey: nil)
+        #expect(try await store.key(for: edited) == token)
+        let calls = await credentials.calls
+        for url in ["https://other.example/team/v1", "https://provider.example:9443/team/v1",
+                    "https://provider.example/Team/v1", "https://provider.example/other/v1"] {
+            var draft = edited
+            draft.baseURL = url
+            await #expect(throws: CredentialIssue.missing) { try await store.key(for: draft) }
+            await #expect(throws: CredentialIssue.missing) { try await store.save(draft, newKey: nil) }
+            #expect(open().selected == edited)
+        }
+        #expect(await credentials.calls == calls)
+        var changed = edited
+        changed.baseURL = "https://provider.example/other/v1"
+        try await store.save(changed, newKey: "replacement-fixture")
+        #expect(open().selected == changed)
+        #expect(await credentials.keys.count == 1)
+        await #expect(throws: CredentialIssue.missing) { try await store.key(for: edited) }
+        #expect(try await open().key(for: changed) == "replacement-fixture")
+    }
+
+    @Test func loopbackNeverStoresOrReturnsAKey() async throws {
+        let store = open()
+        #expect(local.isLocal && !hosted.isLocal)
+        try await store.save(local, newKey: token)
+        #expect(try await store.key(for: local) == nil)
+        try await store.remove(local.id)
+        #expect(await credentials.calls == 0)
+        try await store.save(hosted, newKey: token)
+        var changed = hosted
+        changed.baseURL = local.baseURL
+        #expect(try await store.key(for: changed) == nil)
+        try await store.save(changed, newKey: nil)
+        #expect(await credentials.keys.isEmpty)
+        await #expect(throws: CredentialIssue.missing) { try await store.save(hosted, newKey: nil) }
+        #expect(try await open().key(for: changed) == nil)
+    }
+
+    @Test func rejectsInvalidDraftsBeforeStorage() async {
+        let store = open()
+        for url in ["http://provider.example/v1", "http://localhost:11434/v1", "http://127.0.0.1.example/v1",
+                    "https://user:pass@provider.example/v1", "https://provider.example/v1?token=value",
+                    "https://provider.example/v1#fragment", "https://provider.example/\(token)/v1", "file:///tmp/v1"] {
+            var draft = hosted
+            draft.baseURL = url
+            await #expect(throws: (any Error).self) { try await store.save(draft, newKey: token) }
+        }
+        for (name, model) in [("  ", "model"), ("Alias", ""), ("sk-fixture", "model"), ("Alias", "sk-fixture"),
+                              (token, "model"), ("Alias", token), ("Alias", String(repeating: "m", count: 513))] {
+            var draft = hosted
+            draft.name = name
+            draft.model = model
+            await #expect(throws: (any Error).self) { try await store.save(draft, newKey: token) }
+        }
+        await #expect(throws: CredentialIssue.invalidFormat) { try await store.save(hosted, newKey: "Bearer fixture") }
+        #expect(store.entries.isEmpty && defaults.writes == 0)
+        #expect(await credentials.calls == 0)
+    }
+
+    @Test func failedCredentialChangesLeaveSelectionAndDataIntact() async throws {
+        let store = open()
+        try await store.save(hosted, newKey: token)
+        store.select(hosted.id)
+        let writes = defaults.writes
+        await credentials.setLocked(true)
+        var edited = hosted
+        edited.baseURL = "https://different.example/team/v1"
+        await #expect(throws: CredentialIssue.locked) { try await store.save(edited, newKey: "new-fixture") }
+        await #expect(throws: CredentialIssue.locked) { try await store.remove(hosted.id) }
+        await #expect(throws: CredentialIssue.locked) { try await store.save(hosted, newKey: nil) }
+        #expect(defaults.writes == writes && store.selected == hosted)
+        await credentials.setLocked(false)
+        #expect(try await open().key(for: hosted) == token)
+    }
+}
+#endif

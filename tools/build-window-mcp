@@ -1,0 +1,15 @@
+#!/bin/zsh
+# Optional development step for refreshing the prebundled multi-window adapter.
+# npm's lockfile, modules, temporary cache and build products stay in this project.
+set -eu
+cd "$(dirname "$0")"/..
+export CLOUDY_ROOT=$PWD
+export npm_config_cache="$PWD/.build/Peer/npm-cache" npm_config_userconfig=/dev/null
+export npm_config_globalconfig="$PWD/.build/Peer/npm-global"
+export npm_config_registry=https://registry.npmjs.org npm_config_update_notifier=false
+export npm_config_audit=false npm_config_fund=false npm_config_ignore_scripts=true
+mkdir -p .build/Peer/window-sdk
+cp tools/WindowMCP/{server.mjs,bundle.mjs,lanes.js,package.json,package-lock.json} .build/Peer/window-sdk/
+cd .build/Peer/window-sdk
+npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+node bundle.mjs
