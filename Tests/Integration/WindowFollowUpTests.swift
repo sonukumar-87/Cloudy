@@ -403,6 +403,36 @@ import AssistantShortcutKit
         #expect(!older.paused)
     }
 
+    @Test(arguments:["Resume","Continue","After this, open a new tab"])
+    func unsuccessfulWindowDoesNotTurnALifecycleCommandIntoDesktopWork(_ phrase:String) async throws {
+        let f=Fixture()
+        defer {f.close()}
+        await f.say(f.original)
+        let job=try #require(f.hub.controlledTask)
+        job.finish(false,"The window is unavailable.")
+        await f.say(phrase)
+        #expect(!f.session.notice.isEmpty && f.session.queuedSpeech.isEmpty)
+        #expect(f.shortcuts.isEmpty && f.desktop.frames==0 && f.hub.running==0)
+        await f.say("Open a new tab")
+        #expect(f.shortcuts==[.newTab] && f.session.mode == .recording)
+    }
+
+    @Test func pinningAnAutomaticJobRetainsAnExplicitlyDeferredCommand() async throws {
+        let f=Fixture()
+        defer {f.close()}
+        await f.say(f.original)
+        let job=try #require(f.hub.controlledTask)
+        f.hub.pinned=job.target
+        f.session.resetDestination()
+        await f.say("After this, describe the button")
+        try #require(f.session.queuedSpeech.count==1)
+        await f.finish(job)
+        let next=try #require(f.hub.pinnedTask)
+        #expect(next !== job && next.target==job.target)
+        #expect(next.request=="describe the button" && f.session.queuedSpeech.isEmpty)
+        #expect(f.shortcuts.isEmpty && f.desktop.frames==0)
+    }
+
     @Test func failedLookupPreservesBothJobsAndDoesNotUseTheDesktop() async throws {
         let f=Fixture()
         defer {f.close()}

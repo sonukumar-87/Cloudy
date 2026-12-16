@@ -118,6 +118,17 @@ struct CaptionSpeech {
     func needsLeadingSamples(from start:Int,since oldest:Int)->Bool {
         onset==start || pauses.contains{!$0.voice.isEmpty && $0.voice.lowerBound==start && $0.voice.upperBound>oldest}
     }
+    /// Only the quiet end of a closed, whole pause can complete a short
+    /// speaker clip. A provisional or partial result cannot borrow context.
+    func quietTail(after voice:Range<Int>,end:Int) -> Range<Int>? {
+        guard voice.count>=VoiceExcerpt.minimumVoicedBlocks*320,
+              voice.count<VoiceExcerpt.minimumSamples,
+              let pause=pauses.first(where:{$0.cut>=voice.upperBound}),
+              pause.voice==voice else {return nil}
+        let stop=voice.lowerBound+VoiceExcerpt.minimumSamples
+        guard stop<=min(end,pause.cut) else {return nil}
+        return voice.upperBound..<stop
+    }
     func ranges(for span:Range<Int>,final:Bool,through:Int,end:Int) -> [Range<Int>] {
         var first=max(through,span.lowerBound)
         var last=span.upperBound
@@ -208,7 +219,23 @@ struct CaptionAudio {
         guard let span,span.upperBound<=end else {return nil}
         let b=span.upperBound
         guard b>through else {return nil}
-        let ranges=speech.ranges(for:span,final:final,through:through,end:end)
+        var ranges=speech.ranges(for:span,final:final,through:through,end:end)
+        // The encoder needs 300 ms of real input. Preserve only quiet margin
+        // below the voice detector's floor, and never change the match score
+        // thresholds or the minimum amount of actual speech.
+        if final,ranges.count==1,let voice=ranges.first,voice.lowerBound>=end-capacity,
+           let margin=speech.quietTail(after:voice,end:end) {
+            let quiet=stride(from:margin.lowerBound,to:margin.upperBound,by:160).allSatisfy { start in
+                let block=start..<min(start+160,margin.upperBound)
+                var energy=0
+                for index in block {
+                    let value=Int(samples[index % capacity])
+                    energy+=value*value
+                }
+                return energy<=block.count*32*32
+            }
+            if quiet {ranges=[voice.lowerBound..<margin.upperBound]}
+        }
         defer {
             if final {
                 let retired=max(b,ranges.last?.upperBound ?? b)
@@ -259,6 +286,7 @@ struct DictationTurn {
     // Apple may preview the next turn before returning this turn's first
     // final. Keep one replaceable hypothesis per outstanding acoustic cut.
     private struct Cut {
+        let onset:Int?
         let voice:Int
         let end:Int
         var preview:Segment?
@@ -298,8 +326,8 @@ struct DictationTurn {
             preview.samples.upperBound>limit || Self.wording(preview.words) != Self.wording(segment.words)
     }
 
-    mutating func pause(signalEnd:Int,through end:Int,expired:(Int)->Void = {_ in}) -> Segment? {
-        cuts.append(Cut(voice:signalEnd,end:end,preview:openPreview))
+    mutating func pause(signalEnd:Int,through end:Int,onset:Int?=nil,expired:(Int)->Void = {_ in}) -> Segment? {
+        cuts.append(Cut(onset:onset,voice:signalEnd,end:end,preview:openPreview))
         openPreview=nil
         if cuts.count>32 {
             // Never reassess a prefix against the next turn's draft after
@@ -345,6 +373,24 @@ struct DictationTurn {
         _=take()
         through=cut
         return Delivery(events:[.missing(cut)])
+    }
+    // Only key-up owns the whole recording. Apple can finish the first
+    // phrase and leave a later correction with just a provisional result.
+    mutating func finishHeld(through end:Int,openStart:Int?) -> Delivery {
+        var result=retire(through:end)
+        guard through>0,through<end else {return result}
+        // A replay or a draft in silence cannot invalidate a complete hold.
+        func unresolved(_ draft:Segment?,from start:Int?,to last:Int)->Bool {
+            guard let start,start>=through,start<last,let draft else {return false}
+            return draft.samples.overlaps(start..<last)
+        }
+        if let missed=cuts.first(where:{$0.end<=end && unresolved($0.preview,from:$0.onset,to:$0.voice)}) {
+            result.events.append(.missing(missed.end))
+        } else if unresolved(openPreview,from:openStart,to:end) {
+            result.events.append(.missing(end))
+        }
+        through=end
+        return result
     }
     mutating func receive(_ words:String,samples:Range<Int>,final:Bool,
                           inSpeech:(String,Int)->Bool) -> Delivery {
@@ -737,10 +783,10 @@ struct DictationTurn {
         guard state == .ready else {throw CancellationError()}
         // release can close the measured interval itself. Snapshot ownership
         // first so an already sealed or discarded turn is only drained.
-        let open=audio.speech.onset != nil
+        let openStart=audio.speech.onset
         audio.speech.release(through:audio.end)
         if local != nil || cloud != nil {
-            if open {finalizePause(signalEnd:audio.end)}
+            if openStart != nil {finalizePause(signalEnd:audio.end)}
             try await local?.drain()
             try await cloud?.drain()
             return
@@ -753,19 +799,20 @@ struct DictationTurn {
         try await analyzer.finalizeAndFinishThroughEndOfInput()
         await worker?.value
         guard state == .ready,!Task.isCancelled else {throw CancellationError()}
-        retireApple(through:end)
+        retireApple(through:end,openStart:openStart)
     }
-    func retireApple(through end:Int) {
-        publishApple(turn.retire(through:end))
+    func retireApple(through end:Int,openStart:Int?=nil) {
+        publishApple(turn.finishHeld(through:end,openStart:openStart ?? audio.speech.onset))
     }
     // Key-up drains buffered pauses on the same sample clock as live input.
     // Apple needs the cuts for attribution, but finishes its analyzer once.
     func recordPause(signalEnd:Int) {
+        let onset=audio.speech.onset
         audio.speech.close(signalEnd:signalEnd,through:audio.end)
         if let local {local.advance(&audio,signalEnd:signalEnd,final:true);return}
         if let cloud {cloud.advance(&audio,signalEnd:signalEnd,final:true);return}
         var expiredEnd:Int?
-        let segment=turn.pause(signalEnd:signalEnd,through:audio.end){expiredEnd=$0}
+        let segment=turn.pause(signalEnd:signalEnd,through:audio.end,onset:onset){expiredEnd=$0}
         if let expiredEnd {empty(expiredEnd)}
         if let segment {publish(segment,final:true)}
     }

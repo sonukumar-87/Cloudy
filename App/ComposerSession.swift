@@ -136,9 +136,11 @@ import Observation
             // A capture-only child borrows the hub without owning its cancellations.
             guard returnToTask == nil else {return}
             oldValue?.onWindowStop=nil
+            oldValue?.onPinnedFinish=nil
             oldValue?.onPinLost=nil
             hub?.onPinLost={ [weak self] in
                 guard let self else {return}
+                upcoming.removeAll { $0.windowPin != nil }
                 // Edit can only fill the draft. Ask and live input still belong to the pin.
                 let request=mode == .transcribing && draftTranscription != generation
                 if preparingVoice || autoAsk || followUpMic != nil || mode == .recording || request {
@@ -146,6 +148,21 @@ import Observation
                 } else {clearPhrase()}
             }
             hub?.onWindowStop={ [weak self] id in self?.cancelWindowWork(id) }
+            hub?.onPinnedFinish={ [weak self,weak hub] job in
+                // Wait until finish has released its surface and the caller has
+                // handled any simultaneous stop, withdrawal or pin change.
+                Task { @MainActor [weak self,weak hub] in
+                    guard let self,let hub,self.hub===hub else {return}
+                    guard hub.owner==hub.store.profile,hub.pinned==job.target,
+                          hub.tasks.contains(where:{$0===job}) else {
+                        self.cancelWindowWork(job.id)
+                        return
+                    }
+                    self.onTaskEnd(job.complete,job.steps,job.calls)
+                    self.showWindowResult(job,store:hub.store)
+                    if !self.upcoming.isEmpty {self.drainSpokenQueue(hub.store)}
+                }
+            }
         }
     }
     // Hosted settings and explicit audio clips require a loaded, opted-in profile.
@@ -485,6 +502,8 @@ import Observation
         var interruption:String?
         var isDeferred = false
         var afterWindow:UUID?
+        // An automatic task may have been pinned after it started.
+        var windowPin:WindowWorkspace.Choice?
     }
     private var upcoming:[SpokenTurn] = []
     var queuedSpeech:[String] { upcoming.map(\.text) }
@@ -678,6 +697,37 @@ import Observation
     }
     private var hasOngoingTask:Bool {agentActive || mode == .acting || pausedRequest != nil || handoff != nil || hub?.controlledTask != nil}
 
+    /// A lifecycle command is never a new desktop request. A manual task in
+    /// Settings must be pinned before the main bar can speak for its owner.
+    private func resumeSpokenTask(_ store:SettingsStore) {
+        if findingWindow==generation {windowPaused=false;signalControl("Resuming");return}
+        if pausedRequest != nil {resumeControl(store);return}
+        if agentActive || mode == .acting || handoff != nil {return}
+        if let job=hub?.controlledTask {
+            if job.paused {job.setPaused(false);signalControl("Resuming")}
+            else {signalControl("Already running")}
+            return
+        }
+        if let hub,!hub.tasks.isEmpty {
+            reportWindowIssue("No paused task here. Check Window tasks in Settings → Agents.")
+        } else {signalControl("Nothing paused")}
+    }
+
+    /// Do not run a deferred command immediately just because the task it
+    /// refers to was launched outside this conversation or failed.
+    private var unownedWindowForDeferral:Bool {
+        guard let hub,!hasOngoingTask,findingWindow != generation else {return false}
+        if hub.running>0 {return true}
+        if let pin=hub.pinned {
+            return hub.tasks.first(where:{$0.target==pin && !$0.external})?.complete == false
+        }
+        switch lastRequest {
+        case .unavailable:return true
+        case .window(let prior):return owner(of:prior,in:hub)?.complete != true
+        default:return false
+        }
+    }
+
     private func ingest(_ words:String,turn:Int,store:SettingsStore) {
         guard canRecord() else {return}
         let incoming = SpokenInstruction(words)
@@ -741,10 +791,8 @@ import Observation
             if agentActive {pauseControl(reason:"Paused",source:.voice)}
             return
         case .resume:
-            if findingWindow==generation {windowPaused=false;signalControl("Resuming");return}
-            if !agentActive,pausedRequest==nil,let job=hub?.controlledTask {job.setPaused(false);signalControl("Resuming");return}
-            if pausedRequest != nil {resumeControl(store);return}
-            if hasOngoingTask {return}
+            resumeSpokenTask(store)
+            return
         case .pace(let pace):
             guard hasOngoingTask else {signalControl("Listening");return}
             if findingWindow==generation {windowPace=pace}
@@ -767,6 +815,10 @@ import Observation
             guard !task.isEmpty else {return}
             // A hold begun during the failed request can finish after it.
             if failedTypedDraft != nil,!busy,pausedRequest==nil {return}
+            if unownedWindowForDeferral {
+                reportWindowIssue("Choose a window with Use with main bar in Settings → Agents, then ask again.")
+                return
+            }
             if hasOngoingTask {signalControl("Up next")}
             if !agentActive,hub?.pinned==nil,
                SpokenInstruction(task).followsWindow || InstantCommand.parse(task) == .again {
@@ -1280,11 +1332,11 @@ import Observation
             cancelCurrent(store,clear:phrase == "stop everything")
             return
         }
-        if pausedRequest != nil && ["resume","continue","resume task","continue task","cloudy resume","cloudy, resume"].contains(phrase) {
-            resumeControl(store)
-            return
+        switch SpokenInstruction(text).plan {
+        case .resume:resumeSpokenTask(store)
+        case .later:ingest(text,turn:turn,store:store)
+        default:enqueue(SpokenTurn(text:text,number:turn),store:store)
         }
-        enqueue(SpokenTurn(text:text,number:turn),store:store)
     }
     private func enqueue(_ incoming:SpokenTurn,store:SettingsStore) {
         MicTrace.shared.event(incoming.isDeferred ? "defer_request" : "enqueue",upcoming.count+1)
@@ -1293,6 +1345,7 @@ import Observation
             scheduled.afterWindow=generation
         } else if incoming.isDeferred && !agentActive && mode != .acting {
             scheduled.afterWindow=hub?.controlledTask?.id
+            if scheduled.afterWindow != nil {scheduled.windowPin=hub?.pinned}
         }
         upcoming.append(scheduled)
         nextToClarify = incoming.number
@@ -1402,8 +1455,11 @@ import Observation
         upcoming.removeAll { turn in
             guard let id=turn.afterWindow,id != findingWindow else {return false}
             guard let job=hub?.tasks.first(where:{$0.id==id}) else {return true}
-            return hub?.pinned != (job.automatic ? nil : job.target) ||
-                   (!job.active && !job.complete && (turn.isDeferred || job.conclusion != .ask))
+            guard hub?.pinned==turn.windowPin else {return true}
+            if let pin=turn.windowPin {
+                guard pin==job.target else {return true}
+            } else if !job.automatic {return true}
+            return !job.active && !job.complete && (turn.isDeferred || job.conclusion != .ask)
         }
         guard heldKey==nil,heldRelease==nil,followUpMic==nil,
               escapeDelay == nil,handoff == nil,pausedRequest == nil,!upcoming.isEmpty,!agentActive,canRecord(),draft.isEmpty,
@@ -2337,19 +2393,8 @@ import Observation
                     try hub.redirect(command,to:job)
                     signalControl("Updated")
                 } else {
-                    let job=try hub.submit(command,to:target,using:hub.profiles.selectedID)
+                    _=try hub.submit(command,to:target,using:hub.profiles.selectedID)
                     signalControl("Working in background",kind:.status)
-                    Task { [weak self,weak hub] in
-                        await job.waitUntilDone()
-                        guard let self,let hub,self.hub===hub else {return}
-                        guard hub.pinned==target,hub.tasks.contains(where:{$0.id==job.id}) else {
-                            self.cancelWindowWork(job.id)
-                            return
-                        }
-                        self.onTaskEnd(job.complete,job.steps,job.calls)
-                        self.showWindowResult(job,store:preferences)
-                        if self.canRecord() && !self.queuedSpeech.isEmpty {self.drainSpokenQueue(preferences)}
-                    }
                 }
                 draft=""
                 notice=""

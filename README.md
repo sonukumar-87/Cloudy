@@ -117,6 +117,8 @@ To compile without signing, run `tools/build-app --unsigned --release`. Use a si
 
 Cloudy can work in up to four supported apps at once. You can keep writing in the front window while a separate agent handles a turn in Apple Chess. Say “Go faster” to change its pace or “After this, open Notes” to queue the next job. [See a staged chess example](docs/work-while-you-play.gif).
 
+For a task started in **Settings → Agents**, choose **Use with main bar** on that window before giving it voice controls. Otherwise, use **Window tasks** to pause, resume or stop it.
+
 **Background** needs a supported, visible window on the current desktop. Leave it open and unminimized. Two tabs in the same browser process cannot run as separate background workers. [Work modes and limitations](CLOUDY.md#choose-a-work-mode)
 
 ## Choose a model
@@ -158,9 +160,9 @@ Turn off **Save task history** under **Settings → General → Advanced model s
 
 ## Connect an MCP client
 
-In **Settings → Agents → MCP**, pick a window and choose **Connect MCP… → Create session**. Copy the configuration beside that window into your client. A client can observe the shared window and act on its controls. Disconnect it when you finish.
+Choose **Automatic** or **Background** in **Settings → General → How Cloudy helps**. In **Settings → Agents → MCP**, pick a window and choose **Connect MCP… → Create session**. Copy the configuration beside that window into your client. A client can observe the shared window and act on its controls. Disconnect it when you finish.
 
-For more than one app, create a session per window and choose **Copy combined configuration**. Both adapters need Python 3.9 or later from Apple’s Command Line Tools or Xcode. The combined tools also require Node 20 or later. [Detailed setup](CLOUDY.md#connect-an-mcp-client) · [Tool behavior](tools/WindowMCP/README.md)
+For more than one app, create a session per window. Under **Window tasks**, choose **Connect 2 windows to one client…**, review the selected windows and choose **Copy combined configuration**. The number follows your active shares. Both adapters need Python 3.9 or later from Apple’s Command Line Tools or Xcode. The combined tools also require Node 20 or later. [Detailed setup](CLOUDY.md#connect-an-mcp-client) · [Tool behavior](tools/WindowMCP/README.md)
 
 ## Cloudy and Skydive
 

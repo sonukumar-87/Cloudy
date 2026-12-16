@@ -4,10 +4,16 @@ enum LocalSpeechEngine:String {
     case automatic, parakeet, apple
     static let key="Cloudy.localRecognitionEngine"
     static var directory:URL {InstallLocations.current.speechFolder}
-    static var installed:Bool {
-        let root=directory
-        return FileManager.default.isExecutableFile(atPath:root.appendingPathComponent("start").path) &&
-            ["runtime/bin/python","recognize.py","parakeet/encoder-model.int8.onnx","parakeet/decoder_joint-model.int8.onnx",
+    static var installed:Bool { installed(in: directory) }
+    // Older verified installations have no marker. Only an incomplete update opts out.
+    static func setupPending(in root: URL) -> Bool {
+        FileManager.default.fileExists(atPath: root.appendingPathComponent(".setup-pending").path)
+    }
+    static func installed(in root: URL) -> Bool {
+        !setupPending(in: root) &&
+            FileManager.default.isExecutableFile(atPath:root.appendingPathComponent("start").path) &&
+            FileManager.default.isExecutableFile(atPath:root.appendingPathComponent("runtime/bin/python").path) &&
+            ["recognize.py","parakeet/encoder-model.int8.onnx","parakeet/decoder_joint-model.int8.onnx",
              "parakeet/config.json","parakeet/vocab.txt"].allSatisfy{FileManager.default.fileExists(atPath:root.appendingPathComponent($0).path)}
     }
     static func resolved(_ selection:String,locale:Locale,installed:Bool)->LocalSpeechEngine {
@@ -50,7 +56,9 @@ final class SpeechPipe:@unchecked Sendable {
     private func exchange(_ pcm:Data?)throws->String {
         guard !lock.withLock({ended}) else {throw Failure.closed}
         if !process.isRunning {
-            guard pcm==nil else {throw Failure.closed}
+            guard pcm == nil, !LocalSpeechEngine.setupPending(in: launcher.deletingLastPathComponent()) else {
+                throw Failure.closed
+            }
             process.executableURL=launcher
             process.environment=["PATH":"/usr/bin:/bin"]
             process.currentDirectoryURL=launcher.deletingLastPathComponent()

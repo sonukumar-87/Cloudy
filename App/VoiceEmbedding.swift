@@ -42,6 +42,8 @@ struct VoiceExcerpt:Sendable,CustomStringConvertible,CustomDebugStringConvertibl
     var debugDescription:String {description}
     static let rate=16_000
     static let maximum=10*rate
+    static let minimumSamples=rate*3/10
+    static let minimumVoicedBlocks=12
     let samples:[Float]
     let voicedSeconds:Double
     var duration:Double {Double(samples.count)/Double(Self.rate)}
@@ -50,7 +52,7 @@ struct VoiceExcerpt:Sendable,CustomStringConvertible,CustomDebugStringConvertibl
     init?(_ input:[Float]) {
         let block=320
         let source=input.suffix(Self.maximum)
-        guard source.count>=4_800 else {return nil}
+        guard source.count>=Self.minimumSamples else {return nil}
         let powers:[Float]=stride(from:source.startIndex,through:source.endIndex-block,by:block)
             .map {vDSP.meanSquare(source[$0..<($0+block)])}
         let sorted=powers.sorted()
@@ -60,7 +62,7 @@ struct VoiceExcerpt:Sendable,CustomStringConvertible,CustomDebugStringConvertibl
         guard let first=powers.firstIndex(where:{$0>=threshold}),
               let last=powers.lastIndex(where:{$0>=threshold}) else {return nil}
         let count=powers.count(where:{$0>=threshold})
-        guard count>=12 else {return nil}
+        guard count>=Self.minimumVoicedBlocks else {return nil}
         let a=source.startIndex + max(0,first-3)*block
         let b=min(source.endIndex,source.startIndex+(last+5)*block)
         samples=Array(source[a..<b])

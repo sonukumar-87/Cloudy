@@ -426,6 +426,47 @@ import AssistantControl
         #expect(speech.ranges(for:2000..<11000,final:true,through:8000,end:32000)==[8000..<11000])
         #expect(speech.ranges(for:21000..<32000,final:false,through:11000,end:32000)==[25000..<32000])
     }
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
+    func shortSpeakerEvidenceKeepsOnlyTheQuietEndOfItsOwnPause() throws {
+        // A 280 ms real speech excerpt followed by 20 ms of quiet. Trimming
+        // back to the detected end used to discard the entire match input.
+        let root=URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let file=try AVAudioFile(forReading:root.appendingPathComponent(".build/voice-control/office/libri-test/4970-29095-0034.flac"))
+        file.framePosition=64000
+        let buffer=try #require(AVAudioPCMBuffer(pcmFormat:file.processingFormat,frameCapacity:4800))
+        try file.read(into:buffer,frameCount:4800)
+        let data=try #require(buffer.floatChannelData?[0])
+        try #require(file.processingFormat.sampleRate==16000 && buffer.frameLength==4800)
+        let samples=(0..<4800).map {Int16(clamping:Int(data[$0]*32767))}
+        let natural=try #require(VoiceExcerpt(samples.map{Float($0)/32768}))
+        #expect(natural.voicedSeconds>=0.24)
+        #expect(VoiceExcerpt(samples.prefix(4480).map{Float($0)/32768})==nil)
+        func prepare(_ audio:[Int16],end:Int=4480,cut:Int=4800)->CaptionAudio {
+            var window=CaptionAudio()
+            window.append(audio)
+            window.speech.begin(0)
+            window.speech.close(signalEnd:end,through:cut)
+            return window
+        }
+        var window=prepare(samples)
+        #expect(window.excerpt(samples:0..<4480,final:false)==nil)
+        let result=window.excerpt(samples:0..<4480,final:true)
+        let accepted=try #require(result)
+        #expect(accepted.voicedSeconds==natural.voicedSeconds)
+        #expect(accepted.samples==natural.samples)
+        #expect(window.excerpt(samples:0..<4800,final:true)==nil)
+
+        // A second speaker, another pause or too little actual voice
+        // must never supply the missing duration.
+        var loudTail=prepare(Array(samples.prefix(4480))+Array(samples.prefix(320)))
+        #expect(loudTail.excerpt(samples:0..<4480,final:true)==nil)
+        var separate=prepare(samples,cut:4480)
+        separate.speech.begin(4480)
+        #expect(separate.excerpt(samples:0..<4480,final:true)==nil)
+        var short=prepare(samples,end:3520)
+        #expect(short.excerpt(samples:0..<3520,final:true)==nil)
+    }
+
     @Test func longSpeakerEvidenceIncludesBothEndsAndNoDecoderPadding() {
         var speech=CaptionSpeech()
         let start=6400,last=start+18*16000,cut=last+20000

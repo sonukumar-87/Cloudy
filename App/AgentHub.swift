@@ -56,6 +56,9 @@ import Observation
     // Revoke dependent work synchronously, before completion waiters resume.
     // A nil ID stops all window work, including target resolution.
     @ObservationIgnored var onWindowStop:((UUID?)->Void)?
+    // The main bar and Settings can both launch work in the pinned window.
+    // The hub owns completion so callers cannot omit or duplicate delivery.
+    @ObservationIgnored var onPinnedFinish:((WindowAgent)->Void)?
     var running:Int {tasks.filter(\.active).count}
     private(set) var watchMotion:Bool
     var route:AgentRoute {AgentRoute(store:store,profiles:profiles,custom:profiles.selected)}
@@ -229,6 +232,7 @@ import Observation
             else {result = .failed}
             if !task.complete && task.conclusion != .ask {onWindowStop?(task.id)}
             activity.finish(task.id,result,steps:task.steps,calls:task.calls)
+            if !task.external && !task.automatic && pinned==task.target {onPinnedFinish?(task)}
             if !tasks.contains(where:{$0.external && $0.active}) {bridge?.stop();bridge=nil}
             onChange()
         }

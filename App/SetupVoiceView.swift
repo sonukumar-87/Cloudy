@@ -11,6 +11,12 @@ struct LocalVoiceSelection {
         decoder=LocalSpeechEngine.resolved(raw,locale:locale,installed:installed)
     }
     var showsLanguage:Bool {choice != .parakeet}
+
+    static func setupCommand(bundle: URL) -> String {
+        let script = bundle.appendingPathComponent("Contents/Resources/setup-local-speech")
+        let path = script.path.replacingOccurrences(of: "'", with: "'\\''", options: .literal)
+        return "python3 -IB '\(path)' --download"
+    }
 }
 
 /// Describes only effective opt-ins. A saved key does not imply API access.
@@ -82,7 +88,7 @@ struct SpeechKeyUse:Equatable {
                      "Parakeet is missing. Select Apple Speech or reinstall the local model.")
             }
             if InstallLocations.packaged && !installed {
-                hint("Optional Parakeet requires Python 3.12 and uv. With Cloudy in Applications, run in Terminal\npython3 -IB /Applications/Cloudy.app/Contents/Resources/setup-local-speech --download")
+                hint("Optional Parakeet requires Python 3.12 and uv. Run this command in Terminal\n\(LocalVoiceSelection.setupCommand(bundle: Bundle.main.bundleURL))")
                     .textSelection(.enabled)
             }
             if local.showsLanguage {
