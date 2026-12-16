@@ -1,4 +1,5 @@
 #if SWIFT_PACKAGE
+import Darwin
 import Foundation
 import Testing
 import AssistantCore
@@ -164,13 +165,333 @@ import AssistantCore
             try next.receive(reply(2,["account":["type":"apiKey"]]))
         }
     }
-    private func active() throws -> CodexExchange {
-        var wire = try CodexExchange(trial())
+    private func active(commands:Bool = false) throws -> CodexExchange {
+        let input = TextTrial(model:"codex-default",text:"Fixture",speed:"Standard",effort:"low",
+                              agentInstructions:AgentLoop.instructions)
+        var wire = try CodexExchange(commands ? input : trial())
         _ = try wire.receive(reply(1, [:]))
         _ = try wire.receive(reply(2, ["account": ["type": "chatgpt"]]))
         _ = try wire.receive(reply(3, started))
         _ = try wire.receive(reply(4, ["turn": ["id": "turn"]]))
         return wire
+    }
+
+    private func item(_ text:String? = nil, phase:String? = "final_answer", id:String = "a") -> JSON {
+        var value:JSON = ["type":"agentMessage","id":id]
+        value["phase"] = phase
+        value["text"] = text
+        return event(text == nil ? "item/started":"item/completed",["item":value])
+    }
+    private func chunk(_ part:String, id:String = "a") -> JSON {
+        event("item/agentMessage/delta",["itemId":id,"delta":part])
+    }
+    private var completed:JSON {
+        event("turn/completed",["turn":["id":"turn","status":"completed"]])
+    }
+
+    @Test func commandOutputUsesOnlyVerifiedTurnAndCompleteBoundaries() throws {
+        var wire = try active(commands:true)
+        for frame in [item(phase:"commentary",id:"c"),chunk("click\n",id:"c"),
+                      item("click\n",phase:"commentary",id:"c"),item(),chunk("pre"),chunk("ss #1"),
+                      chunk("\r"),chunk("\ntext café"),chunk(" 🌤")] {
+            _ = try wire.receive(frame)
+            if (frame["params"] as? JSON)?["delta"] as? String == "\ntext café" {
+                #expect(wire.takeOutput() == "press #1\r\n")
+            } else { #expect(wire.takeOutput() == nil) }
+        }
+        let answer = "press #1\r\ntext café 🌤️"
+        _ = try wire.receive(item(answer))
+        #expect(wire.takeOutput() == "text café 🌤️\n")
+        #expect(!wire.done && wire.text == answer)
+        _ = try wire.receive(item(answer))
+        #expect(wire.takeOutput() == nil)
+        var extended = wire
+        #expect(throws:CodexFailure.incompatible) { _ = try extended.receive(item(answer+"\nclick")) }
+        _ = try wire.receive(completed)
+        #expect(wire.takeOutput() == nil && wire.done)
+    }
+
+    @Test func unphasedOrInconsistentEventsCannotTriggerEarlyCommands() throws {
+        var wire = try active(commands:true)
+        _ = try wire.receive(item(phase:nil))
+        _ = try wire.receive(chunk("click\n"))
+        #expect(wire.takeOutput() == nil)
+        var commentary = wire
+        #expect(throws:CodexFailure.incompatible) { _ = try commentary.receive(item("click\n",phase:"commentary")) }
+        _ = try wire.receive(item("click\n",phase:nil))
+        #expect(wire.takeOutput() == nil)
+        _ = try wire.receive(completed)
+        #expect(wire.takeOutput() == "click\n")
+
+        var waiting = try CodexExchange(TextTrial(model:"codex-default",text:"Fixture",speed:"Standard",effort:"low",
+                                                  agentInstructions:AgentLoop.instructions))
+        _ = waiting.beginOnWarmServer()
+        _ = try waiting.receive(reply(2,["account":["type":"chatgpt"]]))
+        _ = try waiting.receive(reply(3,started))
+        _ = try waiting.receive(event("turn/started"))
+        _ = try waiting.receive(item("press #1"))
+        #expect(waiting.takeOutput() == nil)
+        #expect(throws:CodexFailure.incompatible) { _ = try waiting.receive(reply(4,["turn":["id":"wrong"]])) }
+        #expect(waiting.takeOutput() == nil)
+    }
+
+    @Test func duplicateDeltaNeedsFinalEvidenceBeforeAnotherKeyCanRun() throws {
+        var wire = try active(commands:true)
+        _ = try wire.receive(item())
+        _ = try wire.receive(chunk("press a\n"))
+        #expect(wire.takeOutput() == "press a\n")
+        _ = try wire.receive(chunk("press a\n"))
+        #expect(wire.takeOutput() == nil)
+        var replay = wire
+        #expect(throws:CodexFailure.incompatible) { _ = try replay.receive(item("press a\n")) }
+        #expect(replay.takeOutput() == nil)
+        _ = try wire.receive(item("press a\npress a\n"))
+        #expect(wire.takeOutput() == "press a\n")
+        _ = try wire.receive(completed)
+        #expect(wire.takeOutput() == nil)
+    }
+
+    @Test func partialCommandNeverBecomesReadyOnFailureAndPlainTextStaysExact() throws {
+        var broken = try active(commands:true)
+        _ = try broken.receive(item())
+        _ = try broken.receive(chunk("press #1"))
+        #expect(broken.takeOutput() == nil)
+        #expect(throws:CodexFailure.interrupted) { _ = try broken.receive(completed) }
+        #expect(broken.takeOutput() == nil)
+        var cr = try active(commands:true)
+        _ = try cr.receive(item("click\r"))
+        #expect(cr.takeOutput() == "click\r")
+        var plain = try active()
+        _ = try plain.receive(item())
+        _ = try plain.receive(chunk("an"))
+        #expect(plain.takeOutput() == "an")
+        _ = try plain.receive(item("answer"))
+        #expect(plain.takeOutput() == "swer")
+        _ = try plain.receive(completed)
+        #expect(plain.takeOutput() == nil)
+    }
+
+    @Test func completedCommandWithoutLFActsBeforeTurnEndButOnlyOnce() async throws {
+        try await AgentLoopTests().usingStore { store in
+            let world = SimulatedDesktop()
+            var acknowledged = false
+            let loop = AgentLoop(world:world,store:store,limit:2) { _,trial,emit in
+                if world.frames == 1 {
+                    #expect(trial.agentInstructions == AgentLoop.instructions)
+                    var wire = try self.active(commands:true)
+                    for frame in [self.item(),self.chunk("press #1")] {
+                        _ = try wire.receive(frame)
+                        #expect(wire.takeOutput() == nil)
+                    }
+                    #expect(world.performed.isEmpty)
+                    _ = try wire.receive(self.item("press #1"))
+                    let output=wire.takeOutput()
+                    let boundary = try #require(output)
+                    emit(boundary,0)
+                    for _ in 0..<100 where world.performed.isEmpty {try await Task.sleep(for:.milliseconds(2))}
+                    #expect(world.performed.map{$0.options["element"]} == ["1"] && !wire.done)
+                    _ = try wire.receive(self.item("press #1"))
+                    #expect(wire.takeOutput() == nil)
+                    _ = try wire.receive(self.completed)
+                    acknowledged = wire.done
+                } else {
+                    #expect(acknowledged)
+                    emit("finish [done] Changed\n",0)
+                }
+                return nil
+            }
+            let result = try await loop.run("Choose the control",spoken:false)
+            #expect(result.completed && result.calls == 2 && world.performed.count == 1)
+        }
+    }
+
+    @Test func onlySafeThreadsAndBoundedCommandItemsAreAccepted() throws {
+        for value:Any in [true,"true",NSNull()] as [Any] {
+            var unsafe = started
+            unsafe["sandbox"] = ["type":"readOnly","networkAccess":value] as JSON
+            #expect(throws:CodexFailure.incompatible) { _ = try CodexExchange.isolatedThread(unsafe) }
+        }
+        var wire = try active(commands:true)
+        _ = try wire.receive(item())
+        #expect(throws:ComposerFailure.tooLarge) {
+            _ = try wire.receive(chunk("click\n"+String(repeating:"x",count:65_537)))
+        }
+        #expect(wire.takeOutput() == nil)
+        #expect(throws:CodexFailure.incompatible) { _ = try CodexExchange(trial(),workerTurn:Int.max) }
+    }
+
+    @Test func malformedCurrentDeltasCannotJoinFragmentsOrReleaseQueuedCommands() throws {
+        let initial = try active(commands:true)
+        for invalid in [item(), event("item/agentMessage/delta",["itemId":"a","delta":false]),
+                        event("item/agentMessage/delta",["itemId":"a"]), event("item/agentMessage/delta",["delta":"x"])] {
+            var wire = initial
+            _ = try wire.receive(item())
+            _ = try wire.receive(chunk("move 25,25\npre"))
+            #expect(throws:CodexFailure.incompatible) { _ = try wire.receive(invalid) }
+            #expect(wire.takeOutput() == nil)
+            #expect(throws:CodexFailure.incompatible) { _ = try wire.receive(chunk("ss #1\n")) }
+            #expect(wire.takeOutput() == nil && !wire.done && wire.interrupt != nil)
+        }
+    }
+
+    @Test func warmTurnUsesFreshRequestIDsAndVerifiesTerraBeforeImages() throws {
+        var wire = try CodexExchange(trial(Data([255,216,1,255,217])),model:"gpt-6.1-terra",workerTurn:1)
+        #expect(wire.beginOnWarmServer()["id"] as? Int == 7)
+        var stale = wire
+        #expect(throws:CodexFailure.failed) { _ = try stale.receive(reply(2,["account":["type":"chatgpt"]])) }
+        let outbound = try wire.receive(reply(7,["account":["type":"chatgpt"]]))
+        #expect(outbound.first?["id"] as? Int == 8)
+        let settings = try #require(outbound.first?["params"] as? JSON)
+        #expect(settings["model"] as? String == "gpt-6.1-terra" && settings["input"] == nil)
+        var wrong = wire
+        #expect(throws:CodexFailure.model) { _ = try wrong.receive(reply(8,started)) }
+        var resolved = started
+        resolved["model"] = "gpt-6.1-terra"
+        let turn = try wire.receive(reply(8,resolved))
+        #expect(turn.first?["id"] as? Int == 9)
+        _ = try wire.receive(reply(9,["turn":["id":"turn"]]))
+        #expect(wire.interrupt?["id"] as? Int == 10)
+    }
+
+    private actor FixtureWorker: CodexWorker {
+        private(set) var running = false
+        private(set) var starts = 0
+        private(set) var models:[String?] = []
+        private let fail:Bool
+        private let wait:AsyncStream<Void>?
+        init(fail:Bool = false,wait:AsyncStream<Void>? = nil) { self.fail = fail; self.wait = wait }
+        func prime() { starts += 1; running = true }
+        func finish() { running = false }
+        func run(_ trial:TextTrial,model:String?,delta:@escaping ComposerSession.Delta) async throws -> (String,Bool) {
+            models.append(model)
+            if fail {throw CodexFailure.interrupted}
+            if let wait { for await _ in wait {break} }
+            try Task.checkCancellation()
+            await delta("reply",0)
+            return ("reply",true)
+        }
+    }
+
+    @Test func parallelTurnsOwnDifferentWorkersAndCancellingOneLeavesTheOtherUsable() async throws {
+        let (waiting,gate) = AsyncStream<Void>.makeStream()
+        let first = FixtureWorker(wait:waiting), second = FixtureWorker()
+        var made = 0
+        let pool = CodexWorkerPool {
+            made += 1
+            return made == 1 ? first : second
+        }
+        let active = Task { try await pool.run(trial(),model:"gpt-6.1-terra") {_,_ in
+            Issue.record("Cancelled worker delivered output")
+        }}
+        defer {gate.finish();active.cancel();pool.discardIdle()}
+        for _ in 0..<100 {
+            if await !first.models.isEmpty {break}
+            try await Task.sleep(for:.milliseconds(2))
+        }
+        try #require(await first.models == ["gpt-6.1-terra"])
+        _ = try await pool.run(trial(),model:nil) {_,_ in}
+        active.cancel()
+        do {_ = try await active.value; Issue.record("Cancelled request completed")} catch is CancellationError {}
+        _ = try await pool.run(trial(),model:"gpt-6.3-astra") {_,_ in}
+        #expect(made == 2)
+        #expect(await first.models == ["gpt-6.1-terra"])
+        #expect(await second.models == [nil,"gpt-6.3-astra"])
+    }
+
+    @Test func prewarmCoalescesAndRechecksTheChoiceOnEveryExclusiveCheckout() async throws {
+        var workers = [FixtureWorker]()
+        let pool = CodexWorkerPool {
+            let worker = FixtureWorker()
+            workers.append(worker)
+            return worker
+        }
+        defer { pool.discardIdle() }
+        pool.prewarm()
+        pool.prewarm()
+        #expect(workers.count == 1)
+        let first = try #require(workers.first)
+        #expect(await first.models.isEmpty)
+        let choices:[String?] = ["gpt-6.1-terra",nil,"gpt-6.3-astra"]
+        for choice in choices {
+            _ = try await pool.run(trial(),model:choice) { _,_ in }
+        }
+        #expect(workers.count == 1)
+        #expect(await first.starts == 1)
+        #expect(await first.models == choices)
+        await first.finish()
+        _ = try await pool.run(trial(),model:nil) { _,_ in }
+        #expect(workers.count == 2)
+        #expect(await first.models == choices)
+        #expect(await workers[1].models == [nil])
+    }
+
+    @Test func failedExchangeIsNeverRetriedAndInvalidatedWorkersCannotRepark() async throws {
+        var made = 0
+        let first = FixtureWorker(fail:true)
+        let pool = CodexWorkerPool {
+            made += 1
+            return made == 1 ? first : FixtureWorker()
+        }
+        defer { pool.discardIdle() }
+        pool.prewarm()
+        do {
+            _ = try await pool.run(trial(),model:nil) {_,_ in}
+            Issue.record("Failed worker was retried")
+        } catch CodexFailure.interrupted {}
+        #expect(made == 1)
+        #expect(await first.models.count == 1)
+        _ = try await pool.run(trial(),model:nil) {_,_ in pool.discardIdle()}
+        pool.prewarm()
+        #expect(made == 3)
+    }
+
+    @Test func nonblockingPipeCarriesFragmentedLinesAndBackpressureWithoutNetwork() async throws {
+        let pipe = Pipe()
+        defer { try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close() }
+        let reader = pipe.fileHandleForReading.fileDescriptor, writer = pipe.fileHandleForWriting.fileDescriptor
+        try #require(fcntl(reader,F_SETFL,O_NONBLOCK) != -1 && fcntl(writer,F_SETFL,O_NONBLOCK) != -1)
+        try #require(fcntl(writer,F_SETNOSIGPIPE,1) != -1)
+        let first = Data(repeating:65,count:512*1024)
+        let bytes = first + Data("\n\nnext\nend".utf8)
+        let deadline = ContinuousClock.now.advanced(by:.seconds(5))
+        var wire = CodexPipe(), lines = [Data]()
+        #expect(try wire.read(from:reader,limit:bytes.count) == nil)
+        let send = Task { try await CodexPipe.write(bytes,to:writer,until:deadline) }
+        defer { send.cancel() }
+        while lines.count < 3 || wire.buffer.count < 3 {
+            if let read = try wire.read(from:reader,limit:bytes.count) {
+                try #require(read)
+                while let value = wire.line() {lines.append(value)}
+            } else {try await CodexPipe.waitForRead(reader,until:deadline)}
+        }
+        try await send.value
+        #expect(lines == [first,Data(),Data("next".utf8)])
+        wire.compact()
+        #expect(wire.buffer.startIndex == 0)
+        #expect(wire.buffer == Data("end".utf8))
+        try pipe.fileHandleForWriting.write(contentsOf:Data("ing\n".utf8))
+        #expect(try wire.read(from:reader,limit:64) == true)
+        #expect(wire.line() == Data("ending".utf8))
+        try pipe.fileHandleForWriting.close()
+        try await CodexPipe.waitForRead(reader,until:deadline)
+        #expect(try wire.read(from:reader,limit:bytes.count) == false)
+    }
+
+    @Test func pipeReadinessHonorsDeadlineCancellationAndBufferLimit() async throws {
+        let pipe = Pipe()
+        defer { try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close() }
+        let reader = pipe.fileHandleForReading.fileDescriptor
+        do {
+            try await CodexPipe.waitForRead(reader,until:.now.advanced(by:.milliseconds(20)))
+            Issue.record("Empty pipe reported readable")
+        } catch CodexFailure.timeout {}
+        let wait = Task { try await CodexPipe.waitForRead(reader,until:.now.advanced(by:.seconds(3))) }
+        try await Task.sleep(for:.milliseconds(10))
+        wait.cancel()
+        do { try await wait.value; Issue.record("Cancelled read continued") } catch is CancellationError {}
+        try pipe.fileHandleForWriting.write(contentsOf:Data("1234\n".utf8))
+        var wire = CodexPipe()
+        #expect(throws:ComposerFailure.tooLarge) { _ = try wire.read(from:reader,limit:4) }
     }
 
     @Test func timeoutAndCancellationDoNotNeedAProcess() async throws {
@@ -260,18 +581,19 @@ import AssistantCore
 
     @Test func rejectsToolRequestsAndInterruptsOnlyOwnTurn() throws {
         var wire = try active()
+        var approval = wire, tool = wire
         #expect(wire.interrupt?["method"] as? String == "turn/interrupt")
         #expect(wire.interrupt?["params"] as? [String: String] == ["threadId": "thread", "turnId": "turn"])
         #expect(throws: CodexFailure.tool) {
-            _ = try wire.receive(["id": 99, "method": "item/commandExecution/requestApproval"])
+            _ = try approval.receive(["id": 99, "method": "item/commandExecution/requestApproval"])
         }
         #expect(throws: CodexFailure.tool) {
-            _ = try wire.receive(event("item/started", ["item": ["type": "mcpToolCall", "id": "m"]]))
+            _ = try tool.receive(event("item/started", ["item": ["type": "mcpToolCall", "id": "m"]]))
         }
         #expect(throws: CodexFailure.failed) {
             _ = try wire.receive(event("turn/completed", ["turn": ["id": "turn", "status": "failed"]]))
         }
-        #expect(!wire.done && wire.text.isEmpty)
+        #expect(!wire.done && wire.text.isEmpty && approval.interrupt != nil && tool.interrupt != nil)
     }
 
     @Test func turnEndCannotPromotePartialTextToAFinalAnswer() throws {

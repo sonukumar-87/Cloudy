@@ -243,6 +243,7 @@ struct SpokenInstruction {
         case .ordinary:
             if Self.imperatives.contains(head) || followsLocation {return true}
             if Self.questions.contains(head) {return body.count>1}
+            if head == "am" {return body.count>2 && body[1]=="i"}
             if body.starts(with:["i","want"]) || body.starts(with:["i","need"]) ||
                 body.starts(with:["let","s"]) || body.starts(with:["let","us"]) {return true}
             if ["can","could","would","will"].contains(head) {return body.count == 1 || body.dropFirst().first == "you"}

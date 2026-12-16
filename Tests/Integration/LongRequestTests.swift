@@ -34,6 +34,218 @@ import AssistantControl
         return voice
     }
 
+    /// Drive the actual detector with level measurements. Each step follows
+    /// the decoder's 16 kHz clock, including the five millisecond final hop.
+    @Test(arguments:[0.0001,0.01])
+    func repeatedRequestsEndInTheSameRoom(ambient:Double) {
+        var levels=SpeechLevels(),gate=LiveSpeechGate(),cursor=0
+        var edges=[LiveSpeechGate.Edge]()
+        func feed(_ level:Double,until seconds:Int) {
+            while cursor<seconds*16_000 {
+                let end=min(seconds*16_000,cursor+gate.windowSamples)
+                let observed=levels.observe(level,samples:end-cursor,activity:gate)
+                if let edge=gate.hear(observed.signal,samples:cursor..<end) {edges.append(edge)}
+                cursor=end
+            }
+        }
+        feed(ambient,until:1)
+        feed(0.02,until:2)
+        feed(ambient,until:5)
+        #expect(edges == [.began(1),.quiet(1,finalize:true)])
+        #expect(gate.idle)
+        feed(0.02,until:6)
+        feed(ambient,until:10)
+        #expect(edges == [.began(1),.quiet(1,finalize:true),.began(2),.quiet(2,finalize:true)])
+        #expect(gate.idle)
+    }
+
+    @Test func softRequestsResumeAcrossChangingRoomSound() {
+        var levels=SpeechLevels(),gate=LiveSpeechGate(),cursor=0
+        var edges=[LiveSpeechGate.Edge]()
+        func feed(_ seconds:Double,_ level:Double,variation:Double=0) {
+            let stop=cursor+Int(seconds*16_000)
+            while cursor<stop {
+                let end=min(stop,cursor+gate.windowSamples)
+                let rms=level+(cursor/1600%2==0 ? variation : -variation)
+                let observed=levels.observe(rms,samples:end-cursor,activity:gate)
+                if let edge=gate.hear(observed.signal,samples:cursor..<end) {edges.append(edge)}
+                cursor=end
+            }
+        }
+        feed(3,0.02)
+        #expect(edges == [.began(1)] && gate.latestStart==0)
+        feed(1,0.01,variation:0.001)
+        #expect(edges == [.began(1)]) // A breath cannot split the request.
+        feed(1,0.02)
+        feed(3,0.01,variation:0.001)
+        #expect(edges == [.began(1),.quiet(1,finalize:true)])
+        feed(1,0.04)
+        feed(3,0.01)
+        feed(1,0.05)
+        feed(3,0.008)
+        feed(1,0.016)
+        feed(3,0.008)
+        feed(1,0.0001)
+        feed(0.02,0.05)
+        feed(1,0.0001)
+        feed(0.4,0.003)
+        feed(1,0.0001)
+        let expected=(1...5).flatMap{[LiveSpeechGate.Edge.began($0),.quiet($0,finalize:true)]}
+        #expect(edges == expected)
+        #expect(gate.idle)
+    }
+
+    @Test func quieterRoomDoesNotRaiseTheThresholdAndHideTheNextSpeaker() {
+        var levels=SpeechLevels(),gate=LiveSpeechGate(),cursor=0
+        var starts=[Int](),cuts=[Int]()
+        func feed(_ ms:Int,_ rms:Double,variation:Double=0) {
+            let limit=cursor+ms*16
+            while cursor<limit {
+                let end=min(limit,cursor+gate.windowSamples)
+                let input=rms+(cursor/1600%2==0 ? variation : -variation)
+                let level=levels.observe(input,samples:end-cursor,activity:gate)
+                switch gate.hear(level.signal,samples:cursor..<end) {
+                case .began:starts.append(gate.latestStart ?? -1)
+                case .quiet(_,true):cuts.append(end)
+                default:break
+                }
+                cursor=end
+            }
+        }
+        feed(1000,0.01)
+        feed(1000,0.02)
+        feed(2200,0.01)
+        feed(800,0.006)
+        for _ in 0..<3 {
+            feed(1000,0.012)
+            feed(3000,0.006)
+        }
+        #expect(starts == [0,80000,144000,208000])
+        #expect(cuts.count==4 && gate.idle)
+        feed(100,0.0001)
+        feed(500,0.004)
+        feed(1000,0.0001)
+        #expect(cuts.count==5 && gate.idle)
+        levels=SpeechLevels();gate=LiveSpeechGate();cursor=0
+        starts=[];cuts=[]
+        feed(1000,0.01,variation:0.0012)
+        for _ in 0..<5 {
+            feed(1000,0.02)
+            feed(3000,0.01,variation:0.0012)
+        }
+        #expect(starts.count==5 && cuts.count==5 && gate.idle)
+    }
+
+    @Test func steadyFanCannotSwallowTheFirstRequestAfterAMinute() {
+        var levels=SpeechLevels(),gate=LiveSpeechGate(),cursor=0
+        var starts=[Int](),cuts=[Int]()
+        func feed(_ rms:Double,until limit:Int) {
+            while cursor<limit {
+                let end=min(limit,cursor+gate.windowSamples)
+                let level=levels.observe(rms,samples:end-cursor,activity:gate)
+                switch gate.hear(level.signal,samples:cursor..<end) {
+                case .began:starts.append(gate.latestStart ?? -1)
+                case .quiet(_,true):cuts.append(end)
+                default:break
+                }
+                cursor=end
+            }
+        }
+        // Empty provisional transcripts are explicit results from the
+        // worker, not missing callbacks. No audio is manufactured here.
+        for end in [6400,12800,19200,25600] {
+            feed(0.01,until:end)
+            gate.emptyPreview(endingAt:end)
+        }
+        #expect(gate.repeatedEmpty)
+        feed(0.01,until:60*16000)
+        #expect(gate.idle && cuts.count==1 && !gate.repeatedEmpty)
+        feed(0.02,until:61*16000)
+        gate.emptyPreview(endingAt:25600)
+        #expect(!gate.repeatedEmpty)
+        gate.noteCaption("Open Notes",endingAt:61*16000)
+        feed(0.01,until:62*16000)
+        #expect(starts == [0,60*16000])
+        #expect(cuts.count==2 && cuts.last==61*16000+LiveSpeechGate.pauseSamples && gate.idle)
+    }
+
+    @Test(arguments:[false,true])
+    func quietWordsAndSlowDecodersNeverCountAsEmpty(didSpeak:Bool) {
+        var gate=LiveSpeechGate()
+        _=gate.hear(true,samples:0..<6400)
+        gate.emptyPreview(endingAt:6400)
+        _=gate.hear(true,samples:6400..<16000)
+        if didSpeak {gate.noteCaption("Write a letter",endingAt:16000)}
+        _=gate.hear(true,samples:16000..<48000)
+        gate.emptyPreview(endingAt:18000) // delayed, regardless of caption
+        if didSpeak {gate.emptyPreview(endingAt:48000)}
+        #expect(!gate.repeatedEmpty && gate.confirmed)
+    }
+
+    @Test func aSlowDecoderCannotCombineTwoUnrelatedEmptyGuesses() {
+        var gate=LiveSpeechGate()
+        _=gate.hear(true,samples:0..<6400)
+        gate.emptyPreview(endingAt:6400)
+        _=gate.hear(true,samples:6400..<48000)
+        gate.emptyPreview(endingAt:48000)
+        #expect(!gate.repeatedEmpty)
+        _=gate.hear(true,samples:48000..<57600)
+        gate.emptyPreview(endingAt:57600)
+        _=gate.hear(true,samples:57600..<67200)
+        gate.emptyPreview(endingAt:67200)
+        #expect(gate.repeatedEmpty)
+        gate.noteCaption("Write a letter",endingAt:67200)
+        #expect(!gate.repeatedEmpty)
+    }
+
+    @Test func distinctFinalsKeepTitlesAndLiteralRepeats() async {
+        let cases=[
+            ["Search for","For All Mankind"],
+            ["Type “very","very good”"],
+            ["Type “Hello,","world.”"],
+            ["Type “First sentence.","Second sentence.”"],
+            ["Search for “ready,","set, go”"],
+            ["Write ‘ice","cream’"],
+            ["Find the typo 'copy and","and paste' in this draft"],
+            ["Compare OR and","AND gates"],
+            ["Compare The ABC Murders and","And Then There Were None"],
+            ["Find the phrase “red and","and blue” in the document"],
+            ["Explain when to use or and","and in Python"],
+            ["Search for","“For Sale” signs"],
+            ["Type the","the","the","the","answer"],
+            ["Type","Type your name here"],
+            ["Write the title of","Of Mice and Men"],
+            ["Write","Write once, run anywhere."]
+        ]
+        for text in ["Type “the”.","Type \"the\".","Type the word the","Type ‘I’m ready’",
+                     "Search for “and”","Find every occurrence of “and”","Open today's agenda"] {
+            #expect(!SpeechPhrase.unfinished(text),Comment(rawValue:text))
+        }
+        #expect(!SpeechPhrase.unfinished("Search for '90s music"))
+        #expect(SpeechPhrase.unfinished("Search for “ice"))
+        #expect(SpeechPhrase.unfinished("Write 'I'm"))
+        #expect(SpeechPhrase.unfinished("Type the"))
+        #expect(SpeechPhrase.join("Type and","and another")=="Type and and another")
+        #expect(SpeechPhrase.join("Open Notes and.", "and write milk")=="Open Notes and write milk")
+        for parts in cases {
+            await AgentLoopTests().usingStore {store in
+                let world=SimulatedDesktop()
+                var requests=[String]()
+                let session=ComposerSession(respond:{_,input,emit in
+                    requests.append(input.text)
+                    emit("finish Ready",0)
+                    return nil
+                })
+                let voice=prepare(session,store:store,world:world)
+                defer {session.unbindLiveVoice()}
+                for part in parts {await send(part,to:voice)}
+                await session.waitForTask()
+                #expect(requests.count==1)
+                #expect(requests.first?.hasPrefix("Current user request "+String(reflecting:parts.joined(separator:" ")))==true,Comment(rawValue:parts.first ?? ""))
+            }
+        }
+    }
+
     @Test func requestCanAppearInsideLongSetupAndNeverLosesItsLastConstraint() async {
         await AgentLoopTests().usingStore {store in
             let world=SimulatedDesktop()
@@ -82,6 +294,332 @@ import AssistantControl
             #expect(requests.last?.contains("half of the screen")==true)
         }
     }
+    @Test func shortAnswersOnlyCompleteAPendingQuestionFromTheSameSpeaker() async {
+        await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            var clock=ContinuousClock.now
+            let goal="Please arrange the two open document windows"
+            var requests=[String]()
+            let session=ComposerSession(respond:{_,request,emit in
+                requests.append(request.text)
+                emit(requests.count % 2 == 1 ? "finish [ask] Which side should I use" : "finish [already] Right side selected",0)
+                return nil
+            })
+            let voice=prepare(session,store:store,world:world)
+            defer {session.unbindLiveVoice()}
+            session.conversationNow={clock}
+            await send("Right",to:voice)
+            await session.waitForTask()
+            #expect(requests.isEmpty)
+            await send(goal,to:voice)
+            await session.waitForTask()
+            session.clearTray()
+            await send("Right",to:voice,speaker:1)
+            await session.waitForTask()
+            #expect(requests.count==1)
+            #expect(session.controlHint == "Voice didn’t match")
+            clock=clock.advanced(by:.seconds(63))
+            await send("Right",to:voice)
+            await session.waitForTask()
+            #expect(requests.count==2)
+            #expect(requests.last?.contains(goal)==true && requests.last?.contains("Right")==true)
+            #expect(session.controlHint != "Voice didn’t match")
+            await send("Yeah",to:voice)
+            await session.waitForTask()
+            #expect(requests.count==2)
+            await send(goal,to:voice)
+            await session.waitForTask()
+            clock=clock.advanced(by:.seconds(181))
+            await send("Yes",to:voice)
+            await session.waitForTask()
+            #expect(requests.count==3)
+            #expect(world.performed.isEmpty)
+        }
+    }
+
+    @Test func voiceMissWhileWorkingIsVisibleWithoutDroppingTheTask() async {
+        await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            let session=ComposerSession(respond:{_,_,emit in emit("finish Complete",0);return nil})
+            let voice=prepare(session,store:store,world:world)
+            defer {session.unbindLiveVoice()}
+            session.mode = .acting
+            await send("Open a new tab",to:voice,speaker:1)
+            #expect(session.controlHint == "Voice didn’t match")
+            voice.onEmptyResult()
+            #expect(session.controlHint == "Voice didn’t match")
+            #expect(session.mode == .acting && session.queuedSpeech.isEmpty && world.frames==0)
+            session.mode = .recording
+            await send("Can you please make the active window take half of the",to:voice)
+            #expect(session.controlHint == "Go on…")
+            await send("screen",to:voice)
+            await session.waitForTask()
+            #expect(session.controlHint != "Go on…" && world.frames==1)
+        }
+    }
+
+    @Test func typedRequestsKeepTheirQuestionAcrossMicrophoneStartup() async {
+        await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            var calls=[String]()
+            let session=ComposerSession(respond:{_,request,emit in
+                calls.append(request.text)
+                emit(calls.count == 1 ? "finish [ask] Which day" : "finish [already] Friday is free",0)
+                return nil
+            })
+            let goal="Check my calendar for an hour at six"
+            session.canRecord={true}
+            session.injectedWorld=world
+            session.draft=goal
+            session.send(store)
+            await session.waitForTask()
+            session.clearTray()
+            let voice=prepare(session,store:store,world:world)
+            defer {session.unbindLiveVoice()}
+            await send("Friday",to:voice)
+            await session.waitForTask()
+            #expect(calls.count==2)
+            #expect(calls.last?.contains(goal)==true && calls.last?.contains("Friday")==true)
+            await send("Sunday",to:voice)
+            await session.waitForTask()
+            #expect(calls.count==2)
+        }
+    }
+
+    @Test func heldTurnsNeverExecuteOneSurvivingHalfOrLoseTheRejection() {
+        var first=ComposerSession.HeldUtterance()
+        first.append("  Open Notes  ")
+        first.append("and type a shopping list")
+        #expect(first.words=="Open Notes and type a shopping list")
+        first.reject("Voices overlapped")
+        first.append("tomorrow")
+        first.reject("Didn’t catch that")
+        #expect(first.words.isEmpty && first.issue=="Voices overlapped")
+        var second=ComposerSession.HeldUtterance()
+        second.reject("Voice didn’t match")
+        #expect(second.issue=="Voice didn’t match" && second.words.isEmpty)
+    }
+
+    @Test func shortcutStaysAvailableDuringActionsAndLeavesAnExistingMicOpen() async {
+        await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            let session=ComposerSession()
+            session.mode = .acting
+            #expect(session.acceptingHold)
+            let voice=prepare(session,store:store,world:world)
+            defer {session.unbindLiveVoice()}
+            session.mode = .acting
+            session.beginHeldSpeech(store)
+            #expect(session.followUpMic==nil && session.controlHint=="Listening")
+            session.endHeldSpeech(store)
+            #expect(session.autoAsk && session.mode == .acting)
+            await send("Stop listening",to:voice)
+            #expect(!session.autoAsk && session.mode == .draft)
+        }
+    }
+
+    @Test func multilineDraftNeedsAnObservedEmptyEditorAndIsRecheckedAtDelivery() throws {
+        typealias Control=WindowWorkspacePolicy.Control
+        let input=#"{"actions":[{"type":"set","index":4,"value":"Friday at six?\nReady for a rematch?"}]}"#
+        let editor=Control(role:"AXTextArea",title:"Note body",bounds:.zero,writable:true,value:"")
+        let plan=try WindowPlan.generated(input,rows:editor.row(4))
+        let draft="Friday at six?\nReady for a rematch?"
+        #expect(plan.actions == [.set(4,draft)])
+        try editor.authorize(.set(draft))
+        #expect(throws:WindowPlanError.invalid) {try WindowPlan.parse(input)}
+        var filled=editor
+        filled.value="Existing text"
+        let field=Control(role:"AXTextField",title:"Title",bounds:.zero,writable:true,value:"")
+        for other in [field,filled] {
+            #expect(throws:WindowPlanError.invalid) {try WindowPlan.generated(input,rows:other.row(4))}
+            #expect(throws:WindowWorkspace.Failure.blocked) {try other.authorize(.set(draft))}
+        }
+        #expect(throws:WindowPlanError.invalid) {try WindowPlan.generated(input,rows:editor.row(3))}
+        for bad in ["Hello\n123456","Friday\r\nAnother line","Hello\n\u{0}","Friday\n\tTitle"] {
+            #expect(throws:WindowWorkspace.Failure.blocked) {try editor.authorize(.set(bad))}
+        }
+    }
+
+    @Test func sheetPricesStayNumericWithoutReinterpretingWholeCodes() throws {
+        typealias Control=WindowWorkspacePolicy.Control
+        let cell=Control(role:"AXTextField",title:"B2",bounds:.zero,writable:true,value:"")
+        let other=Control(role:"AXTextField",title:"Total",bounds:.zero,writable:true,value:"")
+        for price in ["24.00","10.50","$40.20","₹150.50"] {
+            try cell.authorize(.set(price))
+            #expect(throws:WindowWorkspace.Failure.blocked) {try other.authorize(.set(price))}
+        }
+        for code in ["123456","12-34","12.1234","987654321012","pin 12.00"] {
+            #expect(throws:WindowWorkspace.Failure.blocked) {try cell.authorize(.set(code))}
+        }
+    }
+
+    @Test func followUpDuringTypedWorkRunsAfterItWithoutReopeningTheMicrophone() async {
+        await AgentLoopTests().usingStore {store in
+            for request in ["Explain the total","After this explain the total"] {
+                let world=SimulatedDesktop()
+                var calls=[String]()
+                let session=ComposerSession(respond:{_,input,emit in
+                    calls.append(input.text)
+                    emit("finish [answer] Clear",0)
+                    return nil
+                })
+                session.canRecord={true}
+                session.injectedWorld=world
+                session.draft="Describe the receipt"
+                session.send(store)
+                #expect(session.agentActive && session.acceptingHold)
+                session.acceptLocalFinal(request,turn:1,store:store,accepted:.task(request))
+                await session.waitForTask()
+                #expect(calls.count==2 && session.queuedSpeech.isEmpty)
+                #expect(!session.autoAsk && session.mode == .draft)
+            }
+        }
+    }
+
+    @Test func explicitCancellationClearsQuestionsAndNeverTypesACommandFragment() async {
+        await AgentLoopTests().usingStore {store in
+            for (stop,next) in [("Cancel","Friday"),("Stop everything","Yes")] {
+                let world=SimulatedDesktop()
+                var calls=0
+                let session=ComposerSession(respond:{_,_,emit in calls+=1;emit("finish [ask] Which day?",0);return nil})
+                let voice=prepare(session,store:store,world:world)
+                defer {session.unbindLiveVoice()}
+                await send("Check my calendar",to:voice)
+                await session.waitForTask()
+                await send(stop,to:voice)
+                await send(next,to:voice)
+                await session.waitForTask()
+                #expect(calls==1)
+                session.acceptLocalFinal("Write the",turn:4,store:store,accepted:.task("Write the"))
+                session.acceptLocalFinal("Cancel",turn:5,store:store,accepted:.task("Cancel"))
+                await session.waitForTask()
+                #expect(calls==1 && session.liveText.isEmpty && session.queuedSpeech.isEmpty)
+            }
+        }
+    }
+
+    @Test func againNeverReplaysAnOlderTabWhileAwaitingClarification() async {
+        await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            let session=ComposerSession(respond:{_,_,emit in emit("finish [ask] Which day?",0);return nil})
+            var shortcuts=[InstantCommand]()
+            session.runInstant={c in shortcuts.append(c);return .init("Done")}
+            let voice=prepare(session,store:store,world:world)
+            defer {session.unbindLiveVoice()}
+            for text in ["Open a new tab","Check my calendar","Again"] {
+                await send(text,to:voice)
+                await session.waitForTask()
+            }
+            #expect(shortcuts==[.newTab])
+        }
+    }
+
+    @Test func selfDirectedScheduleQuestionsStayDistinctFromTalkingToAColleague() async {
+        let classifier=SpeechAudience.shared
+        for phrase in ["Am I free Friday at six?","Check Friday at six. Do I have an hour?",
+                       "Do I have a free hour on Thursday?","Am I available on Monday at eleven?"] {
+            #expect(!(await classifier.soundsPersonal(phrase)),Comment(rawValue:phrase))
+            #expect(SpokenInstruction(phrase).direct)
+        }
+        for phrase in ["Are you free Friday at six?","Are we meeting for coffee tomorrow?",
+                       "What time are we meeting?","I told her I would be free at six"] {
+            #expect(await classifier.soundsPersonal(phrase),Comment(rawValue:phrase))
+        }
+    }
+
+    @Test func newAddressReplacesOnlyTheDanglingClause() async {
+        await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            var calls=[String]()
+            let session=ComposerSession(respond:{_,input,emit in
+                calls.append(input.text)
+                emit("finish [answer] Ready",0)
+                return nil
+            })
+            let voice=prepare(session,store:store,world:world)
+            defer {session.unbindLiveVoice()}
+            await send("Write the",to:voice)
+            await send("Cloudy, explain this receipt",to:voice)
+            await session.waitForTask()
+            #expect(calls.count==1)
+            #expect(calls.first?.contains("Write the Cloudy")==false)
+            #expect(calls.first?.contains("explain this receipt")==true)
+        }
+    }
+
+    @Test func aMissedMiddleNeverJoinsTheTwoSurvivingEnds() async {
+        await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            var requests=[String]()
+            let session=ComposerSession(respond:{_,input,emit in
+                requests.append(input.text)
+                emit("finish [answer] Ready",0)
+                return nil
+            })
+            let voice=prepare(session,store:store,world:world)
+            defer {session.unbindLiveVoice()}
+            await send("Draft the",to:voice)
+            #expect(!session.liveText.isEmpty)
+            await send("invite for",to:voice,speaker:1)
+            #expect(session.controlHint=="Missed part. Repeat the request.")
+            await send("Friday",to:voice)
+            await session.waitForTask()
+            #expect(requests.isEmpty && session.liveText.isEmpty)
+            await send("Draft the invitation for Friday",to:voice)
+            await session.waitForTask()
+            #expect(requests.count==1 && requests.first?.contains("Draft the invitation for Friday")==true)
+        }
+    }
+
+    @Test func standaloneActionSuffixAfterAMissWaitsForAFreshTurn() async {
+        await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            var shortcuts=[InstantCommand]()
+            let session=ComposerSession(respond:{_,_,emit in emit("finish Ready",0);return nil})
+            session.runInstant={c in shortcuts.append(c);return .init("Done")}
+            let voice=prepare(session,store:store,world:world)
+            defer {session.unbindLiveVoice()}
+            var now=ContinuousClock.now
+            session.conversationNow={now}
+            for retry in ["Cloudy, open a new tab","Open a new tab","new tab"] {
+                let n=shortcuts.count
+                await send("Open",to:voice)
+                await send("the report in a",to:voice,speaker:1)
+                await send("new tab",to:voice)
+                await session.waitForTask()
+                #expect(shortcuts.count==n && world.frames==0)
+                if retry=="new tab" {now=now.advanced(by:.seconds(3))}
+                await send(retry,to:voice)
+                await session.waitForTask()
+                #expect(shortcuts.count==n+1)
+            }
+        }
+    }
+
+    @Test func missedWordsAfterAnAddressDoNotBecomeAnIndependentShortcut() async {
+        await AgentLoopTests().usingStore {store in
+            for prefix in ["Cloudy","Can you","Could you","Cloudy, could you","Cloudy, open"] {
+                let world=SimulatedDesktop()
+                var presses=[InstantCommand]()
+                let session=ComposerSession(respond:{_,_,emit in emit("finish Done",0);return nil})
+                session.runInstant={command in presses.append(command);return .init("Done")}
+                let voice=prepare(session,store:store,world:world)
+                defer {session.unbindLiveVoice()}
+                var now=ContinuousClock.now
+                session.conversationNow={now}
+                await send(prefix,to:voice)
+                await send(prefix.hasSuffix("open") ? "the report in a" : "open the report in a",to:voice,speaker:1)
+                now=now.advanced(by:.milliseconds(250))
+                await send("new tab",to:voice)
+                await session.waitForTask()
+                #expect(presses.isEmpty && world.frames==0,Comment(rawValue:prefix))
+                await send(prefix.hasSuffix("open") ? prefix+" a new tab" : prefix+" open a new tab",to:voice)
+                await session.waitForTask()
+                #expect(presses.count==1 && world.frames==0,Comment(rawValue:prefix))
+            }
+        }
+    }
+
     @Test func matchingSpeakerStillCannotQuoteOthersIntoAnAction() async {
         await AgentLoopTests().usingStore {store in
             let world=SimulatedDesktop()

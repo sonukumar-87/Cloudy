@@ -74,17 +74,86 @@ struct VoiceResampler {
     }
 }
 
+/// Keep the detector's intervals separate from the recognizer's ranges.
+/// Apple can return a clipped word well after another speaker has started.
+struct CaptionSpeech {
+    private(set) var onset:Int?
+    private var pauses=[(voice:Range<Int>,cut:Int)]()
+    private var measured:(signal:Int,end:Int)?
+    mutating func begin(_ start:Int) {
+        onset=start
+        measured=nil
+    }
+    mutating func observe(signalEnd:Int,through end:Int) {
+        guard let onset,signalEnd>onset,signalEnd<=end else {return}
+        measured=(signalEnd,end)
+    }
+    // Key release flushes the entire decoder buffer. Only use a detector
+    // reading that covers that same buffer, never one from before the drain.
+    mutating func release(through end:Int) {
+        if let measured,measured.end==end {close(signalEnd:measured.signal,through:end)}
+    }
+    mutating func close(signalEnd:Int,through cut:Int) {
+        guard let start=onset else {return}
+        onset=nil
+        pauses.append((start..<max(start,min(cut,signalEnd)),cut))
+        if pauses.count>32 {pauses.removeFirst()}
+    }
+    func needsLeadingSamples(from start:Int,since oldest:Int)->Bool {
+        onset==start || pauses.contains{!$0.voice.isEmpty && $0.voice.lowerBound==start && $0.voice.upperBound>oldest}
+    }
+    func ranges(for span:Range<Int>,final:Bool,through:Int,end:Int) -> [Range<Int>] {
+        var first=max(through,span.lowerBound)
+        var last=span.upperBound
+        guard first<last,last<=end else {return []}
+        // Never reuse a previous pause, even if its transcript was rejected.
+        if let prior=pauses.last(where:{$0.cut<last}) {
+            guard prior.voice.isEmpty || first>=prior.voice.upperBound else {return []}
+            first=max(first,prior.cut)
+        }
+        if let pause=pauses.first(where:{$0.cut>=last}) {
+            let voice=pause.voice
+            guard !voice.isEmpty,voice.overlaps(first..<last) else {return []}
+            // Trim decoder padding. Restore clipped word edges only on a
+            // final in this pause, never a distant lead-in or a noisy tail.
+            let margin=final ? VoiceExcerpt.rate*2/5 : 0
+            if first<=voice.lowerBound+margin {first=max(through,voice.lowerBound)}
+            if last>=voice.upperBound-margin {last=voice.upperBound}
+        } else if let onset {
+            first=max(first,onset)
+            if let measured,measured.end==end {last=min(last,measured.signal)}
+        }
+        guard first<last else {return []}
+        // The speaker model compares the beginning and end independently.
+        // Give it both ends of a long turn within the same ten-second budget.
+        if last-first>VoiceExcerpt.maximum {
+            let side=VoiceExcerpt.maximum/2
+            return [first..<first+side,last-side..<last]
+        }
+        return [first..<last]
+    }
+}
+
 /// A bounded, in-memory window indexed by the recognizer's sample clock.
 /// A final closes its own range, even if a later utterance is already here.
 struct CaptionAudio {
     private let capacity=VoiceExcerpt.rate*14
     private var samples=[Int16](repeating:0,count:VoiceExcerpt.rate*14)
+    var speech=CaptionSpeech()
+    private var leading:(start:Int,values:[Int16])?
     private(set) var end=0
     private(set) var through=0
     mutating func append(_ input:[Int16]) {
         for value in input {
             samples[end % capacity]=value
             end+=1
+        }
+        // Only a long, confirmed turn needs a copy before the ring wraps.
+        // Never use this for decoding, or for a different turn.
+        if let leading,!speech.needsLeadingSamples(from:leading.start,since:end-capacity) {self.leading=nil}
+        if let start=speech.onset,start>=max(through,end-capacity),
+           end-start>VoiceExcerpt.maximum,leading?.start != start {
+            leading=(start,(start..<start+VoiceExcerpt.maximum/2).map{samples[$0 % capacity]})
         }
     }
     func pcm(_ span:Range<Int>) -> Data? {
@@ -123,17 +192,28 @@ struct CaptionAudio {
         guard let span,span.upperBound<=end else {return nil}
         let b=span.upperBound
         guard b>through else {return nil}
-        let a=max(through,span.lowerBound,b-VoiceExcerpt.maximum)
+        let ranges=speech.ranges(for:span,final:final,through:through,end:end)
         defer {
             if final {
-                for index in max(through,end-capacity)..<max(end-capacity,b) {samples[index % capacity]=0}
-                through=b
+                let retired=max(b,ranges.last?.upperBound ?? b)
+                for index in max(through,end-capacity)..<max(end-capacity,retired) {samples[index % capacity]=0}
+                through=retired
+                if let leading,leading.start<through {self.leading=nil}
             }
         }
-        // Do not identify a turn using the next person's audio if the
-        // recognizer fell behind, or if its time range was invalid.
-        guard a>=end-capacity,b>a else {return nil}
-        return VoiceExcerpt((a..<b).map{Float(samples[$0 % capacity])/32768})
+        guard !ranges.isEmpty else {return nil}
+        var input=[Float]()
+        input.reserveCapacity(ranges.reduce(0){$0+$1.count})
+        for range in ranges {
+            if range.lowerBound>=end-capacity {
+                for index in range {input.append(Float(samples[index % capacity])/32768)}
+            } else {
+                guard ranges.count==2,range==ranges.first,let leading,
+                      leading.start==range.lowerBound,leading.values.count==range.count else {return nil}
+                for value in leading.values {input.append(Float(value)/32768)}
+            }
+        }
+        return VoiceExcerpt(input)
     }
 }
 
@@ -148,9 +228,26 @@ struct DictationTurn {
     // Some native ranges end just before the last voiced detector window.
     private static let tolerance=VoiceExcerpt.rate/10
     private var cuts:[(voice:Int,end:Int)] = []
-    private var previewEnd=0
+    private var preview:Segment?
     private var through=0
     private var waitingSince:ContinuousClock.Instant?
+
+    // Apple revises case, spacing and sentence punctuation as it trims
+    // trailing silence. Keep internal punctuation, symbols and repeats.
+    private static func wording(_ text:String)->String {
+        var words=text.split(whereSeparator:\.isWhitespace).joined(separator:" ").lowercased()
+        while let last=words.last,".?!…,。！？".contains(last) {words.removeLast()}
+        return words
+    }
+    private func hasUnresolvedTail(_ segment:Segment,drainedThrough:Int?=nil)->Bool {
+        let end=segment.samples.upperBound
+        guard let preview,preview.samples.upperBound>end else {return false}
+        // A larger timing change needs a confirmed boundary. A later
+        // drain must never expand a previous pause into the next turn.
+        let limit=cuts.first(where:{$0.end>=end})?.end ?? drainedThrough ?? (end+Self.tolerance)
+        return preview.samples.lowerBound != segment.samples.lowerBound ||
+            preview.samples.upperBound>limit || Self.wording(preview.words) != Self.wording(segment.words)
+    }
 
     mutating func pause(signalEnd:Int,through end:Int) -> Segment? {
         cuts.append((signalEnd,end))
@@ -161,18 +258,19 @@ struct DictationTurn {
     // A noisy tail may extend past the last recognized word. Once the
     // analyzer has drained this pause, do not strand an earlier final.
     mutating func finished(through end:Int) -> Segment? {
-        guard let pending,pending.samples.upperBound<=end,previewEnd<=pending.samples.upperBound else {return nil}
+        guard let pending,pending.samples.upperBound<=end,
+              !hasUnresolvedTail(pending,drainedThrough:end) else {return nil}
         return take()
     }
     // Continuous noise may conceal every acoustic endpoint. Require both
     // clocks to advance, so one burst of buffered audio can't fire a task.
     mutating func recoverFinal(through end:Int,at now:ContinuousClock.Instant = .now) -> Segment? {
         guard let waitingSince,waitingSince.duration(to:now) >= .seconds(2),
-              end-through>=VoiceExcerpt.rate*2 else {return nil}
-        return finished(through:end)
+              end-through>=VoiceExcerpt.rate*2,let pending,!hasUnresolvedTail(pending) else {return nil}
+        return take()
     }
     private mutating func take() -> Segment? {
-        defer {pending=nil;previewEnd=0;waitingSince=nil}
+        defer {pending=nil;preview=nil;waitingSince=nil}
         return pending
     }
     mutating func receive(_ words:String,samples:Range<Int>,final:Bool,
@@ -206,7 +304,7 @@ struct DictationTurn {
             if control && !literal {
                 let interrupt=Segment(words:words,samples:start..<end)
                 _=inSpeech(words,end)
-                if !final {previewEnd=end;return (ready,interrupt)}
+                if !final {preview=interrupt;return (ready,interrupt)}
                 through=end
                 _=take()
                 ready.append(interrupt)
@@ -222,11 +320,15 @@ struct DictationTurn {
         let bounded=joined.utf8.count>8192 ? String(decoding:joined.utf8.prefix(8193),as:UTF8.self) : joined
         let segment=Segment(words:bounded,samples:(pending?.samples.lowerBound ?? start)..<end)
         let active=inSpeech(segment.words,end)
-        if !final {previewEnd=end;return (ready,segment)}
+        if !final {preview=segment;return (ready,segment)}
+        if !hasUnresolvedTail(segment) {preview=nil}
         through=end
         pending=segment
         let cut=cuts.first(where:{$0.end>=end})
-        let waiting=cut.map{end+Self.tolerance<$0.voice} ?? active
+        // The pause can arrive first. It must not bypass the same unresolved
+        // correction check used by finished(through:).
+        let unresolved=preview.map{$0.samples.lowerBound<end && $0.samples.upperBound>end} ?? false
+        let waiting=unresolved || (cut.map{end+Self.tolerance<$0.voice} ?? active)
         if waiting {
             waitingSince = .now
             return (ready,segment)
@@ -248,6 +350,7 @@ struct DictationTurn {
     private var boundary = CaptionBoundary()
     private var turn=DictationTurn()
     var inSpeech:(String,Int)->Bool = {_,_ in false}
+    var emptyPreview:(Int)->Void = {_ in}
     let locale:Locale
     struct Hosted {
         let profile:UUID
@@ -270,10 +373,12 @@ struct DictationTurn {
         else {local=nil}
     }
     func beganSpeech(at sample:Int) {
+        audio.speech.begin(sample)
         local?.begin(sample)
         cloud?.begin(sample)
     }
     func discardNoise(through end:Int) {
+        audio.speech.close(signalEnd:0,through:end)
         local?.discard(through:end)
         cloud?.discard(through:end)
     }
@@ -358,6 +463,10 @@ struct DictationTurn {
             failureReason="Local recognition stopped. Check the model in Settings › Voice or choose Apple Speech."
             local.ready={ [weak self] in self?.becameReady() }
             local.failure={ [weak self] in self?.unavailable() }
+            local.emptyPreview={ [weak self] end in
+                guard let self,state == .ready,attached else {return}
+                emptyPreview(end)
+            }
             local.empty={ [weak self] end in
                 guard let self,state == .ready,attached else {return}
                 empty(end)
@@ -459,6 +568,7 @@ struct DictationTurn {
         return first..<audio.end
     }
     func recoverFinal(signalEnd:Int=0) {
+        audio.speech.observe(signalEnd:signalEnd,through:audio.end)
         if let local {local.advance(&audio,signalEnd:signalEnd);return}
         if let cloud {cloud.advance(&audio,signalEnd:signalEnd);return}
         if let segment=turn.recoverFinal(through:audio.end) {publish(segment,final:true)}
@@ -469,6 +579,7 @@ struct DictationTurn {
         while state == .preparing {try await Task.sleep(for:.milliseconds(15))}
         try Task.checkCancellation()
         guard state == .ready else {throw CancellationError()}
+        audio.speech.release(through:audio.end)
         if local != nil || cloud != nil {
             finalizePause(signalEnd:audio.end)
             try await local?.drain()
@@ -486,6 +597,7 @@ struct DictationTurn {
         if let segment=turn.finished(through:end) {publish(segment,final:true)}
     }
     func finalizePause(signalEnd:Int) {
+        audio.speech.close(signalEnd:signalEnd,through:audio.end)
         if let local {local.advance(&audio,signalEnd:signalEnd,final:true);return}
         if let cloud {cloud.advance(&audio,signalEnd:signalEnd,final:true);return}
         if let segment=turn.pause(signalEnd:signalEnd,through:audio.end) {publish(segment,final:true)}
@@ -513,6 +625,7 @@ struct DictationTurn {
         cloud?.stop()
         turn=DictationTurn()
         inSpeech={_,_ in false}
+        emptyPreview={_ in}
         ready = {};failed = {};empty = {_ in};update = {_,_,_,_ in}
         stream.continuation.finish()
         worker?.cancel()

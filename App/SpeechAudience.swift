@@ -77,6 +77,14 @@ actor SpeechAudience {
         "Draw a star in the corner",
         "I need a new spreadsheet",
         "When is the next meeting on my calendar",
+        // Contrast the owner's availability with invitations addressed to
+        // someone else. No app, date or action is selected by this classifier.
+        "Am I available tomorrow afternoon",
+        "Do I have any time before the next meeting",
+        "Am I free on Tuesday morning",
+        "Check next Monday and see if I have a spare hour",
+        "Find a time when I am not busy",
+        "How much time do I have before work",
         "Please schedule a meeting for tomorrow afternoon",
         "Can you explain this chart to me",
         "Can you summarize this page",

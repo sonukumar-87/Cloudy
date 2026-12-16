@@ -1,0 +1,5 @@
+provider,scenario,trial,pass,first_ms,total_ms,calls
+codex,color,1,true,3238,3281,1
+codex,largest,1,true,-1,1923,1
+codex,sum,1,true,-1,1897,1
+codex,wizard,1,true,2054,5730,3

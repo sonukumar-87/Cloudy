@@ -57,7 +57,13 @@ struct AgentFrame:Sendable {
         }.map(\.rawValue)
         return "Window \(box(window)) in work area \(box(area)) (global x,y,w,h in points, not image pixels). Placement \(matches.isEmpty ? "custom" : matches.joined(separator:","))."
     }
-    var text:String { LogRedactor.clean(ax.render(bounds:space.bounds,pixels:space.size,limit:3200,compact:true)) }
+    var text:String {
+        // Labels are quoted by render(). Roles and states are bare fields.
+        // A malformed field must never manufacture an extra numbered row.
+        guard ax.nodes.allSatisfy({!$0.role.contains(where:\.isNewline) && !$0.state.contains(where:\.isNewline)})
+        else {return ""}
+        return LogRedactor.clean(ax.render(bounds:space.bounds,pixels:space.size,limit:3200,compact:true))
+    }
     static func activeDisplay(_ displays:[CGRect], window:CGRect?, mouse:CGPoint) -> Int? {
         if let window,!window.isEmpty {
             let overlaps = displays.map{ d -> CGFloat in
@@ -78,7 +84,8 @@ struct AgentFrame:Sendable {
     var longest = 1024
     var menuGoal=""
     let windowAccessibility = WindowAccessibilitySession()
-    var last:AgentFrame?
+    private var lastDisplay:CGDirectDisplayID?
+    private var pending:Task<AgentFrame,Error>?
     private var lastTick:ContinuousClock.Instant?
     init(_ settings:SettingsStore) { self.settings = settings }
 
@@ -128,7 +135,59 @@ struct AgentFrame:Sendable {
         guard current.sameWindow(as:frame.ax.lease), !focus || current.focus == frame.ax.lease.focus
         else { throw AgentFailure.stale }
     }
+    func prepare(after delay:Duration = .zero) {
+        cancelPreparation()
+        pending = Task { [weak self] in
+            if delay > .zero { try await Task.sleep(for:delay) }
+            guard let self else {throw CancellationError()}
+            return try await sample()
+        }
+    }
+    func cancelPreparation() {
+        pending?.cancel()
+        pending = nil
+    }
+
+    /// A speculative sample is private until consumption. Do the final AX,
+    /// keyboard owner, permissions and display check there, once, including
+    /// when the caller was already waiting for the capture to finish.
+    static func consume(_ pending:Task<AgentFrame,Error>?, now:()->Double,
+                        sample:() async throws -> AgentFrame,
+                        validate:(AgentFrame) async throws -> Void) async throws -> AgentFrame {
+        if let pending {
+            do {
+                let early = try await withTaskCancellationHandler {
+                    try await pending.value
+                } onCancel: { pending.cancel() }
+                try Task.checkCancellation()
+                func fresh() -> Bool { (0..<0.22).contains(now()-early.time) }
+                if fresh() {
+                    try await validate(early)
+                    try Task.checkCancellation()
+                    if fresh() {return early}
+                }
+            } catch WindowReader.Failure.stale, AgentFailure.stale, AgentFailure.inactive {
+                // Only a stale target may be sampled again. In particular a
+                // protected focus, cancellation or lost permission stops here.
+            }
+        }
+        try Task.checkCancellation()
+        let value = try await sample()
+        try await validate(value)
+        try Task.checkCancellation()
+        return value
+    }
     func next() async throws -> AgentFrame {
+        let prepared = pending
+        // Once claimed, the observing task owns cancellation. A revision
+        // may discard speculative work without cancelling the active read.
+        pending = nil
+        return try await Self.consume(prepared,now:{ProcessInfo.processInfo.systemUptime},
+                                      sample:sample,validate:validateObservation)
+    }
+
+    private func sample() async throws -> AgentFrame {
+        try Task.checkCancellation()
         let fps = settings.value("fpsMode") == "Fixed" ? Int(settings.value("fps")) ?? 10 : 60
         if let lastTick {
             try await Task.sleep(until:lastTick.advanced(by:.milliseconds(1000/max(1,min(60,fps)))),clock:.continuous)
@@ -139,6 +198,7 @@ struct AgentFrame:Sendable {
         try Task.checkCancellation()
         windowAccessibility.select(pid)
         let start = try await Self.readLease(pid)
+        try Task.checkCancellation()
         let screens = NSScreen.screens.compactMap { screen -> (NSScreen,CGRect)? in
             guard let id = Self.displayID(screen) else { return nil }
             return (screen,CGDisplayBounds(id))
@@ -146,7 +206,7 @@ struct AgentFrame:Sendable {
         let mouse = CGEvent(source:nil)?.location ?? .zero
         guard let index = AgentFrame.activeDisplay(screens.map{$0.1},window:start.bounds,mouse:mouse) else { throw AgentFailure.noImage }
         let screen = screens[index].0
-        if settings.enabled("oneDisplay"),let prior = last?.space.displayID, prior != Self.displayID(screen) {
+        if settings.enabled("oneDisplay"),let prior = lastDisplay, prior != Self.displayID(screen) {
             throw AgentFailure.stale
         }
         lastTick = .now
@@ -162,11 +222,12 @@ struct AgentFrame:Sendable {
         let pointer = space.contains(position) ? position : CGPoint(x:space.size.width/2,y:space.size.height/2)
         let area=WindowPlacement.visibleArea(display:space.bounds,screen:screen.frame,visible:screen.visibleFrame)
         let inventory = await commands
-        let value = AgentFrame(space:space,time:shot.time,image:shot.jpeg,ax:snapshot,
+        try Task.checkCancellation()
+        // The display lock needs only the ID. Don't retain a second copy
+        // of a prior observation's AX text, menus or JPEG on the capture.
+        lastDisplay = shot.id
+        return AgentFrame(space:space,time:shot.time,image:shot.jpeg,ax:snapshot,
                        app:application.localizedName ?? "Active application",pointer:pointer,
                        menuItems:inventory.items,menuComplete:inventory.complete,workArea:area,bundleID:application.bundleIdentifier)
-        try await validateObservation(value)
-        last = value
-        return value
     }
 }

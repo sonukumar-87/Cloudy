@@ -51,6 +51,29 @@ import AssistantControl
         gate.noteCaption("Open Notes",endingAt:6400)
         #expect(gate.hear(false,samples:8000..<11120) == .quiet(1,finalize:true))
     }
+    @Test func letterLabelsAndKeysAreCompleteButArticlesWait() {
+        for words in ["Select column A","Select column a.","Choose option A","Press A.",
+                      "Press the letter a","Press Command-A","Type A","Select A"] {
+            #expect(!SpeechPhrase.unfinished(words))
+        }
+        for words in ["Select a","Open a","Type a…","Find a","Create a","Press a","Choose an"] {
+            #expect(SpeechPhrase.unfinished(words))
+        }
+        #expect(!SpeechPhrase.needsBreath("Select column A"))
+    }
+    @Test func affirmationsStillNeedPermissionToAnswer() {
+        for words in ["yes","yeah","right","all right","alright"] {
+            func check(answering:Bool,name:Bool=false,background:Bool=false)->VoiceIntent.Directive {
+                VoiceIntent.check(words,requireName:name,conversational:true,fragment:true,
+                                  background:background,joining:true,answering:answering)
+            }
+            #expect(check(answering:false) == .ignore)
+            #expect(check(answering:true) == .task(words))
+            #expect(check(answering:true,name:true) == .ignore)
+            #expect(check(answering:true,background:true) == .ignore)
+        }
+        #expect(VoiceIntent.check("thanks",conversational:true,joining:true,answering:true) == .ignore)
+    }
     @Test func revisionCannotMoveThePauseBehindBufferedSamples() {
         var gate=LiveSpeechGate()
         _=gate.hear(true,samples:0..<6400)
@@ -201,6 +224,116 @@ import AssistantControl
         _=turn.receive("Write a note",samples:21000..<32000,final:true){_,_ in true}
         #expect(turn.finished(through:20720) == nil)
         #expect(turn.pause(signalEnd:32000,through:52000)?.words == "Write a note")
+    }
+    @Test func finalWithShorterSilenceReplacesItsOwnPreviewOnce() {
+        var turn=DictationTurn()
+        _=turn.receive("Open Notes",samples:0..<12800,final:false){_,_ in true}
+        let final=turn.receive("Open Notes",samples:0..<12000,final:true){_,_ in true}
+        #expect(final.committed.isEmpty)
+        let cut=turn.pause(signalEnd:12480,through:17200)
+        #expect(cut?.words=="Open Notes" && cut?.samples==0..<12000)
+        #expect(turn.finished(through:17200)==nil)
+        // A real correction that outlasts the final still blocks it.
+        _=turn.receive("Open Notes instead",samples:18000..<30800,final:false){_,_ in true}
+        _=turn.receive("Open Notes",samples:18000..<30000,final:true){_,_ in true}
+        #expect(turn.pause(signalEnd:30480,through:35200)==nil)
+        #expect(turn.finished(through:35200)==nil)
+    }
+    @Test func trimmedNativeFinalSurvivesFormattingAndRepeatedAttempts() {
+        for pauseFirst in [false,true] {
+            var turn=DictationTurn()
+            var words=[String]()
+            for (i,length) in [12800,14400,14400].enumerated() {
+                let start=i*32000,end=start+12000,cut=start+17200
+                let provisional=turn.receive("open  Notes",samples:start..<start+length,final:false){_,_ in true}
+                #expect(provisional.committed.isEmpty)
+                if pauseFirst {#expect(turn.pause(signalEnd:start+12480,through:cut)==nil)}
+                let result=turn.receive("Open Notes.",samples:start..<end,final:true){_,_ in !pauseFirst}
+                if !pauseFirst {#expect(result.committed.isEmpty)}
+                words+=result.committed.map(\.words)
+                if !pauseFirst,let final=turn.pause(signalEnd:start+12480,through:cut) {words.append(final.words)}
+                #expect(turn.finished(through:cut)==nil)
+                let duplicate=turn.receive("Open Notes.",samples:start..<end,final:true){_,_ in false}
+                #expect(duplicate.committed.isEmpty && duplicate.preview==nil)
+            }
+            #expect(words==Array(repeating:"Open Notes.",count:3))
+        }
+    }
+    @Test func trimmedNativeFinalCannotDiscardAnUnresolvedSuffix() {
+        for (draft,range) in [("Open Notes instead",0..<14400),("Open Notes Notes",0..<14400),
+                              ("Open Notes",1600..<14400),("Open Notes",0..<24000)] {
+            var turn=DictationTurn()
+            _=turn.receive(draft,samples:range,final:false){_,_ in true}
+            _=turn.pause(signalEnd:12480,through:17200)
+            let result=turn.receive("Open Notes.",samples:0..<12000,final:true){_,_ in false}
+            #expect(result.committed.isEmpty)
+            #expect(turn.finished(through:17200)==nil)
+            #expect(turn.recoverFinal(through:64000,at:.now.advanced(by:.seconds(3)))==nil)
+        }
+    }
+    @Test func speakerEvidenceUsesTheClippedWordsOwnPause() throws {
+        var speech=CaptionSpeech(),turn=DictationTurn()
+        speech.begin(18000)
+        _=turn.receive("Yes",samples:20000..<24000,final:true){_,_ in true}
+        speech.close(signalEnd:24000,through:28720)
+        let paused=turn.pause(signalEnd:24000,through:28720)
+        let final=try #require(paused)
+        speech.begin(30000)
+        speech.close(signalEnd:42000,through:46720)
+        // The next speaker is already buffered. Keep Apple's original
+        // caption clock and recover the first speaker's full 375 ms.
+        #expect(final.samples==20000..<24000)
+        #expect(speech.ranges(for:final.samples,final:true,through:0,end:46720)==[18000..<24000])
+        #expect(speech.ranges(for:18000..<22000,final:true,through:0,end:46720)==[18000..<24000])
+        #expect(speech.ranges(for:20000..<22000,final:false,through:0,end:46720)==[20000..<22000])
+        #expect(speech.ranges(for:28720..<46720,final:true,through:24000,end:46720)==[30000..<42000])
+        #expect(speech.ranges(for:20000..<42000,final:true,through:0,end:46720).isEmpty)
+    }
+    @Test func heldSpeakerEvidenceUsesOnlyACurrentDetectorReading() {
+        var speech=CaptionSpeech()
+        speech.begin(6400)
+        speech.observe(signalEnd:14400,through:18000)
+        #expect(speech.ranges(for:0..<18000,final:false,through:0,end:18000)==[6400..<14400])
+        var drained=speech
+        speech.release(through:18000)
+        #expect(speech.ranges(for:0..<18000,final:true,through:0,end:18000)==[6400..<14400])
+        // More samples arrived on release. An older reading cannot clip them.
+        drained.release(through:20500)
+        #expect(drained.ranges(for:0..<20500,final:true,through:0,end:20500)==[6400..<20500])
+    }
+    @Test func speakerEvidenceCannotBorrowFromRejectedOrUnrelatedIntervals() {
+        var speech=CaptionSpeech()
+        speech.begin(1000)
+        speech.close(signalEnd:11000,through:15720)
+        speech.begin(17000)
+        speech.close(signalEnd:0,through:23000)
+        speech.begin(25000)
+        for span in [1000..<11000,11000..<15000,17000..<21000,23000..<24900,25000..<33000] {
+            #expect(speech.ranges(for:span,final:true,through:11000,end:32000).isEmpty)
+        }
+        #expect(speech.ranges(for:2000..<11000,final:true,through:8000,end:32000)==[8000..<11000])
+        #expect(speech.ranges(for:21000..<32000,final:false,through:11000,end:32000)==[25000..<32000])
+    }
+    @Test func longSpeakerEvidenceIncludesBothEndsAndNoDecoderPadding() {
+        var speech=CaptionSpeech()
+        let start=6400,last=start+18*16000,cut=last+20000
+        speech.begin(start)
+        #expect(speech.needsLeadingSamples(from:start,since:cut-14*16000))
+        speech.close(signalEnd:last,through:cut)
+        let ranges=speech.ranges(for:0..<cut,final:true,through:0,end:cut)
+        #expect(ranges==[start..<start+80000,last-80000..<last])
+        #expect(ranges.reduce(0){$0+$1.count}==VoiceExcerpt.maximum)
+        #expect(speech.needsLeadingSamples(from:start,since:cut-14*16000))
+        #expect(!speech.needsLeadingSamples(from:start,since:last))
+        #expect(speech.ranges(for:0..<cut,final:true,through:cut,end:cut).isEmpty)
+    }
+    @Test func pauseBeforeShorterFinalCannotPromoteAnUnresolvedCorrection() {
+        var turn=DictationTurn()
+        _=turn.receive("Open Notes instead",samples:0..<12800,final:false){_,_ in true}
+        #expect(turn.pause(signalEnd:12480,through:17200)==nil)
+        let late=turn.receive("Open Notes",samples:0..<12000,final:true){_,_ in false}
+        #expect(late.committed.isEmpty)
+        #expect(turn.finished(through:17200)==nil)
     }
     @Test func continuousNoiseCannotStrandANativeFinalOrPromoteAPreview() {
         var turn=DictationTurn()

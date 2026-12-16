@@ -1,8 +1,36 @@
 # Cloudy benchmarks
 
-16 December 2026 · Apple M4 Pro · 48 GiB unified memory · macOS 26.6 (25G72)
+17 December 2026 · Apple M4 Pro · 48 GiB unified memory · macOS 26.6 (25G72)
 
-**On the same two-screen simulation, local Qwen made its first move in 71 ms and GPT-6.1 Terra through Codex took 3,365 ms.** Both reached the final screen. These figures exclude microphone input and real Mac windows.
+**How long until the first click?** In a test window with two steps, local Qwen took a median **67 ms** to press Next. One GPT-6.1 Terra run through Codex took **2,054 ms**. Both reached Finish. Neither timing includes speaking or waiting for a pause.
+
+## December 17 recheck
+
+[Five local runs](benchmarks/turns-local.csv) · [One Codex run](benchmarks/turns-terra.csv) · [Previous results](benchmarks/terra.csv)
+
+| Simulated task | Local Qwen, previous | Local Qwen, latest | Terra, previous | Terra, latest |
+| --- | ---: | ---: | ---: | ---: |
+| Identify a blue tile on first use | 1,185 ms | 1,129 ms | 3,524 ms | 3,281 ms |
+| Find the largest count | 1,815 ms | 1,657 ms | 2,179 ms | 1,923 ms |
+| Add three counts | 1,802 ms | 1,609 ms | 1,948 ms | 1,897 ms |
+| First press in the two-step task | 71 ms | 67 ms | 3,365 ms | 2,054 ms |
+| Finish the two-step task | 393 ms | 343 ms | 8,141 ms | 5,730 ms |
+
+The previous column comes from one run per planner. The latest local column gives medians across five launches, with 30 of 30 checks successful. The local two-step task took 342–350 ms in total. Starting the model and recognising the first image took **574–10,935 ms**. Repeating the same image in one process took a median 19 ms across ten checks. Fresh screens can take substantially longer.
+
+The latest Codex run used one generated tile, two text questions and a simulated task with three model calls. All four passed through the app’s Codex adapter on a ChatGPT plan with GPT-6.1 Terra selected. The repeat-image trials were omitted to limit usage to six calls. A separate restricted test process had failed during startup before sending anything. These are the results from the working app adapter. No API key, personal windows, microphone or private files were used.
+
+Each run uses a fresh debug process. The simulated task starts after the image and text work, with the model already available. The first accepted press and the final state are timed separately. System load and server latency differed. A film was rendering during the latest Codex run. A single remote trial cannot establish a general speedup or a comparison with another product.
+
+### Native app checks
+
+A signed build controlled four separate Mac test windows at once. Each received one verified accessibility action and another action through its own MCP session. Two local planners then completed and verified separate actions in the first two windows. Pointer activity was observed and the foreground process stayed the same. This exercises separate app processes. It does not establish parallel control of tabs within one process.
+
+The window motion check used Cloudy’s own moving test panel. VideoToolbox encoded five frames, the motion detector retrieved two earlier images and the buffer was cleared on stop. Audio was disabled. No camera, microphone or user application was captured.
+
+A separate set of 50 conversation checks passed with controlled captions and speaker labels. It includes short answers, a missed clause, an interrupted hold, a later retry and a change of goal. This tests turn handling. Accuracy for your voice in a busy room remains unmeasured.
+
+With Voice settings open and the microphone idle, the app used 4.80 seconds of CPU time over 12.01 seconds before the mascot animation change. After moving the repeating motion to Core Animation, it used 0.07 and 0.04 seconds in two 12-second checks. That works out to 40.0%, 0.6% and 0.3% of one core, respectively. These short samples measure idle UI work on this Mac. They cannot predict battery life or speech latency.
 
 ## Model selection and local speech
 

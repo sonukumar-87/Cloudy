@@ -78,6 +78,8 @@ With Input Monitoring enabled, press <kbd>Esc</kbd> twice within one second to *
 
 With Chrome active on an M4 Pro Mac, the median time from final text to a verified tab change was **104 ms** across [15 trials](benchmarks/chrome-tab.csv). This excludes audio capture, transcription and model calls.
 
+In a [two-step practice task](BENCHMARKS.md#december-17-recheck), local Qwen pressed Next in a median **67 ms** across five runs. GPT-6.1 Terra through Codex took **2,054 ms** in one run. Both planners were warm. First-use times varied.
+
 [Methods, results and failures](BENCHMARKS.md) · Compare archived planner runs offline with `python3 -IB tools/benchmark-report.py --compare`.
 
 ## Credits

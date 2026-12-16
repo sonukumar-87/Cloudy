@@ -138,6 +138,7 @@ enum WindowPlanError: LocalizedError, Equatable {
 
 enum WindowOperation: Equatable, Sendable, Decodable {
     case press(Int), set(Int,String), scroll(Int,Bool), wait(String)
+    fileprivate static let draftRows=CodingUserInfoKey(rawValue:"Cloudy.visibleEmptyDrafts")!
     private enum CodingKeys:String,CodingKey {case type,index,value,down,text}
     private struct Field:CodingKey {
         let stringValue:String
@@ -162,7 +163,15 @@ enum WindowOperation: Equatable, Sendable, Decodable {
         }
         switch try c.decode(String.self,forKey:.type) {
         case "press" where fields == ["type","index"]: self = .press(try index())
-        case "set" where fields == ["type","index","value"]: self = .set(try index(),try shortText(.value,limit:4096))
+        case "set" where fields == ["type","index","value"]:
+            let row=try index()
+            if let drafts=decoder.userInfo[Self.draftRows] as? Set<Int>,drafts.contains(row),
+               let value=try? c.decode(String.self,forKey:.value),value.contains("\n") {
+                try WindowWorkspacePolicy.checkDraft(value)
+                self = .set(row,value)
+            } else {
+                self = .set(row,try shortText(.value,limit:4096))
+            }
         case "scroll" where fields == ["type","index","down"]: self = .scroll(try index(),try c.decode(Bool.self,forKey:.down))
         case "wait" where fields == ["type","text"]: self = .wait(try shortText(.text,limit:240))
         default:throw WindowPlanError.invalid
@@ -211,6 +220,21 @@ struct WindowPlan: Sendable, Equatable {
         }
     }
     static func parse(_ raw:String) throws -> Self {
+        try parse(raw,draftRows:[])
+    }
+    /// Keep the bridge and context-free parser strict. Only the background
+    /// planner has both the response and the numbered live control rows.
+    static func generated(_ raw:String,rows:String) throws -> Self {
+        guard raw.contains("\\n") || raw.lowercased().contains("\\u000a") else {return try parse(raw)}
+        let drafts=Set(rows.split(separator:"\n").compactMap { row -> Int? in
+            guard row.hasPrefix("[#"),let end=row.firstIndex(of:"]"),
+                  row[end...].hasPrefix("] AXTextArea "),
+                  row.hasSuffix(" value=\"\" (set)") else {return nil}
+            return Int(row[..<end].dropFirst(2))
+        })
+        return try parse(raw,draftRows:drafts)
+    }
+    private static func parse(_ raw:String,draftRows:Set<Int>) throws -> Self {
         guard raw.utf8.count<=16_384 else {throw WindowPlanError.invalid}
         var value=raw.trimmingCharacters(in:.whitespacesAndNewlines)
         let fence=String(repeating:"\u{60}",count:3)
@@ -221,8 +245,10 @@ struct WindowPlan: Sendable, Equatable {
         guard let data=value.data(using:.utf8),let object=try? JSONSerialization.jsonObject(with:data) as? [String:Any] else {
             throw WindowPlanError.invalid
         }
+        let decoder=JSONDecoder()
+        if !draftRows.isEmpty {decoder.userInfo[WindowOperation.draftRows]=draftRows}
         if Set(object.keys)==["actions"],let payload=object["actions"],
-           let a=try? JSONDecoder().decode([WindowOperation].self,from:JSONSerialization.data(withJSONObject:payload,options:.fragmentsAllowed)) {
+           let a=try? decoder.decode([WindowOperation].self,from:JSONSerialization.data(withJSONObject:payload,options:.fragmentsAllowed)) {
             try check(a)
             return .init(actions:a,finish:nil,message:"")
         }

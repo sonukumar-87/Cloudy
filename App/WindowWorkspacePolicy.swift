@@ -103,8 +103,16 @@ enum WindowWorkspacePolicy {
             (raw.contains("-") || compact.contains("bearer")) && LogRedactor.clean(raw) != raw
     }
 
-    static func privateField(_ text: String) -> Bool {
+    static func privateField(_ text: String, spreadsheetCell:Bool = false) -> Bool {
         if privateText(text) { return true }
+        // key() strips punctuation. In a sheet that made even the literal
+        // price 24.00 indistinguishable from a four-digit verification code.
+        if spreadsheetCell {
+            let amount = text.first.map({ "$€£¥₹".contains($0) }) == true ? text.dropFirst() : text[...]
+            let parts=amount.split(separator:".",omittingEmptySubsequences:false)
+            if parts.count==2,(1...6).contains(parts[0].count),parts[1].count==2,
+               parts.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }) {return false}
+        }
         let digits = text.filter(\.isNumber)
         return digits.count >= 12 || (4...8).contains(digits.count) && digits.count == key(text).count
     }
@@ -124,11 +132,22 @@ enum WindowWorkspacePolicy {
         return privateText(text) || restricted.contains(where: compact.contains)
     }
 
-    static func checkValue(_ text: String) throws {
+    static func checkValue(_ text: String,spreadsheetCell:Bool=false) throws {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 2048,
               !text.contains(where: \.isNewline), text.rangeOfCharacter(from: .controlCharacters) == nil,
               !text.unicodeScalars.contains(where: { $0.properties.generalCategory == .format }),
-              !privateField(text), LogRedactor.clean(text) == text else { throw Failure.blocked }
+              !privateField(text,spreadsheetCell:spreadsheetCell), LogRedactor.clean(text) == text else { throw Failure.blocked }
+    }
+
+    /// AXValue writes the document directly. A newline here does not
+    /// synthesize Return. Only a fresh, empty multiline editor can take
+    /// paragraphs. Inspect the whole value as well as its individual lines.
+    static func checkDraft(_ text:String) throws {
+        guard text.utf8.count<=2048,LogRedactor.clean(text)==text else {throw Failure.blocked}
+        try checkValue(text.replacingOccurrences(of:"\n",with:" "))
+        for line in text.split(separator:"\n") where !line.allSatisfy(\.isWhitespace) {
+            try checkValue(String(line))
+        }
     }
 
     // Chess can report a minimized document as a nonmodal AXDialog with
@@ -187,6 +206,13 @@ enum WindowWorkspacePolicy {
             (role == kAXTextFieldRole || role == kAXTextAreaRole) &&
                 (subrole.isEmpty || subrole == kAXSearchFieldSubrole)
         }
+        private var spreadsheetCell:Bool {
+            guard role==kAXTextFieldRole,subrole.isEmpty else {return false}
+            let bytes=label.utf8, letters=bytes.prefix { (65...90).contains($0) }
+            let digits=bytes.dropFirst(letters.count)
+            return (1...3).contains(letters.count) && (1...7).contains(digits.count) &&
+                digits.first != 48 && digits.allSatisfy { (48...57).contains($0) }
+        }
         var restricted: Bool { restrictedAncestor || metadata.contains(where: restrictedControl) }
         var state: String {
             if restricted { return "blocked" }
@@ -194,7 +220,7 @@ enum WindowWorkspacePolicy {
             // AXValue replaces the entire field. Never offer a replacement
             // when the observation only shows a clipped or flattened excerpt.
             if editable, writable, let value, value.count <= 180,
-               !value.contains(where: \.isNewline), !privateField(value) { return "set" }
+               !value.contains(where: \.isNewline), !privateField(value,spreadsheetCell:spreadsheetCell) { return "set" }
             if role == kAXScrollBarRole && vertical {
                 var names: [String] = []
                 if actions.contains(kAXDecrementAction) { names.append("scrollUp") }
@@ -209,12 +235,16 @@ enum WindowWorkspacePolicy {
 
         func authorize(_ operation: Operation) throws {
             try checkNode(role: role, subrole: subrole, protected: false, modal: false, labels: metadata)
-            if restricted || value.map(privateField) == true { throw Failure.blocked }
+            if restricted || value.map({privateField($0,spreadsheetCell:spreadsheetCell)}) == true { throw Failure.blocked }
             let required: String
             switch operation {
             case .press: required = "press"
             case .set(let string):
-                try checkValue(string)
+                if role==kAXTextAreaRole,subrole.isEmpty,value=="",string.contains("\n") {
+                    try checkDraft(string)
+                } else {
+                    try checkValue(string,spreadsheetCell:spreadsheetCell)
+                }
                 required = "set"
             case .scroll(let down): required = down ? "scrollDown" : "scrollUp"
             }

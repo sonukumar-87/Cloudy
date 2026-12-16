@@ -178,6 +178,26 @@ private struct SetupNoCredentials: AgentCredentialStore {
         #expect(f.hub.tasks.isEmpty && f.hub.sharedWindows.isEmpty)
     }
 
+    @Test func controlsFollowTheLatestActiveAutomaticJobAtEachTransition() throws {
+        let f = try Fixture("Background")
+        let hub = f.hub
+        defer { hub.onChange = {}; hub.shutdown() }
+        let other = Choice(id: 73, pid: 802, name: "Counter")
+        var targets = [UInt32?]()
+        hub.onChange = { [weak hub] in targets.append(hub?.controlledTask?.target.id) }
+        let a = try hub.submitAutomatic("Read the totals in Ledger", to: target)
+        a.setPace(.slower)
+        let b = try hub.submitAutomatic("Read the score in Counter", to: other)
+        hub.controlledTask?.setPaused(true)
+        #expect(b.paused && !a.paused)
+        #expect(throws: WindowPlanError.inUse) { try hub.submitAutomatic("Read again", to: sibling) }
+        b.stop()
+        #expect(hub.controlledTask === a && a.pace == .slower)
+        a.stop()
+        #expect(targets == [target.id, other.id, target.id, nil])
+        #expect(hub.running == 0 && hub.pinned == nil && f.surface.reads == 0)
+    }
+
     @Test func backgroundRoutesANamedRequestWithoutAnExplicitModePhrase() async throws {
         let f = try Fixture("Background")
         defer { f.hub.shutdown() }

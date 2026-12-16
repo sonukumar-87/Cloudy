@@ -60,6 +60,10 @@ A complete short command can end after 295 ms of quiet. Dictation, an unfinished
 
 If a final caption fails the speaker check, Cloudy can show “Voice didn’t match” or “Voices overlapped”. An empty turn can show “Didn’t catch that”. A stalled live input gets a reconnect attempt on the same device. A deliberate pause in speech should leave the session listening.
 
+If Cloudy shows **Missed part. Repeat the request.**, say the whole request again. You can start with “Cloudy” right away. When Cloudy asks a question, a missed answer leaves the question open for another try. You can switch between typing, holding the shortcut and hands-free voice. Say “Cancel” to clear the pending action.
+
+For a long instruction in a noisy room, hold the shortcut until you finish. A hold tells Cloudy you are speaking to it. If you saved a voice, the speaker check still applies. Select **Guest for one session** to let another person try it without replacing your saved voice.
+
 ### Hearing Cloudy’s replies
 
 Spoken replies are off by default. In Voice, turn on **Speak brief replies** and choose **System voice** under **Reply voice**. When live listening begins, Cloudy prepares the Mac voice once in the background. This silent warmup uses a fixed word and discards the audio. It has no effect on microphone recognition. With a short first request, the voice service may still be starting. A hosted reply is a separate, billed choice and does not use your Codex subscription.

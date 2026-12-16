@@ -118,6 +118,7 @@ import Testing
     private let finish=#"{"finish":"done","message":"Score advanced."}"#
 
     final class Board:WindowSurface {
+        var terminalAt:Int?
         var events=[String]()
         var reads=0
         var moved=true
@@ -141,7 +142,8 @@ import Testing
             let color=pawn==36 && opponent==39 && !lateTitle ? "Black" : "White"
             return .init(image:Data([UInt8(truncatingIfNeeded:reads)]),text:rows.joined(separator:"\n"),
                          size:.init(width:400,height:400),squares:squares,
-                         chessTurn:computerGame ? ChessTurn("Game 1 | Player - Computer   (\(color) to Move)") : nil)
+                         chessTurn:terminalAt==reads ? ChessTurn("Game 1 | Player - Computer (White wins!)") :
+                            (computerGame ? ChessTurn("Game 1 | Player - Computer   (\(color) to Move)") : nil))
         }
         func press(_ index:Int) async throws {
             if staleAtPress==index {
@@ -666,6 +668,142 @@ import Testing
         await slow.waitUntilDone()
         #expect(!slow.active && one.closed && one.actions.isEmpty)
         #expect(slow.status.contains("time limit"))
+    }
+
+    @Test func terminalBoardDoesNotWaitForAnImpossibleReply() async {
+        let board=Board()
+        board.computerGame=true
+        board.terminalAt=2
+        board.replyAt=Int.max
+        let agent=WindowAgent(target:target,surface:board,provider:"Fixture",profileID:nil,external:false,
+                              deadline:.seconds(1))
+        agent.run("Play a move") { _,_,_ in
+            if agent.calls==1 {return #"{"actions":[{"type":"press","index":34},{"type":"press","index":36}]}"#}
+            Issue.record("The final board must not go back to the planner")
+            return self.finish
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.status=="White won." && agent.verifiedMoves==1)
+        #expect(board.reads==2 && agent.calls==1)
+    }
+
+    @Test func slowPaceRetainsTheVerificationWaitForOneMutation() async {
+        let surface=Surface(),agent=job(surface)
+        agent.setPace(.slower)
+        agent.run("Increment and check the result") { text,_,_ in
+            if agent.calls==1 {return #"{"actions":[{"type":"press","index":1},{"type":"wait","text":"Score 1"}]}"#}
+            #expect(text.contains("AX text found"))
+            return self.finish
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && surface.actions==["press"])
+    }
+
+    @Test func terminalStateReleasesQueueWhileCancelledPlannerIsStillUnwinding() async throws {
+        let surface=Surface(),agent=job(surface)
+        var reply:CheckedContinuation<String,Never>?
+        var returned=false
+        agent.run("Increment") { _,_,_ in
+            let late=await withCheckedContinuation {reply=$0}
+            returned=true
+            return late
+        }
+        var released=0
+        let first=Task {await agent.waitUntilDone();released+=1}
+        let second=Task {await agent.waitUntilDone();released+=1}
+        for _ in 0..<100 where reply==nil {try await Task.sleep(for:.milliseconds(5))}
+        let late=try #require(reply)
+        agent.stop()
+        for _ in 0..<30 where released<2 {try? await Task.sleep(for:.milliseconds(5))}
+        #expect(released==2 && surface.closed && !agent.active && !returned)
+        late.resume(returning:increase)
+        await first.value
+        await second.value
+        for _ in 0..<50 where !returned {try? await Task.sleep(for:.milliseconds(5))}
+        #expect(returned && agent.status=="Stopped" && surface.actions.isEmpty)
+    }
+
+    @Test func exactPressRechecksALatePaintWithoutReissuingInput() async {
+        let surface=Surface()
+        surface.ignore=true
+        surface.onFrame={ [weak surface] in if surface?.watched==3 {surface?.count=1} }
+        let agent=WindowAgent(target:target,surface:surface,provider:"Local",profileID:AgentProfile.onDevice.id,external:false)
+        agent.run("Press Increment") { text,_,_ in try #require(try LocalWindowPlanner(text).directButtonPlan()) }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==0 && surface.actions==["press"] && surface.watched==3)
+    }
+
+    @Test func resumingDuringAnAcknowledgedPressNeverDeliversItAgain() async {
+        let surface=Surface()
+        let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:AgentProfile.onDevice.id,
+                              external:false,limit:3,deadline:.seconds(2))
+        surface.onPress={ [weak agent] in agent?.setPaused(true) }
+        agent.run("Press Increment") { text,_,_ in
+            try LocalWindowPlanner(text).resolve("A")
+        }
+        for _ in 0..<100 where !agent.paused {try? await Task.sleep(for:.milliseconds(5))}
+        #expect(agent.paused && surface.count==1)
+        surface.onPress=nil
+        agent.setPaused(false)
+        await agent.waitUntilDone()
+        #expect(surface.actions==["press"] && agent.calls==0)
+        #expect(!agent.complete && agent.status==WindowWorkspace.Failure.uncertain.errorDescription)
+    }
+
+    @Test func verifiedSequenceStopsAtTheLastRequestedPress() async {
+        for ignored in [false,true] {
+            let surface=Surface()
+            surface.onPress={if ignored {surface.ignore=true}}
+            let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:AgentProfile.onDevice.id,
+                                  external:false,limit:4)
+            agent.run("Press Increment then Increment") { text,_,_ in
+                try LocalWindowPlanner(text).resolve("A")
+            }
+            await agent.waitUntilDone()
+            #expect(agent.complete == !ignored)
+            #expect(surface.actions==["press","press"])
+            #expect(surface.count==(ignored ? 1:2))
+            #expect(agent.calls==2)
+            surface.onPress=nil
+        }
+    }
+
+    @Test func automaticAddressIsNotAControlLabelOrTypedContent() async throws {
+        for (goal,expected) in [("Press Increment in Scratch","Press Increment"),
+                                ("Inside Scratch, Press Increment","Press Increment"),
+                                ("Set Name to Blue  Sky in Scratch in the background","Set Name to Blue  Sky"),
+                                ("In Scratch, what is the score?","what is the score?")] {
+            let surface=Surface()
+            let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:AgentProfile.onDevice.id,
+                                  external:false,automatic:true,limit:3)
+            agent.run(goal) { text,_,_ in
+                #expect(agent.request==goal)
+                #expect(text.hasPrefix("Goal "+WindowWorkspacePolicy.quoted(expected)+"\n"))
+                let view=try LocalWindowPlanner(text)
+                if expected.hasPrefix("what") {
+                    #expect(!view.input.contains("Actions:"))
+                    return try view.resolve("Zero")
+                }
+                if expected.hasPrefix("Set") {return try view.resolve(surface.value.isEmpty ? "B":"DONE")}
+                return try #require(try view.directButtonPlan())
+            }
+            await agent.waitUntilDone()
+            #expect(agent.complete)
+            if expected.hasPrefix("Press") {#expect(agent.calls==0 && surface.actions==["press"])}
+            if expected.hasPrefix("Set") {#expect(surface.value=="Blue  Sky" && surface.actions==["set"])}
+            if expected.hasPrefix("what") {#expect(surface.actions.isEmpty && agent.conclusion == .answer)}
+        }
+    }
+
+    @Test func scopedGoalPreservesLiteralTextAndIgnoresDocumentTitles() {
+        let folder=WindowWorkspace.Choice(id:61,pid:55,name:"Scratch · Inbox")
+        for goal in ["Press Increment in Inbox","Press Increment in Scratchpad",
+                     "Set Name to \"Made in Scratch\"","Set Name to “In the background”",
+                     "Set Name to Black in Scratch and wait","Press the button in Scratch if visible"] {
+            #expect(WindowDispatch.scopedGoal(goal,for:folder)==goal)
+        }
+        #expect(WindowDispatch.scopedGoal("In Scratch, Set Name to \"Made in Scratch\"",for:folder)
+                == "Set Name to \"Made in Scratch\"")
     }
 
     @Test func malformedReplyRetriedOnceBeforeDispatch() async {

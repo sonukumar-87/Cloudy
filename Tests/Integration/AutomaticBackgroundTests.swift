@@ -12,6 +12,35 @@ private final class BackgroundDefaults:UserDefaults {
 }
 
 @MainActor struct AutomaticBackgroundTests {
+    @Test func namedTabUsesTheSameBrowserIdentityAsTheShortcut() throws {
+        let browsers:[(pid:pid_t,name:String)] = [(46,"Google Chrome"),(47,"Microsoft Edge"),(48,"Brave Browser")]
+        for (text,pid,host) in [("On Chrome, open a new tab",46,NativeShortcut.Host.chrome),
+                                ("Open a new tab in Edge",47,.edge),("In Brave, create a tab",48,.brave)] {
+            let request=try #require(WindowDispatch(text,automatic:true))
+            let scope=try #require(request.independent(in:browsers,front:50,browserTab:true))
+            let name=try #require(browsers.first{$0.pid==pid}?.name)
+            let choice=WindowWorkspace.Choice(id:11,pid:pid_t(pid),name:name,bundle:host.rawValue)
+            #expect(try scope.choose([choice])==choice)
+            #expect(request.independent(in:browsers,front:pid_t(pid),browserTab:true)==nil)
+            #expect(request.independent(in:browsers+[(49,name)],front:50,browserTab:true)==nil)
+            let wrong=WindowWorkspace.Choice(id:11,pid:pid_t(pid),name:name,bundle:"example.other")
+            #expect(throws:WindowDispatch.Failure.self) {try scope.choose([wrong])}
+        }
+    }
+
+    @Test func gameRoutingRespectsAnExplicitDestination() throws {
+        let installed=URL(fileURLWithPath:"/System/Applications/Board Game.app")
+        func lookup(_ name:String)->URL? {name=="board game" ? installed:nil}
+        #expect(WindowDispatch("Play Board Game in Chrome",lookup:lookup)==nil)
+        let request=try #require(WindowDispatch("Play Board Game in Safari in the background",lookup:lookup))
+        let safari=WindowWorkspace.Choice(id:1,pid:101,name:"Safari",bundle:"com.apple.Safari")
+        let game=WindowWorkspace.Choice(id:2,pid:102,name:"Board Game")
+        #expect(request.game==nil)
+        #expect(throws:WindowDispatch.Failure.self) {try request.choose([game])}
+        #expect(try request.choose([game,safari])==safari)
+        #expect(WindowDispatch("Play Board Game in the background and win",lookup:lookup)?.game==installed)
+    }
+
     @MainActor private final class Hold:WindowSurface {
         var started=false
         var closed=false
@@ -81,9 +110,34 @@ private final class BackgroundDefaults:UserDefaults {
         #expect(request.independent(in:apps,front:50)==nil)
         #expect(request.independent(in:apps+[(51,"Preview")],front:42)==nil)
         #expect(request.independent(in:apps,front:nil)==nil)
-        for goal in ["Read this","Type Hello in Preview","Compare Notes in Preview","Explain Preview","Summarize this in Preview then save"] {
+        for goal in ["Read this","Type Hello in Preview","In Preview, type Hello","Inside Preview, close the document",
+                     "Compare Notes in Preview","Explain Preview","Summarize this in Preview then save"] {
             let item=try #require(WindowDispatch(goal,automatic:true))
             #expect(item.independent(in:apps,front:42)==nil)
+        }
+    }
+
+    @Test func missingExplicitDestinationCannotFallBackToAControlName() throws {
+        let decoy=WindowWorkspace.Choice(id:3,pid:42,name:"Contacts")
+        let target=WindowWorkspace.Choice(id:4,pid:43,name:"Ledger")
+        for text in ["Press Contacts in Ledger in the background","Inside Ledger, press Contacts while I work"] {
+            let request=try #require(WindowDispatch(text))
+            #expect(throws:WindowDispatch.Failure.self) {try request.choose([decoy])}
+            #expect(throws:WindowDispatch.Failure.self) {try request.choose([decoy,target])}
+            #expect(try request.choose([target])==target)
+        }
+        #expect(WindowDispatch("Type \"in the background\"")==nil)
+    }
+
+    @Test func quotedContentCannotSelectAnInactiveApp() throws {
+        let apps:[(pid:pid_t,name:String)]=[(42,"Notes"),(50,"Preview")]
+        for text in ["Find \"in Preview\"","Read “in Preview”","In Preview's guide explain this","In Preview"] {
+            let request=try #require(WindowDispatch(text,automatic:true))
+            #expect(request.independent(in:apps,front:42)==nil)
+        }
+        for text in ["Please read this in Preview.","Could you read this in Preview please?","In Preview, read this."] {
+            let request=try #require(WindowDispatch(text,automatic:true))
+            #expect(request.independent(in:apps,front:42)?.expectedProcess==50)
         }
     }
 

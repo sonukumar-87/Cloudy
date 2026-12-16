@@ -19,7 +19,7 @@ import AssistantCore
     }
 
     static func showsActivity(_ session: ComposerSession, preferences: SettingsStore) -> Bool {
-        session.busy || session.autoAsk || session.pausedRequest != nil ||
+        session.busy || session.autoAsk || session.followUpMic != nil || session.pausedRequest != nil ||
             session.reviewPill != nil || session.isCompact(preferences)
     }
 
@@ -295,6 +295,10 @@ private struct ComposerSurface: View {
     }
 
     private var activityCaption: String? {
+        if let mic=session.followUpMic {
+            return CloudActivity.liveCaption(mic.liveText, speaking:mic.speaking) ??
+                (mic.preparingVoice ? "Starting mic" : mic.mode == .transcribing ? "Finishing…" : mic.controlHint ?? "Listening")
+        }
         guard session.reviewPill == nil, session.pausedRequest == nil else { return nil }
         if session.autoAsk, !session.switchingInput,
            let words = CloudActivity.liveCaption(session.liveText, speaking: session.speaking) { return words }
@@ -563,7 +567,7 @@ private struct PanelActivity: View {
     @AppStorage(MicrophoneRoute.preference) private var selectedInput = ""
 
     private var complete: Bool {
-        !session.busy && !session.autoAsk && session.pausedRequest == nil && session.reviewPill == nil
+        !session.busy && !session.autoAsk && session.followUpMic == nil && session.pausedRequest == nil && session.reviewPill == nil
     }
 
     private var prompt: ActivityPrompt? {
@@ -589,12 +593,13 @@ private struct PanelActivity: View {
     }
 
     var body: some View {
-        let listening = session.mode == .recording || (session.autoAsk && !session.busy)
+        let input=session.followUpMic ?? session
+        let listening = input.mode == .recording || (input.autoAsk && !input.busy)
         CloudActivity(title: complete || session.connectionIssue != nil ? session.activityTitle : "",
                       recording: listening, complete: complete,
-                      level: (listening || session.autoAsk) ? session.meter : 0,
+                      level: (listening || input.autoAsk) ? input.meter : 0,
                       motion: preferences.enabled("motionFX"), expand: open, stop: stop,
-                      handsFree: session.autoAsk, issue: session.connectionIssue != nil,
+                      handsFree: input.autoAsk, issue: session.connectionIssue != nil,
                       sharing: session.agentActive, caption: caption, prompt: prompt, enteringFromBar:true,
                       stage:session.agentActive ? session.activityStage : nil)
             .frame(maxWidth: 420)
@@ -644,7 +649,7 @@ private struct ActivityDetails: View {
                 Label("Screen context · "+session.selectedAgent, systemImage: "rectangle.inset.filled.and.person.filled")
                     .font(.callout.weight(.semibold))
             } else if session.autoAsk {
-                Text("Mac dictation · \(session.hub?.destination ?? "OpenAI"). Desktop tasks share the display. Window tasks share only that window.")
+                Text("\(session.recognitionTitle) · \(session.hub?.destination ?? "OpenAI"). Desktop tasks share the display. Window tasks share only that window.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if clip {

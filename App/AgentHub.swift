@@ -16,10 +16,10 @@ import Observation
     private(set) weak var latestAutomatic:WindowAgent?
     var controlledTask:WindowAgent? {
         if pinned != nil {return pinnedTask}
-        if let latestAutomatic, latestAutomatic.active {return latestAutomatic}
-        return tasks.first { $0.active && automaticIDs.contains($0.id) }
+        // Newest first. Completing a task restores the previous live owner,
+        // without making it the newest result shown in the composer.
+        return tasks.first { $0.active && $0.automatic }
     }
-    private var automaticIDs = Set<UUID>()
     @ObservationIgnored var foregroundPID:()->pid_t? = {NSWorkspace.shared.frontmostApplication?.processIdentifier}
     @ObservationIgnored var runningApps:()->[(pid:pid_t,name:String)] = {
         NSWorkspace.shared.runningApplications.compactMap { app in
@@ -34,10 +34,7 @@ import Observation
     }
 
     @discardableResult func submitAutomatic(_ goal:String,to target:WindowWorkspace.Choice) throws -> WindowAgent {
-        let job=try submit(goal,to:target,using:profiles.selectedID)
-        automaticIDs.formIntersection(tasks.filter(\.active).map(\.id))
-        automaticIDs.insert(job.id)
-        latestAutomatic=job
+        let job=try submit(goal,to:target,using:profiles.selectedID,automatic:true)
         MicTrace.shared.event("background_started",running)
         return job
     }
@@ -128,14 +125,14 @@ import Observation
         guard job.redirect(goal) else {throw WindowPlanError.invalid}
     }
 
-    func submit(_ goal:String,to target:WindowWorkspace.Choice,using id:UUID?) throws -> WindowAgent {
+    func submit(_ goal:String,to target:WindowWorkspace.Choice,using id:UUID?,automatic:Bool=false) throws -> WindowAgent {
         guard permits(target) else {throw WindowPlanError.revised}
         let request=goal.trimmingCharacters(in:.whitespacesAndNewlines)
         guard store.profile==owner,!request.isEmpty,request.utf8.count<=8192,LogRedactor.clean(request)==request else {
             throw WindowPlanError.invalid
         }
         let route=try checkedRoute(using:id)
-        let job=try attach(target,name:route.title,profile:id,external:false,vision:route.vision)
+        let job=try attach(target,name:route.title,profile:id,external:false,vision:route.vision,automatic:automatic)
         job.run(request) { text,instructions,image in
             try await route.runWindow(text,instructions:instructions,image:image)
         }
@@ -161,13 +158,14 @@ import Observation
         return job
     }
 
-    private func attach(_ target:WindowWorkspace.Choice,name:String,profile:UUID?,external:Bool,vision:Bool) throws -> WindowAgent {
+    private func attach(_ target:WindowWorkspace.Choice,name:String,profile:UUID?,external:Bool,vision:Bool,
+                        automatic:Bool=false) throws -> WindowAgent {
         guard active(for:target)==nil else {throw WindowPlanError.inUse}
         guard running<4 else {throw WindowPlanError.capacity}
         let surface=factory(target)
         if restrictedMode {(surface as? WindowMenuSurface)?.excludeApplicationMenus()}
         let task=WindowAgent(target:target,surface:surface,provider:name,profileID:profile,external:external,
-                             vision:vision,limit:Int(Double(store.value("steps")) ?? 100))
+                             automatic:automatic,vision:vision,limit:Int(Double(store.value("steps")) ?? 100))
         task.ended={ [weak self] in
             guard let self else {return}
             if !tasks.contains(where:{$0.external && $0.active}) {bridge?.stop();bridge=nil}
@@ -175,6 +173,7 @@ import Observation
         }
         while tasks.count>=8,let prior=tasks.lastIndex(where:{!$0.active}) {tasks.remove(at:prior)}
         tasks.insert(task,at:0)
+        if automatic {latestAutomatic=task}
         onChange()
         return task
     }
@@ -294,29 +293,42 @@ import Observation
 struct WindowDispatch {
     typealias Choice = WindowWorkspace.Choice
     let terms:[String]
+    private let addressWords:[String]
+    private var playDestination:[String]?
     let game:URL?
     private(set) var expectedProcess:pid_t?
+    private var browser:NativeShortcut.Host?
+    private static let backgroundPhrases=[["in","the","background"],["in","background"],["while","i","work"],
+                                          ["while","i","keep","working"],["without","taking","over"],["as","a","background","task"]]
 
     // Only infer a destination from an explicit app qualifier. A reference
     // to text, a document title or the name of the front app isn't enough.
     func independent(in apps:[(pid:pid_t,name:String)],front:pid_t?, browserTab:Bool=false) -> Self? {
-        guard let front, front>0, game==nil, let first=terms.first,
-              browserTab || !["open","quit","close","launch","switch","show","activate","play","type","write","dictate","draw"].contains(first),
+        guard let front, front>0, game==nil,
               !terms.contains(where:{["then","while","instead","using","between","foreground","desktop"].contains($0)}) else {return nil}
+        // Reuse the complete shortcut parser, including aliases and fronted
+        // locations. A miss here would otherwise activate an inactive browser.
+        if browserTab {
+            guard let browser else {return nil}
+            let targets=apps.filter {browser.names.contains($0.name.lowercased())}
+            guard targets.count==1,let target=targets.first,target.pid>0,target.pid != front else {return nil}
+            var scoped=self
+            scoped.expectedProcess=target.pid
+            return scoped
+        }
         let targets=apps.filter { app in
             let tokens=SpeechPhrase.terms(app.name)
             guard !tokens.isEmpty else {return false}
             return Self.contains(terms,tokens) ||
                 (tokens.first=="google" && tokens.count>1 && Self.contains(terms,Array(tokens.dropFirst())))
         }
-        guard targets.count==1,let target=targets.first,target.pid != front else {return nil}
-        let tokens=SpeechPhrase.terms(target.name)
-        let names=tokens.first=="google" && tokens.count>1 ? [tokens,Array(tokens.dropFirst())]:[tokens]
-        guard names.contains(where:{name in
-            ["in","inside"].contains { prep in
-                terms.suffix(name.count+1).elementsEqual([prep]+name) || terms.starts(with:[prep]+name)
-            }
-        }) else {return nil}
+        guard targets.count==1,let target=targets.first,target.pid>0,target.pid != front else {return nil}
+        // Apply the same exclusions on either side of the app address.
+        // "In Preview, close ..." still asks to close a document.
+        guard let body=addressedBody(for:target.name),
+              let verb=SpokenInstruction(body.joined(separator:" ")).body.first,
+              !["open","quit","close","launch","switch","show","activate","play","type","write","dictate","draw"].contains(verb)
+        else {return nil}
         var scoped=self
         scoped.expectedProcess=target.pid
         return scoped
@@ -337,6 +349,57 @@ struct WindowDispatch {
         !phrase.isEmpty && words.indices.contains {words[$0...].starts(with:phrase)}
     }
 
+    // SpeechPhrase drops quotes and apostrophes. Use the original token
+    // boundaries for an address so a quoted search term cannot bind a window.
+    private static func tokens(_ parts:[Substring])->[String] {
+        let punctuation=CharacterSet(charactersIn:",.!?")
+        return parts.map {$0.lowercased().trimmingCharacters(in:punctuation)}
+    }
+    private static func address(in body:ArraySlice<String>,name:[String])->ArraySlice<String>? {
+        let width=name.count+1
+        guard !name.isEmpty,body.count>width else {return nil}
+        if let lead=body.first,["in","inside"].contains(lead),body.dropFirst().starts(with:name) {
+            return body.dropFirst(width)
+        }
+        let tail=body.last=="please" ? body.dropLast():body
+        if tail.count>width,let lead=tail.suffix(width).first,["in","inside"].contains(lead),
+           tail.suffix(name.count).elementsEqual(name) {
+            return tail.dropLast(width)
+        }
+        return nil
+    }
+    private func addressedBody(for app:String)->ArraySlice<String>? {
+        let name=Self.tokens(app.split(whereSeparator:\.isWhitespace))
+        if let body=Self.address(in:addressWords[...],name:name) {return body}
+        guard name.first=="google",name.count>1 else {return nil}
+        return Self.address(in:addressWords[...],name:Array(name.dropFirst()))
+    }
+
+    /// Only for automatically routed requests, after binding the exact window.
+    /// Keep the user's original casing, quotes and interior whitespace. Never
+    /// treat a document title or a word inside a quoted value as the address.
+    static func scopedGoal(_ raw:String, for target:Choice) -> String {
+        let parts=raw.split(whereSeparator:\.isWhitespace)
+        let tokens=Self.tokens(parts)
+        var body=tokens[...]
+        if let suffix=backgroundPhrases.first(where:{body.suffix($0.count).elementsEqual($0)}) {
+            body=body.dropLast(suffix.count)
+        }
+        let app=target.name.components(separatedBy:" · ").first ?? ""
+        let names=[app]+(target.shortcutHost?.names ?? [])
+        for label in names {
+            let name=label.lowercased().split(whereSeparator:\.isWhitespace).map(String.init)
+            if let content=address(in:body,name:name) {
+                body=content
+                break
+            }
+        }
+        guard !body.isEmpty,body.count != tokens.count else {return raw}
+        let start=parts[body.startIndex].startIndex
+        let end=parts[body.endIndex-1].endIndex
+        return String(raw[start..<end])
+    }
+
     static func installedGame(_ name:String)->URL? {
         guard let url=InstalledApp.resolve(name),let app=Bundle(url:url),let id=app.bundleIdentifier,
               let category=app.object(forInfoDictionaryKey:"LSApplicationCategoryType") as? String,
@@ -350,18 +413,33 @@ struct WindowDispatch {
         let words=command.body
         guard !words.isEmpty,!command.reported,!Self.contains(words,["in","the","foreground"]),
               !Self.contains(words,["on","my","desktop"]) else {return nil}
-        let requested=[["in","the","background"],["in","background"],["while","i","work"],
-                       ["while","i","keep","working"],["without","taking","over"],["as","a","background","task"]]
-            .contains { Self.contains(words,$0) }
+        let addressWords=NativeShortcut.words(text) ?? Self.tokens(text.split(whereSeparator:\.isWhitespace))
+        let requested=Self.backgroundPhrases.contains { Self.contains(addressWords,$0) }
+        var commandWords=addressWords[...]
+        if let suffix=Self.backgroundPhrases.first(where:{commandWords.suffix($0.count).elementsEqual($0)}) {
+            commandWords=commandWords.dropLast(suffix.count)
+        }
+        self.addressWords=Array(commandWords)
+        if (automatic || requested),let shortcut=NativeShortcut.request(commandWords.joined(separator:" ")),shortcut.action == .newTab,
+           let host=shortcut.app,host.browser {browser=host}
         var installed:URL?
         // "Play <installed game>" should have its own agent. Music,
         // videos and unrelated mentions of a game keep normal routing.
         if words.first=="play",words.count>1 {
-            let name=words.dropFirst().prefix(while:{!["and","while","until","in","for","on","using","with"].contains($0)})
+            let name=words.dropFirst().prefix(while:{!["and","while","until","in","inside","for","on","using","with"].contains($0)})
             let tail=words.dropFirst(name.count+1)
-            let elsewhere=tail.contains("using") || (tail.contains("on") &&
-                !tail.starts(with:["on","my","mac"]) && !tail.starts(with:["on","your","own"]))
-            if (1...5).contains(name.count), !elsewhere {
+            // A game mentioned inside another app is not authorization
+            // to launch or restore an installed game on this desktop.
+            let location=tail.indices.first { index in
+                ["in","inside","using","on"].contains(tail[index]) &&
+                !Self.backgroundPhrases.contains {tail[index...].starts(with:$0)} &&
+                !tail[index...].starts(with:["on","my","mac"]) && !tail[index...].starts(with:["on","your","own"])
+            }
+            if let location {
+                let destination=tail[(location+1)...]
+                let end=destination.indices.first { i in Self.backgroundPhrases.contains {destination[i...].starts(with:$0)} }
+                playDestination=Array(destination[..<(end ?? destination.endIndex)])
+            } else if (1...5).contains(name.count) {
                 installed=lookup(name.joined(separator:" "))
             }
         }
@@ -371,17 +449,34 @@ struct WindowDispatch {
     }
 
     func choose(_ choices:[Choice],isDocument:(Choice)->Bool = {_ in true}) throws -> Choice {
+        let addressed=addressWords.indices.contains { index in
+            ["in","inside"].contains(addressWords[index]) &&
+            !Self.backgroundPhrases.contains {addressWords[index...].starts(with:$0)}
+        }
         let hits=choices.filter { item in
             guard expectedProcess == nil || expectedProcess == item.pid else {return false}
+            if let browser {
+                // App names can collide. Verify the bundle after the async lookup.
+                return item.shortcutHost==browser
+            }
             let name=item.name.components(separatedBy:" · ").first ?? ""
             let tokens=name.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber}).map(String.init)
             guard !tokens.isEmpty else {return false}
+            if let playDestination {
+                return playDestination==tokens || item.shortcutHost?.names.contains(playDestination.joined(separator:" "))==true
+            }
             if Self.contains(terms,tokens) {return true}
             // Installed aliases such as Chrome for Google Chrome.
             return tokens.count>1 && tokens.first=="google" && Self.contains(terms,Array(tokens.dropFirst()))
         }.filter(isDocument)
         guard hits.count<2 else {throw Failure.choose}
         guard let item=hits.first else {throw Failure.missing}
+        // Preserve ambiguity checks even when one name looks like an
+        // address. A named control cannot stand in for a missing app.
+        if addressed,browser==nil,playDestination==nil {
+            let name=item.name.components(separatedBy:" · ").first ?? ""
+            guard addressedBody(for:name) != nil else {throw Failure.missing}
+        }
         return item
     }
 

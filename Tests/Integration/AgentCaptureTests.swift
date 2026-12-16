@@ -6,6 +6,51 @@ import AssistantControl
 @testable import DesktopAssistant
 
 struct AgentCaptureTests {
+    @MainActor @Test func prefetchIsValidatedOnceAtConsumptionAndExpiredFramesAreReplaced() async throws {
+        for (start,finish,stale,expected) in [(1.1,1.1,false,[1]),(1.1,1.3,false,[1,2]),
+                                             (1.3,1.3,false,[2]),(0.9,0.9,false,[2]),(1.1,1.1,true,[1,2])] {
+            let world = SimulatedDesktop()
+            let early = try await world.observe()
+            var now = start
+            var validated = [Int]()
+            let value = try await AgentCapture.consume(Task { early },now:{now},sample:world.observe) { frame in
+                validated.append(Int(frame.time))
+                now = finish
+                if frame.time == 1 && stale {throw AgentFailure.stale}
+            }
+            #expect(validated == expected && world.frames == expected.last)
+            #expect(Int(value.time) == expected.last)
+        }
+    }
+
+    @MainActor @Test func sensitiveOrCancelledPreparationCannotSilentlyRecapture() async throws {
+        let world = SimulatedDesktop()
+        let early = try await world.observe()
+        for failure in [AgentFailure.privateInput,.permissions,.interrupted] {
+            do {
+                _ = try await AgentCapture.consume(Task {early},now:{1},sample:world.observe) {_ in throw failure}
+                Issue.record("A protected observation was accepted")
+            } catch { #expect(error as? AgentFailure == failure) }
+        }
+        do {
+            _ = try await AgentCapture.consume(Task {throw WindowReader.Failure.sensitive},now:{1},sample:world.observe) {_ in}
+            Issue.record("Protected focus reached the caller")
+        } catch WindowReader.Failure.sensitive {}
+        let pending = Task<AgentFrame,Error> {
+            try await Task.sleep(for:.seconds(3))
+            return early
+        }
+        let observer = Task {
+            try await AgentCapture.consume(pending,now:{1},sample:world.observe) {_ in}
+        }
+        await Task.yield()
+        observer.cancel()
+        do { _ = try await observer.value; Issue.record("Cancelled sample returned") } catch is CancellationError {}
+        #expect(pending.isCancelled)
+        pending.cancel()
+        #expect(world.frames == 1)
+    }
+
     @Test func mixedDisplayMapping() {
         for rect in [CGRect(x:0,y:0,width:1440,height:900),CGRect(x:-2048,y:220,width:2048,height:1152),
                      CGRect(x:260,y:-1080,width:1920,height:1080)] {

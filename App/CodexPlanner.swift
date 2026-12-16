@@ -12,14 +12,12 @@ import Foundation
     static let modelKey = "Cloudy.codexModel"
 
     static func models() async throws -> CodexModels {
-        let cli = try executable()
-        return try await CodexProcess().models(cli)
+        try await CodexProcess().models()
     }
 
     static func status() async -> String {
         do {
-            let cli = try executable()
-            return try await CodexProcess().login(cli).rawValue
+            return try await CodexProcess().login().rawValue
         } catch is CancellationError {
             return "Codex check cancelled"
         } catch {
@@ -27,64 +25,16 @@ import Foundation
         }
     }
 
-    // One exclusive worker per in-flight turn. Reuse only the process, never
-    // the thread, instructions, or input. Parallel window agents remain independent.
-    private struct Worker {
-        let cli:URL
-        let process:CodexProcess
-        let started:Task<Void,Error>
-        init(_ cli:URL) {
-            self.cli=cli
-            let server=CodexProcess()
-            process=server
-            started=Task {try await server.prime(cli)}
-        }
-        func stop() {
-            started.cancel()
-            Task {await process.finish()}
-        }
-    }
-    private static var idle:[Worker]=[]
-    private static var expiry:Task<Void,Never>?
-    private static func park(_ worker:Worker) {
-        guard idle.count<2 else {worker.stop();return}
-        idle.append(worker)
-        expiry?.cancel()
-        expiry=Task {
-            do {try await Task.sleep(for:.seconds(120))} catch {return}
-            discardIdle()
-        }
-    }
-    static func discardIdle() {
-        expiry?.cancel();expiry=nil
-        idle.forEach{$0.stop()}
-        idle.removeAll()
-    }
-    static func prewarm() {
-        if idle.isEmpty,let cli=try? executable() {park(Worker(cli))}
-    }
+    private static let pool = CodexWorkerPool { CodexProcess() }
+    static func discardIdle() { pool.discardIdle() }
+    static func prewarm() { pool.prewarm() }
     static func run(_ trial: TextTrial, delta: @escaping ComposerSession.Delta) async throws -> String {
         try Task.checkCancellation()
         // Prewarming only initializes the transport. Snapshot the choice at dispatch.
         let model = UserDefaults.standard.string(forKey: modelKey)
-        let cli=try executable()
-        let worker:Worker
-        if let index=idle.lastIndex(where:{$0.cli==cli}) {worker=idle.remove(at:index)}
-        else {worker=Worker(cli)}
-        do {
-            try await withTaskCancellationHandler {
-                try await worker.started.value
-            } onCancel:{worker.started.cancel()}
-            try Task.checkCancellation()
-            let (reply,reusable)=try await worker.process.run(trial,model:model,delta:delta)
-            if reusable {park(worker)} else {worker.stop()}
-            return reply
-        } catch {
-            worker.stop()
-            throw error
-        }
+        return try await pool.run(trial, model:model, delta:delta)
     }
-    static func candidates(path: String, home: String) -> [String] {
+    nonisolated static func candidates(path: String, home: String) -> [String] {
         var paths = path.split(separator: ":").filter { $0.hasPrefix("/") }.map { String($0) + "/codex" }
         let bundled = "/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
         for directory in ["/Applications", home + "/Applications"] {
@@ -95,7 +45,7 @@ import Foundation
                         home + "/.local/bin/codex", home + "/.npm-global/bin/codex"]
     }
 
-    private static func executable() throws -> URL {
+    fileprivate nonisolated static func executable() throws -> URL {
         let paths = candidates(path: ProcessInfo.processInfo.environment["PATH"] ?? "", home: NSHomeDirectory())
         for path in paths {
             let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
@@ -125,6 +75,93 @@ import Foundation
             }
         }
         throw CodexFailure.missing
+    }
+}
+
+/// Each checkout owns a process until the turn ends. Only a transport can
+/// be warmed. Account, model, instructions and images belong to run().
+protocol CodexWorker: Actor {
+    func prime() async throws
+    var running: Bool { get }
+    func run(_ trial:TextTrial, model:String?, delta:@escaping ComposerSession.Delta) async throws -> (String,Bool)
+    func finish()
+}
+
+@MainActor final class CodexWorkerPool {
+    private struct Worker: Sendable {
+        let server: any CodexWorker
+        let started: Task<Void,Error>
+        init(_ server: any CodexWorker) {
+            self.server = server
+            started = Task { try await server.prime() }
+        }
+        func wait() async throws {
+            try await withTaskCancellationHandler {
+                try await started.value
+            } onCancel: { started.cancel() }
+            try Task.checkCancellation()
+        }
+        func stop() {
+            started.cancel()
+            // The pipe descriptors must outlive any readiness notifications.
+            Task { _ = await started.result; await server.finish() }
+        }
+    }
+    private let make: () -> any CodexWorker
+    private var idle: [(worker:Worker, expiry:Task<Void,Never>)] = []
+    private var generation = 0
+
+    init(make: @escaping () -> any CodexWorker) { self.make = make }
+
+    private func park(_ worker:Worker) {
+        guard idle.count < 2 else { worker.stop(); return }
+        let until = ContinuousClock.now.advanced(by:.seconds(120))
+        let expiry = Task { [weak self] in
+            do {
+                try await worker.started.value
+                try await Task.sleep(until:until,clock:.continuous)
+            } catch { /* Expire failed prewarms immediately. */ }
+            guard !Task.isCancelled,let self,
+                  let i=idle.firstIndex(where:{$0.worker.server === worker.server}) else {return}
+            idle.remove(at:i).worker.stop()
+        }
+        idle.append((worker,expiry))
+    }
+    func discardIdle() {
+        generation += 1
+        for entry in idle {entry.expiry.cancel();entry.worker.stop()}
+        idle.removeAll()
+    }
+    func prewarm() {
+        if idle.isEmpty && !Task.isCancelled { park(Worker(make())) }
+    }
+    func run(_ trial:TextTrial, model:String?, delta:@escaping ComposerSession.Delta) async throws -> String {
+        try Task.checkCancellation()
+        let version = generation
+        let warm = idle.popLast()
+        warm?.expiry.cancel()
+        var worker = warm?.worker ?? Worker(make())
+        do {
+            try await worker.wait()
+            // A parked CLI can exit unnoticed. Replace it only before sending
+            // anything. Never restart a failed exchange or replay its input.
+            if warm != nil, !(await worker.server.running) {
+                worker.stop()
+                try Task.checkCancellation()
+                guard version == generation else {throw CancellationError()}
+                worker = Worker(make())
+                try await worker.wait()
+            }
+            try Task.checkCancellation()
+            guard version == generation else {throw CancellationError()}
+            let (reply,reusable) = try await worker.server.run(trial,model:model,delta:delta)
+            try Task.checkCancellation()
+            if reusable && version == generation {park(worker)} else {worker.stop()}
+            return reply
+        } catch {
+            worker.stop()
+            throw error
+        }
     }
 }
 
@@ -170,25 +207,41 @@ enum CodexFailure: LocalizedError, Equatable {
 /// reach the desktop command parser, never tool events or commentary.
 struct CodexExchange {
     typealias Object = [String: Any]
+    static let turnLimit = 8
     private let trial: TextTrial
     private let model: String?
+    private let requestBase: Int
+    private let commands: Bool
+    private let images: [(mime:String, bytes:Data)]
     private var pending = 1
     private var thread: String?
     private var turn: String?
     private var message: String?
     private var ignored = Set<String>()
     private var messageEnded = false
+    private var explicitFinal = false
+    private var completeBytes = 0
+    private var emitted = 0
+    private var sentLines = Set<String>()
+    private var waitForItem = false
+    private var failed = false
     private(set) var text = ""
     private(set) var done = false
 
-    init(_ trial: TextTrial, model: String? = nil) throws {
+    init(_ trial: TextTrial, model: String? = nil, workerTurn:Int = 0) throws {
         if let model, !CodexModels.validID(model) { throw CodexFailure.model }
+        guard (0..<Self.turnLimit).contains(workerTurn) else {throw CodexFailure.incompatible}
         self.model = model
+        // A late JSON-RPC response from the previous checkout cannot serve
+        // as this turn's account check, thread or turn acknowledgement.
+        requestBase = workerTurn * 5
+        commands = trial.agentInstructions == AgentLoop.instructions
+        let ordered = trial.orderedImages
         guard trial.earlierImages.count <= 2, trial.image != nil || trial.earlierImages.isEmpty,
-              trial.orderedImages.reduce(0, { $0 + $1.count }) <= 4 * 1024 * 1024,
+              ordered.reduce(0, { $0 + $1.count }) <= 4 * 1024 * 1024,
               trial.text.utf8.count <= 128_000, (trial.agentInstructions?.utf8.count ?? 0) <= 128_000
         else { throw ComposerFailure.tooLarge }
-        for bytes in trial.orderedImages { _ = try Self.mime(bytes) }
+        images = try ordered.map { (try Self.mime($0), $0) }
         self.trial = trial
     }
 
@@ -244,43 +297,46 @@ struct CodexExchange {
               result["modelProvider"] as? String == "openai",
               result["approvalPolicy"] as? String == "never",
               let sandbox = result["sandbox"] as? Object, sandbox["type"] as? String == "readOnly",
-              sandbox["networkAccess"] as? Bool != true else { throw CodexFailure.incompatible }
+              sandbox["networkAccess"] == nil || sandbox["networkAccess"] as? Bool == false else {
+            throw CodexFailure.incompatible
+        }
         return id
     }
 
     mutating func beginOnWarmServer() -> Object {
         pending=2
-        return Self.accountRequest
+        var request = Self.accountRequest
+        request["id"] = requestBase + 2
+        return request
     }
     var interrupt: Object? {
         guard !done, let thread, let turn else { return nil }
-        return ["id": 5, "method": "turn/interrupt", "params": ["threadId": thread, "turnId": turn]]
+        return ["id": requestBase + 5, "method": "turn/interrupt", "params": ["threadId": thread, "turnId": turn]]
     }
 
-    private func turnRequest(_ id: String) throws -> Object {
+    private func turnRequest(_ id: String) -> Object {
         var input: [Object] = [["type": "text", "text": trial.text]]
-        for image in trial.orderedImages {
-            input.append(["type": "image", "url": "data:\(try Self.mime(image));base64," + image.base64EncodedString()])
+        for image in images {
+            input.append(["type": "image", "url": "data:\(image.mime);base64," + image.bytes.base64EncodedString()])
         }
-        return ["id": 4, "method": "turn/start", "params": [
+        return ["id": requestBase + 4, "method": "turn/start", "params": [
             "threadId": id, "input": input, "effort":"low", "environments": [], "approvalPolicy": "never",
             "sandboxPolicy": ["type": "readOnly", "networkAccess": false] as Object
         ] as Object]
     }
 
     private mutating func response(_ result: Object) throws -> [Object] {
-        defer { pending += 1 }
         switch pending {
         case 1:
             return [["method": "initialized", "params": Object()], Self.accountRequest]
         case 2:
             try Self.requireChatGPT(result)
-            return [Self.threadRequest(id: 3, model: model, instructions: trial.agentInstructions)]
+            return [Self.threadRequest(id: requestBase + 3, model: model, instructions: trial.agentInstructions)]
         case 3:
             let id = try Self.isolatedThread(result)
             if let model, result["model"] as? String != model { throw CodexFailure.model }
             thread = id
-            return [try turnRequest(id)]
+            return [turnRequest(id)]
         case 4:
             guard let info = result["turn"] as? Object, let id = info["id"] as? String,
                   !id.isEmpty, turn == nil || turn == id else { throw CodexFailure.incompatible }
@@ -291,13 +347,25 @@ struct CodexExchange {
     }
 
     mutating func receive(_ frame: Object) throws -> [Object] {
-        guard !done else { throw CodexFailure.incompatible }
+        guard !done, !failed else { throw CodexFailure.incompatible }
+        do { return try accept(frame) }
+        catch {
+            // Don't let a queued prefix escape after a rejected event,
+            // even if a caller tries to continue the exchange.
+            failed = true
+            throw error
+        }
+    }
+
+    private mutating func accept(_ frame: Object) throws -> [Object] {
         if let id = frame["id"] {
             guard frame["method"] == nil else { throw CodexFailure.tool }
-            if pending == 3, model != nil, id as? Int == pending, frame["error"] != nil { throw CodexFailure.model }
-            guard id as? Int == pending, frame["error"] == nil,
+            if pending == 3, model != nil, id as? Int == requestBase + pending, frame["error"] != nil { throw CodexFailure.model }
+            guard id as? Int == requestBase + pending, frame["error"] == nil,
                   let result = frame["result"] as? Object else { throw CodexFailure.failed }
-            return try response(result)
+            let requests = try response(result)
+            pending += 1
+            return requests
         }
         guard let method = frame["method"] as? String else { throw CodexFailure.incompatible }
         if pending >= 3 { try Self.checkAccountUpdate(frame) }
@@ -320,26 +388,69 @@ struct CodexExchange {
                 throw CodexFailure.incompatible
             }
             if kind == "userMessage" || kind == "reasoning" { return [] }
-            guard kind == "agentMessage", let id = item["id"] as? String else { throw CodexFailure.tool }
+            guard kind == "agentMessage", let id = item["id"] as? String, !id.isEmpty else { throw CodexFailure.tool }
+            if let phase = item["phase"], !(phase is NSNull || phase is String) {throw CodexFailure.incompatible}
             if let phase = item["phase"] as? String, phase != "final_answer" {
+                guard message != id else {throw CodexFailure.incompatible}
                 ignored.insert(id)
                 return []
             }
             guard !ignored.contains(id), message == nil || message == id else { throw CodexFailure.incompatible }
+            if messageEnded {
+                // A duplicate completion cannot extend or restart an item.
+                guard method == "item/completed", let full = item["text"] as? String,
+                      full.utf8.elementsEqual(text.utf8) else { throw CodexFailure.incompatible }
+                return []
+            }
+            guard method != "item/started" || message == nil else {throw CodexFailure.incompatible}
             message = id
+            if item["phase"] as? String == "final_answer" {explicitFinal = true}
             if method == "item/completed" {
                 guard let full = item["text"] as? String, full.utf8.starts(with: text.utf8) else { throw CodexFailure.incompatible }
                 text = full
                 messageEnded = true
             }
         case "item/agentMessage/delta":
-            guard let id = p["itemId"] as? String, !ignored.contains(id), !messageEnded,
-                  id == message, let chunk = p["delta"] as? String else { return [] }
+            guard let id = p["itemId"] as? String, !id.isEmpty else {throw CodexFailure.incompatible}
+            guard !ignored.contains(id), id == message else {return []}
+            // Silently skipping a malformed delta can join two fragments
+            // into an entirely different, syntactically valid command.
+            guard !messageEnded, let chunk = p["delta"] as? String else {throw CodexFailure.incompatible}
             text += chunk
+            if commands,let lf = chunk.utf8.lastIndex(of:10) {
+                completeBytes = text.utf8.count - chunk.utf8[lf...].count + 1
+            }
         default: break
         }
-        guard text.utf8.count <= 1_048_576 else { throw ComposerFailure.tooLarge }
+        guard text.utf8.count <= (commands ? 65_536 : 1_048_576) else { throw ComposerFailure.tooLarge }
         return []
+    }
+
+    /// A delta has no offset. Only stream a confirmed turn's explicit final
+    /// answer. Hold ambiguous repeats for the authoritative item, so genuine
+    /// repeated keys still work and a replay cannot run them speculatively.
+    mutating func takeOutput() -> String? {
+        guard pending == 5, !failed else {return nil}
+        let count = text.utf8.count
+        let end = commands && !messageEnded ? completeBytes : count
+        guard end > emitted, !commands || explicitFinal || done else {return nil}
+        if commands && !messageEnded && waitForItem {return nil}
+        let part = String(decoding:text.utf8.dropFirst(emitted).prefix(end-emitted),as:UTF8.self)
+        if commands && !messageEnded {
+            for line in part.split(whereSeparator:\.isNewline) {
+                if sentLines.count >= 80 || !sentLines.insert(String(line)).inserted {
+                    waitForItem = true
+                    return nil
+                }
+            }
+        }
+        emitted = end
+        // item/completed is a real end of text, even if the model omitted
+        // its last LF. Frame only the desktop parser's copy. Never repair
+        // a broken CRLF or change the answer returned to other consumers.
+        if commands && messageEnded && !done && count < 65_536,
+           part.utf8.last != 10 && part.utf8.last != 13 {return part + "\n"}
+        return part
     }
 }
 
@@ -432,15 +543,101 @@ struct CodexModelDiscovery {
     }
 }
 
+/// The only shared state is an immutable, thread-safe dispatch source. Wait for
+/// its cancellation handler before the caller can close or reuse the descriptor.
+private struct CodexReadiness: @unchecked Sendable {
+    let source: any DispatchSourceProtocol
+    func wait(until deadline:ContinuousClock.Instant) async throws {
+        let finished = DispatchGroup()
+        finished.enter()
+        source.setEventHandler { source.cancel() }
+        source.setCancelHandler { finished.leave() }
+        source.activate()
+        let timeout = Task {
+            try await Task.sleep(until:deadline,clock:.continuous)
+            source.cancel()
+        }
+        defer { timeout.cancel() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                finished.notify(queue:.global(qos:.userInitiated)) { continuation.resume() }
+            }
+        } onCancel: { source.cancel() }
+        try CodexExchange.checkDeadline(deadline)
+    }
+}
+
+/// Fragmented JSONL, including large inline image echoes. Scan each byte
+/// once, even when a single frame spans many reads. Keep unread events.
+struct CodexPipe {
+    private(set) var buffer = Data()
+    private var scanned = 0
+
+    // A slice with just the next notification can still own the entire
+    // preceding frame. Release consumed bytes before parking the process.
+    mutating func compact() {
+        if buffer.startIndex != 0 {buffer = buffer.withUnsafeBytes { Data($0) }}
+    }
+
+    mutating func line() -> Data? {
+        guard let end = buffer[(buffer.startIndex + scanned)...].firstIndex(of:10) else {
+            scanned = buffer.count
+            return nil
+        }
+        let line = buffer[..<end]
+        buffer = buffer[(end + 1)...]
+        if buffer.isEmpty {buffer = Data()}
+        scanned = 0
+        return line
+    }
+
+    static func write(_ line:Data, to fd:Int32, until deadline:ContinuousClock.Instant) async throws {
+        var offset = 0
+        while offset < line.count {
+            try CodexExchange.checkDeadline(deadline)
+            let n = line.withUnsafeBytes { bytes in
+                Darwin.write(fd, bytes.baseAddress!.advanced(by:offset), bytes.count - offset)
+            }
+            if n > 0 { offset += n }
+            else if n < 0 && errno == EINTR { continue }
+            else if n < 0 && errno == EAGAIN {
+                let source = DispatchSource.makeWriteSource(fileDescriptor:fd,queue:.global(qos:.userInitiated))
+                try await CodexReadiness(source:source).wait(until:deadline)
+            } else { throw CodexFailure.interrupted }
+        }
+    }
+
+    // nil means the pipe is temporarily empty, false means EOF.
+    mutating func read(from fd:Int32,limit:Int) throws -> Bool? {
+        // Scratch space cannot retain an echoed prompt on a parked worker.
+        try withUnsafeTemporaryAllocation(of:UInt8.self,capacity:32_768) { bytes in
+            let n = Darwin.read(fd,bytes.baseAddress,bytes.count)
+            if n == 0 { return false }
+            if n < 0 {
+                guard errno == EAGAIN || errno == EINTR else { throw CodexFailure.interrupted }
+                return nil
+            }
+            guard buffer.count + n <= limit else { throw ComposerFailure.tooLarge }
+            buffer.append(bytes.baseAddress!,count:n)
+            return true
+        }
+    }
+    static func waitForRead(_ fd:Int32,until deadline:ContinuousClock.Instant) async throws {
+        try CodexExchange.checkDeadline(deadline)
+        let source = DispatchSource.makeReadSource(fileDescriptor:fd,queue:.global(qos:.userInitiated))
+        try await CodexReadiness(source:source).wait(until:deadline)
+    }
+}
+
 /// A private child per concurrent worker, with bounded, nonblocking pipes. The actor
 /// keeps JSON encoding, image conversion and pipe work off the main actor.
-private actor CodexProcess {
+private actor CodexProcess: CodexWorker {
     private let child = Process()
     private let input = Pipe()
     private let output = Pipe()
     private let clock = ContinuousClock()
     private var deadline = ContinuousClock.now
-    private var buffer = Data()
+    private var wire = CodexPipe()
     private var closed=false
     private var turns=0
 
@@ -516,40 +713,22 @@ private actor CodexProcess {
     }
 
     private func send(_ object: CodexExchange.Object) async throws {
-        let line = try Self.encode(object)
-        let fd = input.fileHandleForWriting.fileDescriptor
-        var offset = 0
-        while offset < line.count {
-            try check()
-            let n = line.withUnsafeBytes { bytes in
-                Darwin.write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
-            }
-            if n > 0 { offset += n }
-            else if n < 0 && (errno == EAGAIN || errno == EINTR) {
-                try await Task.sleep(for: .milliseconds(5))
-            } else { throw CodexFailure.interrupted }
-        }
+        try check()
+        try await CodexPipe.write(Self.encode(object),to:input.fileHandleForWriting.fileDescriptor,until:deadline)
     }
 
     private func readMore(limit: Int) async throws -> Bool {
-        var bytes = [UInt8](repeating: 0, count: 32_768)
         let fd = output.fileHandleForReading.fileDescriptor
         while true {
             try check()
-            let n = bytes.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
-            if n == 0 { return false }
-            if n > 0 {
-                guard buffer.count + n <= limit else { throw ComposerFailure.tooLarge }
-                buffer.append(contentsOf: bytes.prefix(n))
-                return true
-            }
-            guard errno == EAGAIN || errno == EINTR else { throw CodexFailure.interrupted }
-            try await Task.sleep(for: .milliseconds(8))
+            if let result = try wire.read(from:fd,limit:limit) {return result}
+            try await CodexPipe.waitForRead(fd,until:deadline)
         }
     }
 
-    func login(_ cli: URL) async throws -> CodexLogin {
-        try launch(cli, status: true)
+    func login() async throws -> CodexLogin {
+        try Task.checkCancellation()
+        try launch(CodexPlanner.executable(), status: true)
         defer { close() }
         try? input.fileHandleForWriting.close()
         while try await readMore(limit: 32_768) {}
@@ -557,7 +736,7 @@ private actor CodexProcess {
             try check()
             try await Task.sleep(for: .milliseconds(8))
         }
-        return CodexLogin.parse(buffer, exit: child.terminationStatus)
+        return CodexLogin.parse(wire.buffer, exit: child.terminationStatus)
     }
 
     func finish() {close()}
@@ -565,12 +744,10 @@ private actor CodexProcess {
     private func nextFrame(limit: Int = 1_048_576) async throws -> CodexExchange.Object {
         while true {
             try check()
-            guard let end=buffer.firstIndex(of:10) else {
+            guard let line = wire.line() else {
                 guard try await readMore(limit:limit) else {throw CodexFailure.interrupted}
                 continue
             }
-            let line=buffer[..<end]
-            buffer.removeSubrange(...end)
             if line.isEmpty {continue}
             guard let response=try? JSONSerialization.jsonObject(with:line) as? CodexExchange.Object
                 else {throw CodexFailure.incompatible}
@@ -578,8 +755,11 @@ private actor CodexProcess {
         }
     }
 
-    func prime(_ cli:URL) async throws {
-        try launch(cli,status:false)
+    var running: Bool { !closed && child.isRunning }
+    func prime() async throws {
+        // Resolve the native binary off the UI thread, once per child.
+        try Task.checkCancellation()
+        try launch(CodexPlanner.executable(),status:false)
         deadline=clock.now.advanced(by:.seconds(12))
         try await send(CodexExchange.handshake)
         while true {
@@ -591,9 +771,9 @@ private actor CodexProcess {
             return
         }
     }
-    func models(_ cli: URL) async throws -> CodexModels {
+    func models() async throws -> CodexModels {
         defer { close() }
-        try await prime(cli)
+        try await prime()
         var discovery = CodexModelDiscovery()
         if let first = discovery.request { try await send(first) }
         while discovery.request != nil {
@@ -604,7 +784,7 @@ private actor CodexProcess {
     }
 
     func run(_ trial:TextTrial, model:String?, delta:@escaping ComposerSession.Delta) async throws -> (String,Bool) {
-        var session=try CodexExchange(trial, model:model)
+        var session=try CodexExchange(trial, model:model, workerTurn:turns)
         guard !closed,child.isRunning else {throw CodexFailure.interrupted}
         deadline=clock.now.advanced(by:.seconds(90))
         let start=DispatchTime.now().uptimeNanoseconds
@@ -612,11 +792,9 @@ private actor CodexProcess {
         try await send(session.beginOnWarmServer())
         while !session.done {
             let frame = try await nextFrame(limit: 12 * 1024 * 1024)
-            let previous = session.text.utf8.count
             let outbound = try session.receive(frame)
             for request in outbound { try await send(request) }
-            if session.text.utf8.count > previous {
-                let part = String(decoding: session.text.utf8.dropFirst(previous), as: UTF8.self)
+            if let part = session.takeOutput() {
                 let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
                 try await MainActor.run {
                     try Task.checkCancellation()
@@ -626,7 +804,8 @@ private actor CodexProcess {
         }
         try check()
         turns+=1
-        return (session.text,turns<8 && child.isRunning)
+        wire.compact()
+        return (session.text,turns<CodexExchange.turnLimit && child.isRunning)
     }
 }
 

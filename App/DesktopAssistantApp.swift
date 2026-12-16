@@ -181,8 +181,8 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             if !session.autoAsk && !session.preparingVoice { display(time) }
         }
         shortcuts.onTalkStart = { [weak self] in
-            guard let self,!session.busy,!session.preparingVoice else {return}
-            reveal()
+            guard let self,session.acceptingHold else {return}
+            if !session.busy && !session.autoAsk {reveal()}
             session.beginHeldSpeech(preferences)
         }
         shortcuts.onTalkEnd = { [weak self] in

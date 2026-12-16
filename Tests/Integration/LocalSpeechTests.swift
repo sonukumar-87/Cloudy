@@ -15,6 +15,81 @@ import Testing
         #expect(LocalSpeechEngine.resolved("automatic",locale:english,installed:false) == .apple)
         #expect(LocalSpeechEngine.resolved("apple",locale:english,installed:true) == .apple)
     }
+    @Test func delayedHalfSecondPreviewCannotCutOffThreeSecondsOfSpeech() async {
+        var gate=LiveSpeechGate()
+        _=gate.hear(true,samples:0..<8_000)
+        let previewEnd=gate.signalEnd
+        // The main actor cannot release this result until the first await.
+        let delayed=Task { @MainActor in
+            gate.noteCaption("Open Notes",endingAt:previewEnd)
+            return gate.untilPause
+        }
+        _=gate.hear(true,samples:8_000..<48_000)
+        _=gate.hear(false,samples:48_000..<49_600)
+        #expect(gate.untilPause==18_400)
+        let remaining=await delayed.value
+        #expect(remaining==18_400) // 1,150 ms left after 100 ms of quiet
+        #expect(gate.hear(false,samples:49_600..<67_999)==nil)
+        #expect(gate.hear(false,samples:67_999..<68_000) == .quiet(1,finalize:true))
+    }
+
+    @Test(arguments:[false,true])
+    func backwardsPreviewCannotChangeTheNewerDeadline(needsBreath:Bool) {
+        var gate=LiveSpeechGate()
+        _=gate.hear(true,samples:0..<9_600)
+        // Both results are recent. Only their order distinguishes them.
+        gate.noteCaption(needsBreath ? "Open Notes and":"Open Notes",endingAt:9_600)
+        _=gate.hear(false,samples:9_600..<11_200)
+        let expected=needsBreath ? 18_400:3_120
+        #expect(gate.untilPause==expected)
+        gate.noteCaption(needsBreath ? "Open Notes":"Open Notes and",endingAt:8_000)
+        #expect(gate.untilPause==expected)
+    }
+
+    @Test func freshCompletionDuringQuietStillUsesTheFastEndpoint() {
+        var gate=LiveSpeechGate()
+        _=gate.hear(true,samples:0..<48_000)
+        gate.noteCaption("Open Notes and",endingAt:46_400)
+        _=gate.hear(false,samples:48_000..<49_600)
+        #expect(gate.untilPause==18_400)
+        gate.noteCaption("Open Notes",endingAt:48_000)
+        #expect(gate.untilPause==3_120)
+        #expect(gate.hear(false,samples:49_600..<52_719)==nil)
+        #expect(gate.hear(false,samples:52_719..<52_720) == .quiet(1,finalize:true))
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
+    func blankPrefixStillReportsEmptyPreviewsButCannotExecuteTheSuffix() async throws {
+        let speech=try publicSpeech("1089-134691-0017")
+        let split=16_000*21/2
+        try #require(speech.count>split+6400)
+        let calls=Mutex(0)
+        let decoder=LocalCaptionStream(decode:{pcm in
+            guard pcm != nil else {return ""}
+            let number=calls.withLock{$0+=1;return $0}
+            return number<=2 ? "":"Open Notes"
+        })
+        defer {decoder.stop()}
+        var audio=CaptionAudio(),previews=[Int](),misses=[Int](),output=[String]()
+        decoder.emptyPreview={previews.append($0)}
+        decoder.empty={misses.append($0)}
+        decoder.output={line,_,_,_ in output.append(line)}
+        decoder.prepare()
+        try await decoder.drain()
+        decoder.begin(0)
+        audio.append(Array(speech[..<split]))
+        decoder.advance(&audio,signalEnd:audio.end)
+        try await decoder.drain()
+        audio.append(Array(speech[split..<split+6400]))
+        decoder.advance(&audio,signalEnd:audio.end)
+        try await decoder.drain()
+        #expect(previews==[audio.end])
+        decoder.advance(&audio,signalEnd:audio.end,final:true)
+        try await decoder.drain()
+        #expect(calls.withLock{$0}==3)
+        #expect(misses==[audio.end] && output.isEmpty)
+    }
+
     @Test func wrappedPCMIsBoundedAndFinalizedAudioIsInaccessible() {
         var audio=CaptionAudio()
         let block=Array(repeating:Int16(18),count:16000)
@@ -163,12 +238,193 @@ import Testing
         }
     }
 
-    private func publicSpeech() throws -> [Int16] {
-        let file=try AVAudioFile(forReading:Self.root.appendingPathComponent(".build/voice-control/office/libri-test/1089-134691-0000.flac"))
+    private func publicBuffer(_ id:String) throws -> AVAudioPCMBuffer {
+        let file=try AVAudioFile(forReading:Self.root.appendingPathComponent(".build/voice-control/office/libri-test/"+id+".flac"))
         let buffer=try #require(AVAudioPCMBuffer(pcmFormat:file.processingFormat,frameCapacity:AVAudioFrameCount(file.length)))
         try file.read(into:buffer)
+        return buffer
+    }
+    private func publicSpeech(_ id:String="1089-134691-0000") throws -> [Int16] {
+        let buffer=try publicBuffer(id)
         let channel=try #require(buffer.floatChannelData?[0])
         return (0..<Int(buffer.frameLength)).map{Int16(clamping:Int(channel[$0]*32767))}
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
+    func recordedRoomLevelRequiresSustainedDrop() throws {
+        let pcm=try publicSpeech("908-157963-0019")
+        let reference=VoiceSession.rms(pcm[..<16000].withUnsafeBytes{Data($0)})
+        var room=SteadyRoomTone()
+        func observe(_ range:Range<Int>) -> [Double] {
+            stride(from:range.lowerBound,to:range.upperBound,by:160).compactMap { i in
+                let rms=VoiceSession.rms(pcm[i..<(i+160)].withUnsafeBytes{Data($0)})
+                return room.observe(rms,samples:160,foreground:reference)
+            }
+        }
+        // Start at the room tone and continue into the reader's next words.
+        // Only the sustained drop during the pause should qualify.
+        let start=106080,end=start+12000
+        #expect(observe(start..<end-160).isEmpty)
+        let estimate=try #require(observe(end-160..<end).first)
+        #expect(estimate>0.001 && estimate<reference*0.316)
+        #expect(observe(end..<end+16000).isEmpty)
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
+                   FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)))
+    func recordedKeyReleasePreservesBothBufferedPauses() async throws {
+        let source=try publicBuffer("237-134500-0020")
+        let decoder=LocalCaptionStream(directory:Self.root.appendingPathComponent("Build/LocalSpeech"))
+        let caption=VoiceCaption(engine:.parakeet,injected:decoder)
+        let session=VoiceSession(),input=VoiceSample(rate:16000)
+        session.start(sample:input,prepared:caption,permitted:{true})
+        defer {session.stop()}
+        var cuts=[Int]()
+        caption.update={_,final,_,end in if final,let end {cuts.append(end)}}
+        // Key up before the first pump tick. Both pauses are in the backlog.
+        input.append(source)
+        try await session.drainHeldSpeech(stopInput:{})
+        #expect(cuts==[18640,31200])
+        #expect(session.activity.idle)
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
+                   FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)),
+          arguments:[false,true])
+    func recordedEmptyCutWithoutPreviewSignalsMissAndRearms(backlogged:Bool) async throws {
+        let pcm=try publicSpeech().withUnsafeBytes{Data($0)}
+        let pipe=SpeechPipe(directory:Self.root.appendingPathComponent("Build/LocalSpeech"))
+        let miss=Mutex(true)
+        let decoder=LocalCaptionStream(decode:{data in
+            if data != nil,miss.withLock({first in defer {first=false};return first}) {return ""}
+            return try await pipe.request(data)
+        },shutdown:{pipe.stop()})
+        let caption=VoiceCaption(engine:.parakeet,injected:decoder)
+        let session=VoiceSession(),input=VoiceSample(rate:16000)
+        let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
+        var misses=0,turns=[Int]()
+        session.recognizeVoice={try await encoder.extract($0)}
+        session.personalSpeech={_ in false}
+        session.onEmptyResult={misses+=1}
+        session.onWords={turn,_ in turns.append(turn)}
+        session.start(sample:input,prepared:caption,permitted:{true})
+        defer {session.stop()}
+        try await decoder.drain()
+        for i in 0..<2 {
+            session.consumeSpeech(pcm,rate:16000,submit:{caption.feed($0,rate:16000)},
+                                  finalize:{caption.finalizePause(signalEnd:session.activity.signalEnd)})
+            if backlogged && i==0 {continue}
+            try await decoder.drain()
+            await session.waitForCaptions()
+            #expect(session.activity.idle)
+            #expect(misses==1 && turns==(i==0 ? []:[2]))
+        }
+    }
+
+    @Test func unrecognizedConversationReportsOnlyTheFinalRejection() {
+        let session=VoiceSession()
+        var rejected=0,accepted=0
+        session.onFocusMiss={if $0 == .conversation {rejected+=1}}
+        session.onWords={_,_ in accepted+=1}
+        session.receiveCaption("Are you coming",final:false,personal:true)
+        #expect(rejected==0)
+        session.receiveCaption("Are you coming",final:true,personal:true)
+        #expect(rejected==1 && accepted==0)
+        session.stop()
+    }
+
+    @Test(arguments:[false,true])
+    func explicitlyAddressedKeepsTheCalendarFollowUp(held:Bool) async {
+        let first="Check my calendar.",second="Am I free Friday at six?"
+        for queued in [false,true] {
+            let session=VoiceSession()
+            defer {session.stop()}
+            #expect(!session.explicitlyAddressed)
+            if held {session.explicitlyAddressed=true}
+            let checks=Mutex(0)
+            session.personalSpeech={text in checks.withLock{$0+=1};return text==second}
+            var accepted=[String](),misses=0
+            session.onWords={_,text in accepted.append(text)}
+            session.onFocusMiss={if $0 == .conversation {misses+=1}}
+            if queued {
+                session.enqueueCaption(first,final:true,audio:nil)
+                session.enqueueCaption(second,final:true,audio:nil)
+                await session.waitForCaptions()
+                #expect(checks.withLock{$0} == (held ? 0:2))
+            } else {
+                session.receiveCaption(first,final:true)
+                session.receiveCaption(second,final:false,personal:true)
+                #expect(accepted==[first] && misses==0)
+                session.receiveCaption(second,final:true,personal:true)
+            }
+            #expect(accepted == (held ? [first,second]:[first]))
+            #expect(misses == (held ? 0:1))
+        }
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
+    func explicitlyAddressedStillChecksTheSpeakerOnBothPaths() async throws {
+        // Public recordings supply speaker evidence only. Caption labels
+        // exercise reception independently of the recognizer.
+        let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
+        let owner=try #require(VoiceExcerpt(try publicSpeech().map{Float($0)/32768}))
+        let other=try #require(VoiceExcerpt(try publicSpeech("4970-29095-0034").map{Float($0)/32768}))
+        let known=try await encoder.extract(owner)
+        let different=try await encoder.extract(other)
+        let session=VoiceSession()
+        defer {session.stop()}
+        session.explicitlyAddressed=true
+        session.configureFocus(VoiceReference(center:known.whole,enrolled:true))
+        session.recognizeVoice={try await encoder.extract($0)}
+        session.personalSpeech={_ in true}
+        var accepted=[Int](),misses=[VoiceFocus.Result]()
+        session.onWords={turn,_ in accepted.append(turn)}
+        session.onFocusMiss={misses.append($0)}
+        let words="Am I free Friday at six?"
+        session.receiveCaption(words,final:true,features:known,personal:true)
+        session.receiveCaption(words,final:true,features:different,personal:true)
+        session.receiveCaption(words,final:true,personal:true)
+        session.enqueueCaption(words,final:true,audio:owner)
+        session.enqueueCaption(words,final:true,audio:other)
+        session.enqueueCaption(words,final:true,audio:nil)
+        await session.waitForCaptions()
+        #expect(accepted==[1,4])
+        #expect(misses==[.otherSpeaker,.unclearSpeaker,.otherSpeaker,.unclearSpeaker])
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
+                   FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)))
+    func recordedLongTurnNeverDispatchesAroundMissingSpeech() async throws {
+        let speech=try publicSpeech("1089-134691-0017")
+        let pipe=SpeechPipe(directory:Self.root.appendingPathComponent("Build/LocalSpeech"))
+        // Exercise loss of either chunk, then a complete turn on the same worker.
+        let calls=Mutex(0)
+        let decoder=LocalCaptionStream(decode:{pcm in
+            if pcm != nil {
+                let n=calls.withLock{$0+=1;return $0}
+                if n==1 || n==4 {return ""}
+            }
+            return try await pipe.request(pcm)
+        },shutdown:{pipe.stop()})
+        defer {decoder.stop()}
+        var audio=CaptionAudio(),cuts=[Int](),misses=[Int]()
+        decoder.output={_,final,_,end in if final {cuts.append(end)}}
+        decoder.empty={misses.append($0)}
+        decoder.prepare()
+        try await decoder.drain()
+        for turn in 1...3 {
+            decoder.begin(audio.end)
+            for i in stride(from:0,to:speech.count,by:3200) {
+                audio.append(Array(speech[i..<min(i+3200,speech.count)]))
+                decoder.advance(&audio,signalEnd:audio.end)
+            }
+            decoder.advance(&audio,signalEnd:audio.end,final:true)
+            try await decoder.drain()
+            #expect(calls.withLock{$0}==turn*2)
+            #expect(audio.through==turn*speech.count)
+        }
+        #expect(misses==[speech.count,speech.count*2])
+        #expect(cuts==[speech.count*3])
     }
 
     @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&

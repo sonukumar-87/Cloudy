@@ -117,6 +117,7 @@ final class SpeechPipe:@unchecked Sendable {
     var ready:()->Void = {}
     var failure:()->Void = {}
     var empty:(Int)->Void = {_ in}
+    var emptyPreview:(Int)->Void = {_ in}
     var output:(String,Bool,VoiceExcerpt?,Int)->Void = {_,_,_,_ in}
     private let decode:Decode
     private let shutdown:()->Void
@@ -124,8 +125,10 @@ final class SpeechPipe:@unchecked Sendable {
     private var requests:[Job]=[]
     private var running=false,loaded=false
     private var start:Int?,onset=0,through=0,lastPreview=0,id=0
+    private var latestSignalEnd=0
     private var preview:Preview?
     private var prefix=""
+    private var missingPart=false
     private let rate=VoiceExcerpt.rate
 
     init(decode:@escaping Decode,shutdown:@escaping ()->Void={}) {
@@ -183,16 +186,19 @@ final class SpeechPipe:@unchecked Sendable {
     func advance(_ audio:inout CaptionAudio,signalEnd:Int,final:Bool=false) {
         guard running,let from=start,audio.end>from else {return}
         let end=audio.end
+        latestSignalEnd=max(latestSignalEnd,signalEnd)
         if !final,preview?.signalEnd != signalEnd {preview=nil}
         let kind:Kind
         let cut:Int
         if final {
             kind = .final;cut=end
-        } else if end-from>=rate*10 {
+        } else if end-from>=rate*21/2 {
             // Split on a low-energy frame and join the text in memory. Never
             // dispatch a long utterance just because an inference chunk ended.
+            // Leave at least 1.5 s, longer than the longest pause. A tiny
+            // final chunk can lose the last words or contain silence alone.
             kind = .part
-            cut=audio.quietest(in:from+rate*7..<min(end,from+rate*10))
+            cut=audio.quietest(in:from+rate*7..<from+rate*9)
         } else if end-lastPreview >= min(rate*2/3, max(rate*2/5,(end-from)/5)),
                   signalEnd>lastPreview,end-signalEnd<rate/4,requests.isEmpty,preview==nil {
             kind = .preview;cut=end
@@ -250,19 +256,34 @@ final class SpeechPipe:@unchecked Sendable {
                         if item.kind == .early {continue}
                     }
                     if item.kind == .preview && (item.id != id || start != item.range.lowerBound) {continue}
+                    let final=item.kind == .final
+                    // Losing a middle or last chunk must not turn the
+                    // surviving words into a different instruction.
+                    let recognized=words.contains(where:{$0.isLetter || $0.isNumber})
+                    // A missed split must block execution, but a long
+                    // stretch of fan noise can cross a split without
+                    // producing any words. Keep learning its level.
+                    if item.kind == .preview,!recognized,!prefix.contains(where:{$0.isLetter || $0.isNumber}),
+                       latestSignalEnd-item.range.upperBound<rate {
+                        emptyPreview(item.range.upperBound)
+                    }
+                    if item.kind == .part && !recognized {missingPart=true}
                     let line=[prefix,words].filter{!$0.isEmpty}.joined(separator:" ")
                     if item.kind == .part {prefix=line}
-                    let final=item.kind == .final
                     if final {
                         MicTrace.shared.event("parakeet_final_ms",elapsed)
                         prefix=""
+                        if missingPart || !recognized {
+                            missingPart=false
+                            empty(item.range.upperBound)
+                            continue
+                        }
                     }
-                    guard line.contains(where:{$0.isLetter || $0.isNumber}) else {
-                        // An empty decode still retires the cut. Never use
-                        // a provisional guess as the missing instruction.
-                        if final {empty(item.range.upperBound)}
-                        continue
-                    }
+                    guard !missingPart,recognized else {continue}
+                    // Match LiveSpeechGate's one-second limit after the async
+                    // decode. A stale prefix still belongs in the final, but
+                    // must not update the display or hold a running task.
+                    if !final,latestSignalEnd-item.range.upperBound>=rate {continue}
                     if final || (item.id==id && start != nil) {
                         output(line,final,item.excerpt,item.range.upperBound)
                     }
@@ -283,8 +304,8 @@ final class SpeechPipe:@unchecked Sendable {
         running=false
         work?.cancel()
         requests.removeAll()
-        start=nil;prefix="";preview=nil
-        ready={};failure={};empty={_ in};output={_,_,_,_ in}
+        start=nil;prefix="";preview=nil;missingPart=false
+        ready={};failure={};empty={_ in};emptyPreview={_ in};output={_,_,_,_ in}
         shutdown()
     }
 }
