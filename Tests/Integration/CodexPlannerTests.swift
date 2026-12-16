@@ -153,6 +153,19 @@ import AssistantCore
         #expect(!wire.done && wire.text.isEmpty)
     }
 
+    @Test func turnEndCannotPromotePartialTextToAFinalAnswer() throws {
+        var wire = try active()
+        let message: JSON = ["type": "agentMessage", "id": "a", "phase": "final_answer"]
+        _ = try wire.receive(event("item/started", ["item": message]))
+        _ = try wire.receive(event("item/agentMessage/delta", ["itemId": "a", "delta": "3"]))
+        #expect(wire.text == "3")
+        // A turn can end after a dropped item/completed. "3" may be the first digit of "35".
+        #expect(throws: CodexFailure.interrupted) {
+            _ = try wire.receive(event("turn/completed", ["turn": ["id": "turn", "status": "completed"]]))
+        }
+        #expect(!wire.done)
+    }
+
     @Test func acceptsCompletedOnlyAndRejectsEmptyCompletion() throws {
         var wire = try active()
         _ = try wire.receive(event("item/completed", ["item": ["type": "agentMessage", "id": "a", "text": "OK"]]))

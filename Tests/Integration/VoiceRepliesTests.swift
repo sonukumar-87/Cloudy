@@ -6,6 +6,20 @@ import Testing
 
 /// Pure policy and protocol fixtures. No recorder, key, socket or playback.
 @MainActor struct VoiceRepliesTests {
+    @Test func startsLocalVoicePreparationOnceAndOnlyForEnabledMacReplies() {
+        var prep = LocalReplyPreparation()
+        var count = 0
+        for route in [VoiceReplyRoute.silent, .openAI, .silent] {
+            prep.prepare(route) { count += 1 }
+        }
+        #expect(count == 0)
+        prep.prepare(.mac) { count += 1 }
+        prep.prepare(.mac) { count += 1 }
+        prep.prepare(.openAI) { count += 1 }
+        prep.prepare(.mac) { count += 1 }
+        #expect(count == 1)
+    }
+
     @Test func bothDefaultsStayLocalAndSpeechIsOptional() throws {
         for id in ["speechInput","speechReply"] {
             let row=try #require(SettingsRegistry.rows[id])

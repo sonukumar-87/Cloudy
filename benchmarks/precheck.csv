@@ -1,0 +1,13 @@
+run,provider,scenario,trial,pass,first_ms,total_ms,attempts
+precheck1,qwen,color,1,true,1334,1340,1
+precheck1,qwen,color,2,true,14,20,1
+precheck1,qwen,color,3,true,14,21,1
+precheck1,qwen,largest,1,true,-1,1822,1
+precheck1,qwen,sum,1,true,-1,1846,1
+precheck1,qwen,wizard,1,true,124,417,3
+precheck1,codex,color,1,true,4804,4850,1
+precheck1,codex,color,2,true,3991,4086,1
+precheck1,codex,color,3,true,2857,2912,1
+precheck1,codex,largest,1,true,-1,3448,1
+precheck1,codex,sum,1,true,-1,2818,1
+precheck1,codex,wizard,1,true,3556,11108,3

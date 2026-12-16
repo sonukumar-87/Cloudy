@@ -267,3 +267,7 @@ h1 img{width:100%;height:auto;transform:rotate(-5deg);animation:brush .66s .08s 
   .byline{margin:0 0 4px}
   .story-links{margin-top:0}
 }
+
+/* Leave space for the host's floating badge when present. */
+html:has(#nl-badge-frame) .motion-key{bottom:calc(76px + env(safe-area-inset-bottom,0px))}
+html:has(#nl-badge-frame) .footnote{padding-bottom:calc(78px + env(safe-area-inset-bottom,0px))}

@@ -275,6 +275,8 @@ struct CodexExchange {
         case "turn/completed":
             guard pending == 5, info?["status"] as? String == "completed" else { throw CodexFailure.failed }
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ComposerFailure.noOutput }
+            // Deltas may be only a prefix. The final message supplies the authoritative text.
+            guard messageEnded else { throw CodexFailure.interrupted }
             done = true
         case "item/started", "item/completed":
             guard let item = p["item"] as? Object, let kind = item["type"] as? String else {

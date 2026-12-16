@@ -36,6 +36,45 @@ enum VoiceReplyRoute:Equatable {
     }
 }
 
+/// Start the system voice service while a live request is being heard.
+/// A separate writer discards every buffer. It cannot enqueue audio on the
+/// playback synthesizer, delay a real reply, or intercept a user's stop.
+struct LocalReplyPreparation {
+    private var requested = false
+
+    mutating func prepare(_ route: VoiceReplyRoute, start: () -> Void = {
+        Task.detached(priority: .utility) { await LocalReplyPreparation.prime() }
+    }) {
+        guard route == .mac, !requested else { return }
+        requested = true
+        start()
+    }
+
+    @discardableResult
+    nonisolated static func prime() async -> Bool {
+        let synth = AVSpeechSynthesizer()
+        let (events, sink) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            sink.finish()
+        }
+        defer {
+            timeout.cancel()
+            synth.stopSpeaking(at: .immediate)
+        }
+        synth.write(AVSpeechUtterance(string: "Hi.")) { buffer in
+            if let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 {
+                sink.yield(true)
+            } else {
+                sink.finish()
+            }
+        }
+        var ready = false
+        for await event in events { ready = event }
+        return ready
+    }
+}
+
 /// A fresh text-only response. Never attach the live microphone or the agent conversation.
 /// https://developers.openai.com/api/docs/guides/realtime-conversations
 struct ReplyAudio {

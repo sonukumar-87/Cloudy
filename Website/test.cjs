@@ -61,6 +61,29 @@ async function checkLayout(page, width, height) {
   console.log(width, height, 'cover, Mac panel and return link passed');
 }
 
+async function checkBadge(page, width, height) {
+  await page.setViewportSize({width, height});
+  const conflict = await page.evaluate(() => {
+    const badge = document.createElement('div');
+    badge.id = 'nl-badge-frame';
+    badge.style.cssText = 'position:fixed;bottom:0;right:0;width:202px;height:64px;z-index:9999';
+    document.body.appendChild(badge);
+    const overlap = el => {
+      const a=el.getBoundingClientRect(), b=badge.getBoundingClientRect();
+      return !a.width || a.right>b.left && a.bottom>b.top;
+    };
+    const key=document.querySelector('.motion-key');
+    document.querySelector('.cover').scrollIntoView({block:'end',behavior:'instant'});
+    const pause=overlap(key);
+    window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
+    const links=[...document.querySelectorAll('.footnote a')].some(overlap);
+    badge.remove();
+    window.scrollTo({top:0,behavior:'instant'});
+    return {pause,links};
+  });
+  assert.deepEqual(conflict, {pause:false,links:false}, 'Host badge at '+width+' × '+height);
+}
+
 async function checkStory(page) {
   await page.setViewportSize({width:1440, height:900});
   const scene = () => page.locator('#comic').getAttribute('data-scene');
@@ -154,6 +177,8 @@ async function checkStory(page) {
     await page.waitForTimeout(1400);
     assert.equal(await page.locator('#comic').getAttribute('data-scene'),null);
     for (const [width,height] of sizes) await checkLayout(page, width, height);
+    for (const [width,height] of sizes) await checkBadge(page, width, height);
+    console.log('PASS host badge clearance at all sizes');
     await checkStory(page);
     assert.deepEqual(errors, []);
     console.log('PASS desktop, phone, Mac settings, keyboard, story, pause, replay, Escape, taps and reduced motion');

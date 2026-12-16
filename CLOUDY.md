@@ -56,6 +56,10 @@ A complete short command can end after 295 ms of quiet. Dictation, an unfinished
 
 **If the mic seems quiet**, watch the level bars as you speak. If they stay flat, check the input device and the input level in macOS Sound settings. If the bars move and no words appear, check the Dictation language. A short pause inside a request and a late caption are handled separately. The input level alone cannot tell who spoke.
 
+### Hearing Cloudy’s replies
+
+Spoken replies are off by default. In Voice, turn on **Speak brief replies** and choose **System voice** under **Reply voice**. When live listening begins, Cloudy prepares the Mac voice once in the background. This silent warmup uses a fixed word and discards the audio. It has no effect on microphone recognition. With a short first request, the voice service may still be starting. A hosted reply is a separate, billed choice and does not use your Codex subscription.
+
 ## In a shared office
 
 For the best separation, stop listening, open **Settings → Voice → Learn my voice** and read the three lines in a quiet spot using your normal microphone. Tap **Start reading** before each line and wait for **Speak now**. Each reading ends in five seconds. A short or inconsistent reading can be repeated. Choose **Save my voice** to keep a single numerical voice reference in this Mac’s Keychain for this profile. The setup never submits a task, saves audio or sends a sample to an online service. **Cancel** discards unfinished setup. **Forget my voice** deletes the saved reference.

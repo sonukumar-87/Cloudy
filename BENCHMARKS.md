@@ -2,7 +2,41 @@
 
 16 December 2026 · Apple M4 Pro · 48 GiB unified memory · macOS 26.6 (25G72)
 
-**Start with Fully local for responsiveness and no hosted inference.** In this small test, Qwen took about 0.38 s to finish a two-screen simulated task. Codex needed 11.33 s. Two real background windows needed 0.50–0.62 s each just to accept a model-selected button press. Voice-to-action latency remains unmeasured.
+**Local Qwen completed the simulated two-screen task in 348 ms on the recheck.** Codex took 11.08 seconds. Both chose the right controls. The earlier real-window checks took 0.50–0.62 seconds just to accept an inferred button press. We have no live microphone-to-desktop timing.
+
+## Recheck against the GitHub baseline
+
+[Published runs](benchmarks/planner.csv) · [Pre-fix replay](benchmarks/precheck.csv) · [Recheck](benchmarks/recheck.csv) · [Recognition](benchmarks/speech-recheck.csv) · [First spoken reply](benchmarks/replies.csv)
+
+These numbers compare the same fixtures on the same Mac. Values are medians in milliseconds. The latest planner run passed 18 of 18 local checks and 6 of 6 Codex checks. The original comparison cohort also passed 24 of 24.
+
+| Timing | Published | Recheck | Change |
+| --- | ---: | ---: | ---: |
+| Qwen, first simulated press | 66 | 69 | +3 |
+| Qwen, verified completion | 371 | 348 | −23 |
+| Codex, first simulated press | 3,283 | 4,050 | +767 |
+| Codex, verified completion | 11,330 | 11,080 | −250 |
+| Qwen, first text for a new image | 592 | 642 | +50 |
+| Codex, first text for a new image | 4,685 | 4,532 | −153 |
+| Parakeet, worker ready | 573 | 974.5 | +401.5 |
+| Parakeet, first recording decoded | 266 | 111.2 | −154.8 |
+| Parakeet, warm recording decoded | 141 | 177.6 | +36.6 |
+
+Codex took longer to act and finished a little sooner in this run. Each comparison has **one Codex run** and three local runs. Concurrent build activity, server load and startup costs vary. The CLI version was still 0.178.0-alpha.5, using ChatGPT sign-in, account default model and low effort. We did not record the resolved model ID. These measurements do not establish a performance improvement or a change of model.
+
+The historical figures come from the [published benchmark](https://github.com/sonukumar-87/Cloudy/blob/abb097e8b1a76c783d2f4f6791547435913ba909/BENCHMARKS.md). A separate one-run replay before the new completion check recorded 124 ms to first press for Qwen and 3,556 ms for Codex. The recheck used a separate Debug bundle built from the updated source with the same on-disk weights. It required a complete Codex message before treating a turn as successful. The later reply preparation runs only during live voice use and does not enter the planner benchmark.
+
+Run `python3 -IB tools/benchmark-report.py --compare` to calculate all planner changes. Add paths to complete run CSVs to compare your own runs with the published baseline. The report counts failures and uses successful timings for the medians. To test the calculator offline, run `python3 -IB tools/test_benchmark_report.py`.
+
+### Local speech and spoken replies
+
+The speech recheck reused the six public test-clean recordings from one LibriSpeech reader, in the same order. Each of three fresh Parakeet processes received the same six inputs. The table pools fifteen warm decodes. All three processes produced the same text for each clip. Only the short reference phrase was checked verbatim through the live-input code with prerecorded speech. All four model file hashes matched. The timings omit capture, silence detection, the planner and desktop actions.
+
+For **spoken replies on this Mac**, the first system-voice audio buffer took 4,186 and 1,908 ms in two fresh processes. With silent preparation already complete, the first reply took 256 and 211 ms in two other processes. Preparation itself took 1,329 and 2,865 ms. The four finished replies were byte-identical. This is an offline first-buffer measurement with “Your draft is ready.” Actual speaker playback and subjective voice quality were outside the test. No historical reply measurement was published.
+
+Cloudy starts that work once when local spoken replies are enabled and live listening begins. The preparation writer discards its audio. The microphone and the real reply do not wait for it. A quick request can still overlap startup. The hosted voice service was not called.
+
+## Original measurement
 
 [All 66 planner trials including earlier failures](benchmarks/planner.csv) · [Six Mac window results](benchmarks/windows.csv) · [Run the checks](tools/benchmark-planners) · [Calculate medians](tools/benchmark-report.py) · [Implementation](App/WorkspaceSelfTest.swift)
 

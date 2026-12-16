@@ -322,6 +322,7 @@ import Observation
     }
     @ObservationIgnored private var parkedDraft:String?
     @ObservationIgnored private let speaker = AVSpeechSynthesizer()
+    @ObservationIgnored private var replyPreparation = LocalReplyPreparation()
     private(set) var liveText = ""
     private struct SpokenTurn {
         var text:String
@@ -1945,11 +1946,15 @@ import Observation
         speaker.stopSpeaking(at:.immediate)
     }
 
+    private func replyRoute(_ store:SettingsStore) -> VoiceReplyRoute {
+        VoiceReplyRoute.choose(enabled:store.enabled("spokenStatus"),choice:usesReplyAPI(store) ? "OpenAI":"On this Mac",
+                               hosted:permitsSpeechAPI(store))
+    }
+
     private func speakVoiceReply(_ answer:String,store:SettingsStore) {
         guard let line=VoiceReplyRoute.excerpt(answer) else {return}
         let profile=store.profile,turn=generation
-        let route=VoiceReplyRoute.choose(enabled:store.enabled("spokenStatus"),choice:usesReplyAPI(store) ? "OpenAI":"On this Mac",
-                                        hosted:permitsSpeechAPI(store))
+        let route=replyRoute(store)
         guard route != .silent else {return}
         stopVoiceReply()
         if route == .mac {
@@ -2135,6 +2140,7 @@ import Observation
                 if autoAsk {
                     guard let sample=liveSample else {stop();return}
                     openHandsFree(sample,store:preferences,prepared:preparingCaption,reference:reference)
+                    replyPreparation.prepare(replyRoute(preferences))
                     preparingCaption = nil
                     if releasedWhileOpening,heldKey==id {
                         releasedWhileOpening=false
