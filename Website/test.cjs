@@ -1,40 +1,152 @@
-const path=require('path'),assert=require('node:assert/strict'),{chromium}=require('../.build/site-test/node_modules/playwright-core');
-(async()=>{
-const output=path.resolve(__dirname,'../.build/WebReview');
-require('node:fs').mkdirSync(output,{recursive:true});
-process.chdir(output);
-const browser=await chromium.launch({executablePath:process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true,args:['--disable-background-networking','--disable-sync']});
-try{
- const page=await browser.newPage({viewport:{width:1440,height:900}});
- const errors=[];page.on('pageerror',e=>errors.push(e.message));page.on('requestfailed',r=>errors.push(r.url()));
- await page.goto(require('node:url').pathToFileURL(path.join(__dirname,'index.html')).href);
- await page.evaluate(async()=>await document.fonts.ready);await page.waitForTimeout(1400);
- for (const [width,height] of [[1440,900],[390,844],[320,568],[768,1024],[1280,720],[1920,820],[820,610],[1024,820]]){
- await page.setViewportSize({width,height});
- await page.screenshot({path:'cover-'+width+'.png',fullPage:true});
- const checks=await page.evaluate(()=>({
-   ok:[...document.images].every(i=>i.naturalWidth>0),width:document.documentElement.scrollWidth,height:document.body.scrollHeight,
-   linkedin:document.querySelector('nav a').href,
-   github:document.querySelector('.primary').href,heading:document.querySelector('h1').getBoundingClientRect().top,
-   buttons:[...document.querySelectorAll('.primary,.social,#play')].every(el=>{let r=el.getBoundingClientRect();return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))}),
-   text:document.querySelector('.tagline').getBoundingClientRect().left
- }));console.log(width,checks.height,checks.text,checks.buttons);assert.equal(checks.width,width);assert(checks.ok && checks.text>=0 && checks.buttons);
- assert.equal(checks.linkedin,'https://www.linkedin.com/in/sonu-k-99a860354/');assert.equal(checks.github,'https://github.com/sonukumar-87/Cloudy');
- }
- await page.setViewportSize({width:1440,height:900});
- const scene=()=>page.locator('#comic').getAttribute('data-scene');
- await page.locator('#play').click();assert.equal(await scene(),'0');
- await page.locator('.motion-key').click();await page.waitForTimeout(3200);assert.equal(await scene(),'0');await page.locator('.motion-key').click();
- await page.waitForSelector('[data-scene="1"]',{timeout:4000});await page.waitForTimeout(620);await page.screenshot({path:'working.png'});
- await page.waitForSelector('[data-scene="2"]',{timeout:4000});await page.waitForTimeout(720);await page.screenshot({path:'done.png'});assert.equal(await page.locator('.celebrate i').count(),23);
- await page.getByText('Replay comic').waitFor({timeout:4000});
- await page.locator('#play').click();assert.equal(await scene(),'0');await page.keyboard.press('Escape');assert.equal(await scene(),null);
- await page.emulateMedia({reducedMotion:'reduce'}); await page.setViewportSize({width:390,height:844});
- await page.waitForTimeout(200);
- assert.equal(await page.locator('.motion-key').isVisible(),false);
- for(let i=0;i<3;i++){
- const box=await page.locator('#comic').boundingBox();await page.mouse.click(box.x+box.width*.54,box.y+box.height*[.17,.50,.83][i]);assert.equal(await scene(),String(i));}
- assert.equal(await page.evaluate(()=>document.getAnimations().length),0);assert.equal(await page.locator('.celebrate i').count(),0);
- assert.deepEqual(errors,[]); console.log('PASS desktop, phone, links, story, pauses, replay, Escape, panel taps and reduced motion');
-}finally{await browser.close()}
-})().catch(e=>{console.error(e);process.exitCode=1})
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {pathToFileURL} = require('node:url');
+const {chromium} = require('../.build/site-test/node_modules/playwright-core');
+
+const sizes = [
+  [1440,900], [390,844], [320,568], [768,1024], [1280,720], [1920,820],
+  [820,610], [1024,820], [568,320], [667,375], [844,390], [1080,595]
+];
+const repo = 'https://github.com/sonukumar-87/Cloudy';
+const output = path.resolve(__dirname, '../.build/WebReview');
+const start = pathToFileURL(path.join(__dirname, 'index.html')).href;
+
+async function checkLayout(page, width, height) {
+  await page.setViewportSize({width, height});
+  const cover = await page.evaluate(() => {
+    const controls = document.querySelectorAll('.primary,.social,#play,.details-link');
+    return {
+      width: document.documentElement.scrollWidth,
+      tagline: document.querySelector('.tagline').getBoundingClientRect().left,
+      missed: [...controls].filter(el => {
+        const rect = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        return !el.contains(hit) || rect.bottom > innerHeight;
+      }).map(el => el.textContent.trim())
+    };
+  });
+  assert.equal(cover.width, width);
+  assert(cover.tagline >= 0);
+  assert.deepEqual(cover.missed, [], 'Cover actions must fit at ' + width + ' × ' + height);
+  await page.screenshot({path:'cover-' + width + '.png'});
+
+  await page.locator('.details-link').click();
+  await page.waitForURL(start + '#how-it-works');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'how-it-works');
+  const screenshot = page.locator('.settings img');
+  await screenshot.evaluate(img => img.decode());
+  const details = await page.evaluate(() => {
+    const area = selector => document.querySelector(selector).getBoundingClientRect();
+    const image = area('.settings img');
+    const list = area('.requests');
+    const heading = area('#mac-title');
+    return {
+      loaded: [...document.images].every(img => img.complete && img.naturalWidth > 0),
+      titleVisible: heading.top >= 0 && heading.bottom < innerHeight,
+      imageFits: image.width > 0 && image.left >= 0 && image.right <= innerWidth,
+      separate: image.left >= list.right || image.bottom <= list.top,
+      footerFits: area('.footnote').top >= Math.max(list.bottom, area('.settings').bottom),
+      width: document.documentElement.scrollWidth
+    };
+  });
+  assert.deepEqual(details, {loaded:true, titleVisible:true, imageFits:true, separate:true, footerFits:true, width});
+  await page.screenshot({path:'mac-' + width + '.png'});
+  await page.locator('.settings-frame').click({trial:true});
+  await page.locator('.footnote a[target]').click({trial:true});
+  if (width <= 960) await page.screenshot({path:'setup-' + width + '.png'});
+  await page.getByRole('link', {name:'Back to comic'}).click();
+  await page.waitForURL(start + '#cover');
+  assert.deepEqual(await page.evaluate(() => [document.activeElement.id, scrollY]), ['cover', 0]);
+  console.log(width, height, 'cover, Mac panel and return link passed');
+}
+
+async function checkStory(page) {
+  await page.setViewportSize({width:1440, height:900});
+  const scene = () => page.locator('#comic').getAttribute('data-scene');
+  const play = page.locator('#play');
+  const motion = page.locator('.motion-key');
+  await play.click();
+  assert.equal(await scene(), '0');
+  await motion.click();
+  await page.waitForTimeout(3200);
+  assert.equal(await scene(), '0');
+  await motion.click();
+  await page.waitForSelector('[data-scene="1"]', {timeout:4000});
+  await page.waitForTimeout(620);
+  await page.screenshot({path:'working.png'});
+  await page.waitForSelector('[data-scene="2"]', {timeout:4000});
+  await page.waitForTimeout(720);
+  await page.screenshot({path:'done.png'});
+  assert.equal(await page.locator('.celebrate i').count(), 23);
+  await page.getByText('Replay comic').waitFor({timeout:4000});
+  await play.click();
+  assert.equal(await scene(), '0');
+  await page.keyboard.press('Escape');
+  assert.equal(await scene(), null);
+
+  // The Mac link must also work by keyboard and end spoken panel announcements.
+  await play.click();
+  await page.keyboard.press('Tab');
+  assert(await page.locator('.details-link').evaluate(el => el === document.activeElement));
+  await page.keyboard.press('Enter');
+  await page.waitForURL(start + '#how-it-works');
+  assert.equal(await scene(), null);
+  assert.equal(await page.locator('.reader[role="status"]').textContent(), '');
+  await page.keyboard.press('Tab');
+  assert(await page.locator('.settings-frame').evaluate(el => el === document.activeElement));
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await page.waitForURL(start + '#cover');
+
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.setViewportSize({width:390,height:844});
+  await page.waitForTimeout(200);
+  assert.equal(await motion.isVisible(), false);
+  for (const [i, fraction] of [.17,.50,.83].entries()) {
+    const box = await page.locator('#comic').boundingBox();
+    await page.mouse.click(box.x + box.width * .54, box.y + box.height * fraction);
+    assert.equal(await scene(), String(i));
+  }
+  assert.equal(await page.evaluate(() => document.getAnimations().length), 0);
+  assert.equal(await page.locator('.celebrate i').count(), 0);
+  await page.locator('.details-link').click();
+  assert.equal(await scene(), null);
+  assert.equal(await page.evaluate(() => document.getAnimations().length), 0);
+}
+
+(async () => {
+  fs.mkdirSync(path.join(output, 'tmp'), {recursive:true});
+  process.chdir(output);
+  process.env.TMPDIR = path.join(output, 'tmp');
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    headless:true, args:['--disable-background-networking','--disable-sync']
+  });
+  try {
+    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    page.setDefaultTimeout(6000);
+    const errors = [];
+    page.on('pageerror', err => errors.push(err.message));
+    page.on('requestfailed', req => errors.push(req.url()));
+    await page.route(/^https?:/, route => route.abort());
+    await page.goto(start);
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForTimeout(1400);
+    const href = selector => page.locator(selector).getAttribute('href');
+    assert.equal(await href('nav a:first-child'), 'https://www.linkedin.com/in/sonu-k-99a860354/');
+    assert.equal(await href('.primary'), repo);
+    assert.equal(await href('.source'), repo);
+    assert.equal(await href('.footnote a[target]'), repo + '#build-on-your-mac');
+    assert.equal(await href('.settings-frame'), 'assets/agents.png');
+    assert.equal(await page.locator('.settings img').getAttribute('src'), 'assets/agents.png');
+    assert(await page.locator('.settings img').getAttribute('alt'));
+    for (const [width,height] of sizes) await checkLayout(page, width, height);
+    await checkStory(page);
+    assert.deepEqual(errors, []);
+    console.log('PASS desktop, phone, Mac settings, keyboard, story, pause, replay, Escape, taps and reduced motion');
+  } finally {
+    await browser.close();
+  }
+})().catch(err => { console.error(err); process.exitCode = 1; });

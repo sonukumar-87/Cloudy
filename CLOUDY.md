@@ -1,6 +1,6 @@
 # Cloudy on your Mac
 
-Open Cloudy after following the [build steps](README.md#build-and-test). Press Return to submit a typed task, or tap the mic once to start hands-free voice. Cloudy keeps an existing draft aside until the voice session ends.
+Open Cloudy after following the [build steps](README.md#build-on-your-mac). Press Return to submit a typed task, or tap the mic once to start hands-free voice. Cloudy keeps an existing draft aside until the voice session ends.
 
 ## Using voice for several tasks
 

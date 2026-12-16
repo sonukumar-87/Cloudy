@@ -5,14 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fff5ec">
   <meta name="description" content="Cloudy is a voice assistant for Mac. Give it a task, steer it mid-sentence, and let it work across up to four app windows.">
-  <title>Cloudy! — One voice. Four windows.</title>
+  <title>Cloudy! · One voice. Four windows.</title>
   <link rel="icon" href="assets/mark.svg">
   <link rel="preload" href="assets/panels.webp" as="image">
   <link rel="stylesheet" href="cloudy.css">
   <script defer src="comic.js"></script>
 </head>
 <body>
-  <main class="cover">
+  <main>
+  <div class="cover" id="cover" tabindex="-1">
     <header>
       <div class="brand"><img src="assets/mark.svg" width="48" height="38" alt="">Cloudy</div>
       <nav aria-label="Project and creator">
@@ -30,9 +31,15 @@
       <h1><img src="assets/cloudy.webp" width="1774" height="887" alt="Cloudy!" fetchpriority="high"></h1>
       <p class="tagline">One voice. Four windows.</p>
       <a class="primary" href="https://github.com/sonukumar-87/Cloudy" target="_blank" rel="noopener noreferrer">View on GitHub</a>
-      <button type="button" id="play" aria-controls="comic" hidden>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10.5"/><path d="M10 8l6 4-6 4z" /></svg><span>Play comic</span>
-      </button>
+      <div class="story-links">
+        <button type="button" id="play" aria-controls="comic" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10.5"/><path d="M10 8l6 4-6 4z" /></svg><span>Play comic</span>
+        </button>
+        <a href="#how-it-works" class="details-link">
+          How it works
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18m-8-8 8 8 8-8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </a>
+      </div>
       <p class="reader" role="status" aria-atomic="true"></p>
     </section>
     <svg class="sky" viewBox="0 0 590 230" aria-hidden="true">
@@ -82,6 +89,61 @@
     <button type="button" class="motion-key" aria-label="Pause animations" hidden>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
     </button>
+  </div>
+
+  <section id="how-it-works" tabindex="-1" aria-labelledby="mac-title">
+    <div class="feature">
+      <h2 id="mac-title">Cloudy on Mac
+        <svg viewBox="0 0 320 29" aria-hidden="true">
+          <path d="M0 27C50 5 192-11 312 13L283 12 320 20C191 4 95 14 15 28L27 23Z"/>
+          <path d="M43 26Q128 7 231 14Q122 13 43 26Z"/>
+        </svg>
+      </h2>
+      <figure class="settings">
+        <a class="settings-frame" href="assets/agents.png" aria-describedby="settings-caption">
+          <svg class="rays" viewBox="0 0 96 78" aria-hidden="true">
+            <path d="M60 60 80 18 94 30 66 64Z M41 46 38 2 55 3 47 46Z M26 55 2 33 12 22 31 51Z"/>
+          </svg>
+          <img src="assets/agents.png" width="1140" height="1130" loading="lazy"
+            alt="Cloudy’s Agents settings with a local model selected, Work in the background available and Include recent motion off.">
+          <span class="reader">Open the full-size screenshot</span>
+        </a>
+        <figcaption id="settings-caption">Settings <span aria-hidden="true">›</span> Agents <span aria-hidden="true">›</span> Work in the background</figcaption>
+      </figure>
+      <ul class="requests" role="list">
+        <li>
+          <svg viewBox="0 0 60 60" aria-hidden="true">
+            <path fill="#ffbfd3" d="M6 8Q1 9 2 19l3 20q1 8 9 7l8-1 10 10 1-11 19-2q6-1 5-8L54 9q-1-6-8-5Z"/>
+            <path d="M13 27v3m8-11v17m8-23v25m8-19v13m8-10v4"/>
+          </svg>
+          <p>Speak or type a request. Try <strong>“Put Chrome on the left half.”</strong></p>
+        </li>
+        <li>
+          <svg viewBox="0 0 60 60" aria-hidden="true">
+            <g transform="rotate(-8 30 30)"><rect x="5" y="6" width="40" height="33" rx="5" fill="#c7b9ff"/><path d="M5 16h40m-34-5h.2m5 0h.2"/></g>
+            <g transform="rotate(6 30 30)"><rect x="16" y="21" width="40" height="31" rx="5" fill="#bde7ff"/><path d="M16 31h40m-34-5h.2m5 0h.2"/></g>
+          </svg>
+          <p>Keep working while Cloudy handles tasks in <strong>up to four windows</strong> at once, one per app.</p>
+        </li>
+        <li>
+          <svg viewBox="0 0 60 60" aria-hidden="true">
+            <g transform="rotate(7 30 30)"><circle cx="30" cy="30" r="24" fill="#ffe688"/><path d="M24 22v16m12-16v16" stroke-width="6"/></g>
+          </svg>
+          <p>Say <strong>“Hold on”</strong> to pause, <strong>“Continue”</strong> to resume or <strong>“Stop”</strong> to cancel.</p>
+        </li>
+      </ul>
+    </div>
+    <footer class="footnote">
+      <p><img src="assets/mark.svg" width="36" height="28" alt="">Apple silicon <span aria-hidden="true">·</span> macOS 26 or later</p>
+      <a href="https://github.com/sonukumar-87/Cloudy#build-on-your-mac" target="_blank" rel="noopener noreferrer">Mac setup guide
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 4M5 4h11v11"/></svg>
+        <span class="reader"> (opens in a new tab)</span>
+      </a>
+      <a href="#cover">Back to comic
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 18V2m-7 7 7-7 7 7"/></svg>
+      </a>
+    </footer>
+  </section>
   </main>
 </body>
 </html>

@@ -102,6 +102,8 @@
     if (selected === index) stop();
     else show(index, false);
   }));
+  // Stop panel announcements when the reader moves to the Mac instructions.
+  document.querySelector('.details-link').addEventListener('click', stop);
   motion.addEventListener('click', () => setPaused(!paused));
   document.addEventListener('keydown', event => { if (event.key === 'Escape') stop(); });
   document.addEventListener('visibilitychange', () => document.hidden ? suspendTimer() : resumeTimer());
