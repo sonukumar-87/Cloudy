@@ -92,6 +92,10 @@ const sizes=[[320,568],[360,780],[390,844],[430,900],[568,320],[667,375],[744,11
     }
     assert.equal(await href('.setup .developer a'),repo+'/tree/v'+version+'#build-on-your-mac');
     assert.equal(await href('.footnote a[target]'),repo+'/blob/v'+version+'/CLOUDY.md');
+    assert.deepEqual(await page.locator('.answers .learn a').evaluateAll(links=>links.map(a=>a.href)),[
+      repo+'/blob/v'+version+'/BENCHMARKS.md',
+      repo+'/tree/v'+version+'/tools/WindowMCP'
+    ], 'FAQ links must describe this DMG even before the pull request is merged');
     await check('open');
     assert.deepEqual(errors,[]);
     console.log(js?'JS':'HTML only',sizes.length*2,'layouts, DMG, checksum, install steps and FAQ OK');

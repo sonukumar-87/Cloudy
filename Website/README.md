@@ -46,6 +46,6 @@ Run `node Website/film-test.cjs` from the project root to check local playback, 
 
 The [receipt example](index.html#try-cloudy) uses three native radio controls and an illustration. The numbers come from a sample grocery receipt. The example works with a keyboard and with JavaScript disabled. [Common questions](index.html#questions) cover provider choices, privacy, the mouse, stopping and MCP.
 
-Run `node Website/setup-test.cjs` to check the DMG, checksum, release notes and guide links without visiting them. It checks the installation steps and FAQ at 18 viewport sizes with the answers closed and open, with and without JavaScript. Set `CLOUDY_TEST_OUTPUT` to choose the screenshot directory for either layout suite.
+Run `node Website/setup-test.cjs` to check that the DMG, checksum, release notes, setup guide, benchmarks and MCP links all point to the same preview without visiting them. It checks the installation steps and FAQ at 18 viewport sizes with the answers closed and open, with and without JavaScript. Set `CLOUDY_TEST_OUTPUT` to choose the screenshot directory for either layout suite.
 
 Run `node Website/example-test.cjs` to check the example at 15 window sizes, with and without JavaScript.
