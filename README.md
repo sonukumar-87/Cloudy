@@ -1,4 +1,4 @@
-                                                               # Cloudy ☁️
+                                                          Cloudy ☁️
 
 **A second cursor for your Mac.** Ask Cloudy to explain something on screen, arrange a window, or play a game of chess while you finish a poster.
 
