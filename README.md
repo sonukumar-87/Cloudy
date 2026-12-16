@@ -2,7 +2,7 @@
   <a href="https://cloudy-for-mac.netlify.app/"><img src="App/Resources/CloudMark.png" alt="Cloudy, a smiling cloud with a blue pointer" width="136"></a>
 </p>
 
-<h1 align="center">Cloudy</h1>
+<h1 align="center">Cloudy ☁️</h1>
 <p align="center">
   <strong>An open-source alternative to OpenAI Skydive for Mac.</strong><br>
   Ask Cloudy to work in another window while you keep the mouse.
