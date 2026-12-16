@@ -218,7 +218,9 @@ struct PreferencesView: View {
         let audio = searching || voice
         let appearance = searching || (!voice && page == .appearance)
         let hosted = session.allowsHostedRequests
-        let showOpenAI = general && hosted && (searching || session.hub?.profiles.selected == nil)
+        let showOpenAI = general && hosted && session.hub?.profiles.selected == nil
+        let codex = general && session.hub?.profiles.selected == .codex && session.hub?.profiles.localOnly == false
+            && matches("General Codex model ChatGPT plan CLI model GPT-6.1 Terra GPT-6.3 Astra account default")
         let account = showOpenAI && matches("General OpenAI API key account profile test replace remove Keychain")
         let shortcut = general && matches("General keyboard shortcut open Cloudy hotkey")
         let keyboard = general && matches("Advanced keyboard shortcuts and background helper open stop login items after quit")
@@ -234,13 +236,16 @@ struct PreferencesView: View {
         let access = searching && matches("Permissions microphone access accessibility screen recording privacy")
         let agents=general && session.hub != nil && matches("Agents windows background multitask local server model Ollama Qwen LM Studio API provider key MCP video recent motion Codex ChatGPT CLI Guide Private mode")
         let basics = account || shortcut || !models.isEmpty || agents
-        let empty = !basics && !keyboard && advanced.isEmpty && !mic && !ask && transcription.isEmpty
+        let empty = !codex && !basics && !keyboard && advanced.isEmpty && !mic && !ask && transcription.isEmpty
             && style.isEmpty && placement.isEmpty && !sample && !cursor && !access
 
         return ScrollView {
             VStack(alignment:.leading,spacing:14) {
                 if empty { ContentUnavailableView.search(text:term).frame(minHeight:200) }
                 if access { Button("Review permissions",action:permissions).buttonStyle(SoftButton()) }
+                if codex, let hub = session.hub {
+                    CodexModelPicker(hub: hub, session: session).padding(.vertical,9).modifier(SoftCard())
+                }
                 if agents {
                     SetupModeView(session:session,store:store).padding(.vertical,9).modifier(SoftCard())
                 }

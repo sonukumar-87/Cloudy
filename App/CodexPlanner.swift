@@ -348,6 +348,16 @@ struct CodexModels: Sendable {
     var defaultModel: String?
     var recommended: String?
 
+    /// Format labels only. Keep the exact server ID in preferences and thread/start.
+    static func title(_ id: String) -> String {
+        guard validID(id) else { return "Unavailable model" }
+        let parts = id.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "gpt", !parts[1].isEmpty,
+              parts[1].allSatisfy({ $0.isNumber || $0 == "." }),
+              !parts[2].isEmpty, parts[2].allSatisfy(\.isLowercase) else { return id }
+        return "GPT-\(parts[1]) \(parts[2].capitalized)"
+    }
+
     static func validID(_ value: String) -> Bool {
         !value.isEmpty && value != AgentProfile.codex.model && value.utf8.count <= 128 &&
         value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-._:/".contains($0)) }

@@ -13,7 +13,7 @@ Open **Welcome → Model**. Choose **ChatGPT plan** to use an existing Codex sig
 | OpenAI API key | Configure a key in Keychain, then select the API planner. Speech clips and hosted spoken replies are separate opt-ins under Voice. |
 | Other providers | Connect a compatible local or hosted endpoint. Fetch the models, pick a vision model for the main bar and check the recipient before continuing. An independently operated server may forward requests. |
 
-With ChatGPT plan selected, stop listening and finish active tasks. Open **Settings → Agents → Models → Codex model**. Keep the account default or choose one of the text-and-image models reported by the CLI. Refresh the list after a CLI or plan change. This sets the planner. **Voice** has its own recognition and spoken reply settings.
+With ChatGPT plan selected, stop listening and finish active tasks. Open **Settings → General → Codex model** at the top. You can also change it under **Welcome → Model** and **Agents → Models**. Keep the account default or choose one of the text-and-image models reported by the CLI. Refresh the list after a CLI or plan change. This sets the planner. **Voice** has its own recognition and spoken reply settings.
 
 If Codex shows signed out, sign in through Codex itself and click **Check again**. You can also run `codex login` with the CLI installed. An API-key login and a ChatGPT login are different. [OpenAI authentication](https://developers.openai.com/codex/auth/) · [Codex app-server](https://developers.openai.com/codex/app-server/)
 

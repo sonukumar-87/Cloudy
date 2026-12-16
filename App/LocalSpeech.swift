@@ -91,13 +91,27 @@ final class SpeechPipe:@unchecked Sendable {
 /// Snapshot the audio for each irrevocable cut. Coalesce previews while
 /// the model is busy, keep finals ordered and never act on a partial.
 @MainActor final class LocalCaptionStream {
-    enum Kind {case preview,part,final}
-    struct Job {
+    private enum Kind {
+        case preview,early,part,final
+        var provisional:Bool {self == .preview || self == .early}
+    }
+    // The ring is append-only within a turn. Share just the decode result,
+    // never an extra copy of the PCM, speaker evidence or assembled prefix.
+    private final class Preview {
+        let range:Range<Int>
+        let signalEnd:Int
+        var words:String?
+        init(_ range:Range<Int>,signalEnd:Int) {
+            self.range=range;self.signalEnd=signalEnd
+        }
+    }
+    private struct Job {
         let id:Int
         let range:Range<Int>
         let pcm:Data
         let excerpt:VoiceExcerpt?
         let kind:Kind
+        let preview:Preview?
     }
     typealias Decode = @Sendable (Data?) async throws -> String
     var ready:()->Void = {}
@@ -110,6 +124,7 @@ final class SpeechPipe:@unchecked Sendable {
     private var requests:[Job]=[]
     private var running=false,loaded=false
     private var start:Int?,onset=0,through=0,lastPreview=0,id=0
+    private var preview:Preview?
     private var prefix=""
     private let rate=VoiceExcerpt.rate
 
@@ -139,11 +154,36 @@ final class SpeechPipe:@unchecked Sendable {
         guard start != nil else {return}
         start=nil
         through=end
-        requests.removeAll{$0.id==id && $0.kind == .preview}
+        preview=nil
+        requests.removeAll{$0.id==id && $0.kind.provisional}
+    }
+    // Include 210 ms past the last voiced frame for soft consonants. The
+    // adaptive gate can miss a quieter word, so also inspect every 10 ms
+    // of the trailing room tone, including any incomplete last window.
+    private var padding:Int {rate*210/1000}
+    private func quietTail(_ audio:CaptionAudio,signalEnd:Int)->Bool {
+        // Leave the first 100 ms for the voice to decay.
+        guard let tail=audio.pcm(signalEnd+rate/10..<audio.end) else {return false}
+        let step=rate/100*2
+        for i in stride(from:0,to:tail.count,by:step) {
+            if VoiceSession.rms(tail[i..<min(i+step,tail.count)])>0.0025 {return false} // -52 dBFS
+        }
+        return true
+    }
+    private func matchingPreview(_ range:Range<Int>,signalEnd:Int,audio:CaptionAudio)->Preview? {
+        guard let preview,preview.range.lowerBound==range.lowerBound else {return nil}
+        // Key release reports the entire submitted buffer as voiced.
+        if preview.range==range {return preview}
+        // For a pause the speech interval must be unchanged, and only
+        // verified quiet may follow the padded preview.
+        guard preview.signalEnd==signalEnd,preview.range.upperBound<range.upperBound,
+              preview.range.upperBound-signalEnd>=padding,quietTail(audio,signalEnd:signalEnd) else {return nil}
+        return preview
     }
     func advance(_ audio:inout CaptionAudio,signalEnd:Int,final:Bool=false) {
         guard running,let from=start,audio.end>from else {return}
         let end=audio.end
+        if !final,preview?.signalEnd != signalEnd {preview=nil}
         let kind:Kind
         let cut:Int
         if final {
@@ -153,17 +193,32 @@ final class SpeechPipe:@unchecked Sendable {
             // dispatch a long utterance just because an inference chunk ended.
             kind = .part
             cut=audio.quietest(in:from+rate*7..<min(end,from+rate*10))
-        } else {
-            guard end-lastPreview >= min(rate*2/3, max(rate*2/5,(end-from)/5)),
-                  signalEnd>lastPreview,end-signalEnd<rate/4,requests.isEmpty else {return}
+        } else if end-lastPreview >= min(rate*2/3, max(rate*2/5,(end-from)/5)),
+                  signalEnd>lastPreview,end-signalEnd<rate/4,requests.isEmpty,preview==nil {
             kind = .preview;cut=end
+        } else {
+            // Use idle time inside the existing pause. A speculative decode
+            // must not change the displayed caption or the gate's deadline.
+            guard work==nil,signalEnd>from,end-signalEnd>=padding,end-signalEnd<LiveSpeechGate.pauseSamples,
+                  (preview?.range.upperBound ?? from)<signalEnd+padding,
+                  quietTail(audio,signalEnd:signalEnd) else {return}
+            kind = .early;cut=end
         }
         guard let data=audio.pcm(from..<cut) else {fail();return}
-        let evidence=audio.excerpt(samples:onset..<cut,final:final)
-        lastPreview=cut
-        requests.removeAll{$0.kind == .preview}
+        let range=from..<cut
+        let result:Preview?
+        if kind.provisional {
+            result=Preview(range,signalEnd:signalEnd)
+            preview=result
+        } else {
+            result=final ? matchingPreview(range,signalEnd:signalEnd,audio:audio):nil
+            preview=nil
+        }
+        let evidence=kind == .early ? nil:audio.excerpt(samples:onset..<cut,final:final)
+        if kind != .early {lastPreview=cut}
+        requests.removeAll{$0.kind.provisional}
         guard requests.count<12 else {fail();return}
-        requests.append(Job(id:id,range:from..<cut,pcm:data,excerpt:evidence,kind:kind))
+        requests.append(Job(id:id,range:range,pcm:data,excerpt:evidence,kind:kind,preview:result))
         if final {start=nil;through=cut}
         else if kind == .part {start=cut}
         process()
@@ -183,9 +238,17 @@ final class SpeechPipe:@unchecked Sendable {
                 while running,!Task.isCancelled,!requests.isEmpty {
                     let item=requests.removeFirst()
                     let began=DispatchTime.now().uptimeNanoseconds
-                    let words=try await decode(item.pcm)
+                    // The serial queue also covers an in-flight preview.
+                    // Empty guesses fall back to the full committed PCM.
+                    let words:String
+                    if let cached=item.preview?.words {words=cached}
+                    else {words=try await decode(item.pcm)}
                     guard running,!Task.isCancelled else {return}
                     let elapsed=Int((DispatchTime.now().uptimeNanoseconds-began)/1_000_000)
+                    if item.kind.provisional {
+                        if words.contains(where:{$0.isLetter || $0.isNumber}) {item.preview?.words=words}
+                        if item.kind == .early {continue}
+                    }
                     if item.kind == .preview && (item.id != id || start != item.range.lowerBound) {continue}
                     let line=[prefix,words].filter{!$0.isEmpty}.joined(separator:" ")
                     if item.kind == .part {prefix=line}
@@ -220,7 +283,7 @@ final class SpeechPipe:@unchecked Sendable {
         running=false
         work?.cancel()
         requests.removeAll()
-        start=nil;prefix=""
+        start=nil;prefix="";preview=nil
         ready={};failure={};empty={_ in};output={_,_,_,_ in}
         shutdown()
     }

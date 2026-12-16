@@ -34,6 +34,7 @@
   };
   function stop() {
     clearTimeout(timeout);
+    timeout = 0;
     next = null;
     playing = false;
     selected = -1;
@@ -67,9 +68,9 @@
     for (let i = 0; i < 23; i++) {
       const piece = document.createElement('i');
       const spread = (i - 11) * 3.7;
-      piece.style.setProperty('--x', spread + 'vw');
-      piece.style.setProperty('--end', 1.5 * spread + 'vw');
-      piece.style.setProperty('--y', -(5 + (i * 7 % 12)) + 'vh');
+      piece.style.setProperty('--x', spread + 'cqw');
+      piece.style.setProperty('--end', 1.5 * spread + 'cqw');
+      piece.style.setProperty('--y', -(5 + (i * 7 % 12)) + 'cqh');
       piece.style.setProperty('--delay', ((i * 67) % 240) + 'ms');
       piece.style.setProperty('--duration', (1200 + (i * 59) % 750) + 'ms');
       piece.style.setProperty('--color', ['#ff719c', '#91dcff', '#ffe575', '#e5b7ff'][i % 4]);
@@ -105,7 +106,8 @@
     auto=false;
     if (playing) return stop();
     setPaused(false);
-    if (comic.getBoundingClientRect().bottom > innerHeight + 24) {
+    const bounds = comic.getBoundingClientRect();
+    if (bounds.top < -24 || bounds.bottom > innerHeight + 24) {
       comic.scrollIntoView({block:'nearest',behavior:reduced.matches ? 'instant' : 'smooth'});
     }
     show(0, true);
@@ -125,7 +127,8 @@
   [play, motion, ...scenes].forEach(element => {element.hidden = false;});
   stop();
   if ('IntersectionObserver' in window) {
-    new IntersectionObserver(([entry])=>{
+    new IntersectionObserver(entries=>{
+      const entry = entries[entries.length - 1];
       inView=entry.isIntersecting && entry.intersectionRatio>=0.15;
       if (inView) resumeTimer(); else suspendTimer();
     },{threshold:[0,.15]}).observe(comic);

@@ -1,81 +1,89 @@
-# Cloudy ☁️
+# <img src="Website/assets/mark.svg" width="40" alt=""> Cloudy
 
-**A second cursor for your Mac.** Ask Cloudy to explain something on screen, arrange a window, or play a game of chess while you finish a poster.
+**A second cursor for your Mac.** Speak or type a request. Cloudy can point out a setting, move a window, or play chess while you finish a poster.
 
-[Visit Cloudy](https://cloudy-for-mac.netlify.app/) · [Watch the 50-second film](https://cloudy-for-mac.netlify.app/#knight-shift) · [Build on your Mac](#build-on-your-mac) · [User guide](CLOUDY.md) · [Benchmarks](BENCHMARKS.md) · [Window tools](tools/WindowMCP/README.md)
+[**Illustrated demo**][demo] · [Build on your Mac](#build-on-your-mac) · [Choose a model](#choose-a-model) · [User guide](CLOUDY.md) · [Benchmarks](#benchmarks)
 
-[![Three illustrated steps showing Cloudy’s model picker, a voice command and two windows side by side](Website/assets/cloudy-guide.webp)](https://cloudy-for-mac.netlify.app/#how-it-works)
+[![Choose a model, say “Play chess while I work”, then edit a poster while Cloudy takes a turn.](Website/assets/cloudy-guide.webp)][demo]
+
+[Watch *Knight Shift* · 50 seconds](https://cloudy-for-mac.netlify.app/#knight-shift) · A staged chess puzzle with edited timing.
 
 ## Try it
 
-| Say this | How to try it |
-| --- | --- |
-| “Show me where to change the font.” | Pick **Guide**. Cloudy can point to a control while you do the clicking. |
-| “Summarize this window in three points.” | Pick **Private**, choose an open window and review what the selected model can see. |
-| “Play chess while I work.” | Install Stockfish and use **Automatic** with an Apple Chess computer game. Say “Go faster” while it plays. |
-| “Put Chrome on the left half.” | Use **Automatic** for desktop control. Moving the mouse or typing can interrupt a foreground task. |
-| “Underline that heading.” | With the document visible, ask for an on-screen annotation to leave the document unchanged. |
+Pick a [mode](CLOUDY.md#choose-a-work-mode) in **Settings → General**. Tap the shortcut shown in **Welcome → Shortcuts** to type, or hold it to speak and release to submit.
 
-Background jobs can use up to four supported apps at once, one process per job. Keep the target windows open and unminimized. Two browser tabs in one process cannot run independently. Some apps expose too few controls to work in the background.
+| Mode | Request | What to expect |
+| --- | --- | --- |
+| **Guide** | “Where do I change the font?” | Cloudy can point to the control. You click. |
+| **Automatic** | “Put Chrome on the left half.” | Cloudy moves the window and checks its position. |
+| **Private** | “Summarize this window in three points.” | You pick the only window Cloudy can see. |
+| **Background** | “Play chess while I work.” | [Install Stockfish](docs/local-setup.md) and start a computer game in Apple Chess. |
 
-## Choose how to run it
-
-<p align="center">
-  <a href="Website/assets/cloudy-settings.webp"><img src="Website/assets/cloudy-settings.webp" width="580" alt="Full Cloudy settings window showing the cloud mascot, model cards, sidebar and motion option"></a>
-</p>
-
-* **ChatGPT plan** uses a signed-in Codex CLI. Check for **Signed in** in Welcome. Choose the Codex model in **Settings → Agents → Models**. Requests and any selected screen context go to OpenAI under your plan limits.
-* **Fully local** runs a downloaded Qwen model on this Mac. You can also connect an existing local server. See [local setup and storage](docs/local-setup.md).
-* **API providers** can use your own key. Choose **Settings → Agents → Models → Add model** to fetch compatible models. Check the destination before sharing windows.
-
-Cloudy uses local speech by default. [Parakeet v3](CLOUDY.md#choose-how-cloudy-listens) is optional. Hosted speech is a separate, billed choice. **Private** limits which window Cloudy can share. A hosted model still receives the selected content.
+Keep background windows open and unminimized on the current desktop. Up to four jobs can run at once, one per app process. Tabs in the same process cannot run independently.
 
 ## Build on your Mac
 
-Cloudy is a source build for Apple silicon, macOS 26 or newer, Swift 6.2+, Apple Command Line Tools and Python 3.9+. The optional Parakeet setup needs Python 3.12 and uv. For one MCP client across multiple windows, use Node 20+.
+**Apple silicon · macOS 26+ · Apple Command Line Tools with Swift 6.2+ · Python 3.9+**
 
-1. Clone Cloudy and fetch the pinned speaker-matching dependency. This downloads model files from Hugging Face.
-
-   ```sh
-   git clone https://github.com/sonukumar-87/Cloudy.git
-   cd Cloudy
-   python3 -IB tools/fetch_speaker_model.py --fetch
-   python3 -IB tools/verify_project.py
-   ```
-
-2. Open `DesktopAssistant.xcodeproj`, select your development team for the app and helper, then run the **DesktopAssistant** scheme. To use Terminal instead, create `Configuration/Team.local.xcconfig` with `DEVELOPMENT_TEAM = YOUR_TEAM_ID`. The script expects one matching Apple Development identity.
-
-   ```sh
-   tools/build-app --release
-   open Build/Cloudy.app
-   ```
-
-3. Pick a model and a work mode in Welcome. Check the open shortcut shown there. Tap it to type, or hold it until you see the mic indicator, speak and release. The default is Control Space when available.
-4. Review **Screen access** before using desktop control. Foreground tasks can share an entire display with your planner. Say **Hold on** to pause or **Stop** to cancel. Double Escape stops all jobs when keyboard monitoring is available.
-
-<details>
-<summary>Check the project without signing a Mac app</summary>
+Clone the source and fetch the [WeSpeaker weights](App/Resources/VoiceMatch/Attribution.txt). The download script verifies the files from Hugging Face.
 
 ```sh
+git clone https://github.com/sonukumar-87/Cloudy.git
+cd Cloudy
 python3 -IB tools/verify_project.py
-tools/build-app --unsigned --release
-tools/swift-local test --no-parallel
-tools/swift-local test --package-path Packages/Control
-python3 -IB tools/benchmark-report.py
+python3 -IB tools/fetch_speaker_model.py --fetch
 ```
 
-The unsigned build checks layout in `.build/UnsignedApp/Cloudy.app`. A signed app is needed for normal use. Tests that need private recordings, local models or Mac permissions have separate prerequisites.
+Create `Configuration/Team.local.xcconfig` with `DEVELOPMENT_TEAM =` followed by your 10-character Apple Team ID. The script requires exactly one valid Apple Development signing identity. Its team must match.
+
+```sh
+tools/build-app --release
+open Build/Cloudy.app
+```
+
+**Welcome → Practice → Try an example** works without a microphone or model.
+
+<details>
+<summary>Xcode and unsigned builds</summary>
+
+Open `DesktopAssistant.xcodeproj`, select your team for both app and helper, then run the **DesktopAssistant** scheme. Use the Terminal build above for managed local models.
+
+From the repository root, `tools/build-app --unsigned --release` checks compilation and bundle layout without signing or weights. Sign the app before running it.
 
 </details>
 
-## Learn more
+## Choose a model
 
-[Voice commands](CLOUDY.md#using-voice-for-several-tasks) · [Working in an office](CLOUDY.md#in-a-shared-office) · [Shortcuts](CLOUDY.md#keyboard-shortcuts) · [Window agents and MCP](CLOUDY.md#connect-an-mcp-client) · [Screen sharing](CLOUDY.md#what-the-agent-sees)
+Open **Welcome → Model** or **Settings → Agents → Models**. Stop listening and finish active tasks before switching.
 
-The [benchmark report](BENCHMARKS.md) separates model response, app interaction and speech recognition. It includes failed attempts and reproduction steps. Latency varies with the Mac, model and task.
+- **Fully local** runs Qwen without an API key. Select **Download Qwen and Stockfish**. Keep [local models](docs/local-setup.md) in `Build/LocalModels` beside `Build/Cloudy.app`.
+- **ChatGPT plan** uses the [Codex CLI](https://developers.openai.com/codex/cli/). Run `codex login`, sign in with ChatGPT, then click **Check again**. Select the plan when Cloudy shows **Signed in**.
+- **OpenAI API key** and **Other providers** let you [connect a model](CLOUDY.md#other-providers). Provider fees may apply.
+
+With **ChatGPT plan** selected, use **Settings → General → Codex model** or **Agents → Models → Codex model**. Keep **Account default** or choose a model that accepts text and images.
+
+<p align="center">
+  <a href="Website/assets/cloudy-settings.webp"><img src="Website/assets/cloudy-settings.webp" width="500" alt="Cloudy’s Models tab with Fully local selected"></a>
+</p>
+
+## Privacy and control
+
+Review **Welcome → Permissions** before desktop control. **Guide** and desktop tasks can share the [entire active display](CLOUDY.md#what-the-agent-sees). **Private** limits capture to one window. Hosted models still receive that window’s content. ChatGPT plan requests go to OpenAI and count toward plan limits.
+
+[Speech recognition](CLOUDY.md#choose-how-cloudy-listens) runs locally by default. Hosted speech is billed separately.
+
+With Input Monitoring enabled, press <kbd>Esc</kbd> twice within one second to **stop all tasks**.
+
+## Benchmarks
+
+With Chrome active on an M4 Pro Mac, the median time from final text to a verified tab change was **104 ms** across [15 trials](benchmarks/chrome-tab.csv). This excludes audio capture, transcription and model calls.
+
+[Methods, results and failures](BENCHMARKS.md) · Compare archived planner runs offline with `python3 -IB tools/benchmark-report.py --compare`.
 
 ## Credits
 
-Made by [Sonu Kumar](https://www.linkedin.com/in/sonu-k-99a860354/). Inspired by OpenAI’s Skydive and the independent [OpenSkydive](https://github.com/Mars-CRM-Agent/OpenSkydive) project. Cloudy is an independent project.
+An independent project by [Sonu Kumar](https://github.com/sonukumar-87), inspired by OpenAI’s Skydive and [OpenSkydive](https://github.com/Mars-CRM-Agent/OpenSkydive).
 
-See the [window tool notices](tools/WindowMCP/CloudyWindowNotices.txt), [speaker model attribution](App/Resources/VoiceMatch/Attribution.txt), [Parakeet credit](tools/local-speech/NOTICE.md), [local model sources](docs/local-setup.md) and [site credits](Website/README.md).
+[Window tools and MCP](tools/WindowMCP/README.md) · [Third-party notices](tools/WindowMCP/CloudyWindowNotices.txt) · [WeSpeaker](App/Resources/VoiceMatch/Attribution.txt) · [Parakeet](tools/local-speech/NOTICE.md) · [Site credits](Website/README.md)
+
+[demo]: https://cloudy-for-mac.netlify.app/

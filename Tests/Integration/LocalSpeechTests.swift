@@ -1,6 +1,7 @@
 #if SWIFT_PACKAGE
 import Foundation
 import AVFoundation
+import Synchronization
 import Testing
 @testable import DesktopAssistant
 
@@ -162,14 +163,121 @@ import Testing
         }
     }
 
-    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
-                   FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)))
-    func publicRecordingRepeatsAcrossALongRoomPauseOnOneWorker() async throws {
+    private func publicSpeech() throws -> [Int16] {
         let file=try AVAudioFile(forReading:Self.root.appendingPathComponent(".build/voice-control/office/libri-test/1089-134691-0000.flac"))
         let buffer=try #require(AVAudioPCMBuffer(pcmFormat:file.processingFormat,frameCapacity:AVAudioFrameCount(file.length)))
         try file.read(into:buffer)
         let channel=try #require(buffer.floatChannelData?[0])
-        let speech=(0..<Int(buffer.frameLength)).map{Int16(clamping:Int(channel[$0]*32767))}
+        return (0..<Int(buffer.frameLength)).map{Int16(clamping:Int(channel[$0]*32767))}
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
+                   FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)))
+    func publicRecordingReusesOnlyCompleteSpeech() async throws {
+        let speech=try publicSpeech()
+        let pipe=SpeechPipe(directory:Self.root.appendingPathComponent("Build/LocalSpeech"))
+        let calls=Mutex(0)
+        let decoder=LocalCaptionStream(decode:{pcm in
+            if pcm != nil {calls.withLock{$0+=1}}
+            return try await pipe.request(pcm)
+        },shutdown:{pipe.stop()})
+        defer {decoder.stop()}
+        var audio=CaptionAudio(),finals=[Int](),previews=0
+        decoder.output={words,final,excerpt,end in
+            guard final else {previews+=1;return}
+            #expect(SpeechPhrase.terms(words)==["he","could","wait","no","longer"])
+            #expect(excerpt != nil)
+            finals.append(end)
+        }
+        decoder.prepare()
+        try await decoder.drain()
+        // Real recording, including its own quiet tail. The live gate last
+        // hears speech at 1680 ms and cuts 295 ms later.
+        let signal=1680*16,cut=signal+LiveSpeechGate.pauseSamples
+        // A later signal edge and sound missed by the gate must each be
+        // sufficient on their own to force a new decode.
+        for (preview,lastSignal,finalSignal,reuse) in [
+            (cut,cut,cut,true),                       // key release
+            (1900*16,signal,signal,true),             // padded pause
+            (1900*16,signal,signal+160,false),        // changed gate
+            (1530*16,1530*16,signal,false),           // speech continues
+            (1530*16,1300*16,1300*16,false)           // voiced tail
+        ] {
+            let start=audio.end
+            let previous=finals.count
+            decoder.begin(start)
+            audio.append(Array(speech[..<preview]))
+            decoder.advance(&audio,signalEnd:start+lastSignal)
+            try await decoder.drain()
+            #expect(finals.count==previous)
+            #expect(previews==previous+1)
+            let before=calls.withLock{$0}
+            audio.append(Array(speech[preview..<cut]))
+            decoder.advance(&audio,signalEnd:start+finalSignal,final:true)
+            try await decoder.drain()
+            #expect(calls.withLock{$0}-before == (reuse ? 0:1))
+            #expect(finals.count==previous+1 && finals.last==start+cut)
+            #expect(audio.through==start+cut)
+        }
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
+                   FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)))
+    func publicRecordingFinishesInFlightDecodeAtActualPause() async throws {
+        let speech=try publicSpeech()
+        let pipe=SpeechPipe(directory:Self.root.appendingPathComponent("Build/LocalSpeech"))
+        let calls=Mutex(0)
+        let release=AsyncStream<Void>.makeStream()
+        let decoder=LocalCaptionStream(decode:{pcm in
+            if pcm != nil,calls.withLock({$0+=1;return $0})==2 {
+                // Make the cut while the second request is outstanding.
+                for await _ in release.stream {break}
+            }
+            return try await pipe.request(pcm)
+        },shutdown:{pipe.stop()})
+        let caption=VoiceCaption(engine:.parakeet,injected:decoder)
+        let session=VoiceSession()
+        defer {release.continuation.finish();caption.stop()}
+        var finals=[Int](),previews=0
+        caption.inSpeech={_,_ in true}
+        caption.update={words,final,_,end in
+            if final {
+                #expect(SpeechPhrase.terms(words)==["he","could","wait","no","longer"])
+                finals.append(end ?? -1)
+            } else {previews+=1}
+        }
+        caption.start()
+        try await decoder.drain()
+        func feed(_ range:Range<Int>) {
+            let packet=speech[range].withUnsafeBytes{Data($0)}
+            session.consumeSpeech(packet,rate:16000,submit:{caption.feed($0,rate:16000)},
+                                  finalize:{caption.finalizePause(signalEnd:session.activity.signalEnd)})
+        }
+        feed(0..<1600*16)
+        caption.beganSpeech(at:try #require(session.activity.latestStart))
+        caption.recoverFinal(signalEnd:session.activity.signalEnd)
+        try await decoder.drain()
+        #expect(previews==1)
+        // This packet is too soon for another visible preview. Recognition
+        // can start, but the gate has not committed anything yet.
+        feed(1600*16..<1900*16)
+        caption.recoverFinal(signalEnd:session.activity.signalEnd)
+        for _ in 0..<100 where calls.withLock({$0})<2 {try await Task.sleep(for:.milliseconds(5))}
+        try #require(calls.withLock{$0}==2)
+        #expect(!session.activity.idle && finals.isEmpty)
+        let cut=session.activity.signalEnd+LiveSpeechGate.pauseSamples
+        feed(1900*16..<speech.count)
+        #expect(session.activity.idle && finals.isEmpty)
+        release.continuation.finish()
+        try await decoder.drain()
+        #expect(previews==1 && finals==[cut])
+        #expect(calls.withLock{$0}==2)
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
+                   FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)))
+    func publicRecordingRepeatsAcrossALongRoomPauseOnOneWorker() async throws {
+        let speech=try publicSpeech()
         let input=VoiceSample(rate:16000)
         let decoder=LocalCaptionStream(directory:Self.root.appendingPathComponent("Build/LocalSpeech"))
         let caption=VoiceCaption(engine:.parakeet,injected:decoder)

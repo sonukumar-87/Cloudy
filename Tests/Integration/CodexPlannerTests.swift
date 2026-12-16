@@ -8,6 +8,14 @@ import AssistantCore
 @MainActor struct CodexPlannerTests {
     typealias JSON = [String: Any]
 
+    @Test func codexMenuKeepsDistinctModelIdentifiers() {
+        #expect(CodexModels.title("gpt-6.1-terra") == "GPT-6.1 Terra")
+        #expect(CodexModels.title("gpt-6.3-astra") == "GPT-6.3 Astra")
+        #expect(CodexModels.title("gpt-6.1-terra-2026-01-01") == "gpt-6.1-terra-2026-01-01")
+        #expect(CodexModels.title("other/provider") == "other/provider")
+        #expect(CodexModels.title("bad id") == "Unavailable model")
+    }
+
     private func trial(_ image: Data? = nil, earlier: [Data] = []) -> TextTrial {
         TextTrial(model: "codex-default", text: "Synthetic\n\"input\"", speed: "Fast", effort: "high",
                   image: image, agentInstructions: "Return one line", earlierImages: earlier)

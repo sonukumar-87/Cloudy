@@ -19,9 +19,6 @@ import AssistantCore
     @State private var sharingGroup=false
     @State private var groupNotice:String?
     @AppStorage(CodexPlanner.modelKey) private var codexModel: String?
-    @State private var codexModels: CodexModels?
-    @State private var codexError: String?
-    @State private var modelRefresh = 0
     enum Section:Int {case tasks,mcp,models}
     @State private var section:Section = .tasks
     private var preview:Bool {CommandLine.arguments.contains("--preview-agent-controls")}
@@ -47,9 +44,6 @@ import AssistantCore
             }.pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("agents.sections")
             if section == .models {
                 SetupProviderView(session:session,store:hub.store).padding(.vertical,9).modifier(SoftCard())
-                if hub.profiles.selected == .codex && !hub.profiles.localOnly {
-                    codexPicker
-                }
                 DisclosureGroup("Advanced model settings") {modelCard}
                     .font(.body.weight(.medium))
             }
@@ -128,80 +122,9 @@ import AssistantCore
         .animation(motion,value:section)
     }
 
-    private var canChangeCodex: Bool {
-        !preview && session.mayChangeDestination && hub.running == 0 && hub.owner == hub.store.profile &&
-        hub.profiles.selected == .codex && !hub.profiles.localOnly
-    }
-
-    private var codexSelection: Binding<String?> {
-        Binding(get: { codexModel }, set: { model in
-            guard canChangeCodex, model != codexModel else { return }
-            if let model, codexModels?.choices.contains(model) != true { return }
-            codexModel = model
-            CodexPlanner.discardIdle()
-            session.resetDestination()
-        })
-    }
-
     private var codexModelName: String {
         guard let codexModel else { return "Account default" }
-        return CodexModels.validID(codexModel) ? codexModel : "Unavailable model"
-    }
-
-    private var codexPicker: some View {
-        let choices = codexModels?.choices ?? []
-        let loading = !preview && codexModels == nil && codexError == nil
-        let missing = codexModel.map { !choices.contains($0) } ?? false
-        let defaultLabel = codexModels?.defaultModel.map { "Account default · " + $0 } ?? "Account default"
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Codex model").font(.headline)
-                Spacer()
-                if loading { ProgressView().controlSize(.small) }
-                Button { modelRefresh += 1 } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(SoftButton()).disabled(loading || preview)
-                    .accessibilityLabel("Refresh Codex models")
-                    .accessibilityIdentifier("agents.codex.refresh")
-            }
-            Picker("Codex model", selection: codexSelection) {
-                Text(defaultLabel).tag(String?.none)
-                ForEach(choices, id: \.self) { model in Text(model).tag(Optional(model)) }
-                if missing, let codexModel {
-                    Text(codexModelName).tag(Optional(codexModel))
-                }
-            }.labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
-                .disabled(!canChangeCodex || (choices.isEmpty && codexModel == nil))
-                .accessibilityIdentifier("agents.codex.model")
-            if let codexError {
-                hint(codexError)
-            } else if let codexModels, codexModels.defaultModel == nil {
-                if let recommended = codexModels.recommended {
-                    hint("Codex recommends \(recommended). The account default couldn’t be verified.")
-                } else {
-                    hint("The account default couldn’t be verified.")
-                }
-            }
-            if codexModels != nil && missing {
-                hint("Your saved model isn’t listed. Choose another model or switch to the account default.")
-            } else if codexModels != nil && choices.isEmpty {
-                hint("Codex didn’t list any models that accept text and images.")
-            }
-        }
-        .padding(.vertical, 9).modifier(SoftCard())
-        .task(id: modelRefresh) {
-            codexModels = nil
-            codexError = nil
-            guard !preview else { return }
-            do {
-                let models = try await CodexPlanner.models()
-                try Task.checkCancellation()
-                codexModels = models
-            } catch {
-                guard !Task.isCancelled else { return }
-                if case CodexFailure.login(let login) = error { codexError = login.rawValue }
-                else { codexError = "Couldn’t check Codex models or the account default. Try refreshing." }
-            }
-        }
+        return CodexModels.title(codexModel)
     }
 
     private var modelCard:some View {
@@ -470,6 +393,94 @@ private struct WindowAgentRow:View {
         .task(id:copied) {
             guard copied else {return}
             do {try await Task.sleep(for:.seconds(2));copied=false} catch {}
+        }
+    }
+}
+
+/// Use one account-backed menu in General, Welcome and Agents.
+@MainActor struct CodexModelPicker: View {
+    let hub: AgentHub
+    let session: ComposerSession
+    @AppStorage(CodexPlanner.modelKey) private var codexModel: String?
+    @State private var codexModels: CodexModels?
+    @State private var codexError: String?
+    @State private var modelRefresh = 0
+    private var preview: Bool { CommandLine.arguments.contains("--preview-agent-controls") }
+
+    private func hint(_ message: String) -> some View {
+        Text(message).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var canChangeCodex: Bool {
+        !preview && session.mayChangeDestination && hub.running == 0 && hub.owner == hub.store.profile &&
+        hub.profiles.selected == .codex && !hub.profiles.localOnly
+    }
+
+    private var codexSelection: Binding<String?> {
+        Binding(get: { codexModel }, set: { model in
+            guard canChangeCodex, model != codexModel else { return }
+            if let model, codexModels?.choices.contains(model) != true { return }
+            codexModel = model
+            CodexPlanner.discardIdle()
+            session.resetDestination()
+        })
+    }
+
+    var body: some View {
+        let choices = codexModels?.choices ?? []
+        let loading = !preview && codexModels == nil && codexError == nil
+        let missing = codexModel.map { !choices.contains($0) } ?? false
+        let defaultLabel = codexModels?.defaultModel.map { "Account default · " + CodexModels.title($0) } ?? "Account default"
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Codex model").font(.headline)
+                Spacer()
+                if loading { ProgressView().controlSize(.small) }
+                Button { modelRefresh += 1 } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(SoftButton()).disabled(loading || preview)
+                    .accessibilityLabel("Refresh Codex models")
+                    .accessibilityIdentifier("agents.codex.refresh")
+            }
+            Picker("Codex model", selection: codexSelection) {
+                Text(defaultLabel).tag(String?.none)
+                ForEach(choices, id: \.self) { model in Text(CodexModels.title(model)).tag(Optional(model)) }
+                if missing, let codexModel {
+                    Text(CodexModels.title(codexModel)).tag(Optional(codexModel))
+                }
+            }.pickerStyle(.menu).labelsHidden().accessibilityLabel("Codex model").frame(maxWidth: .infinity, alignment: .leading)
+                .disabled(!canChangeCodex || (choices.isEmpty && codexModel == nil))
+                .accessibilityIdentifier("agents.codex.model")
+            if !canChangeCodex && !preview {
+                hint("Finish active tasks and stop listening to change models.")
+            }
+            if let codexError {
+                hint(codexError)
+            } else if let codexModels, codexModels.defaultModel == nil {
+                if let recommended = codexModels.recommended {
+                    hint("Codex recommends \(recommended). The account default couldn’t be verified.")
+                } else {
+                    hint("The account default couldn’t be verified.")
+                }
+            }
+            if codexModels != nil && missing {
+                hint("Your saved model isn’t listed. Choose another model or switch to the account default.")
+            } else if codexModels != nil && choices.isEmpty {
+                hint("Codex didn’t list any models that accept text and images.")
+            }
+        }
+        .task(id: modelRefresh) {
+            codexModels = nil
+            codexError = nil
+            guard !preview else { return }
+            do {
+                let models = try await CodexPlanner.models()
+                try Task.checkCancellation()
+                codexModels = models
+            } catch {
+                guard !Task.isCancelled else { return }
+                if case CodexFailure.login(let login) = error { codexError = login.rawValue }
+                else { codexError = "Couldn’t check Codex models or the account default. Try refreshing." }
+            }
         }
     }
 }

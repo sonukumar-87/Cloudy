@@ -9,7 +9,7 @@ const sizes = [
   [820,610], [1024,820], [568,320], [667,375], [844,390], [1080,595]
 ];
 const repo = 'https://github.com/sonukumar-87/Cloudy';
-const output = path.resolve(__dirname, '../.build/WebReview');
+const output = path.resolve(process.env.CLOUDY_TEST_OUTPUT || path.join(__dirname, '../.build/WebReview'));
 const start = pathToFileURL(path.join(__dirname, 'index.html')).href;
 
 async function checkLayout(page, width, height) {
@@ -84,6 +84,63 @@ async function checkBadge(page, width, height) {
   assert.deepEqual(conflict, {pause:false,links:false}, 'Host badge at '+width+' × '+height);
 }
 
+// Drag both edges of a single live page. Include narrow zoomed windows,
+// breakpoint neighbours and cases where only the height changes.
+async function checkResizes(page) {
+  const sweep = [];
+  for (let w = 240; w <= 1600; w += 13) sweep.push([w, 760]);
+  for (let h = 1000; h >= 320; h -= 11) sweep.push([1280, h]);
+  for (let h = 320; h <= 1180; h += 9) sweep.push([390, h]);
+  for (const w of [320, 559, 560, 720, 780, 781, 960, 1080, 1081, 1440, 1920, 2560, 3440, 5120]) {
+    sweep.push([w, Math.max(320, Math.round(w / 2.02))], [w, w > 2000 ? 1440 : 900]);
+  }
+  await page.locator('.motion-key').click();
+  for (const [width, height] of sweep) {
+    await page.setViewportSize({width, height});
+    const issues = await page.evaluate(() => {
+      const errors = [];
+      const box = s => document.querySelector(s).getBoundingClientRect();
+      const overlap = (a,b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      const panel = box('#comic'), cover = box('.cover'), image = box('.frame');
+      if (document.documentElement.scrollWidth > innerWidth) errors.push('horizontal overflow');
+      if (Math.abs(image.width - image.height * 1345/1169) > 1) errors.push('distorted comic');
+      for (const selector of ['.motion', '.frame', '.scene']) {
+        const r = box(selector);
+        if (['x','y','width','height'].some(k => Math.abs(r[k] - panel[k]) > 1)) errors.push(selector);
+      }
+      if (overlap(box('.brand'),box('nav'))) errors.push('crowded header');
+      if (box('.film-screen').height > innerHeight) errors.push('oversize player');
+      for (const s of ['.brand','nav','h1','.tagline','.primary','#play','.details-link','.motion-key']) {
+        const b = box(s);
+        if (b.left < cover.left - 1 || b.right > cover.right + 1 || b.bottom > cover.bottom + 1)
+          errors.push('clipped ' + s);
+      }
+      if (box('.story-links').bottom > innerHeight + 1) errors.push('actions below fold');
+      for (const [index, scene] of [...document.querySelectorAll('.scene')].entries()) {
+        scene.click();
+        const speech = box('.speech');
+        if (speech.right > panel.right + 1 || speech.bottom > panel.bottom ||
+            overlap(speech, box('nav')) || overlap(speech, box('.motion-key'))) errors.push('balloon ' + index);
+        const y = panel.y + panel.height * [.16,.5,.83][index];
+        if (y < innerHeight - 1 && document.elementFromPoint(panel.x + panel.width/2, y) !== scene)
+          errors.push('tap ' + index);
+      }
+      for (const s of ['.settings img','.requests','.in-three img','.film-screen','.footnote a']) {
+        for (const el of document.querySelectorAll(s)) {
+          const b = el.getBoundingClientRect();
+          if (b.left < -1 || b.right > innerWidth + 1) errors.push('clipped ' + s);
+        }
+      }
+      return errors;
+    });
+    assert.deepEqual(issues, [], 'Continuous resize at ' + width + ' × ' + height);
+  }
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({width:1440,height:900});
+  await page.locator('.motion-key').click();
+  console.log('PASS', sweep.length, 'live resizes, controls, artwork, balloons and panel hit targets');
+}
+
 async function checkStory(page) {
   await page.setViewportSize({width:1440, height:900});
   const scene = () => page.locator('#comic').getAttribute('data-scene');
@@ -92,9 +149,13 @@ async function checkStory(page) {
   await play.click();
   assert.equal(await scene(), '0');
   await motion.click();
+  assert.equal(await motion.getAttribute('aria-label'), 'Resume animations');
+  assert.equal(await page.evaluate(() => scrollY), 0, 'Pause must keep the comic in view');
   await page.waitForTimeout(3200);
   assert.equal(await scene(), '0');
   await motion.click();
+  assert.equal(await motion.getAttribute('aria-label'), 'Pause animations');
+  assert.equal(await page.evaluate(() => scrollY), 0, 'Resume must keep the comic in view');
   await page.waitForSelector('[data-scene="1"]', {timeout:4000});
   await page.waitForTimeout(620);
   await page.screenshot({path:'working.png'});
@@ -107,6 +168,15 @@ async function checkStory(page) {
   assert.equal(await scene(), '0');
   await page.keyboard.press('Escape');
   assert.equal(await scene(), null);
+
+  // A cleared timer must not prevent Play after Stop or Escape.
+  await play.click();
+  await play.click();
+  await play.click();
+  await page.waitForSelector('[data-scene="1"]', {timeout:4000});
+  await page.keyboard.press('Escape');
+
+  console.log('PASS pause, resume, full replay and restarting after Stop and Escape');
 
   // The Mac link must also work by keyboard and end spoken panel announcements.
   await play.click();
@@ -148,10 +218,10 @@ async function checkStory(page) {
   process.env.TMPDIR = path.join(output, 'tmp');
   const browser = await chromium.launch({
     executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    headless:true, args:['--disable-background-networking','--disable-sync']
+    headless:true, args:['--disable-background-networking','--disable-sync','--mute-audio','--host-resolver-rules=MAP * ~NOTFOUND']
   });
   try {
-    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    const page = await browser.newPage({offline:true,viewport:{width:1440,height:900}});
     page.setDefaultTimeout(6000);
     const errors = [];
     page.on('pageerror', err => errors.push(err.message));
@@ -159,7 +229,15 @@ async function checkStory(page) {
     await page.route(/^https?:/, route => route.abort());
     await page.goto(start);
     await page.evaluate(() => document.fonts.ready);
-    await page.waitForTimeout(1400);
+    await page.evaluate(() => {
+      const comic = document.querySelector('#comic');
+      window.loopStarts = [];
+      const observer = new MutationObserver(() => {
+        if (comic.dataset.scene === '0') window.loopStarts.push(performance.now());
+        if (window.loopStarts.length === 2) observer.disconnect();
+      });
+      observer.observe(comic, {attributes:true, attributeFilter:['data-scene']});
+    });
     const href = selector => page.locator(selector).getAttribute('href');
     assert.equal(await href('nav a:first-child'), 'https://www.linkedin.com/in/sonu-k-99a860354/');
     assert.equal(await href('.primary'), repo);
@@ -173,12 +251,16 @@ async function checkStory(page) {
     await page.waitForSelector('[data-scene="0"]',{timeout:4000});
     await page.waitForSelector('[data-scene="2"]',{timeout:7200});
     await page.waitForSelector('[data-scene="0"]',{timeout:5100});
+    const cycle = await page.evaluate(() => Math.round(window.loopStarts[1] - window.loopStarts[0]));
+    assert(cycle >= 9900 && cycle < 11000, 'Expected a ten-second loop, measured ' + cycle + ' ms');
+    console.log('PASS autoplay cycle', cycle, 'ms');
     await page.locator('#play').click();
     await page.waitForTimeout(1400);
     assert.equal(await page.locator('#comic').getAttribute('data-scene'),null);
     for (const [width,height] of sizes) await checkLayout(page, width, height);
     for (const [width,height] of sizes) await checkBadge(page, width, height);
     console.log('PASS host badge clearance at all sizes');
+    await checkResizes(page);
     await checkStory(page);
     assert.deepEqual(errors, []);
     console.log('PASS desktop, phone, Mac settings, keyboard, story, pause, replay, Escape, taps and reduced motion');

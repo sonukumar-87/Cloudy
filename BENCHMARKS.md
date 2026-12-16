@@ -2,7 +2,22 @@
 
 16 December 2026 · Apple M4 Pro · 48 GiB unified memory · macOS 26.6 (25G72)
 
-**Local Qwen completed the simulated two-screen task in 348 ms on the recheck.** Codex took 11.08 seconds. Both chose the right controls. The earlier real-window checks took 0.50–0.62 seconds just to accept an inferred button press. We have no live microphone-to-desktop timing.
+**On the same two-screen simulation, local Qwen made its first move in 71 ms and GPT-6.1 Terra through Codex took 3,365 ms.** Both reached the final screen. These figures exclude microphone input and real Mac windows.
+
+## Model selection and local speech
+
+[Raw planner run](benchmarks/terra.csv) · [Finalization samples](benchmarks/finalization.csv)
+
+The signed debug build ran six checks per planner. Each answered three blue-tile questions, found the largest count, added the counts and completed a two-screen task using three planner calls. Both passed all six. The rows below compare one new run per planner with the previous recheck. That recheck used three Qwen runs and one Codex run with the account default. The earlier model ID was not recorded. Hardware load and service time vary, so a difference here does not establish a model ranking.
+
+| Planner | First simulated press, previous | First simulated press, new | Completion, previous | Completion, new |
+| --- | ---: | ---: | ---: | ---: |
+| Local Qwen | 69 ms | 71 ms | 348 ms | 393 ms |
+| Codex, default then explicit GPT-6.1 Terra | 4,050 ms | 3,365 ms | 11,080 ms | 8,141 ms |
+
+In **Settings → General → Codex model**, pick a compatible model before running the benchmark. This test used a generated solid-blue tile, a fixed list and a simulated window. No account or screen content appears in the fixture.
+
+Five replays of one public LibriSpeech clip measured how long Parakeet v3 took to produce the final caption after the end signal. Median times were **6 ms** on an exact key-release match, **7 ms** on a matched quiet pause and **95 ms** when the changed audio needed decoding again. The first two cases reused work done before the end signal. These are separate inputs. The numbers exclude the wait for silence, speaker matching, model planning and desktop response. Live microphone accuracy remains unmeasured.
 
 ## Chrome, background work and voice continuity
 
@@ -18,7 +33,7 @@ These timings exclude microphone capture, recognition, app launch and planner ca
 
 [Published runs](benchmarks/planner.csv) · [Pre-fix replay](benchmarks/precheck.csv) · [Recheck](benchmarks/recheck.csv) · [Recognition](benchmarks/speech-recheck.csv) · [First spoken reply](benchmarks/replies.csv)
 
-These numbers compare the same fixtures on the same Mac. Values are medians in milliseconds. The latest planner run passed 18 of 18 local checks and 6 of 6 Codex checks. The original comparison cohort also passed 24 of 24.
+These numbers compare the same fixtures on the same Mac. Values are medians in milliseconds. The earlier recheck passed 18 of 18 local checks and 6 of 6 Codex checks. The original comparison cohort also passed 24 of 24.
 
 | Timing | Published | Recheck | Change |
 | --- | ---: | ---: | ---: |

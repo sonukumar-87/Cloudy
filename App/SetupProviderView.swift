@@ -74,6 +74,10 @@ struct SetupProviderView: View {
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
+            if let hub, hub.profiles.selected == .codex && !hub.profiles.localOnly {
+                CodexModelPicker(hub: hub, session: session)
+                Divider()
+            }
             Grid(alignment:.leading,horizontalSpacing:10,verticalSpacing:10) {
                 GridRow {
                     option(.codex,"ChatGPT plan","bubble.left.and.text.bubble.right.fill",0x8874d4,
@@ -89,7 +93,7 @@ struct SetupProviderView: View {
                 }
             }
             accountStatus
-            if hub != nil && !canChange {hint("Finish active tasks and stop listening to change models.")}
+            if hub != nil && !canChange && profiles?.selected != .codex {hint("Finish active tasks and stop listening to change models.")}
             if let section=expanded {
                 VStack(alignment:.leading,spacing:9) {
                     switch section {
