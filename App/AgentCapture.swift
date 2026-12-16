@@ -64,13 +64,16 @@ struct AgentFrame:Sendable {
         else {return ""}
         return LogRedactor.clean(ax.render(bounds:space.bounds,pixels:space.size,limit:3200,compact:true))
     }
-    static func activeDisplay(_ displays:[CGRect], window:CGRect?, mouse:CGPoint) -> Int? {
+    static func activeDisplay(_ displays:[CGRect], window:CGRect?, mouse:CGPoint, keeping prior:Int? = nil) -> Int? {
         if let window,!window.isEmpty {
             let overlaps = displays.map{ d -> CGFloat in
                 let visible = d.intersection(window)
                 return visible.isEmpty ? 0 : visible.width*visible.height
             }
             if let area = overlaps.max(),area > 0 {
+                // A window straddling equally sized displays should not switch
+                // the selected screen because the user moved their pointer.
+                if let prior,overlaps.indices.contains(prior),overlaps[prior]==area {return prior}
                 if let index = displays.indices.first(where:{overlaps[$0] == area && displays[$0].contains(mouse)}) { return index }
                 return overlaps.firstIndex(of:area)
             }
@@ -204,7 +207,9 @@ struct AgentFrame:Sendable {
             return (screen,CGDisplayBounds(id))
         }
         let mouse = CGEvent(source:nil)?.location ?? .zero
-        guard let index = AgentFrame.activeDisplay(screens.map{$0.1},window:start.bounds,mouse:mouse) else { throw AgentFailure.noImage }
+        let previous=lastDisplay.flatMap { id in screens.firstIndex{Self.displayID($0.0)==id} }
+        guard let index = AgentFrame.activeDisplay(screens.map{$0.1},window:start.bounds,
+                                                   mouse:mouse,keeping:previous) else {throw AgentFailure.noImage}
         let screen = screens[index].0
         if settings.enabled("oneDisplay"),let prior = lastDisplay, prior != Self.displayID(screen) {
             throw AgentFailure.stale

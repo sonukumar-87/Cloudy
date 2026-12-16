@@ -203,7 +203,9 @@ struct LiveTranscriptionTests {
 #if SWIFT_PACKAGE
 @testable import DesktopAssistant
 
-/// Only the in-memory transport and silent PCM are used. No device, key or speech service.
+import AVFoundation
+
+/// Closed in-memory transport. The optional public fixture never leaves the process.
 @MainActor struct CloudLiveCaptionTests {
     @MainActor private final class Permit {
         var value = true
@@ -259,6 +261,45 @@ struct LiveTranscriptionTests {
         #expect(sizes == [960 * 3, 800 * 3])
         #expect(peer.sent.filter { $0.contains("input_audio_buffer.commit") }.count == 1)
         #expect(peer.closed)
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
+    func missingHostedClauseKeepsItsPlaceAndPauseBoundary() async throws {
+        let folder=URL(fileURLWithPath:#filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let url=folder.appendingPathComponent(".build/voice-control/office/libri-test/1089-134691-0000.flac")
+        let file=try AVAudioFile(forReading:url)
+        let sample=try #require(AVAudioPCMBuffer(pcmFormat:file.processingFormat,frameCapacity:9600))
+        try file.read(into:sample)
+        let channel=try #require(sample.floatChannelData?[0])
+        try #require(sample.frameLength==9600 && sample.format.sampleRate==16000)
+        // Force all six server arrival orders. The script is the same for
+        // each pass. No ASR accuracy claim can be made from these replies.
+        for order in [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]] {
+            let peers=[TranscriptionFixture(),TranscriptionFixture(),TranscriptionFixture()]
+            let cloud=make(peers)
+            var audio=CaptionAudio()
+            var cuts=[Int]()
+            var seen=[String]()
+            cloud.output={word,final,_,end in
+                if final {cuts.append(end);seen.append(word)}
+            }
+            cloud.empty={end in cuts.append(end);seen.append("missing")}
+            for n in 0..<3 {
+                cloud.begin(audio.end)
+                audio.append((n*3200..<(n+1)*3200).map{Int16(clamping:Int(channel[$0]*32767))})
+                cloud.advance(&audio,signalEnd:audio.end-400,final:true)
+            }
+            try await wait {peers.allSatisfy{$0.sent.count==3}}
+            for n in order {
+                complete(peers[n],["Draft the","","Friday"][n])
+                try await wait {peers[n].closed}
+            }
+            try await cloud.drain()
+            #expect(cuts==[2800,6400,9200])
+            #expect(seen==["Draft the","missing","Friday"])
+            cloud.stop()
+        }
     }
 
     @Test func outOfOrderFinalsSurviveDiscardingLaterNoise() async throws {

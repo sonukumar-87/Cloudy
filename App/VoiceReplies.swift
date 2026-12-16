@@ -140,6 +140,66 @@ struct ReplyAudio {
     }
 }
 
+/// Only a reason and profile may reach the UI. Never keep the reply text.
+struct VoiceFallback:Equatable,Sendable {
+    enum Reason:Equatable,Sendable {
+        case missingKey, lockedKey, unavailableKey, service
+        init(_ error:Error) {
+            switch error as? CredentialIssue {
+            case .missing:self = .missingKey
+            case .locked:self = .lockedKey
+            case .unavailable,.invalidFormat:self = .unavailableKey
+            case nil:self = .service
+            }
+        }
+        var detail:String {
+            switch self {
+            case .missingKey:"No OpenAI API key was saved."
+            case .lockedKey:"Keychain access was blocked."
+            case .unavailableKey:"Cloudy couldn’t use the OpenAI API key."
+            case .service:"GPT Realtime was unavailable."
+            }
+        }
+    }
+    let profile:UUID
+    let reason:Reason
+    private(set) var active=true
+    mutating func finish() {active=false}
+    func caption(for owner:UUID)->String? {
+        active && owner == profile ? "Using System voice" : nil
+    }
+    func message(for owner:UUID)->String? {
+        guard profile == owner else {return nil}
+        return (active ? "System voice is reading this reply. " : "Last reply · System voice. ")+reason.detail
+    }
+}
+
+/// A queued, interrupted-before-start or unrelated utterance must never claim playback.
+@MainActor final class FallbackPlayback:NSObject,AVSpeechSynthesizerDelegate {
+    private let expected:ObjectIdentifier
+    private let update:@MainActor (Bool)->Void
+    init(_ utterance:AVSpeechUtterance,update:@escaping @MainActor (Bool)->Void) {
+        expected=ObjectIdentifier(utterance)
+        self.update=update
+    }
+    private nonisolated func report(_ utterance:AVSpeechUtterance,started:Bool) {
+        let id=ObjectIdentifier(utterance)
+        Task { @MainActor [weak self] in
+            guard let self,expected==id else {return}
+            update(started)
+        }
+    }
+    nonisolated func speechSynthesizer(_ synthesizer:AVSpeechSynthesizer,didStart utterance:AVSpeechUtterance) {
+        report(utterance,started:true)
+    }
+    nonisolated func speechSynthesizer(_ synthesizer:AVSpeechSynthesizer,didFinish utterance:AVSpeechUtterance) {
+        report(utterance,started:false)
+    }
+    nonisolated func speechSynthesizer(_ synthesizer:AVSpeechSynthesizer,didCancel utterance:AVSpeechUtterance) {
+        report(utterance,started:false)
+    }
+}
+
 private final class ReplyConnection:NSObject,URLSessionTaskDelegate {
     func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
                     newRequest request:URLRequest,completionHandler:@escaping (URLRequest?)->Void) {
@@ -163,6 +223,11 @@ private final class ReplyConnection:NSObject,URLSessionTaskDelegate {
         ]
         var result:CFTypeRef?
         let status=SecItemCopyMatching(query as CFDictionary,&result)
+        // Classify the existing result. No second lookup or change to eligibility.
+        if status == errSecItemNotFound {throw CredentialIssue.missing}
+        if status == errSecInteractionNotAllowed || status == errSecAuthFailed || status == errSecUserCanceled {
+            throw CredentialIssue.locked
+        }
         guard status == errSecSuccess,let bytes=result as? Data,
               let key=String(data:bytes,encoding:.utf8) else {throw CredentialIssue.unavailable}
         try CredentialVault.validate(key)
@@ -234,7 +299,7 @@ private final class ReplyConnection:NSObject,URLSessionTaskDelegate {
     }
 
     func play(_ text:String,profile:UUID,allowed:@escaping @MainActor ()->Bool,
-              fallback:@escaping @MainActor ()->Void) {
+              fallback:@escaping @MainActor (VoiceFallback.Reason)->Void) {
         stop()
         let id=generation
         task=Task { [weak self] in
@@ -247,7 +312,7 @@ private final class ReplyConnection:NSObject,URLSessionTaskDelegate {
                 player=audio
             } catch {
                 guard self?.generation==id,!Task.isCancelled,allowed() else {return}
-                fallback()
+                fallback(.init(error))
             }
         }
     }

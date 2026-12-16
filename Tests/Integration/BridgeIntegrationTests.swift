@@ -59,13 +59,29 @@ private struct NoBridgeCredentials: AgentCredentialStore {
             failNextRead = false
             throw WindowWorkspace.Failure.capture
         }
+        var count=0, label="", scroll=0.0
+        for operation in operations {
+            switch operation {
+            case .press: count+=1
+            case .set(_,let value): label=value
+            case .scroll(_,let down): scroll += down ? 1 : -1
+            case .wait: break
+            }
+        }
+        let evidence=WindowReadback(controls:[
+            1:.init(id:1,role:"AXButton",label:"Increment",group:1),
+            4:.init(id:4,role:"AXStaticText",label:"Count \(count)",group:1),
+            2:.init(id:2,role:"AXTextField",label:"Label",value:label),
+            3:.init(id:3,role:"AXScrollBar",label:"",number:scroll)
+        ],complete:true)
         let text = """
-        [#1] AXButton "Count" (press)
-        [#2] AXTextField "Label" (set)
+        [#1] AXButton "Increment" (press)
+        [#2] AXTextField "Label" value="\(label)" (set)
         [#3] AXScrollBar (scrollUp,scrollDown)
-        [#4] AXStaticText "\(name) operations \(operations.count)" (read)
+        [#4] AXStaticText "Count \(count)" (read)
+        [#5] AXStaticText "\(name) operations \(operations.count)" (read)
         """
-        return WindowSample(image: jpeg, text: text, size: CGSize(width: 1, height: 1))
+        return WindowSample(image: jpeg, text: text, size: CGSize(width: 1, height: 1), readback:evidence)
     }
 
     func press(_ index: Int) async throws {

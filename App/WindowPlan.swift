@@ -34,6 +34,126 @@ struct ChessTurn: Sendable, Equatable {
     }
 }
 
+/// Local, typed evidence from the pinned window. Nothing here is appended to
+/// a prompt or receipt. A display row can be clipped, re-numbered or escaped.
+struct WindowReadback: Sendable {
+    struct Control: Sendable {
+        let id:Int                 // stable while the AX object and parent survive
+        let role:String
+        let label:String
+        var enabled=true
+        var value:String?
+        var number:Double?
+        var group:Int?             // siblings within this observation only
+    }
+    var controls=[Int:Control]()  // keyed by the currently actionable row
+    var complete=false
+    var menus=[Int:String]()
+    var checked=Set<String>()
+
+    func confirms(_ actions:[WindowOperation], in next:Self, verifiedMenu:Int?=nil) -> Bool {
+        let presses=actions.filter { if case .press=$0 {return true};return false }
+        // One observed change cannot substantiate two deliveries to a row.
+        guard !actions.isEmpty, Set(actions.compactMap(\.controlIndex)).count==actions.count else {return false}
+        return actions.allSatisfy { action in
+            guard let index=action.controlIndex else {return false}
+            if case .press=action, let route=menus[index] {
+                if verifiedMenu==index {return true}
+                return !checked.contains(route) && next.checked.contains(route) &&
+                    menus.values.filter{$0==route}.count==1 && next.menus.values.filter{$0==route}.count==1
+            }
+            guard let before=controls[index] else {return false}
+            let after=next.controls.values.first { $0.id==before.id && $0.role==before.role }
+            switch action {
+            case .set(_,let value):
+                return (before.role=="AXTextField" || before.role=="AXTextArea") &&
+                    before.value != nil && before.value != value && after?.value==value
+            case .scroll(_,let down):
+                guard before.role=="AXScrollBar",let old=before.number,let new=after?.number else {return false}
+                return down ? new>old : new<old
+            case .press:
+                if before.role=="AXCheckBox" || before.role=="AXRadioButton" {
+                    guard let old=before.number,let new=after?.number else {return false}
+                    return old != new && (before.role=="AXCheckBox" || new==1)
+                }
+                guard before.role=="AXButton" else {return false}
+                if let after {
+                    if before.enabled && !after.enabled {return true}
+                    // A live elapsed time or unread count can be part of
+                    // the button title. A digit change alone is insufficient.
+                    if !after.label.isEmpty && Self.words(before.label) != Self.words(after.label) {return true}
+                    guard presses.count==1,let delta=Self.step(before.label),
+                          let old=counter(for:before),let new=next.counter(for:after),
+                          old.id==new.id,old.name==new.name else {return false}
+                    let expected=old.value.addingReportingOverflow(delta)
+                    return !expected.overflow && expected.partialValue==new.value
+                }
+                // A navigation can replace a whole page. Dropping a single
+                // target, clipping the list or re-numbering it is insufficient.
+                guard actions.count==1,complete,next.complete,!next.controls.isEmpty,
+                      controls.values.filter({$0.role=="AXButton"}).count>=2 else {return false}
+                let previous=Set(controls.values.map(\.id))
+                let labels=Set(controls.values.map {Self.words($0.label)})
+                let fresh=next.controls.values.filter { !previous.contains($0.id) }
+                guard fresh.allSatisfy({!labels.contains(Self.words($0.label))}) else {return false}
+                if fresh.count==next.controls.count {return true}
+
+                // Persistent chrome can surround a replaced panel. Require
+                // both a new heading and a new button, and the disappearance
+                // of the pressed control and a heading from its own panel.
+                guard let source=before.group,let destination=fresh.first?.group else {return false}
+                let live=Set(next.controls.values.map(\.id))
+                let gone=controls.values.filter { !live.contains($0.id) }
+                func heading(_ item:Control)->Bool {
+                    item.role=="AXStaticText" && !Self.words(item.label).isEmpty
+                }
+                return gone.allSatisfy{$0.group==source} && gone.contains(where:heading) &&
+                    fresh.allSatisfy{$0.group==destination} && fresh.contains(where:heading) &&
+                    fresh.contains{$0.role=="AXButton" && $0.enabled}
+            case .wait: return false
+            }
+        }
+    }
+
+    private static func words(_ label:String)->[Substring] {
+        label.lowercased().split { !$0.isLetter }
+    }
+
+    // Only an explicit numeric step has a predictable sibling result. Bind
+    // one unambiguous counter before dispatch and require the same object,
+    // quantity and exact unit step afterwards. No arbitrary changing number.
+    private static func step(_ label:String)->Int? {
+        switch label.lowercased() {
+        case "increment","next": 1
+        case "decrement","previous": -1
+        default: nil
+        }
+    }
+    private func counter(for button:Control)->(id:Int,name:String,value:Int)? {
+        guard complete,let group=button.group else {return nil}
+        let paging=["next","previous"].contains(button.label.lowercased())
+        var result:(Int,String,Int)?
+        for item in controls.values where item.group==group && item.role=="AXStaticText" {
+            let parts=item.label.lowercased().split(whereSeparator:\.isWhitespace)
+            guard parts.count>=2,let n=Int(parts[1]) else {continue}
+            let name:String
+            if paging {
+                // A persistent navigation button needs a unique, stable
+                // sibling ordinal with the same unit and total on both reads.
+                guard parts.count==4,["page","step"].contains(parts[0]),parts[2]=="of",
+                      let total=Int(parts[3]),n>0,n<=total else {continue}
+                name="\(parts[0]) of \(total)"
+            } else {
+                guard parts.count==2,["count","counter","score"].contains(parts[0]) else {continue}
+                name=String(parts[0])
+            }
+            guard result==nil else {return nil}
+            result=(item.id,name,n)
+        }
+        return result
+    }
+}
+
 struct WindowSample: Sendable {
     let image:Data
     let text:String
@@ -42,6 +162,7 @@ struct WindowSample: Sendable {
     // strings in a menu, an OCR result or a model response.
     var squares:[Int:String] = [:]
     var chessTurn:ChessTurn?
+    var readback=WindowReadback()
 
     /// Row numbers change when Chess replaces a virtual button. Verify the
     /// piece and both coordinates, even when the reply is already visible.
@@ -126,7 +247,7 @@ enum WindowPlanError: LocalizedError, Equatable {
         case .limit: "This task reached its step limit."
         case .timeout: "Session ended at the time limit."
         case .capacity: "Four window agents are already working. Stop one to start another."
-        case .noChange: "The window hasn’t changed. I stopped before repeating the action."
+        case .noChange: "I sent the action, but I couldn’t verify what changed. I stopped without repeating it."
         case .unknown: "That window session has ended. Start a new one in Cloudy."
         case .missing: "Choose a saved model for this agent."
         case .localOnly: "Connect a local model server on this Mac and try again."
@@ -198,6 +319,24 @@ struct WindowPlan: Sendable, Equatable {
     let actions:[WindowOperation]
     let finish:Conclusion?
     let message:String
+
+    // Clip before redaction too. A shortened label must never pull additional
+    // window content across the original planner boundary.
+    static func completeRows(_ raw:String,limit:Int) -> String {
+        if raw.utf8.count<=limit {return raw}
+        let slice=raw.prefix(limit)
+        if slice.endIndex==raw.endIndex {return raw}
+        if raw[slice.endIndex]=="\n" {return String(slice)}
+        guard let end=slice.lastIndex(of:"\n") else {return ""}
+        return String(slice[..<end])
+    }
+
+    static func checkExposure(_ actions:[WindowOperation],rows:Set<Int>?) throws {
+        guard let rows else {return}
+        for action in actions {
+            if let index=action.controlIndex,!rows.contains(index) {throw WindowPlanError.expired}
+        }
+    }
 
     static func check(_ actions:[WindowOperation]) throws {
         guard (1...8).contains(actions.count) else {throw WindowPlanError.invalid}
@@ -293,13 +432,28 @@ struct WindowActionReceipt:Encodable,Sendable {
     private let waitBudget:Duration
     private(set) var current:View?
     private(set) var completed=0
+    private(set) var verifiedPressCount=0
     private(set) var closed=false
     private(set) var busy=false
     private(set) var receipt=""
     private let allowance:Int
-    private var unchanged:[WindowOperation]?
-    private var awaitingChange:WindowSample?
-    private var awaitingMove:WindowSample.Transfer?
+    private struct Pending {
+        let before:WindowReadback
+        let actions:[WindowOperation]
+        let transfer:WindowSample.Transfer?
+        let verifiedMenu:Int?
+        let waitFor:String?
+        func confirmed(in view:WindowSample)->Bool {
+            if let transfer {return transfer.visible(in:view)}
+            // A requested wait is an extra condition. It cannot substitute
+            // for the effect of a press, write or scroll.
+            if let waitFor,!view.matches(waitFor) {return false}
+            return before.confirms(actions,in:view.readback,verifiedMenu:verifiedMenu)
+        }
+        var delivered:String {actions.map{$0.label+" delivered"}.joined(separator:", ")}
+    }
+    private var pending:Pending?
+    private static let unverified="no change observed for the requested action. Effect unverified. Do not repeat."
     private var hasBoard=false
 
     init(surface:any WindowSurface,limit:Int=100,duration:Duration = .seconds(600),wait:Duration = .seconds(3)) {
@@ -312,8 +466,7 @@ struct WindowActionReceipt:Encodable,Sendable {
         guard !closed else {return}
         closed=true
         current=nil
-        unchanged=nil
-        awaitingChange=nil
+        pending=nil
         surface.close()
     }
     func menuPlan(for request:String)->String? {(surface as? WindowMenuSurface)?.menuPlan(for:request)}
@@ -352,25 +505,21 @@ struct WindowActionReceipt:Encodable,Sendable {
         }
         if value.squares.count == 64 {hasBoard=true}
         try check()
-        if let earlier=awaitingChange,
-           (awaitingMove?.visible(in:value) ?? Self.changed(from:earlier,to:value)) {
-            awaitingChange=nil
-            awaitingMove=nil
-            unchanged=nil
-        }
         return View(sample:value)
     }
-    private static func changed(from prior:WindowSample,to current:WindowSample)->Bool {
-        // A different search term can change the list of suggested commands
-        // without changing the window. Never count that as action evidence.
-        let comparablePixels = !prior.image.isEmpty && !current.image.isEmpty
-        func contents(_ text:String)->[Substring] {
-            text.split(separator:"\n").filter {
-                !$0.contains("] Menu ") && (comparablePixels || $0.hasPrefix("[#"))
-            }
+    // Only a fresh observation of the original effect can release the latch.
+    // Keep the same test across first paint, quick recheck, wait and observe.
+    private func reconcile(_ sample:WindowSample) {
+        guard let pending,pending.confirmed(in:sample) else {return}
+        self.pending=nil
+        if let transfer=pending.transfer {
+            receipt=transfer.from+" to "+transfer.to+" verified"
+        } else {
+            // Count once where the original delivery is confirmed. A wait or
+            // resumed observation can be the first read that proves it.
+            if pending.actions.count==1,case .press=pending.actions[0] {verifiedPressCount+=1}
+            receipt=pending.delivered+", window changed"
         }
-        let pixelsChanged = comparablePixels && prior.image != current.image
-        return pixelsChanged || contents(prior.text) != contents(current.text)
     }
     func observe() async throws -> View {
         try check()
@@ -379,30 +528,12 @@ struct WindowActionReceipt:Encodable,Sendable {
         current=nil
         defer {busy=false}
         let now=try await sample()
+        reconcile(now.sample)
         current=now
         return now
     }
     func apply(_ actions:[WindowOperation],snapshot:UUID,exposedRows:Set<Int>?=nil,beforeAction:() async throws -> Void = {},
                valid:()->Bool = {true}) async throws -> View {
-        func mutate(_ operation:() async throws -> Void) async throws {
-            let progress=WindowActionReceipt.current
-            progress?.attempted+=1
-            do {
-                try await operation()
-                progress?.acknowledged+=1
-            } catch {
-                // Unknown errors, including cancellation inside a surface
-                // operation, cannot establish that delivery was refused.
-                switch error {
-                case WindowPlanError.unsupported,WindowPlanError.expired,WindowPlanError.invalid,
-                     WindowWorkspace.Failure.unsupported,WindowWorkspace.Failure.blocked,
-                     WindowWorkspace.Failure.permissions,WindowWorkspace.Failure.foreground,
-                     WindowWorkspace.Failure.busy,WindowWorkspace.Failure.limit:break
-                default:progress?.uncertain=true
-                }
-                throw error
-            }
-        }
         func currentRevision() throws {
             try check()
             guard valid() else {throw WindowPlanError.revised}
@@ -417,27 +548,65 @@ struct WindowActionReceipt:Encodable,Sendable {
         if move && transfer == nil {throw WindowPlanError.invalid}
         let boardWait = !prior.sample.squares.isEmpty && actions == [.wait("board change")]
         let mutations=actions.filter {if case .wait=$0 {return false};return true}
-        guard unchanged != mutations else {throw WindowPlanError.noChange}
+        let wasPending=needsEvidence
+        if let pending,!mutations.isEmpty {
+            // The board has its own legal-move recovery path. Compare
+            // coordinates across observations. Otherwise observe or
+            // wait first, even if a planner wraps the press in a new batch.
+            guard let old=pending.transfer,let transfer,
+                  old.from != transfer.from || old.to != transfer.to else {throw WindowPlanError.noChange}
+        }
         // Spend the snapshot before awaiting AX work. Concurrent clients
         // cannot replay a batch, including when the connection disappears.
         busy=true
         current=nil
         defer {busy=false}
-        if let exposedRows,!actions.compactMap(\.controlIndex).allSatisfy(exposedRows.contains) {
-            throw WindowPlanError.expired
-        }
+        try WindowPlan.checkExposure(actions,rows:exposedRows)
         var result:View?
         var receipts=[String]()
-        receipt=""
+        var delivered=[WindowOperation]()
+        func effect(_ sent:[WindowOperation])->Pending {
+            let waitFor:String?
+            if sent.count==mutations.count,case .wait(let target)=actions.last {waitFor=target}
+            else {waitFor=nil}
+            return Pending(before:prior.sample.readback,actions:sent,transfer:transfer,
+                           verifiedMenu:(surface as? WindowMenuSurface)?.verifiedMenu,waitFor:waitFor)
+        }
+        func mutate(_ action:WindowOperation,_ operation:() async throws -> Void) async throws {
+            let progress=WindowActionReceipt.current
+            progress?.attempted+=1
+            do {
+                try await operation()
+                progress?.acknowledged+=1
+            } catch {
+                // Unknown errors, including cancellation inside a surface
+                // operation, cannot establish that delivery was refused.
+                switch error {
+                case WindowPlanError.unsupported,WindowPlanError.expired,WindowPlanError.invalid,
+                     WindowWorkspace.Failure.unsupported,WindowWorkspace.Failure.blocked,
+                     WindowWorkspace.Failure.permissions,WindowWorkspace.Failure.foreground,
+                     WindowWorkspace.Failure.busy,WindowWorkspace.Failure.limit:break
+                default:
+                    progress?.uncertain=true
+                    // Cancellation or an unconfirmed dispatch can straddle
+                    // delivery. A stale AX target has its own preflight path.
+                    if (error as? WindowWorkspace.Failure) != .stale {
+                        pending=effect(delivered+[action])
+                        receipt="Delivery uncertain. Observe again. Do not repeat."
+                    }
+                }
+                throw error
+            }
+        }
         for action in actions {
             try await beforeAction()
             try currentRevision()
             guard prior.date.duration(to:.now) < .seconds(45) else {throw WindowPlanError.expired}
             completed+=1
             switch action {
-            case .press(let n):try await mutate {try await surface.press(n)}
-            case .set(let n,let value):try await mutate {try await surface.set(n,value:value)}
-            case .scroll(let n,let down):try await mutate {try await surface.scroll(n,down:down)}
+            case .press(let n):try await mutate(action) {try await surface.press(n)}
+            case .set(let n,let value):try await mutate(action) {try await surface.set(n,value:value)}
+            case .scroll(let n,let down):try await mutate(action) {try await surface.scroll(n,down:down)}
             case .wait(let target):
                 let until=min(lifetime,ContinuousClock.now.advanced(by:waitBudget))
                 var met=false
@@ -460,8 +629,12 @@ struct WindowActionReceipt:Encodable,Sendable {
                 receipts.append(source+(met ? " found":" absent after wait"))
                 continue
             }
+            // Install before cancellation, a failing next action or a
+            // failed capture can interrupt verification of an accepted write.
+            delivered.append(action)
+            pending=effect(delivered)
             receipts.append(action.label+" delivered")
-            receipt=receipts.joined(separator:", ")
+            receipt=(receipts+[Self.unverified]).joined(separator:", ")
             try currentRevision()
         }
         if result==nil {
@@ -471,7 +644,7 @@ struct WindowActionReceipt:Encodable,Sendable {
             try await Task.sleep(for:.milliseconds(quick ? 16:75))
             try currentRevision()
             result=try await sample()
-            if quick,let early=result,!Self.changed(from:prior.sample,to:early.sample) {
+            if quick,let early=result,pending?.confirmed(in:early.sample)==false {
                 try await Task.sleep(for:.milliseconds(60))
                 try currentRevision()
                 result=try await sample()
@@ -488,14 +661,18 @@ struct WindowActionReceipt:Encodable,Sendable {
         }
         try currentRevision()
         guard let final=result else {throw WindowPlanError.invalid}
-        let change = transfer?.visible(in:final.sample) ?? (boardWait ? final.sample.positionChanged(from:prior.sample)
-                                       : Self.changed(from:prior.sample,to:final.sample))
-        if !mutations.isEmpty {
-            unchanged=change ? nil : mutations
-            awaitingMove=change ? nil:transfer
-            awaitingChange=change ? nil:prior.sample
+        reconcile(final.sample)
+        let change = pending==nil
+        if !change {
+            receipt=(receipts+[Self.unverified]).joined(separator:", ")
+        } else if !mutations.isEmpty {
+            receipt=(receipts+["window changed"]).joined(separator:", ")
+        } else if wasPending {
+            receipt=(receipts+[receipt]).joined(separator:", ")
+        } else {
+            // Finding text is a wait result, never evidence of a mutation.
+            receipt=receipts.joined(separator:", ")
         }
-        receipt=(receipts+[change ? "window changed":"no change observed"]).joined(separator:", ")
         if let transfer {
             receipt=transfer.from+" to "+transfer.to+(change ? " verified" : " not verified. Inspect the current position and choose a different legal move.")
             if !change {receipt+=" no change observed"}
@@ -503,5 +680,13 @@ struct WindowActionReceipt:Encodable,Sendable {
         current=final
         return final
     }
-    var needsEvidence:Bool {awaitingChange != nil}
+    // Only an explicit user redirect starts another goal. Pausing, waiting
+    // and changing the planner's proposed batch do not reset verification.
+    func beginNewGoal() throws {
+        guard !busy else {throw WindowPlanError.inUse}
+        pending=nil
+        verifiedPressCount=0
+        receipt=""
+    }
+    var needsEvidence:Bool {pending != nil}
 }

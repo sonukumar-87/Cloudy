@@ -1,8 +1,8 @@
 // Exercise the local page using Chrome without sending content off the Mac.
 const assert = require('node:assert/strict');
-const {chromium}=require('../.build/site-test/node_modules/playwright-core');
+const {chromium}=require(require.resolve('playwright-core', {paths:[__dirname,require('node:path').resolve(__dirname,'../.build/site-test')]}));
 const fs=require('node:fs'),path=require('node:path'), {pathToFileURL}=require('node:url');
-const out=path.resolve(__dirname,'../.build/WebReview');
+const out=path.resolve(process.env.CLOUDY_TEST_OUTPUT || path.join(__dirname,'../.build/WebReview'));
 fs.mkdirSync(path.join(out,'tmp'),{recursive:true});
 process.env.TMPDIR=path.join(out,'tmp');
 (async()=>{

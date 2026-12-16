@@ -8,7 +8,7 @@ import AssistantScreenText
 @testable import AssistantCore
 @testable import DesktopAssistant
 
-private final class PlannerMemoryDefaults: UserDefaults {
+final class PlannerMemoryDefaults: UserDefaults {
     private var values = [String:Data]()
     override func data(forKey key:String) -> Data? { values[key] }
     override func set(_ value:Any?,forKey key:String) { values[key] = value as? Data }
@@ -95,6 +95,108 @@ private final class PlannerMemoryDefaults: UserDefaults {
     private func button(_ label:String="Indigo",role:String="AXButton",state:String="AXPress",
                         path:String="1.2",bounds:CGRect?=CGRect(x:-960,y:10,width:60,height:50))->WindowText.Node {
         .init(path:path,role:role,label:label,state:state,bounds:bounds)
+    }
+
+    @Test func repeatUsesTheFirstRealObservationWithoutAnotherCapture() async throws {
+        try await usingStore { store in
+            let world=SimulatedDesktop()
+            let target=try await SimulatedDesktop().observe().ax.lease
+            var calls=0
+            let loop=AgentLoop(world:world,store:store,limit:2) { _,_,emit in
+                calls+=1
+                emit("finish [answer] Example\n",1)
+                return nil
+            }
+            let result=try await loop.run("What is the current label?",spoken:true,repeatingTarget:target)
+            #expect(loop.firstRecipient==target)
+            #expect(world.frames==1)
+            #expect(calls==1)
+            #expect(result.answer=="Example")
+        }
+    }
+
+    @Test func changedWindowAtCaptureAbandonsRepeatBeforePlanning() async {
+        await usingStore { store in
+            let world=SimulatedDesktop()
+            let target=FocusLease(pid:89,window:33,bounds:CGRect(x:-1000,y:0,width:1000,height:800),focus:2)
+            let loop=AgentLoop(world:world,store:store,limit:2) { _,_,_ in
+                Issue.record("A replacement window was sent to the planner.")
+                return nil
+            }
+            do {
+                _=try await loop.run("Repeat the task",spoken:true,repeatingTarget:target)
+                Issue.record("The stale repeat was accepted.")
+            } catch WindowPlanError.expired {} catch {Issue.record("Unexpected error \(error)")}
+            #expect(loop.firstRecipient==nil)
+            #expect(world.frames==1)
+            #expect(world.performed.isEmpty)
+        }
+    }
+
+    @Test func repeatBindingSurvivesRetriesAndReadOnlyFrames() async throws {
+        try await usingStore { store in
+            let target=try await SimulatedDesktop().observe().ax.lease
+            for first in ["broken","inspect\n","unsupported"] {
+                try #require(store.set("agent","gpt-6.1-terra"))
+                let world=SimulatedDesktop()
+                world.beforeObservation={if $0.frames==2 {$0.windowID=2}}
+                var calls=0
+                let loop=AgentLoop(world:world,store:store,limit:3) { _,_,emit in
+                    calls+=1
+                    if calls==1,first=="unsupported" {throw ComposerFailure.unsupported}
+                    emit(calls==1 ? first : calls==2 ? "press right\ninspect\n" : "finish [answer] Other\n",0)
+                    return nil
+                }
+                await #expect(throws:WindowPlanError.expired) {
+                    try await loop.run("Repeat the task",spoken:true,repeatingTarget:target)
+                }
+                #expect(calls==1 && world.frames==2 && world.performed.isEmpty)
+                #expect(loop.firstRecipient==target)
+            }
+        }
+    }
+
+    @Test func repeatBindingSurvivesPauseButAllowsDeliveredFocusChange() async throws {
+        try await usingStore { store in
+            let target=try await SimulatedDesktop().observe().ax.lease
+            let world=SimulatedDesktop()
+            let paused=AgentLoop(world:world,store:store) { _,_,emit in emit("stop\n",0);return nil }
+            await #expect(throws:AgentFailure.paused) {
+                try await paused.run("Repeat the task",spoken:true,repeatingTarget:target)
+            }
+            world.windowID=2
+            let resumed=AgentLoop(world:world,store:store) { _,_,emit in emit("finish [answer] Other\n",0);return nil }
+            resumed.checkpoint=paused.checkpoint
+            await #expect(throws:WindowPlanError.expired) {try await resumed.run("Repeat the task",spoken:true)}
+            #expect(resumed.callCount==0 && world.performed.isEmpty)
+
+            let delivered=SimulatedDesktop()
+            delivered.afterCommand={_,desktop in desktop.windowID=2}
+            let allowed=AgentLoop(world:delivered,store:store,limit:2) { _,_,emit in
+                emit(delivered.frames==1 ? "press right\ninspect\n" : "finish [answer] Read\n",0)
+                return nil
+            }
+            let result=try await allowed.run("Move right",spoken:true,repeatingTarget:target)
+            #expect(result.answer=="Read" && delivered.performed.count==1 && delivered.frames==2)
+        }
+    }
+
+    @Test func terminalPlannerErrorsPreserveReasonAndSpendOneAttempt() async {
+        await usingStore { store in
+            @MainActor func check<E:Error & Equatable>(_ error:E) async {
+                let world=SimulatedDesktop()
+                let loop=AgentLoop(world:world,store:store,limit:1) { _,_,_ in throw error }
+                await #expect(throws:error) {try await loop.run("Describe the label",spoken:false)}
+                #expect(world.frames==1 && loop.callCount==1 && world.performed.isEmpty)
+            }
+            for error in [ComposerFailure.model,.limited,.tooLarge,.quota,.invalid] {await check(error)}
+            for error in [CompatibleEndpoint.Failure.request,.endpoint,.access,.localAccess,.localKey,.limited,.tooLarge] {
+                await check(error)
+            }
+            await check(WindowPlanError.localOnly)
+            await check(WindowPlanError.missing)
+            await check(CodexFailure.model)
+        }
     }
 
     @Test func managedExactButtonSkipsChoiceButStillObservesAndVerifies() async throws {
@@ -564,6 +666,22 @@ private final class PlannerMemoryDefaults: UserDefaults {
             #expect(snapshot.motionNote.isEmpty)
         }
     }
+    @Test func userEffortIsCapturedOnceAndAutomaticRemainsFast() async throws {
+        try await usingStore {store in
+            #expect(store.set("effort","High"))
+            let world=SimulatedDesktop()
+            var choices=[String]()
+            let loop=AgentLoop(world:world,store:store) {_,input,emit in
+                choices.append(input.effort ?? "")
+                emit(world.frames == 1 ? "click\\ninspect\\n" : "finish Done",1)
+                return nil
+            }
+            #expect(store.set("effort","Automatic"))
+            _ = try await loop.run("View a control",spoken:true)
+            #expect(choices == ["high","high"])
+        }
+    }
+
     @Test func lowestSupportedOrdinaryEffortIsChosenOnTheFirstCall() async throws {
         try await usingStore { store in
             let world = SimulatedDesktop()
@@ -1044,6 +1162,33 @@ private final class PlannerMemoryDefaults: UserDefaults {
                 #expect(dispatchedOn == [1,2,2])
                 #expect(world.performed.dropFirst().first?.points.first == CGPoint(x:200,y:100))
             }
+        }
+    }
+
+    @Test func recaptureAfterRepeatedKeysUsesTheReplacementObservation() async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            // Frame two has the same receipt as frame one. The 85 ms recheck
+            // replaces it with frame three, which stays unchanged on readback.
+            world.beforeObservation = { desktop in
+                desktop.unchanged=true
+                desktop.fixedLabel=desktop.frames<3 ? "First":"Replacement"
+            }
+            var frames=[Int]()
+            let loop=AgentLoop(world:world,store:store,limit:3) { _,input,emit in
+                frames.append(world.frames)
+                if frames.count<3 {
+                    emit("press a\n",0)
+                    emit("press right\ninspect\n",1)
+                } else {
+                    #expect(input.text.contains("No change in the picture or AX state"))
+                    emit("finish [blocked] No visible change\n",0)
+                }
+                return nil
+            }
+            let result=try await loop.run("Apply the keys",spoken:false)
+            #expect(result.outcome == .blocked && frames == [1,3,5])
+            #expect(world.performed.map(\.name) == ["a","right","a","right"])
         }
     }
 

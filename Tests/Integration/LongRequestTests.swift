@@ -169,6 +169,47 @@ import AssistantControl
         #expect(cuts.count==2 && cuts.last==61*16000+LiveSpeechGate.pauseSamples && gate.idle)
     }
 
+    @Test(arguments:[0.018,0.020])
+    func elevatedRoomEndsBeforeFirstSplitAndKeepsSoftOnset(ambient:Double) {
+        var levels=SpeechLevels(),gate=LiveSpeechGate(),cursor=0
+        var cuts=[Int]()
+        func feed(_ rms:Double,until limit:Int) {
+            while cursor<limit {
+                let end=min(limit,cursor+gate.windowSamples)
+                let level=levels.observe(rms,samples:end-cursor,activity:gate)
+                if case .quiet(_,true)=gate.hear(level.signal,samples:cursor..<end) {cuts.append(end)}
+                cursor=end
+            }
+        }
+        // A blank first part at 10.5 s would poison the entire final.
+        for end in stride(from:8_800,through:158_400,by:8_800) {
+            feed(ambient,until:end)
+            if gate.confirmed {gate.emptyPreview(endingAt:end)}
+        }
+        feed(ambient,until:168_000)
+        #expect(gate.idle && cuts.count==1 && (cuts.first ?? 168_000)<168_000)
+        feed(0.025,until:179_200) // 700 ms, longer than decoder pre-roll.
+        #expect(gate.latestStart==168_000 && gate.speaking==2)
+        feed(0.050,until:216_000)
+        gate.noteCaption("Open Notes",endingAt:cursor)
+        gate.offerFinish(true,for:2)
+        #expect(gate.finishOption != nil)
+        feed(ambient,until:240_000)
+        #expect(cuts.count==2 && cuts.last==216_000+LiveSpeechGate.pauseSamples && gate.idle)
+    }
+
+    @Test func emptyGuessesCannotEraseAnEarlierChangeInLevel() {
+        var levels=SpeechLevels(),gate=LiveSpeechGate()
+        for start in stride(from:0,to:168_000,by:160) {
+            // A quiet prefix followed by a steady band could still be speech.
+            let rms=start<8_000 ? 0.012:0.020
+            let level=levels.observe(rms,samples:160,activity:gate)
+            _=gate.hear(level.signal,samples:start..<(start+160))
+            if (start+160).isMultiple(of:8_800) {gate.emptyPreview(endingAt:start+160)}
+        }
+        #expect(gate.repeatedEmpty && gate.speaking==1 && gate.latestStart==0 && gate.signalEnd==168_000)
+    }
+
     @Test(arguments:[false,true])
     func quietWordsAndSlowDecodersNeverCountAsEmpty(didSpeak:Bool) {
         var gate=LiveSpeechGate()

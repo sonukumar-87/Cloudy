@@ -6,11 +6,18 @@ import Observation
 /// Each background window is bound to its own independently chosen planner.
 /// MCP clients use the same window operations, never the app's model keys.
 @MainActor @Observable final class AgentHub {
+    let activity = RecentWork()
+    let codexAccess = CodexAvailability()
     let profiles:AgentProfiles
     let store:SettingsStore
     let owner:UUID
     var openPanel=0
-    var pinned:WindowWorkspace.Choice?
+    @ObservationIgnored var onPinLost:(()->Void)?
+    var pinned:WindowWorkspace.Choice? {
+        didSet {
+            if let oldValue,oldValue != pinned {onPinLost?()}
+        }
+    }
     // An automatic job is a voice-control target, never a permanent pin. A
     // second, unrelated request must not replace a running background task.
     private(set) weak var latestAutomatic:WindowAgent?
@@ -44,6 +51,9 @@ import Observation
     @ObservationIgnored private let directory:URL
     @ObservationIgnored private let factory:(WindowWorkspace.Choice)->any WindowSurface
     var onChange:()->Void={}
+    // Revoke dependent work synchronously, before completion waiters resume.
+    // A nil ID stops all window work, including target resolution.
+    @ObservationIgnored var onWindowStop:((UUID?)->Void)?
     var running:Int {tasks.filter(\.active).count}
     private(set) var watchMotion:Bool
     var route:AgentRoute {AgentRoute(store:store,profiles:profiles,custom:profiles.selected)}
@@ -64,6 +74,7 @@ import Observation
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Cloudy")
         self.directory=directory ?? root.appendingPathComponent("AgentSessions")
         watchMotion=UserDefaults.standard.bool(forKey:"Cloudy.motionContext."+store.profile.uuidString)
+        self.profiles.speechSettings = store
         let applicationKey=NSWorkspace.applicationUserInfoKey
         exitObserver=NSWorkspace.shared.notificationCenter.addObserver(
             forName:NSWorkspace.didTerminateApplicationNotification,object:nil,queue:.main
@@ -166,8 +177,19 @@ import Observation
         if restrictedMode {(surface as? WindowMenuSurface)?.excludeApplicationMenus()}
         let task=WindowAgent(target:target,surface:surface,provider:name,profileID:profile,external:external,
                              automatic:automatic,vision:vision,limit:Int(Double(store.value("steps")) ?? 100))
-        task.ended={ [weak self] in
-            guard let self else {return}
+        activity.begin(task.id, external ? .shared : .window)
+        task.pauseChanged={ [weak activity, id=task.id] paused in
+            activity?.pauseWindow(id,paused:paused)
+        }
+        task.ended={ [weak self, weak task] in
+            guard let self, let task else {return}
+            let result:RecentWork.State
+            if task.conclusion == .ask {result = .question}
+            else if task.status == "Stopped" {result = .stopped}
+            else if task.complete {result = .finished}
+            else {result = .failed}
+            if !task.complete && task.conclusion != .ask {onWindowStop?(task.id)}
+            activity.finish(task.id,result,steps:task.steps,calls:task.calls)
             if !tasks.contains(where:{$0.external && $0.active}) {bridge?.stop();bridge=nil}
             onChange()
         }
@@ -280,6 +302,8 @@ import Observation
         tasks.removeAll{$0.id==job.id}
     }
     func shutdown() {
+        onWindowStop?(nil)
+        latestAutomatic=nil
         pinned=nil
         for task in tasks {task.stop()}
         bridge?.stop()
@@ -300,6 +324,32 @@ struct WindowDispatch {
     private var browser:NativeShortcut.Host?
     private static let backgroundPhrases=[["in","the","background"],["in","background"],["while","i","work"],
                                           ["while","i","keep","working"],["without","taking","over"],["as","a","background","task"]]
+
+    private static func command(_ words:[String])->[String] {
+        guard let suffix=backgroundPhrases.first(where:{words.suffix($0.count).elementsEqual($0)}) else {return words}
+        return Array(words.dropLast(suffix.count))
+    }
+    static func shortcut(_ text:String)->NativeShortcut.Request? {
+        guard let words=NativeShortcut.words(text) else {return nil}
+        return NativeShortcut.request(command(words).joined(separator:" "))
+    }
+
+    // A correction may carry over only a proven New Tab action. Keep a
+    // missing or unsupported destination on the window path to fail closed.
+    static func correctedTab(_ text:String,previous:String)->String? {
+        let instruction=SpokenInstruction(text)
+        guard instruction.correction || instruction.body.last=="instead",
+              !instruction.reported,let tokens=NativeShortcut.words(text),
+              tokens.suffix(instruction.body.count).elementsEqual(instruction.body) else {return nil}
+        var words=instruction.body
+        if words.last=="instead" {words.removeLast()}
+        let goal=words.joined(separator:" ")
+        if let action=shortcut(goal) {return action.action == .newTab && action.app != nil ? goal:nil}
+        guard shortcut(previous)?.action == .newTab else {return nil}
+        if ["in","on"].contains(words.first) {return goal+" open a new tab"}
+        guard let i=words.firstIndex(of:"in"),NativeShortcut.parse(Array(words[..<i])) == .newTab else {return nil}
+        return goal
+    }
 
     // Only infer a destination from an explicit app qualifier. A reference
     // to text, a document title or the name of the front app isn't enough.
@@ -415,12 +465,8 @@ struct WindowDispatch {
               !Self.contains(words,["on","my","desktop"]) else {return nil}
         let addressWords=NativeShortcut.words(text) ?? Self.tokens(text.split(whereSeparator:\.isWhitespace))
         let requested=Self.backgroundPhrases.contains { Self.contains(addressWords,$0) }
-        var commandWords=addressWords[...]
-        if let suffix=Self.backgroundPhrases.first(where:{commandWords.suffix($0.count).elementsEqual($0)}) {
-            commandWords=commandWords.dropLast(suffix.count)
-        }
-        self.addressWords=Array(commandWords)
-        if (automatic || requested),let shortcut=NativeShortcut.request(commandWords.joined(separator:" ")),shortcut.action == .newTab,
+        self.addressWords=Self.command(addressWords)
+        if (automatic || requested),let shortcut=NativeShortcut.request(self.addressWords.joined(separator:" ")),shortcut.action == .newTab,
            let host=shortcut.app,host.browser {browser=host}
         var installed:URL?
         // "Play <installed game>" should have its own agent. Music,

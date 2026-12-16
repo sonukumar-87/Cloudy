@@ -97,11 +97,17 @@ enum NativeShortcut: Equatable {
             default:return .italic
             }
         }
+        // Only consume the optional article after a complete navigation prefix.
+        var tab=words[...]
+        if tab.starts(with:["go","to"]) || tab.starts(with:["switch","to"]) {
+            tab=tab.dropFirst(2)
+            if tab.first=="the" {tab=tab.dropFirst()}
+        }
+        if tab.elementsEqual(["next","tab"]) {return .nextTab}
+        if tab.elementsEqual(["previous","tab"]) {return .previousTab}
         switch words.joined(separator:" ") {
         case "new tab":return .newTab
         case "close tab","close this tab","close the tab","close the current tab":return .closeTab
-        case "next tab","go to the next tab","switch to the next tab":return .nextTab
-        case "previous tab","go to the previous tab","switch to the previous tab":return .previousTab
         case "go back":return .back
         case "go forward":return .forward
         case "zoom in","zoom in once","increase page zoom":return .zoomIn
@@ -244,9 +250,23 @@ enum NativeShortcut: Equatable {
                          retry:() async throws -> LiveMenu.Catalog) async throws
         -> (catalog:[LiveMenu.Item],observed:LiveMenu.Item?) {
         try Task.checkCancellation()
+        // Only this verified browser path may interpret File > Open Location
+        // as the address bar. Keep it out of the general menu and speech grammar.
+        func candidates(_ scan:LiveMenu.Catalog) throws -> [Int] {
+            var matches=LiveMenu.indices(of:self,in:scan.items,pid:pid)
+            if self == .location {
+                for (i,item) in scan.items.enumerated() where item.pid==pid && item.offered {
+                    if ["open location","open location…","open location..."].contains(item.label.lowercased()) {
+                        guard item.path.count==2,item.path.first=="File" else {throw InstantCommand.Fallback.needsAgent}
+                        matches.append(i)
+                    }
+                }
+            }
+            return matches
+        }
         var scan=first
         if !first.complete {
-            let matches=LiveMenu.indices(of:self,in:first.items,pid:pid)
+            let matches=try candidates(first)
             guard matches.count<=1 else {throw InstantCommand.Fallback.needsAgent}
             scan=try await retry()
             try Task.checkCancellation()
@@ -255,11 +275,21 @@ enum NativeShortcut: Equatable {
             }
         }
         guard scan.complete else {throw InstantCommand.Fallback.needsAgent}
-        if let index=LiveMenu.index(of:self,in:scan.items,pid:pid) {
-            guard !scan.items[index].checked else {throw InstantCommand.Fallback.needsAgent}
-            return (scan.items,scan.items[index])
+        let matches=try candidates(scan)
+        guard matches.count<=1 else {throw InstantCommand.Fallback.needsAgent}
+        if let index=matches.first {
+            let item=scan.items[index]
+            guard !item.checked else {throw InstantCommand.Fallback.needsAgent}
+            if self == .location {
+                // The scan counts every enabled binding, including those whose
+                // titles are private. A second owner rules out this shortcut.
+                guard let key=item.binding,scan.bindings.filter(key.conflicts)==[key],
+                      LiveMenu.unambiguous(item,in:scan.items,complete:scan.complete)
+                else {throw InstantCommand.Fallback.needsAgent}
+            }
+            return (scan.items,item)
         }
-        guard scan.defaultAvailable(self,pid:pid) else {throw InstantCommand.Fallback.needsAgent}
+        guard self != .location,scan.defaultAvailable(self,pid:pid) else {throw InstantCommand.Fallback.needsAgent}
         return (scan.items,nil)
     }
 

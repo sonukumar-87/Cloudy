@@ -9,6 +9,33 @@ import AssistantControl
 @testable import DesktopAssistant
 
 @MainActor struct DictationTurnTests {
+    @Test func automaticKeepsItsPickerIdentityAndLanguageControl() {
+        let en=Locale(identifier:"en_US"),fr=Locale(identifier:"fr_FR")
+        let automatic=LocalVoiceSelection("automatic",locale:en,installed:true)
+        #expect(automatic.choice == .automatic)
+        #expect(automatic.decoder == .parakeet)
+        #expect(automatic.showsLanguage)
+        #expect(LocalVoiceSelection("automatic",locale:fr,installed:true).decoder == .apple)
+        #expect(LocalVoiceSelection("",locale:en,installed:false).decoder == .apple)
+        #expect(LocalVoiceSelection("apple",locale:en,installed:true).decoder == .apple)
+        let pinned=LocalVoiceSelection("parakeet",locale:fr,installed:false)
+        #expect(pinned.decoder == .parakeet)
+        #expect(!pinned.showsLanguage)
+    }
+
+    @Test func recognitionSummaryFollowsInstalledDecoderAndFlagsLanguageChanges() {
+        let fr=Locale(identifier:"fr_FR"),en=Locale(identifier:"en_US")
+        let fallback=VoiceCaption.selectRecognition(locale:fr,dictation:[en],speech:[],dictationMatch:nil,speechMatch:nil)
+        #expect(fallback?.changesLanguage(from:fr) == true)
+        #expect(fallback?.summary(for:fr).contains("instead") == true)
+        #expect(fallback?.title.hasPrefix("Apple Dictation · ") == true)
+        let same=VoiceCaption.selectRecognition(locale:fr,dictation:[en],speech:[fr],dictationMatch:nil,speechMatch:nil)
+        #expect(same?.title.hasPrefix("Apple Speech · ") == true)
+        #expect(same?.changesLanguage(from:Locale(identifier:"fr_CA")) == false)
+        #expect(same?.summary(for:fr).contains("instead") == false)
+        #expect(VoiceCaption.selectRecognition(locale:fr,dictation:[],speech:[],dictationMatch:nil,speechMatch:nil) == nil)
+    }
+
     @Test func installedLocaleBeatsAnEquivalentAcrossModels() {
         let us=Locale(identifier:"en_US"),india=Locale(identifier:"en_IN")
         for requested in [india,Locale(identifier:"en_US@rg=inzzzz")] {
@@ -386,6 +413,139 @@ import AssistantControl
     private func level(_ samples:Int,_ value:Int16=655) -> Data {
         Array(repeating:value.littleEndian,count:samples).withUnsafeBytes {Data($0)}
     }
+    private func bind(_ voice:VoiceSession,to session:ComposerSession,store:SettingsStore) {
+        _=store.set("spokenStatus","0")
+        session.canRecord={true}
+        session.mode = .recording
+        session.bindLiveVoice(voice,store:store,reference:nil)
+        voice.onWords={ [weak session,weak voice] turn,text in
+            session?.acceptLocalFinal(text,turn:turn,store:store,accepted:voice?.acceptedDirective)
+        }
+        voice.personalSpeech={_ in false}
+        voice.onBarge={}
+    }
+    @Test(arguments:["miss","mismatch","retry","unbind"])
+    func completionDoesNotHideTheNextSpeakerMiss(followUp:String) async throws {
+        try await AgentLoopTests().usingStore {store in
+            let world=SimulatedDesktop()
+            let session=ComposerSession(respond:{_,_,emit in
+                emit(world.frames==1 ? "move 340,550\n" : "finish Moved",0)
+                return nil
+            })
+            session.injectedWorld=world
+            let voice=VoiceSession()
+            bind(voice,to:session,store:store)
+            defer {session.unbindLiveVoice()}
+            let owner=try #require(VoiceVector([1]+[Float](repeating:0,count:255)))
+            let features=VoiceFeatures(whole:owner,leading:owner,trailing:owner,seconds:2)
+            voice.receiveCaption("Move the pointer to the middle of the screen",final:true,features:features)
+            await session.waitForTask()
+            try #require(world.performed.count==1 && session.mode == .recording)
+            try #require(session.voiceFocusTitle=="Session voice" && session.controlHint=="Moved")
+            session.draft="Parked draft"
+            // No usable speaker evidence on the short second final.
+            voice.receiveCaption("Undo",final:true)
+            #expect(session.queuedSpeech.isEmpty && session.controlHint=="Moved")
+            if followUp=="mismatch" {
+                let other=try #require(VoiceVector([0,1]+[Float](repeating:0,count:254)))
+                voice.receiveCaption("Cloudy, open Notes",final:true,
+                                     features:VoiceFeatures(whole:other,leading:other,trailing:other,seconds:2))
+                #expect(session.queuedSpeech.isEmpty && session.controlHint=="Moved")
+            } else if followUp=="retry" {
+                voice.receiveCaption("Undo the last change",final:true,features:features)
+                #expect(session.queuedSpeech==["Undo the last change"])
+            } else if followUp=="unbind" {session.unbindLiveVoice()}
+            session.expireControlHint()
+            let expected=["miss":"Couldn’t hear clearly","mismatch":"Voice didn’t match"]
+            #expect(session.controlHint==expected[followUp])
+            session.expireControlHint()
+            #expect(session.controlHint==nil && world.performed.count==1)
+        }
+    }
+
+    private func attachDecoder(to voice:VoiceSession) -> VoiceCaption {
+        let caption=VoiceCaption(engine:.parakeet,injected:LocalCaptionStream(decode:{_ in ""}))
+        voice.start(sample:VoiceSample(rate:16000),prepared:caption,permitted:{true})
+        return caption
+    }
+
+    // Use the real decoder callbacks and numeric pause boundaries. Deliver
+    // all three cuts in one actor turn so the first check cannot finish early.
+    @Test func emptyMiddleWaitsForEarlierFinalBeforeAcceptingTheSuffix() async throws {
+        try await AgentLoopTests().usingStore {store in
+            let fixture=PacketFixture(),voice=fixture.voice
+            let session=ComposerSession()
+            session.draft="Parked draft"
+            bind(voice,to:session,store:store)
+            defer {session.unbindLiveVoice()}
+            let caption=attachDecoder(to:voice)
+            for _ in 1...3 {fixture.feed(level(8000)+level(4720,0))}
+            try #require(fixture.pauses.count==3)
+            session.conversationNow={ [now=ContinuousClock.now] in now }
+            caption.update("Draft the",true,nil,fixture.pauses[0])
+            caption.empty(fixture.pauses[1])
+            caption.update("Friday",true,nil,fixture.pauses[2])
+            await voice.waitForCaptions()
+            #expect(session.queuedSpeech.isEmpty && session.liveText.isEmpty)
+            #expect(session.controlHint=="Missed part. Repeat the request.")
+            voice.receiveCaption("Draft the invitation for Friday",final:true)
+            #expect(session.queuedSpeech==["Draft the invitation for Friday"])
+        }
+    }
+
+    @Test func keyReleaseDrainsFinalAddedByDeliveryBeforeFinishing() async throws {
+        let fixture=PacketFixture(),voice=fixture.voice
+        let caption=attachDecoder(to:voice)
+        defer {voice.stop()}
+        var delivered=[Int]()
+        voice.personalSpeech={_ in false}
+        for _ in 1...3 {fixture.feed(level(8000)+level(4720,0))}
+        let cuts=fixture.pauses
+        try #require(cuts.count==3)
+        voice.onWords={ [weak caption] id,_ in
+            delivered.append(id)
+            if id<3 {caption?.update("Open Calendar",true,nil,cuts[id])}
+        }
+        caption.update("Open Notes",true,nil,cuts[0])
+        await voice.waitForCaptions()
+        #expect(delivered==[1,2,3])
+    }
+
+    @Test func emptyFinalsRespectNewerPreviewAndInputReplacement() async throws {
+        let fixture=PacketFixture(),voice=fixture.voice
+        let caption=attachDecoder(to:voice)
+        defer {voice.stop()}
+        var events=[String](),holds=[Bool]()
+        voice.personalSpeech={_ in false}
+        voice.onWords={_,text in events.append(text)}
+        voice.onEmptyResult={events.append("miss")}
+        voice.holdChanged={holds.append($0)}
+        for _ in 1...5 {fixture.feed(level(8000)+level(4720,0))}
+        try #require(fixture.pauses.count==5)
+        let cuts=fixture.pauses
+        caption.update("Open Notes",true,nil,cuts[0])
+        caption.empty(cuts[1])
+        caption.empty(cuts[2])
+        caption.update("Actually",false,nil,cuts[4])
+        await voice.waitForCaptions()
+        #expect(events==["Open Notes","miss","miss"] && holds==[true])
+        // With no pending final, an empty callback remains synchronous.
+        caption.empty(cuts[3])
+        #expect(events.count==4 && holds==[true])
+        caption.empty(cuts[4])
+        #expect(events.count==5 && holds==[true,false])
+
+        // A stop or input switch from inside a final invalidates the rest
+        // of that decoder's pending results, including a trailing miss.
+        for _ in 1...2 {fixture.feed(level(8000)+level(4720,0))}
+        try #require(fixture.pauses.count==7)
+        voice.onWords={ [weak voice] _,text in events.append(text);voice?.suspendInput() }
+        caption.update("Switch",true,nil,fixture.pauses[5])
+        caption.empty(fixture.pauses[6])
+        await voice.waitForCaptions()
+        #expect(events==["Open Notes","miss","miss","miss","miss","Switch"])
+    }
+
     @Test func packetNoiseCannotAccumulateAnOnsetOrSuppressValidWords() {
         let isolated=level(320)+level(7680,0)
         var sparse=Data()

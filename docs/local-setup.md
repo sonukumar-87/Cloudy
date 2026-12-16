@@ -32,6 +32,12 @@ Rerun the same `--download` command to repair missing or mismatched files. Each 
 
 [Cloudy’s local server manager](../App/LocalModelServer.swift) looks beside the app in `Build`. The launcher requires Metal and `/usr/bin/sandbox-exec`. It runs `cloudy-qwen` offline on `127.0.0.1:18473` and denies outbound connections. Other local processes can use that port without authentication. The offline file check cannot test port availability, macOS execution permissions beyond executable bits, or model responses.
 
+### Which engine runs Qwen?
+
+The [built-in launcher](../tools/local-models/start) starts llama.cpp’s `llama-server`. Both Qwen variants request the Apple GPU through Metal (`--device MTL0 --gpu-layers all`) and turn on Flash Attention (`--flash-attn on`). You don’t need to install a separate inference app. An existing local server is a different option in Settings.
+
+Qwen plans the task. [Speech recognition](../CLOUDY.md#choose-how-cloudy-listens) turns your words into text. Changing the Qwen model won’t change how Cloudy hears you.
+
 ## Choosing a model in Cloudy
 
 On this project build, Settings → Agents → Models includes a download button for the base model, runtime and Stockfish when missing. It runs the installer above. The same package can be set up with `tools/setup-local-models --download --with-stockfish`. Keep the app in the project’s Build directory. This flow depends on its adjacent tools and data and has not been validated as a standalone distribution.

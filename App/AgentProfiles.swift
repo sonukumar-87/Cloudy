@@ -61,11 +61,12 @@ struct AgentProfile: Identifiable, Codable, Equatable, Sendable {
 }
 
 private enum AgentProfileIssue: LocalizedError {
-    case invalidDetails, busy
+    case invalidDetails, busy, selected
 
     var errorDescription: String? {
         switch self {
         case .invalidDetails: "Enter an agent name and model ID. Keep the API key in the key field."
+        case .selected: "Choose another main bar model before removing this one."
         case .busy: "This agent is being updated. Try again in a moment."
         }
     }
@@ -78,7 +79,6 @@ final class AgentProfiles {
         var selectedID: UUID?
         var localHelperID: UUID?
         var localOnly: Bool?
-        var previousHost: UUID?
     }
 
     private let owner: UUID
@@ -86,7 +86,8 @@ final class AgentProfiles {
     private let storageKey: String
     private let includesLocalModel: Bool
     private let installed:[AgentProfile]
-    private var previousHost: UUID?
+    // The hub supplies the same live preferences used by Voice and request dispatch.
+    @ObservationIgnored var speechSettings: SettingsStore?
     private(set) var localOnly: Bool
     private let credentials: any AgentCredentialStore
     @ObservationIgnored private var lastRead: Data?
@@ -116,21 +117,46 @@ final class AgentProfiles {
         reloadIfChanged()
     }
 
-    func setLocalOnly(_ enabled:Bool) {
+    /// Policy-only changes keep the current planner whenever it is eligible.
+    /// A nil main-bar ID means OpenAI, so never infer it from a missing model.
+    @discardableResult
+    func setLocalOnly(_ enabled: Bool) -> Bool {
         reloadIfChanged()
-        guard enabled != localOnly else {return}
-        localOnly=enabled
-        if enabled {
-            selectOnDevice()
-        } else if selected?.managedQwen == true {
-            selectedID=entries.first { $0.id==previousHost && !$0.runsLocally && $0.vision }?.id
+        guard enabled != localOnly else { return true }
+        guard enabled || selected != nil else { return false }
+        return commitSelection(selectedID, localOnly: enabled)
+    }
+
+    /// Resolve an explicit setup choice against the latest exact profile before
+    /// changing either policy or speech. Nil here explicitly selects OpenAI.
+    func choose(_ model: AgentProfile?, localOnly enabled: Bool) -> Bool {
+        reloadIfChanged()
+        if let model {
+            guard entries.contains(model), model.vision, !updating.contains(model.id),
+                  !enabled || model.runsLocally else { return false }
+        } else if enabled { return false }
+        return commitSelection(model?.id, localOnly: enabled)
+    }
+
+    private func commitSelection(_ id: UUID?, localOnly enabled: Bool) -> Bool {
+        guard localOnly != enabled || selectedID != id else { return true }
+        if localOnly && !enabled {
+            // Clear both legacy and current paid routes while the local gate
+            // is still closed. Only a new choice in Voice can re-enable them.
+            guard let settings = speechSettings else { return false }
+            settings.reload()
+            guard settings.profile == owner,
+                  settings.set("speechInput", "On this Mac"),
+                  settings.set("speechReply", "On this Mac") else { return false }
         }
+        selectedID = id
+        localOnly = enabled
         persist()
+        return true
     }
 
     private func selectOnDevice() {
         if selected?.runsLocally == true && selected?.vision == true {return}
-        previousHost=selectedID
         selectedID=localHelpers.first(where:\.vision)?.id
     }
 
@@ -141,7 +167,6 @@ final class AgentProfiles {
         lastRead = data
         guard let data, let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) else {
             localOnly=includesLocalModel
-            previousHost=nil
             selectedID = includesLocalModel ? AgentProfile.onDevice.id : nil
             localHelperID = nil
             entries = installed
@@ -154,7 +179,6 @@ final class AgentProfiles {
         }
         entries.append(contentsOf:installed)
         localOnly=snapshot.localOnly ?? includesLocalModel
-        previousHost=snapshot.previousHost
         selectedID = entries.first { $0.id == snapshot.selectedID }?.id
         if localOnly {selectOnDevice()}
         localHelperID = localHelpers.first { $0.id == snapshot.localHelperID }?.id
@@ -163,7 +187,7 @@ final class AgentProfiles {
     private func persist() {
         if localOnly {selectOnDevice()}
         let snapshot = Snapshot(entries: entries.filter{!AgentProfile.reservedIDs.contains($0.id)}, selectedID: selectedID,
-                                localHelperID: localHelperID,localOnly:includesLocalModel ? localOnly:nil,previousHost:previousHost)
+                                localHelperID: localHelperID,localOnly:includesLocalModel ? localOnly:nil)
         if let data = try? JSONEncoder().encode(snapshot) {
             lastRead = data
             defaults.set(data, forKey: storageKey)
@@ -172,10 +196,10 @@ final class AgentProfiles {
 
     func select(_ id: UUID?) {
         reloadIfChanged()
+        if let id, updating.contains(id) { return }
         guard !localOnly || localHelpers.contains(where:{$0.id==id && $0.vision}) else {return}
         guard id != selectedID, id == nil || entries.contains(where: { $0.id == id }) else { return }
-        selectedID = id
-        persist()
+        _ = commitSelection(id, localOnly: localOnly)
     }
 
     /// Separate, explicit consent. Adding a loopback model never enables routing.
@@ -261,10 +285,12 @@ final class AgentProfiles {
         guard !AgentProfile.reservedIDs.contains(id) else {throw AgentProfileIssue.invalidDetails}
         guard updating.insert(id).inserted else { throw AgentProfileIssue.busy }
         defer { updating.remove(id) }
+        reloadIfChanged()
+        guard selectedID != id else { throw AgentProfileIssue.selected }
         if let previous = try savedBinding(id) { try await credentials.remove(previous) }
         reloadIfChanged()
         guard entries.contains(where: { $0.id == id }) else { return }
-        if selectedID == id { selectedID = nil }
+        guard selectedID != id else { throw AgentProfileIssue.selected }
         if localHelperID == id { localHelperID = nil }
         entries.removeAll { $0.id == id }
         persist()

@@ -149,8 +149,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             forName:NSWorkspace.willSleepNotification,object:nil,queue:.main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                if let session=self?.session,session.autoAsk || session.preparingVoice {session.suspendVoice()}
-                self?.session.hub?.shutdown()
+                self?.session.stopAll()
                 VoiceRecorder.discardStoppedEngine()
             }
         }
@@ -181,17 +180,25 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             if !session.autoAsk && !session.preparingVoice { display(time) }
         }
         shortcuts.onTalkStart = { [weak self] in
-            guard let self,session.acceptingHold else {return}
+            guard let self,session.acceptingHold else {return nil}
             if !session.busy && !session.autoAsk {reveal()}
             session.beginHeldSpeech(preferences)
+            return session.heldSpeechID
         }
-        shortcuts.onTalkEnd = { [weak self] in
-            guard let self else {return}
+        shortcuts.onTalkEnd = { [weak self] id in
+            guard let self,session.heldSpeechID==id else {return}
             session.endHeldSpeech(preferences)
         }
+        shortcuts.onTalkCancel = { [weak self] id in
+            guard let self else {return}
+            session.cancelHeldSpeech(id,store:preferences)
+        }
+        shortcuts.onEscapePending = { [weak self] in
+            guard let self else {return}
+            session.deferQueueForEscape(preferences)
+        }
         shortcuts.onEmergencyStop = { [weak self] in
-            self?.session.stop()
-            self?.session.hub?.shutdown()
+            self?.session.stopAll()
         }
         shortcuts.installEmergencyStop()
         session.fixPermission = { [weak self] item in
@@ -232,7 +239,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             shortcuts.panel.resizeForContent(session, preferences: preferences)
         }
         effects = NotificationCenter.default.addObserver(forName: .init("desktop.task.stop"), object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.session.hub?.shutdown();self?.session.stop() }
+            MainActor.assumeIsolated { self?.session.stopAll() }
         }
         helper.refresh()
         Task {
@@ -427,6 +434,16 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             session.notice = "Start live voice to create the microphone log."
         }
     }
+    // present() takes focus from the app a desktop task is controlling.
+    private var canPresentActivity: Bool {
+        !session.agentActive && !session.busy && !session.preparingVoice && !session.autoAsk
+    }
+    @objc private func recentActivity() {
+        guard canPresentActivity else { return }
+        present("activity","Recent Activity",size:.init(width:550,height:510),
+                view:RecentWorkView(work:session.activity, session:session))
+        windows["activity"]?.contentMinSize = .init(width:470,height:320)
+    }
     @objc private func voiceCheck() {
         guard !session.busy else { return }
         #if CLOUDY_MEASURE
@@ -449,6 +466,10 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         for item in menu.items where item.target === self {
+            if item.action == #selector(recentActivity) {
+                item.isHidden = !canPresentActivity
+                continue
+            }
             if item.action == #selector(dictate) {
                 item.isHidden = !session.allowsHostedRequests
                 continue
@@ -470,6 +491,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         menu.addItem(.separator())
         menu.addItem(item("Welcome and practice…", #selector(openTour)))
         menu.addItem(item("Agents & MCP…", #selector(agents)))
+        menu.addItem(item("Recent Activity…", #selector(recentActivity)))
         menu.addItem(item("Settings…", #selector(settings), ","))
         menu.addItem(item("Permissions…", #selector(permissions)))
         menu.addItem(.separator())

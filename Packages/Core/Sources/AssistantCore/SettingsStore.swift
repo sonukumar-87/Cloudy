@@ -68,6 +68,7 @@ public final class SettingsStore {
     public func allowed(_ option: String, for id: String) -> Bool {
         let defaults = ModelDefaults.current
         switch id {
+        case "agent", "voice", "transcribe": return ModelCatalog.matches(option,role:id)
         case "effort":
             if option == "Automatic" { return true }
             guard value("agent") == defaults.agent else { return false }

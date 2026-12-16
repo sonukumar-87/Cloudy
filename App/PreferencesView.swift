@@ -227,7 +227,7 @@ struct PreferencesView: View {
         let models = showOpenAI ? matchingRows(["agent","speed"]) : []
         let advanced = general ? matchingRows(hosted ? ["effort","customEffort","steps","localFast"] : ["steps","localFast"]) : []
         let mic = audio && matches("Voice microphone review access")
-        let ask = audio && matches("Voice live speech Parakeet GPT Live input output spoken reply replies OpenAI language recognition dictation English India Hands-free voice Ask after a pause auto ask focus match speaker require Cloudy name office background people learn my voice local keychain")
+        let ask = audio && matches("Voice Apple speech Automatic Parakeet GPT Live input output spoken reply replies Realtime System voice OpenAI API key language recognition dictation English India Hands-free voice Ask after a pause auto ask focus match speaker require Cloudy name office background people learn my voice local keychain")
         let transcription = audio && hosted ? matchingRows(["transcribe"]) : []
         let style = appearance ? matchingRows(["theme","compactTask","motionFX","effectSound"]) : []
         let placement = appearance ? matchingRows(["offset","motion"]) : []
@@ -286,7 +286,6 @@ struct PreferencesView: View {
                         if mic { microphoneRow }
                         if ask {
                             SetupVoiceView(session:session,store:store)
-                            if !session.usesLiveAPI(store) && !session.usesHostedVoice(store) {LiveRecognitionPreference(session:session)}
                             VoiceFocusView(session:session,profile:store.profile)
                             item("addressVoice")
                         }
@@ -688,45 +687,52 @@ enum LiveSpeechLocale {
     }
 }
 
-private struct LiveRecognitionPreference:View {
+/// Shared by Welcome and Voice settings. Keep the language control available
+/// in Automatic even when the English preference currently selects Parakeet.
+struct LiveRecognitionPreference:View {
     let session:ComposerSession
-    @AppStorage(LocalSpeechEngine.key) private var recognitionEngine=LocalSpeechEngine.automatic.rawValue
+    let usesApple:Bool
     @AppStorage(LiveSpeechLocale.key) private var selected=""
     @State private var choices:[VoiceCaption.Recognition]=[]
     @State private var current:VoiceCaption.Recognition?
-    @State private var loaded=false
+    @State private var loadedFor:Locale?
+    private var requested:Locale {LiveSpeechLocale.preferred(selected)}
     var body:some View {
-        if LocalSpeechEngine.resolved(recognitionEngine,locale:LiveSpeechLocale.preferred(selected),installed:LocalSpeechEngine.installed) == .apple {
         VStack(alignment:.leading,spacing:5) {
-            Picker("Apple language",selection:$selected) {
-                Text("Automatic").tag("")
+            Picker("Preferred language",selection:$selected) {
+                Text("Mac language").tag("")
                 if !selected.isEmpty && !choices.contains(where:{$0.locale.identifier==selected}) {
-                    Text("Unavailable · "+selected).tag(selected)
+                    Text(Locale.current.localizedString(forIdentifier:selected) ?? selected).tag(selected)
                 }
                 ForEach(choices,id:\.locale.identifier) { choice in
                     Text(choice.localeLabel).tag(choice.locale.identifier)
                 }
-            }.disabled(session.autoAsk || session.preparingVoice || !loaded)
+            }.disabled(!session.mayChangeVoiceInput || loadedFor != requested)
                 .accessibilityIdentifier("voice.liveLanguage")
-            if let current {
-                Text(current.modelLabel+" · "+current.localeLabel+" · On device")
-                    .font(.callout).foregroundStyle(.secondary)
-            } else if loaded {
-                Text("Install a speech language in macOS to use live voice.").font(.callout)
+            if usesApple {
+                if loadedFor != requested {
+                    Text("Checking installed languages…").font(.callout)
+                } else if let current {
+                    Text(current.summary(for:requested)).font(.callout)
+                        .foregroundStyle(current.changesLanguage(from:requested) ? Color.primary : Color.secondary)
+                        .fixedSize(horizontal:false,vertical:true)
+                } else {
+                    Text(choices.isEmpty ? "Install a speech language in macOS to use Apple recognition." :
+                         "No matching Apple speech model. Choose an installed language.").font(.callout)
+                }
             }
         }
-        .task(id:selected) {
-            let locale=LiveSpeechLocale.preferred(selected)
+        .task(id:requested) {
+            let locale=requested
             let dictation=await DictationTranscriber.installedLocales
             let speech=await SpeechTranscriber.installedLocales
-            let available=Set(dictation+speech)
-            let resolved=await VoiceCaption.installedRecognition(locale:locale)
-            guard !Task.isCancelled else {return}
-            choices=available.map {VoiceCaption.Recognition(model:dictation.contains($0) ? .dictation:.speech,locale:$0)}
-                .sorted{$0.localeLabel.localizedStandardCompare($1.localeLabel) == .orderedAscending}
+            let resolved=await VoiceCaption.installedRecognition(locale:locale,dictation:dictation,speech:speech)
+            guard !Task.isCancelled,locale == requested else {return}
+            choices=Set(dictation+speech).map {
+                VoiceCaption.Recognition(model:dictation.contains($0) ? .dictation:.speech,locale:$0)
+            }.sorted{$0.localeLabel.localizedStandardCompare($1.localeLabel) == .orderedAscending}
             current=resolved
-            loaded=true
-        }
+            loadedFor=locale
         }
     }
 }

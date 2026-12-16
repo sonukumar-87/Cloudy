@@ -1,6 +1,7 @@
 import AppKit
 import AssistantCore
 import AssistantControl
+import AssistantScreenText
 
 @MainActor enum MacActions {
     struct Result {
@@ -8,7 +9,11 @@ import AssistantControl
         let problem:Bool
         let chromePID:pid_t?
         let canHighlight:Bool
-        init(_ title:String, problem:Bool = false, chromePID:pid_t? = nil, canHighlight:Bool = false) {
+        // The lease is already needed for delivery. It is never persisted.
+        var deliveredTo:FocusLease?
+        init(_ title:String, problem:Bool = false, chromePID:pid_t? = nil, canHighlight:Bool = false,
+             deliveredTo:FocusLease? = nil) {
+            self.deliveredTo = deliveredTo
             self.title = title; self.problem = problem; self.chromePID = chromePID
             self.canHighlight = canHighlight
         }

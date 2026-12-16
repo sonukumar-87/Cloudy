@@ -122,6 +122,7 @@ final class SpeechPipe:@unchecked Sendable {
     private let decode:Decode
     private let shutdown:()->Void
     private var work:Task<Void,Never>?
+    private var failureTask:Task<Void,Never>?
     private var requests:[Job]=[]
     private var running=false,loaded=false
     private var start:Int?,onset=0,through=0,lastPreview=0,id=0
@@ -140,6 +141,8 @@ final class SpeechPipe:@unchecked Sendable {
     }
     func prepare() {
         guard !running else {return}
+        failureTask?.cancel()
+        failureTask=nil
         running=true
         process()
     }
@@ -234,6 +237,7 @@ final class SpeechPipe:@unchecked Sendable {
         work=Task { [weak self] in
             guard let self else {return}
             defer {work=nil}
+            guard running,!Task.isCancelled else {return}
             do {
                 if !loaded {
                     _=try await decode(nil)
@@ -293,14 +297,24 @@ final class SpeechPipe:@unchecked Sendable {
     }
     func drain() async throws {
         while let work {await work.value}
+        await failureTask?.value
         guard running,loaded,!Task.isCancelled else {throw CancellationError()}
     }
     private func fail() {
         let callback=failure
         stop()
-        callback()
+        // advance still has exclusive access to the caption buffer. Stop
+        // decoding now, but let its owner reset the buffer after we return.
+        failureTask=Task { @MainActor [weak self] in
+            guard let self,!Task.isCancelled else {return}
+            self.failureTask=nil
+            callback()
+        }
     }
     func stop() {
+        failureTask?.cancel()
+        failureTask=nil
+        guard running else {return}
         running=false
         work?.cancel()
         requests.removeAll()

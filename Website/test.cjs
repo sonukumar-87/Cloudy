@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
-const {chromium} = require('../.build/site-test/node_modules/playwright-core');
+const {chromium} = require(require.resolve('playwright-core', {paths:[__dirname,require('node:path').resolve(__dirname,'../.build/site-test')]}));
 
 const sizes = [
   [1440,900], [390,844], [320,568], [768,1024], [1280,720], [1920,820],
@@ -185,11 +185,19 @@ async function checkStory(page) {
   await page.keyboard.press('Enter');
   await page.waitForURL(start + '#how-it-works');
   assert.equal(await scene(), null);
-  assert.equal(await page.locator('.reader[role="status"]').textContent(), '');
+  assert.equal(await page.locator('.intro .reader[role="status"]').textContent(), '');
   await page.keyboard.press('Tab');
   assert(await page.locator('.settings-frame').evaluate(el => el === document.activeElement));
-  await page.keyboard.press('Tab');
-  assert(await page.locator('.watch-film').evaluate(el => el === document.activeElement));
+  for (const selector of ['#sheet','.setup .zip','.setup details:nth-of-type(1) summary','.setup details:nth-of-type(1) button',
+                          '.setup details:nth-of-type(2) summary','.setup details:nth-of-type(3) summary',
+                          '.setup details:nth-of-type(4) summary','.watch-film']) {
+    await page.keyboard.press('Tab');
+    assert(await page.locator(selector).evaluate(el => el === document.activeElement), 'Expected focus on ' + selector);
+  }
+  for (const el of await page.locator('.answers summary,.answers .learn a').all()) {
+    await page.keyboard.press('Tab');
+    assert(await el.evaluate(item => item === document.activeElement));
+  }
   await page.keyboard.press('Tab');
   assert(await page.locator('.footnote a[target]').evaluate(el => el === document.activeElement));
   await page.keyboard.press('Tab');
@@ -240,7 +248,8 @@ async function checkStory(page) {
     });
     const href = selector => page.locator(selector).getAttribute('href');
     assert.equal(await href('nav a:first-child'), 'https://www.linkedin.com/in/sonu-k-99a860354/');
-    assert.equal(await href('.primary'), repo);
+    assert.equal(await href('.primary'), '#get-cloudy');
+    assert.equal(await href('.zip'), repo + '/archive/refs/heads/main.zip');
     assert.equal(await href('.source'), repo);
     assert.equal(await href('.footnote a[target]'), repo + '#build-on-your-mac');
     assert.equal(await href('.settings-frame'), 'assets/cloudy-settings.webp');

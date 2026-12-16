@@ -2,12 +2,15 @@ import Foundation
 import Synchronization
 import Testing
 @testable import AssistantCore
+#if SWIFT_PACKAGE
+@testable import DesktopAssistant
+#endif
 
 /// Only installed in each test's ephemeral session. No process-wide URLProtocol
 /// registration, listening sockets, DNS, stored settings or real service requests.
 private final class CompatibleMock: URLProtocol, @unchecked Sendable {
     enum Reply: Sendable {
-        case http(Int, String, [Data], holdOpen: Bool = false)
+        case http(Int, String, [Data], holdOpen: Bool = false, delivered: AsyncStream<Void>.Continuation? = nil)
         case redirect, differentURL, disconnected
 
         static func stream(_ text: String) -> Reply {
@@ -58,11 +61,12 @@ private final class CompatibleMock: URLProtocol, @unchecked Sendable {
         }
         let other = URL(string: "https://elsewhere.invalid/fixture")!
         switch reply {
-        case .http(let status, let mime, let chunks, let holdOpen):
+        case .http(let status, let mime, let chunks, let holdOpen, let delivered):
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
                                            headerFields: ["Content-Type": mime, "Set-Cookie": "fixture=test"])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             for chunk in chunks { client?.urlProtocol(self, didLoad: chunk) }
+            delivered?.yield(())
             if !holdOpen { client?.urlProtocolDidFinishLoading(self) }
         case .redirect:
             let response = HTTPURLResponse(url: url, statusCode: 307, httpVersion: nil,
@@ -224,6 +228,82 @@ struct CompatibleEndpointTests {
         let urls = parts.compactMap { ($0["image_url"] as? [String: String])?["url"] }
         #expect(urls == frames.map { "data:image/jpeg;base64," + $0.base64EncodedString() })
     }
+
+    #if SWIFT_PACKAGE
+    @MainActor private static func fixtureRoute() async throws -> AgentRoute {
+        struct NoCredentials:AgentCredentialStore {
+            func load(_ id:AgentCredentialID) throws -> String {throw CredentialIssue.unavailable}
+            func save(_ value:String,for id:AgentCredentialID,replacing previous:AgentCredentialID?) throws {throw CredentialIssue.unavailable}
+            func remove(_ id:AgentCredentialID) throws {throw CredentialIssue.unavailable}
+        }
+        let defaults=PlannerMemoryDefaults()
+        let store=SettingsStore(defaults:defaults)
+        let profiles=AgentProfiles(owner:store.profile,defaults:defaults,credentials:NoCredentials())
+        let entry=AgentProfile(name:"Fixture",baseURL:"http://127.0.0.1:1234/v1",model:"fixture",vision:false)
+        try await profiles.save(entry,newKey:nil)
+        return AgentRoute(store:store,profiles:profiles,custom:entry)
+    }
+
+    @Test func completionOnlyWindowMatchesStreamingAndRejectsIncompleteResults() async throws {
+        let route=try await Self.fixtureRoute()
+        let trial=TextTrial(model:"fixture",text:"Read",speed:"Standard",effort:nil,agentInstructions:"Fixture")
+        let wire=delta+delta+done
+        let (parts,sink)=AsyncStream<String>.makeStream()
+        let streamed=try await Mock.run(.stream(wire)) {
+            try await route.compatible(trial) {piece,_ in sink.yield(piece)}
+        }
+        sink.finish()
+        var received=[String]()
+        for await part in parts {received.append(part)}
+        let final=try await Mock.run(.stream(wire)) {
+            try await route.runWindow("Read",instructions:"Fixture",image:Data())
+        }
+        #expect(received == ["ok","ok"])
+        #expect(streamed == "okok" && streamed.utf8.elementsEqual(final.utf8))
+        #expect(Mock.requests.count == 1)
+        for failed in [delta,delta+"event: error\n\n"] {
+            await #expect(throws:Failure.incomplete) {
+                try await Mock.run(.stream(failed)) {
+                    try await route.runWindow("Read",instructions:"Fixture",image:Data())
+                }
+            }
+            #expect(Mock.requests.count == 1)
+        }
+    }
+
+    @Test func explicitRouteCallbackStillReceivesTextBeforeAStreamError() async throws {
+        let route=try await Self.fixtureRoute()
+        let trial=TextTrial(model:"fixture",text:"Read",speed:"Standard",effort:nil,agentInstructions:"Fixture")
+        let (parts,sink)=AsyncStream<String>.makeStream()
+        await #expect(throws:Failure.incomplete) {
+            try await Mock.run(.stream(delta+"event: error\n\n")) {
+                try await route.compatible(trial) {piece,_ in sink.yield(piece)}
+            }
+        }
+        sink.finish()
+        var iterator=parts.makeAsyncIterator()
+        #expect(await iterator.next() == "ok")
+        #expect(await iterator.next() == nil)
+    }
+
+    @Test func completionOnlyCancellationStopsAnOpenWindowResponse() async throws {
+        let route=try await Self.fixtureRoute()
+        let (arrived,delivered)=AsyncStream<Void>.makeStream()
+        let open=Mock.Reply.http(200,"text/event-stream",[Data(delta.utf8)],holdOpen:true,delivered:delivered)
+        try await Mock.run(open) {
+            let task=Task {
+                defer {delivered.finish()}
+                return try await route.runWindow("Read",instructions:"Fixture",image:Data())
+            }
+            defer {task.cancel()}
+            for await _ in arrived {break}
+            try #require(Mock.requests.count == 1)
+            task.cancel()
+            await #expect(throws:CancellationError.self) {try await task.value}
+            #expect(Mock.requests.count == 1)
+        }
+    }
+    #endif
 
     @Test func firstCommandCanStopAnOpenStream() async throws {
         enum Stop: Error { case ready }

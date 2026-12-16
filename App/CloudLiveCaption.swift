@@ -10,6 +10,7 @@ import Foundation
     typealias Factory = @MainActor (@escaping Consent, @escaping Preview) -> LiveTranscription
 
     var output: (String, Bool, VoiceExcerpt?, Int) -> Void = { _, _, _, _ in }
+    var empty: (Int) -> Void = { _ in }
     var failure: (String) -> Void = { _ in }
 
     @MainActor private final class Turn {
@@ -165,7 +166,14 @@ import Foundation
         // that can synchronously stop the decoder or start another turn.
         while let turn = turns.first, let text = turn.result, permitted() {
             turns.removeFirst()
-            if !text.isEmpty { output(text, true, turn.excerpt, turn.voiceEnd) }
+            // Silence has a position in the turn queue. Report its actual
+            // pause cut, including the quiet tail, even if a later turn
+            // completed first. Dropping it could join two separate requests.
+            if text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+                empty(turn.copied)
+            } else {
+                output(text, true, turn.excerpt, turn.voiceEnd)
+            }
         }
         if let turn = active, turns.first === turn, let preview = turn.preview, permitted() {
             turn.preview = nil
@@ -217,6 +225,7 @@ import Foundation
 
     func stop() {
         cancelAll()
+        empty = { _ in }
         output = { _, _, _, _ in }
         failure = { _ in }
     }

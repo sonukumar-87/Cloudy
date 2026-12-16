@@ -34,17 +34,27 @@ import Testing
         var ignore=false
         var nativeFirst=false
         var addOCR=false
+        var prependRows=""
         var appendRows=""
         var closed=false
         var onPress:(()->Void)?
         var onFrame:(()->Void)?
+        var clock:Int?
         func readWindow() async throws -> WindowSample {
             try Task.checkCancellation()
             watched+=1
             onFrame?()
+            var evidence=WindowReadback(controls:[
+                1:.init(id:1,role:"AXButton",label:"Increment",group:1),
+                2:.init(id:2,role:"AXStaticText",label:"Score \(count)",group:1),
+                3:.init(id:3,role:"AXTextField",label:"Name",value:value,group:1)
+            ],complete:true)
+            if let clock {
+                evidence.controls[4] = .init(id:4,role:"AXStaticText",label:"Clock second \(clock)",group:1)
+            }
             return .init(image:nativeFirst && watched==1 ? Data() : Data([0xff,0xd8,UInt8(count%256),0xff,0xd9]),
-                         text:"[#1] AXButton \"Increment\" (press)\n[#2] AXStaticText \"Score \(count)\" (read)\n[#3] AXTextField \"Name\" value=\"\(value)\" (set)"+appendRows+(addOCR && watched>1 ? "\nOCR \"Newly read\" (read)":""),
-                         size:.init(width:400,height:200))
+                         text:prependRows+"[#1] AXButton \"Increment\" (press)\n[#2] AXStaticText \"Score \(count)\" (read)\n[#3] AXTextField \"Name\" value=\"\(value)\" (set)"+appendRows+(addOCR && watched>1 ? "\nOCR \"Newly read\" (read)":""),
+                         size:.init(width:400,height:200),readback:evidence)
         }
         func press(_ index:Int) async throws {
             guard index==1 else {throw WindowPlanError.unsupported}
@@ -82,6 +92,26 @@ import Testing
             #expect(job.calls==0)
         }
     }
+    @Test(arguments:[false,true])
+    func unrelatedClockCannotConfirmIgnoredButton(_ ticking:Bool) async {
+        let surface=Surface()
+        surface.nativeFirst=true
+        surface.ignore=true
+        surface.onFrame={ [weak surface] in
+            guard let surface else {return}
+            let second=ticking ? surface.watched : 0
+            surface.clock=second
+            surface.appendRows="\n[#4] AXStaticText \"Clock second \(second)\" (read)"
+        }
+        let job=WindowAgent(target:target,surface:surface,provider:"Local",profileID:AgentProfile.onDevice.id,external:false)
+        job.run("Press Increment") { text,_,_ in
+            try #require(try LocalWindowPlanner(text).directButtonPlan())
+        }
+        await job.waitUntilDone()
+        #expect(surface.actions==["press"] && surface.count==0 && job.calls==0)
+        #expect(!job.complete)
+    }
+
     @Test func agentDoesNotChooseADuplicatePastThePromptLimit() async {
         let surface=Surface()
         surface.appendRows=(4...34).map{"\n[#\($0)] AXStaticText \""+String(repeating:"x",count:180)+"\" (read)"}.joined()
@@ -94,6 +124,56 @@ import Testing
         }
         await job.waitUntilDone()
         #expect(!job.complete && surface.actions.isEmpty)
+    }
+
+    @Test func plannerRowsRejectHiddenAndClippedControlsBeforeSplitting() async {
+        for (offset,slow) in [(6081,false),(4990,false),(4990,true)] {
+            let surface=Surface()
+            let start="[#4] AXScrollBar (scrollUp,scrollDown)\n"
+            let padding=(5...30).map{"[#\($0)] AXStaticText \""+String(repeating:"x",count:145)+"\" (read)\n"}.joined()
+            surface.prependRows=start+padding+String(repeating:"y",count:offset-start.count-padding.count-1)+"\n"
+            let agent=job(surface,vision:false)
+            if slow {agent.setPace(.slower)}
+            agent.run("Work in this window") { input,_,image in
+                guard agent.calls==1 else {return self.finish}
+                #expect(image.isEmpty && input.contains(start) && !input.contains("[#1]"))
+                if offset>5000 {return self.increase}
+                return #"{"actions":[{"type":"scroll","index":4,"down":true},{"type":"press","index":1}]}"#
+            }
+            await agent.waitUntilDone()
+            #expect(!agent.complete && agent.calls==1 && surface.actions.isEmpty)
+            #expect(surface.watched==1 && surface.closed)
+        }
+    }
+
+    @Test func plannerRowsIncludeAnExactBoundaryAndExpireOnRecapture() async {
+        let surface=Surface()
+        let row="[#1] AXButton \"Increment\" (press)"
+        surface.prependRows=String(repeating:"é",count:5000-row.count-1)+"\n"
+        surface.onPress={ [weak surface] in surface?.prependRows+="x\n" }
+        let agent=job(surface,vision:false)
+        agent.run("Check the counter") { input,_,_ in
+            if agent.calls==1 {#expect(input.hasSuffix(row))}
+            else {#expect(!input.contains("[#1]"))}
+            return agent.calls<=2 ? self.increase:self.finish
+        }
+        await agent.waitUntilDone()
+        #expect(agent.calls==2 && surface.actions==["press"] && !agent.complete)
+    }
+
+    @Test func plannerRowsCannotExpandAfterRedactionOrAuthorizeAnIncompleteRow() async {
+        let redacted="[#4] AXStaticText \"Authorization: "+String(repeating:"x",count:140)+"\" (read)\n"
+        let surface=Surface()
+        surface.prependRows=String(repeating:"p",count:5000-redacted.count-1)+"\n"+redacted
+        let agent=job(surface,vision:false)
+        agent.run("Read the visible controls") {input,_,_ in
+            #expect(!input.contains("[#1]") && !input.contains("Authorization:"))
+            return agent.calls==1 ? self.increase:self.finish
+        }
+        await agent.waitUntilDone()
+        #expect(!agent.complete && agent.calls==1 && surface.actions.isEmpty)
+        let rows=WindowAgent.exposed("[#1] AXButton \"Authorization: example\" (press)\nOCR \"[#2]\" (read)")
+        #expect(rows.ids.isEmpty)
     }
 
     @Test func mcpNeverDeliversAnIndexBeyondTheLastCompleteRow() async throws {
@@ -519,22 +599,25 @@ import Testing
         #expect(surface.actions==["press"] && surface.value.isEmpty)
     }
 
-    @Test func pauseInvalidatesOldRowsAndResumeObservesBeforePlanning() async {
+    @Test(arguments:[1,9])
+    func pauseInvalidatesOldRowsAndResumeObservesBeforePlanning(_ score:Int) async {
         let surface=Surface(),agent=job(surface)
         surface.onPress={agent.setPaused(true)}
         agent.run("Increment the score and update a name") { text,_,_ in
             if agent.calls==1 {
                 return #"{"actions":[{"type":"press","index":1},{"type":"set","index":3,"value":"old"}]}"#
             }
-            #expect(text.contains("Score 9"))
+            #expect(text.contains("Score \(score)") && text.contains("Fresh observation"))
             return finish
         }
         for _ in 0..<50 where !agent.paused {try? await Task.sleep(for:.milliseconds(5))}
         #expect(agent.paused && surface.actions==["press"])
-        surface.count=9
+        surface.count=score
+        surface.appendRows="\n[#5] AXStaticText \"Fresh observation\" (read)"
         agent.setPaused(false)
         await agent.waitUntilDone()
-        #expect(agent.complete && agent.calls==2 && surface.value.isEmpty)
+        #expect(agent.complete == (score==1))
+        #expect(agent.calls==2 && surface.value.isEmpty && surface.actions==["press"])
     }
 
     @Test func partialGuidanceHoldsTheNextOperationWithoutDiscardingThePlan() async {

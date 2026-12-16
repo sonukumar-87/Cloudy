@@ -54,7 +54,13 @@ enum SpeechPhrase {
     // A quote may span multiple final segments. Treat an apostrophe inside
     // a word as a letter separator, not as the beginning of another turn.
     private enum QuoteEnd {case open,closed,other}
-    private static func quoteEnd(_ text:String)->QuoteEnd {
+    static func quotedRanges(_ text:String)->RangeSet<String.Index> {
+        var quoted=RangeSet<String.Index>()
+        _=quoteEnd(text) {quoted.insert(contentsOf:$0)}
+        return quoted
+    }
+    private static func quoteEnd(_ text:String,onQuote:((Range<String.Index>)->Void)?=nil)->QuoteEnd {
+        var opening=text.startIndex
         var closing:Character?
         var previous:Character?
         var closed=false
@@ -68,6 +74,7 @@ enum SpeechPhrase {
                     let j=text.index(after:i)
                     if j != text.endIndex && text[j].isLetter {continue}
                 }
+                onQuote?(opening..<text.index(after:i))
                 closing=nil;closed=true
             } else if !wordBefore && (ch=="“" || ch=="‘" || ch=="\"" || ch=="'") {
                 if ch=="'" {
@@ -78,13 +85,17 @@ enum SpeechPhrase {
                         continue
                     }
                 }
+                opening=i
                 closing=ch=="“" ? "”" : ch=="‘" ? "’" : ch
                 closed=false
             } else if !ch.isWhitespace && !".,!?…。！？".contains(ch) {
                 closed=false
             }
         }
-        if closing != nil {return .open}
+        if closing != nil {
+            onQuote?(opening..<text.endIndex)
+            return .open
+        }
         return closed ? .closed:.other
     }
     static func unfinished(_ text:String)->Bool {
@@ -124,6 +135,15 @@ enum SpeechPhrase {
         let waitingForObject = ["use","open","launch","click","select","find","type","write","dictate","transcribe","compose","draft","draw","make","search","switch","show","tell"].contains(end)
         let afterJoin = tokens.count>=2 && ["and","then","also","just","please","you","now"].contains(tokens[tokens.count-2])
         return body.isEmpty || ((body.count==1 || afterJoin) && waitingForObject)
+    }
+    enum Completion:Equatable {case ready,needsMore,tooLong}
+    static func completion(_ text:String,plan:SpokenInstruction.Plan)->Completion {
+        let incompleteLater:Bool
+        if case .later(let task)=plan {incompleteLater=task.isEmpty || unfinished(task)}
+        else {incompleteLater=false}
+        guard unfinished(text) || incompleteLater else {return .ready}
+        // A full continuation buffer is never evidence of a complete request.
+        return text.utf8.count < 7800 ? .needsMore:.tooLong
     }
     /// Decide how long to listen, never which task to perform. Punctuation
     /// in a provisional transcript is not reliable evidence of completion.
@@ -242,6 +262,28 @@ struct LiveSpeechGate {
     private(set) var speaking:Int?
     private var longerPause=false
     private var captionEnd:Int?
+    private var finishID:UUID?
+    private var finishRequested=false
+
+    // After two seconds an accepted preview can show Finish. Only a click
+    // requests a cut. Retire the button's identity with its acoustic turn.
+    var finishOption:UUID? {
+        active>=VoiceExcerpt.rate*2 && !finishRequested ? finishID:nil
+    }
+    mutating func offerFinish(_ available:Bool,for turn:Int) {
+        guard speaking==turn,!finishRequested else {return}
+        if !available {finishID=nil}
+        else if finishID==nil {finishID=UUID()}
+    }
+    mutating func requestFinish(_ id:UUID) {
+        if id==finishOption {finishRequested=true}
+    }
+    mutating func takeFinish()->(turn:Int,end:Int)? {
+        guard finishRequested,let speaking else {return nil}
+        defer {close()}
+        return (speaking,submitted)
+    }
+
     private var firstEmpty:Int?,lastEmpty:Int?
     // Only a recognizer with an explicit empty result can teach us about
     // a fan present from the start. Waiting for a decoder is not silence.
@@ -321,6 +363,8 @@ struct LiveSpeechGate {
         quiet=0
         speaking=nil
         captionEnd=nil
+        finishID=nil
+        finishRequested=false
         firstEmpty=nil;lastEmpty=nil
         longerPause=false
     }
@@ -408,6 +452,8 @@ struct SpeechLevels {
     private var foreground=0.0
     private var room=SteadyRoomTone()
     private var verifiedRoom=0.0
+    private var leadingLow=0.0,leadingHigh=0.0
+    private var leadingLimit:Double?
     private var quietLow=0.0,quietHigh=0.0
     private var quietCount=0
 
@@ -432,6 +478,7 @@ struct SpeechLevels {
         if verifiedRoom==0 || fall {
             floor=typical
             verifiedRoom=typical
+            leadingLimit=nil
         }
         quietCount=0
     }
@@ -441,10 +488,26 @@ struct SpeechLevels {
         // speech, a fan above that estimate could otherwise count as speech
         // indefinitely. Track sustained foreground energy within this turn
         // and allow a ~22 dB drop to count towards the same pause timer.
-        if activity.idle {foreground=0;room=SteadyRoomTone()}
-        if activity.confirmed,let ambient=room.observe(rms,samples:samples,foreground:foreground,empty:activity.repeatedEmpty) {
+        if activity.idle {
+            foreground=0;room=SteadyRoomTone()
+            leadingLow=rms;leadingHigh=rms
+        } else {
+            leadingLow=min(leadingLow,rms);leadingHigh=max(leadingHigh,rms)
+        }
+        let empty=activity.repeatedEmpty
+        let ceiling=0.018
+        if activity.confirmed,let ambient=room.observe(rms,samples:samples,foreground:foreground,empty:empty) {
             floor=max(floor,ambient)
             verifiedRoom=ambient
+            leadingLimit=nil
+        } else if empty,leadingLimit==nil,let start=activity.latestStart,
+                  activity.signalEnd-start>=VoiceExcerpt.rate*3,
+                  leadingHigh>=ceiling,leadingHigh<=ceiling*1.30,leadingHigh<=leadingLow*1.20 {
+            // Near the ceiling, require three seconds of steady levels from
+            // onset and explicit empty previews. Keep the ordinary pause and
+            // full final. A 1.6× threshold here could hide a soft first word.
+            verifiedRoom=(leadingLow+leadingHigh)*0.5
+            leadingLimit=leadingHigh*1.10
         }
         // An elevated room requires two separate thresholds. The old
         // 2.65× floor could suppress the next request at twice room level.
@@ -453,7 +516,7 @@ struct SpeechLevels {
         // intermittent room ticks. Otherwise each tick opens a fresh onset.
         let baseline=verifiedRoom>0 ? max(verifiedRoom,floor) : floor
         let multiplier=verifiedRoom>0 ? (activity.confirmed ? 1.4 : 1.6) : (activity.confirmed ? 1.95 : 2.65)
-        let limit=max(0.018,verifiedRoom*1.6)
+        let limit=leadingLimit ?? max(ceiling,verifiedRoom*1.6)
         let relative=activity.confirmed ? foreground*0.08 : 0
         let cutoff=min(limit,max(0.0010,relative,baseline*multiplier))
         let signal=rms>=cutoff
@@ -491,6 +554,10 @@ struct SpeechLevels {
     var onFocusMiss:(VoiceFocus.Result)->Void = {_ in}
     private let continuity = SpeechContinuity()
     private(set) var activity=LiveSpeechGate()
+    func requestFinish(_ id:UUID) {
+        guard !done,!explicitlyAddressed,permitted() else {return}
+        activity.requestFinish(id)
+    }
     private var inputResampler=VoiceResampler()
     private var window=Data()
     private var levels=SpeechLevels()
@@ -505,11 +572,14 @@ struct SpeechLevels {
     private var signalBackground=false
     var reception:((String,Bool)->Reception)?
     var holdChanged:(Bool)->Void = {_ in}
-    private var holding = false
-    private func hold(_ value:Bool) {
-        guard value != holding else {return}
-        holding = value
-        holdChanged(value)
+    private var heldTurn:Int?
+    private var withdrawnAt:ContinuousClock.Instant?
+    private var holding:Bool {heldTurn != nil}
+    private func setHeldTurn(_ turn:Int?) {
+        let wasHolding=holding
+        heldTurn=turn
+        withdrawnAt=nil
+        if holding != wasHolding {holdChanged(holding)}
     }
     private var caption:VoiceCaption?
     private var recognitionLocale=Locale.current
@@ -521,6 +591,7 @@ struct SpeechLevels {
     private var focus=VoiceFocus()
     private var previewJob:Task<Void,Never>?
     private var finalJob:Task<Void,Never>?
+    private var finalRevision=0
     private var inputGeneration=UUID()
     private var revision=0
     var focusChanged:(String)->Void = {_ in}
@@ -550,6 +621,7 @@ struct SpeechLevels {
     var onCaptureStall:()->Bool = {false}
     var onBarge:()->Void = {}
     var onLocalSpeech:()->Void = {}
+    var onRecognition:(String)->Void = {_ in}
     var onReady:()->Void = {}
     var onLocalEnd:()->Void = {}
     var onPreview:()->Void = {}
@@ -587,27 +659,40 @@ struct SpeechLevels {
     }
     func drainHeldSpeech(stopInput:()->Void) async throws {
         guard let decoder=caption,let sample=liveSample,let packets,!done else {throw CancellationError()}
+        let source=inputGeneration
+        func checkInput() throws {
+            try Task.checkCancellation()
+            guard !done,inputGeneration==source,caption === decoder else {throw CancellationError()}
+        }
         pump?.cancel()
         pump=nil
         sample.finishInput()
         let remaining=packets.take()
         packets.stop()
+        self.packets=nil
         guard let remaining else {stopInput();throw VoiceFlowIssue.input}
-        let local=decoder.engine == .parakeet && decoder.hosted==nil
-        for block in remaining {
-            _=consumeSpeech(block.0,rate:block.1,submit:{
-                decoder.feed($0,rate:UInt32(VoiceExcerpt.rate))
-            },finalize:{
-                // Preserve the very same cuts as the live pump. Otherwise a
-                // later noise discard can erase an earlier buffered phrase.
-                if local {decoder.finalizePause(signalEnd:self.activity.signalEnd)}
-            })
-            if local {decoder.recoverFinal(signalEnd:activity.signalEnd)}
+        for (bytes,rate) in remaining {
+            consumeHeldPacket(bytes,rate:rate)
+            guard inputGeneration==source else {throw CancellationError()}
         }
         stopInput()
+        try checkInput()
         try await decoder.releaseKey()
-        try Task.checkCancellation()
+        try checkInput()
         await waitForCaptions()
+        try checkInput()
+    }
+    func consumeHeldPacket(_ bytes:Data,rate:UInt32) {
+        guard let decoder=caption,!done else {return}
+        let local=decoder.engine == .parakeet && decoder.hosted==nil
+        consumeSpeech(bytes,rate:rate,submit:{
+            // A pause in this packet may synchronously retire the decoder.
+            guard self.caption === decoder,!Task.isCancelled else {return 0..<0}
+            return decoder.feed($0,rate:UInt32(VoiceExcerpt.rate))
+        },finalize:{
+            decoder.recordPause(signalEnd:self.activity.signalEnd)
+        })
+        if local {decoder.recoverFinal(signalEnd:activity.signalEnd)}
     }
     private func detachDecoder() {
         invalidateResults()
@@ -620,7 +705,7 @@ struct SpeechLevels {
         pauses.removeAll()
         previewTurn=nil
         signalBackground=false
-        hold(false)
+        setHeldTurn(nil)
         pump?.cancel()
         pump = nil
         packets?.stop()
@@ -640,10 +725,25 @@ struct SpeechLevels {
         liveSample=sample
         if let prepared {recognitionLocale=prepared.locale;hosted=prepared.hosted;selectedEngine=prepared.engine}
         let decoder = prepared ?? VoiceCaption(locale:recognitionLocale,hosted:hosted,engine:selectedEngine)
+        attachDecoder(decoder)
+        guard !done,caption === decoder else {return}
+        startPump(sample,packets:packets,decoder:decoder)
+    }
+    // Direct packet replays use the same decoder and verification queue.
+    // Only live capture has a packet source for the stall watchdog to check.
+    func attachDecoder(_ decoder:VoiceCaption) {
+        guard bindDecoder(decoder) else {return}
+        decoder.start()
+    }
+    // Install the callbacks independently of starting a recognizer.
+    func bindDecoder(_ decoder:VoiceCaption) -> Bool {
+        guard !done,caption == nil else {return false}
         caption = decoder
+        onRecognition(decoder.recognitionTitle)
         decoder.ready = { [weak self,weak decoder] in
             guard let self,let decoder,!done,caption === decoder else {return}
             VoiceTimeline.mark(.ready)
+            onRecognition(decoder.recognitionTitle)
             onReady()
         }
         decoder.failed = { [weak self,weak decoder] in
@@ -668,8 +768,9 @@ struct SpeechLevels {
             activity.noteCaption(text,endingAt:end)
             return activity.confirmed && activity.ownsLatest(endingAt:end)
         }
-        decoder.start()
-        guard !done,caption === decoder else {return}
+        return true
+    }
+    private func startPump(_ sample:VoiceSample,packets:VoicePacketBuffer,decoder:VoiceCaption) {
         onDisplay("Listening","",false)
         pump = Task { [weak self] in
             var lastPacket = ContinuousClock.now, lastSignal = lastPacket
@@ -713,6 +814,19 @@ struct SpeechLevels {
                 }
                 meter(level)
                 if batch.isEmpty {decoder.recoverFinal(signalEnd:activity.signalEnd)}
+                // Include queued input. A real pause in that batch already
+                // retired the request, even if a new speaker has started.
+                if let cut=activity.takeFinish() {
+                    // The decoder owns even the last incomplete detector window.
+                    window.removeAll(keepingCapacity:true)
+                    // The last preview may be old. Give this final the usual
+                    // grace period before stale-preview recovery releases a hold.
+                    lastWords = .now
+                    endSpeech(cut.turn,through:cut.end,flush:true) {
+                        decoder.finalizePause(signalEnd:self.activity.signalEnd)
+                    }
+                    guard !done,caption === decoder else {return}
+                }
                 recoverPreview()
                 let state = lastSignal.duration(to:.now) > .seconds(4) ? "No mic signal" :
                     hearing ? "Hearing you" : "Listening"
@@ -768,6 +882,10 @@ struct SpeechLevels {
             lastThreshold=threshold
             MicTrace.shared.event("local_gate_dbfs",threshold)
         }
+        observeSpeech(signal,samples:samples,finalize:finalize)
+        return rms
+    }
+    func observeSpeech(_ signal:Bool,samples:Range<Int>,finalize:()->Void) {
         switch activity.hear(signal,samples:samples) {
         case .began(let turn):
             caption?.beganSpeech(at:activity.latestStart ?? samples.lowerBound)
@@ -775,52 +893,72 @@ struct SpeechLevels {
             VoiceTimeline.mark(.speechStart,turn)
             onLocalSpeech()
         case .quiet(let turn,let flush):
-            if flush,let onset=activity.latestStart {
-                // Local results end at the cut, hosted ones at the last
-                // voiced sample. Keep only metadata for outstanding turns.
-                pauses.append(Pause(id:turn,start:onset,end:samples.upperBound,background:signalBackground))
-                if pauses.count>32 {pauses.removeFirst()}
-            }
-            VoiceTimeline.mark(.speechEnd,turn)
-            if flush {
-                MicTrace.shared.event("local_pause")
-                finalize()
-            } else {caption?.discardNoise(through:samples.upperBound)}
+            endSpeech(turn,through:samples.upperBound,flush:flush,finalize:finalize)
         case nil:break
         }
-        return rms
+    }
+    private func endSpeech(_ turn:Int,through end:Int,flush:Bool,finalize:()->Void) {
+        VoiceTimeline.mark(.speechEnd,turn)
+        guard flush else {caption?.discardNoise(through:end);return}
+        if let onset=activity.latestStart {
+            // Local results end at the cut, hosted ones at the last voiced sample.
+            pauses.append(Pause(id:turn,start:onset,end:end,background:signalBackground))
+        }
+        MicTrace.shared.event("local_pause")
+        let source=inputGeneration
+        finalize()
+        // DictationTurn can synchronously report the oldest missing correction
+        // as this pause arrives. Keep its owner until that callback returns.
+        if inputGeneration==source,pauses.count>32 {pauses.removeFirst()}
     }
     func recoverPreview(at now:ContinuousClock.Instant = .now) {
         abandonStalePreview(quiet:activity.idle,at:now)
     }
-    /// An address, correction or stop may be revised many times before
-    /// the local final. Losing the preview alone must never release an
-    /// action into the middle of that utterance.
+    /// Ordinary revisions still need quiet. A withdrawn address can outlive
+    /// the noisy room's pause detector. Release only its own hold, never a
+    /// newer preview or a turn whose final is already being checked.
     func abandonStalePreview(quiet:Bool,at now:ContinuousClock.Instant = .now) {
-        guard quiet,hearing || holding || !preview.isEmpty,
-              lastWords.duration(to:now) > .seconds(2) else {return}
-        preview = ""
-        hearing = false
-        previewTurn=nil
+        guard hearing || holding || !preview.isEmpty else {return}
+        if let withdrawnAt {
+            guard !hearing,previewJob==nil,finalJob==nil,
+                  withdrawnAt.duration(to:now) > .seconds(2) else {return}
+        } else {
+            guard quiet,lastWords.duration(to:now) > .seconds(2) else {return}
+        }
+        // A subsequent rejected turn can still have its own final pending.
+        if withdrawnAt==nil || heldTurn==previewTurn {
+            preview = ""
+            hearing = false
+            previewTurn=nil
+        }
         if holding {MicTrace.shared.event("speech_hold_abandoned")}
-        hold(false)
+        setHeldTurn(nil)
     }
     private func emptyCaption(endingAt end:Int) {
         let active=activity.ownsLatest(endingAt:end) ? activity.speaking : nil
         guard let turn=pauses.last(where:{$0.end==end})?.id ?? active else {return}
         MicTrace.shared.event("local_empty_final",turn)
-        // A short phrase can finish before its first preview. A held
-        // instruction needs to know about every missing piece, even when
-        // the next phrase is already buffered. Leave its preview alone.
-        onEmptyResult()
-        guard !hasNewerPreview(than:turn) else {return}
-        revision+=1
-        previewJob?.cancel()
-        previewJob=nil
-        if activity.ownsLatest(endingAt:end) {
-            _=activity.final(endingAt:end)
-            continuity.finish(accepted:false)
+        // Retire the acoustic cut now, while it still owns these samples.
+        // A newer preview may already be holding an interrupted action.
+        if !hasNewerPreview(than:turn) {
+            revision+=1
+            previewJob?.cancel()
+            previewJob=nil
+            if activity.ownsLatest(endingAt:end) {
+                _=activity.final(endingAt:end)
+                continuity.finish(accepted:false)
+            }
         }
+        // The preceding words may still be in speaker verification. A
+        // missing middle must reach the composer after them and before
+        // any suffix, including when there was no preview for this cut.
+        if finalJob == nil {deliverEmpty(through:turn)}
+        else {scheduleCaption(final:true) { [weak self] in self?.deliverEmpty(through:turn) }}
+    }
+    private func deliverEmpty(through turn:Int) {
+        let source=inputGeneration
+        onEmptyResult()
+        guard !done,inputGeneration==source else {return}
         clearPreview(through:turn)
     }
     /// A decoder may return nothing for several consecutive cuts. Resolve
@@ -844,6 +982,26 @@ struct SpeechLevels {
         }
         return (turn,background)
     }
+    // Empty results have no transcript sequence number. Track the actual
+    // tail so an earlier final cannot unlink a queued miss or its successors.
+    private func scheduleCaption(final:Bool,_ process:@escaping @MainActor () async -> Void) {
+        let prior=finalJob,source=inputGeneration
+        if final {finalRevision+=1}
+        let ticket=finalRevision,previewStamp=revision
+        let job=Task { [weak self] in
+            if let prior {await prior.value}
+            guard let self,!done,inputGeneration==source,!Task.isCancelled else {return}
+            await process()
+            guard inputGeneration==source else {return}
+            if final,finalRevision==ticket {finalJob=nil}
+            if !final,revision==previewStamp {
+                previewJob=nil
+                // A busy decoder may queue another revision on every pump tick.
+                if withdrawnAt != nil {recoverPreview()}
+            }
+        }
+        if final {finalJob=job} else {previewJob=job}
+    }
     /// Coalesce provisional revisions and serialize final turns. Neither an
     /// old partial nor a late model result can reach a replacement device.
     func enqueueCaption(_ words:String,final:Bool,audio:VoiceExcerpt?,endingAt end:Int? = nil) {
@@ -851,10 +1009,8 @@ struct SpeechLevels {
         let (turn,background)=beginCaption(words,final:final,endingAt:end)
         let stamp=revision,source=inputGeneration
         let addressed=explicitlyAddressed
-        let prior=finalJob
-        let job=Task { [weak self] in
-            if let prior {await prior.value}
-            guard let self,!done,inputGeneration==source,!Task.isCancelled else {return}
+        scheduleCaption(final:final) { [weak self] in
+            guard let self else {return}
             let started=DispatchTime.now().uptimeNanoseconds
             // Provisional text must not mute a reply or hold a task on
             // behalf of someone standing next to the person using Cloudy.
@@ -890,13 +1046,21 @@ struct SpeechLevels {
             }
             deliver(words,final:final,turn:turn,result:result,features:features,contextual:evidence,
                     endingAt:end,backgroundHint:background ?? false)
-            if final && sequence==turn {finalJob=nil}
         }
-        if final {finalJob=job} else {previewJob=job}
     }
     func waitForCaptions() async {
-        await finalJob?.value
-        await previewJob?.value
+        // A callback can deliver the next final while the caller is suspended.
+        // Drain to a stable tail before key release retires this input. Never
+        // follow a replacement microphone or wait for its first words.
+        let source=inputGeneration
+        while !done,inputGeneration==source,!Task.isCancelled {
+            let final=finalRevision,preview=revision
+            await finalJob?.value
+            guard !done,inputGeneration==source,!Task.isCancelled else {return}
+            if final != finalRevision {continue}
+            await previewJob?.value
+            if final==finalRevision,preview==revision {return}
+        }
     }
     private nonisolated static func contextual(_ text:String,final:Bool) async -> Bool {
         guard final,text.utf8.count<=8192 else {return false}
@@ -922,6 +1086,16 @@ struct SpeechLevels {
         deliver(words,final:final,turn:turn,result:result,features:features,contextual:contextual,
                 endingAt:end,backgroundHint:background)
     }
+    // With names optional, a corrected address may be classified as
+    // indirect. Require an explicit address and the same request.
+    private func replacedAddress(in words:String)->Bool {
+        guard let comma=words.firstIndex(of:",") else {return false}
+        let prior=SpokenInstruction(preview)
+        guard prior.addressed,!prior.body.isEmpty else {return false}
+        let prefix=SpokenInstruction(String(words[..<comma]))
+        return !prefix.addressed && prefix.body.count==1 &&
+            SpeechPhrase.terms(String(words[words.index(after:comma)...]))==prior.body
+    }
     private func deliver(_ words:String,final:Bool,turn:Int,result:VoiceFocus.Result,features:VoiceFeatures?,contextual:Bool=false,
                          endingAt end:Int? = nil,backgroundHint:Bool? = nil) {
         guard !done else {return}
@@ -935,11 +1109,22 @@ struct SpeechLevels {
         }
         else {policy=Reception(accept:false,hold:false)}
         if !final {
+            if policy.accept {
+                withdrawnAt=nil
+            } else if !explicitlyAddressed,heldTurn==turn,withdrawnAt==nil,
+                      policy.rejection == .name || policy.rejection == .reported || result == .conversation ||
+                      ((policy.rejection == .indirect || policy.rejection == .background) && replacedAddress(in:words)) {
+                // Repeated rejections must not restart the grace period.
+                withdrawnAt=lastWords
+            }
             preview = policy.accept ? words : ""
             if policy.accept && !hearing {onBarge()}
             hearing = policy.accept
+            if !explicitlyAddressed,caption?.hosted==nil,caption?.engine == .parakeet {
+                activity.offerFinish(hearing,for:turn)
+            }
             if hearing {onPreview()}
-            if hearing && policy.hold {hold(true)}
+            if hearing && policy.hold {setHeldTurn(turn)}
             onDisplay(hearing ? "Hearing you" : "Listening",preview,hearing)
             return
         }
@@ -976,7 +1161,7 @@ struct SpeechLevels {
         previewTurn=nil
         preview=""
         hearing=false
-        hold(false)
+        setHeldTurn(nil)
         onDisplay("Listening","",false)
     }
     static func hasSignal(_ pcm:Data) -> Bool {rms(pcm) > 32.0/32768}

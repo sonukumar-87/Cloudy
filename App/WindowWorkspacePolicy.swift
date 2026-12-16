@@ -317,6 +317,7 @@ struct WindowWorkspaceRows<Identity: Hashable> {
 
     private(set) var squares: [Int: String] = [:]
     private var rows: [Int: Entry] = [:]
+    private(set) var readback = WindowReadback()
     private var ambiguousPressNames = Set<String>()
     // AX position and size are already global Quartz points. Derive these
     // from the retained rows, after numbering, retirement and text clipping.
@@ -374,9 +375,39 @@ struct WindowWorkspaceRows<Identity: Hashable> {
         ambiguousPressNames = duplicates
         // Clear retired controls even for a read-only canvas.
         next = available
+        // Track identity separately from action authorization. A label or
+        // value change retires an action index but can still verify its effect.
+        var nextReadback=WindowReadback(complete: refs.count==entries.count)
+        var groups=[Identity:Int]()
+        for (index,entry) in refs where !entry.control.restricted && board==nil {
+            let c=entry.control
+            let old=previous[entry.identity].flatMap { key in
+                rows[key]?.parent==entry.parent && rows[key]?.control.role==c.role ? readback.controls[key] : nil
+            }
+            let group=entry.parent.map { parent in
+                if let known=groups[parent] {return known}
+                groups[parent]=index
+                return index
+            }
+            nextReadback.controls[index] = .init(id:old?.id ?? index,role:c.role,label:c.label,
+                                                  enabled:c.enabled,value:c.value,group:group)
+        }
+        readback=nextReadback
         rows = refs
         squares = offered.count == 64 ? offered : [:]
         remaining = 8
+        return result
+    }
+
+    // Numeric state is read only for visible, permitted controls, after
+    // both privacy scans. It never changes what an action index authorizes.
+    func withLevels(_ read:(Identity) throws -> Double?) rethrows -> WindowReadback {
+        var result=readback
+        for (index,item) in readback.controls {
+            guard [kAXCheckBoxRole,kAXRadioButtonRole,kAXScrollBarRole].contains(item.role),
+                  let entry=rows[index],let level=try read(entry.identity),level.isFinite else {continue}
+            result.controls[index]?.number=level
+        }
         return result
     }
 

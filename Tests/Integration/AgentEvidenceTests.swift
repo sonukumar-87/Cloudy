@@ -54,6 +54,40 @@ import AssistantScreenText
         }
     }
 
+    @Test func untargetedHashesBelongToExactlyOneObservation() async throws {
+        let world=SimulatedDesktop()
+        world.fixedLabel="Panel"
+        world.state="AXPress"
+        world.tickingClock=true
+        let first=try await world.observe()
+        let next=try await world.observe()
+        let pixelsOnly=frame(next,nodes:first.ax.nodes)
+        let rowsOnly=frame(first,nodes:next.ax.nodes)
+        let commands=try CommandParser.parse("press a\npress right\npress #1",size:first.space.size,pointer:first.pointer)
+        let cases:[(AgentFrame,AgentEvidence.Finding)] = [
+            (first,.unchanged),(first,.unchanged),(pixelsOnly,.changed),(rowsOnly,.changed)
+        ]
+        for (current,finding) in cases {
+            var observation=AgentEvidence.Observation(current)
+            #expect(observation.untargeted == nil)
+            for key in commands.prefix(2) {
+                let result=AgentEvidence(command:key,observation:&observation)
+                let evidence=try #require(result)
+                #expect(observation.untargeted != nil)
+                #expect(evidence.compare(to:current) == .unchanged)
+                #expect(evidence.compare(to:first) == finding)
+            }
+            // A whole-frame digest must never stand in for target-specific AX evidence.
+            let result=AgentEvidence(command:commands[2],observation:&observation,goal:"Open the panel")
+            let button=try #require(result)
+            #expect(button.compare(to:next) == .unchanged)
+            #expect(button.compare(to:first) == .unchanged)
+        }
+        var targeted=AgentEvidence.Observation(first)
+        _=AgentEvidence(command:commands[2],observation:&targeted,goal:"Open the panel")
+        #expect(targeted.untargeted == nil)
+    }
+
     @Test func deliveredButtonPressCannotReplayOnTheSameUnchangedTarget() async throws {
         try await AgentLoopTests().usingStore {store in
             let world=SimulatedDesktop()

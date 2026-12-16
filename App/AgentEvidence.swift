@@ -92,7 +92,21 @@ struct AgentEvidence:Sendable {
     private let uncertain:Bool
     private var buttonGoal:Int?
 
+    // Owned by one command batch. Binding the cache to its immutable frame
+    // prevents an old digest from being paired with a replacement observation.
+    struct Observation {
+        fileprivate let frame:AgentFrame
+        fileprivate(set) var untargeted:(image:Int,tree:Int)?
+        init(_ frame:AgentFrame) {self.frame=frame}
+    }
+
     init?(command:DesktopCommand,frame:AgentFrame,pointer:CGPoint?=nil,uncertain:Bool=false,endedGesture:Bool=false,goal:String?=nil) {
+        var observation=Observation(frame)
+        self.init(command:command,observation:&observation,pointer:pointer,uncertain:uncertain,endedGesture:endedGesture,goal:goal)
+    }
+
+    init?(command:DesktopCommand,observation:inout Observation,pointer:CGPoint?=nil,uncertain:Bool=false,endedGesture:Bool=false,goal:String?=nil) {
+        let frame=observation.frame
         guard endedGesture || [.click,.confirm,.drag,.press,.hotkey,.text,.scroll].contains(command.kind) else {return nil}
         lease=frame.ax.lease
         expectedDisplay=frame.space.displayID
@@ -104,8 +118,14 @@ struct AgentEvidence:Sendable {
             !frame.ax.partial && frame.ax.lease.window != 0 &&
             Self.singleButton(goal, target:target)
         buttonGoal=namedButton ? goal?.hashValue : nil
-        image=target == nil || namedButton ? Self.fingerprint(frame.image) : 0
-        tree=Self.structure(frame.ax,target:target?.path)
+        if target == nil,let hashes=observation.untargeted {
+            image=hashes.image
+            tree=hashes.tree
+        } else {
+            image=target == nil || namedButton ? Self.fingerprint(frame.image) : 0
+            tree=Self.structure(frame.ax,target:target?.path)
+            if target == nil {observation.untargeted=(image,tree)}
+        }
         if let raw=command.options["window"],let placement=WindowPlacement(rawValue:raw),
            let area=frame.workArea,let bounds=frame.ax.lease.bounds {
             layout=WindowPlacement.target(placement,in:area,current:bounds)

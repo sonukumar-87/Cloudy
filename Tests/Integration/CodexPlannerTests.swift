@@ -9,6 +9,29 @@ import AssistantCore
 @MainActor struct CodexPlannerTests {
     typealias JSON = [String: Any]
 
+    @Test func loginStateIsSharedByTheMainBarAndWindowPickers() async {
+        let access=CodexAvailability()
+        let cli=AgentProfile.codex.id
+        #expect(!access.allows(cli))
+        #expect(access.allows(nil))
+        #expect(access.allows(AgentProfile.onDevice.id))
+        for result:CodexAvailability.Result in [.known(.apiKey),.known(.signedOut),.known(.unknown),.unavailable(.missing)] {
+            await access.check {result}
+            #expect(!access.ready && !access.allows(cli))
+            #expect(access.message == result.message)
+        }
+        await access.check {
+            #expect(access.checking && !access.ready)
+            await access.check { Issue.record("duplicate status invocation"); return .known(.unknown) }
+            return .known(.ready)
+        }
+        #expect(access.allows(cli) && access.revision==5)
+        access.loginFailed(.signedOut)
+        #expect(!access.allows(cli))
+        await access.check { .known(.ready) }
+        #expect(access.ready && access.revision==6)
+    }
+
     @Test func codexMenuKeepsDistinctModelIdentifiers() {
         #expect(CodexModels.title("gpt-6.1-terra") == "GPT-6.1 Terra")
         #expect(CodexModels.title("gpt-6.3-astra") == "GPT-6.3 Astra")
@@ -357,19 +380,81 @@ import AssistantCore
         private(set) var running = false
         private(set) var starts = 0
         private(set) var models:[String?] = []
+        private(set) var streaming:[Bool] = []
         private let fail:Bool
         private let wait:AsyncStream<Void>?
-        init(fail:Bool = false,wait:AsyncStream<Void>? = nil) { self.fail = fail; self.wait = wait }
+        private let entered:AsyncStream<Void>.Continuation?
+        init(fail:Bool = false,wait:AsyncStream<Void>? = nil,entered:AsyncStream<Void>.Continuation? = nil) {
+            self.fail=fail
+            self.wait=wait
+            self.entered=entered
+        }
         func prime() { starts += 1; running = true }
         func finish() { running = false }
-        func run(_ trial:TextTrial,model:String?,delta:@escaping ComposerSession.Delta) async throws -> (String,Bool) {
+        func run(_ trial:TextTrial,model:String?,delta:ComposerSession.Delta?) async throws -> (String,Bool) {
             models.append(model)
+            streaming.append(delta != nil)
+            entered?.yield(())
             if fail {throw CodexFailure.interrupted}
             if let wait { for await _ in wait {break} }
             try Task.checkCancellation()
-            await delta("reply",0)
+            await delta?("reply",0)
             return ("reply",true)
         }
+    }
+
+    @Test func completionOnlyCheckoutDoesNotMuteTheNextStreamingTurn() async throws {
+        let worker=FixtureWorker()
+        let pool=CodexWorkerPool {worker}
+        defer {pool.discardIdle()}
+        var pieces=[String]()
+        let first=try await pool.run(trial(),model:"gpt-6.1-terra",delta:nil)
+        let second=try await pool.run(trial(),model:nil) {piece,_ in pieces.append(piece)}
+        #expect(first == "reply" && second == first && pieces == [second])
+        #expect(await worker.streaming == [false,true])
+        #expect(await worker.models == ["gpt-6.1-terra",nil])
+        #expect(await worker.starts == 1)
+    }
+
+    @Test func cancellingCompletionOnlyCheckoutCannotReturnOrRetry() async throws {
+        let (waiting,gate)=AsyncStream<Void>.makeStream()
+        let (started,entered)=AsyncStream<Void>.makeStream()
+        let worker=FixtureWorker(wait:waiting,entered:entered)
+        let pool=CodexWorkerPool {worker}
+        let task=Task {
+            defer {entered.finish()}
+            return try await pool.run(trial(),model:nil,delta:nil)
+        }
+        defer {gate.finish();task.cancel();pool.discardIdle()}
+        for await _ in started {break}
+        try #require(await worker.streaming == [false])
+        task.cancel()
+        do {_=try await task.value;Issue.record("Cancelled completion returned text")} catch is CancellationError {}
+        #expect(await worker.starts == 1)
+        #expect(await worker.models.count == 1)
+    }
+
+    @Test func completionOnlyExchangeStillRequiresAuthoritativeTextAndTurnEnd() throws {
+        let answer = #"{"finish":"answer","message":"café 🌤"}"#
+        var streamed=try active()
+        var finalOnly=streamed
+        var parts=[String]()
+        for frame in [item(),chunk(#"{"finish":"answer","#),chunk(#""message":"café"#),item(answer),completed] {
+            _=try streamed.receive(frame)
+            if let part=streamed.takeOutput() {parts.append(part)}
+            _=try finalOnly.receive(frame)
+            #expect(streamed.done == finalOnly.done)
+            #expect(streamed.text.utf8.elementsEqual(finalOnly.text.utf8))
+        }
+        #expect(finalOnly.done && finalOnly.text == answer)
+        #expect(parts.count == 3 && parts.joined() == answer)
+        var partial=try active()
+        _=try partial.receive(item())
+        _=try partial.receive(chunk(answer))
+        var inconsistent=partial
+        #expect(throws:CodexFailure.incompatible) {_=try inconsistent.receive(item("different"))}
+        #expect(throws:CodexFailure.interrupted) {_=try partial.receive(completed)}
+        #expect(!partial.done && !inconsistent.done)
     }
 
     @Test func parallelTurnsOwnDifferentWorkersAndCancellingOneLeavesTheOtherUsable() async throws {

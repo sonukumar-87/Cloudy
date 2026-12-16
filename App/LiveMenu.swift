@@ -128,10 +128,15 @@ enum LiveMenu {
             label.lowercased().trimmingCharacters(in:.init(charactersIn:".…⋯ "))
         }
         var needsEditorContext:Bool {
-            return LiveMenu.foregroundEdits.contains(actionTitle) ||
+            // A dynamic edit title still acts on the current responder. Match
+            // the leading word, so "Undo Typing" and "Paste Special" inherit
+            // the same check without classifying "Pasteboard" as an edit.
+            let title=actionTitle
+            let verb=title.prefix { $0.isLetter || $0.isNumber }
+            return LiveMenu.foregroundEdits.contains(title) || LiveMenu.foregroundEdits.contains(String(verb)) ||
                 ["bold","italic","underline","select all","すべてを選択","全選",
                  "fett","kursiv","unterstrichen","unterstreichen","alles auswählen",
-                 "negrito","itálico","sublinhado","sublinhar","selecionar tudo"].contains(actionTitle)
+                 "negrito","itálico","sublinhado","sublinhar","selecionar tudo"].contains(title)
         }
         var backgroundEligible:Bool {
             guard offered,binding != nil,!label.contains("…"),!label.contains("⋯"),!label.hasSuffix("...") else {return false}
@@ -430,6 +435,9 @@ extension LiveMenu {
         let items:[Item]
         let complete:Bool
         let bindings:[Binding]
+        // A large or unsupported tree can be structurally incomplete. Reading
+        // it twice only helps when a time limit actually interrupted the scan.
+        var timedOut = false
         func defaultAvailable(_ action:NativeShortcut,pid:pid_t)->Bool {
             guard complete,indices(of:action,in:items,pid:pid).isEmpty,
                   let chord=Binding(["right_bracket":"]","left_bracket":"[","equal":"=","minus":"-"][action.key] ?? action.key,modifiers:action.usesShift ? 1:0) else {return false}
@@ -452,14 +460,16 @@ extension LiveMenu {
         let pid:pid_t
         let deadline:ContinuousClock.Instant
         private(set) var complete=true
+        private(set) var timedOut=false
         private(set) var bindings=[Binding]()
         init(pid:pid_t,deadline:ContinuousClock.Instant) {self.pid=pid;self.deadline=deadline}
         var active:Bool {!Task.isCancelled && ContinuousClock.now<deadline}
         func values(_ node:AXUIElement,_ names:[String])->[Any]? {
             guard active,AXUIElementSetMessagingTimeout(node,0.025) == .success else {complete=false;return nil}
             var result:CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(node,names as CFArray,[],&result) == .success,
-                  let array=result as? [Any],array.count==names.count else {complete=false;return nil}
+            let status=AXUIElementCopyMultipleAttributeValues(node,names as CFArray,[],&result)
+            if status == .cannotComplete {timedOut=true}
+            guard status == .success,let array=result as? [Any],array.count==names.count else {complete=false;return nil}
             return array
         }
         func children(_ node:AXUIElement) -> [AXUIElement] {
@@ -564,6 +574,7 @@ extension LiveMenu {
                 if upper<group.rows.count {pending.append(group)}
             }
             if !pending.isEmpty || !active {complete=false}
+            if !Task.isCancelled,ContinuousClock.now>=deadline {timedOut=true}
             return actions
         }
         func resolve(_ item:Item) throws -> AXUIElement {
@@ -610,34 +621,41 @@ extension LiveMenu {
         guard pid>0,AXIsProcessTrusted(),!Task.isCancelled else {return Catalog(items:[],complete:false,bindings:[])}
         let reader=Reader(pid:pid,deadline:ContinuousClock.now.advanced(by:budget))
         let items=reader.read(goal:goal)
-        return Catalog(items:items,complete:reader.complete,bindings:reader.bindings)
+        return Catalog(items:items,complete:reader.complete,bindings:reader.bindings,timedOut:reader.timedOut)
     }
     static func read(pid:pid_t,budget:Duration = .milliseconds(85),goal:String="") async -> [Item] {
         await scan(pid:pid,budget:budget,goal:goal).items
     }
 
-    @MainActor static func pressBehind(_ item:Item,for window:WindowWorkspace.Choice) throws {
+    @MainActor static func pressBehind(_ item:Item,for window:WindowWorkspace.Choice,
+                                       expected:WindowWorkspaceAX.Handle) throws {
         let pid=window.pid
         guard item.pid==pid,item.backgroundEligible else {throw WindowPlanError.unsupported}
-        let expected=try WindowWorkspaceAX.menuRecipient(pid:pid,matching:window.id)
         try submitBehind(expected:expected,recipient:{try WindowWorkspaceAX.menuRecipient(pid:pid)},resolve:{
+            try WindowWorkspaceAX.verifyMenuWindow(expected,pid:pid,id:window.id)
             let target=try Reader(pid:pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(100))).resolve(item)
             var owner:pid_t=0
             guard AXUIElementGetPid(target,&owner) == .success,owner==pid,
                   AXUIElementSetMessagingTimeout(target,0.18) == .success else {throw WindowPlanError.expired}
             return target
         }) { target in
-            guard AXUIElementPerformAction(target,kAXPressAction as CFString) == .success else {
-                throw WindowWorkspace.Failure.uncertain
+            let status=AXUIElementPerformAction(target,kAXPressAction as CFString)
+#if DEBUG
+            if let side=WindowWorkspaceAX.fixtureSide {
+                print("Workspace fixture AX menu press",side,"status",status.rawValue)
             }
+#endif
+            guard status == .success else {throw WindowWorkspace.Failure.uncertain}
         }
     }
 
     @MainActor static func submitBehind<Window:Equatable,Target>(expected:Window,recipient:()throws->Window,
                   resolve:()throws->Target,press:(Target)throws->Void) throws {
         try Task.checkCancellation()
+        try WindowWorkspaceAX.requireRecipient(recipient(),expected:expected)
+        try Task.checkCancellation()
         let target=try resolve()
-        guard try recipient()==expected else {throw WindowWorkspace.Failure.stale}
+        try WindowWorkspaceAX.requireRecipient(recipient(),expected:expected)
         try Task.checkCancellation()
         try press(target)
     }

@@ -2,13 +2,30 @@
 
 17 December 2026 · Apple M4 Pro · 48 GiB unified memory · macOS 26.6 (25G72)
 
-**How long until the first click?** In a test window with two steps, local Qwen took a median **67 ms** to press Next. One GPT-6.1 Terra run through Codex took **2,054 ms**. Both reached Finish. Neither timing includes speaking or waiting for a pause.
+**How long until the first click?** In a simulated two-step task, local Qwen took a median **75 ms** to press Next across five fresh launches. In the last separate Codex check, GPT-6.1 Terra took **2,054 ms** in one run. Both reached Finish. These timings start with the task in hand. They exclude speaking and transcription.
 
-## December 17 recheck
+## Local recheck on December 17
+
+[First five launches](benchmarks/turns-local.csv) · [Next five launches](benchmarks/turns-local-recheck.csv)
+
+| Task | First series | Second series | Range in second series |
+| --- | ---: | ---: | ---: |
+| First image, start through answer | 1,129 ms | 643 ms | 594–758 ms |
+| Same image again | 19 ms | 23 ms | 21–26 ms |
+| Find the largest count | 1,657 ms | 1,900 ms | 1,885–1,963 ms |
+| Add three counts | 1,609 ms | 1,870 ms | 1,858–1,919 ms |
+| First press in the two-step task | 67 ms | 75 ms | 73–79 ms |
+| Finish the two-step task | 343 ms | 415 ms | 405–428 ms |
+
+Both series passed 30 of 30 checks. Each column shows medians over five launches, or ten samples for the repeated image. The second series started faster on the first image and took longer on the warm tasks. At 415 ms, the two-step task took 72 ms longer. Each launch starts a new app process, though the Mac can still cache model files. The two-step task runs last, with Qwen already warm, and takes three planner calls. This is a test of planning and feedback on fixed inputs. A real app also has to respond, redraw and expose its updated state.
+
+The hosted results below are from the earlier run. No paid requests were made for the second series.
+
+## First December 17 comparison
 
 [Five local runs](benchmarks/turns-local.csv) · [One Codex run](benchmarks/turns-terra.csv) · [Previous results](benchmarks/terra.csv)
 
-| Simulated task | Local Qwen, previous | Local Qwen, latest | Terra, previous | Terra, latest |
+| Simulated task | Local Qwen, previous | Local Qwen, first series | Terra, previous | Terra, latest |
 | --- | ---: | ---: | ---: | ---: |
 | Identify a blue tile on first use | 1,185 ms | 1,129 ms | 3,524 ms | 3,281 ms |
 | Find the largest count | 1,815 ms | 1,657 ms | 2,179 ms | 1,923 ms |
@@ -16,15 +33,38 @@
 | First press in the two-step task | 71 ms | 67 ms | 3,365 ms | 2,054 ms |
 | Finish the two-step task | 393 ms | 343 ms | 8,141 ms | 5,730 ms |
 
-The previous column comes from one run per planner. The latest local column gives medians across five launches, with 30 of 30 checks successful. The local two-step task took 342–350 ms in total. Starting the model and recognising the first image took **574–10,935 ms**. Repeating the same image in one process took a median 19 ms across ten checks. Fresh screens can take substantially longer.
+The previous column comes from one run per planner. The second local column gives medians across five launches, with 30 of 30 checks successful. The local two-step task took 342–350 ms in total. Starting the model and recognising the first image took **574–10,935 ms**. Repeating the same image in one process took a median 19 ms across ten checks. Fresh screens can take substantially longer.
 
 The latest Codex run used one generated tile, two text questions and a simulated task with three model calls. All four passed through the app’s Codex adapter on a ChatGPT plan with GPT-6.1 Terra selected. The repeat-image trials were omitted to limit usage to six calls. A separate restricted test process had failed during startup before sending anything. These are the results from the working app adapter. No API key, personal windows, microphone or private files were used.
 
 Each run uses a fresh debug process. The simulated task starts after the image and text work, with the model already available. The first accepted press and the final state are timed separately. System load and server latency differed. A film was rendering during the latest Codex run. A single remote trial cannot establish a general speedup or a comparison with another product.
 
-### Native app checks
+## Native app checks
 
-A signed build controlled four separate Mac test windows at once. Each received one verified accessibility action and another action through its own MCP session. Two local planners then completed and verified separate actions in the first two windows. Pointer activity was observed and the foreground process stayed the same. This exercises separate app processes. It does not establish parallel control of tabs within one process.
+Cloudy now compresses foreground screenshots off the main thread. At 1024 × 576, median wait for a queued UI job during compression fell from 3.22 ms to 0.007 ms. Compression itself took slightly longer, from 3.21 ms to 3.33 ms. All 180 paired JPEGs were byte-identical across three sizes. This isolates UI responsiveness during image encoding. It does not measure microphone or model latency.
+
+### Four windows, one foreground app
+
+[All 12 background runs](benchmarks/background-recheck.csv) · [Earlier window measurements](benchmarks/windows.csv)
+
+A signed debug build opened four disposable Mac windows in four processes. Each received a text change and a button press through Accessibility, then another verified batch through MCP. The menu step read a deeply nested tool, checked the key binding and pressed a separate menu command exactly once. The target counter had to advance while the neighboring one stayed put. A two-planner trial followed in two of every four launches.
+
+| Test conditions | Completed | Pointer movement during completed runs | Two local planners verified |
+| --- | ---: | ---: | ---: |
+| While compiling a clean build | 3/4 | 2 | 1 |
+| Standalone, foreground app fixed | 4/4 | 1 | 2 |
+| While building the release tests | 4/4 | 3 | 2 |
+
+One attempt timed out after 6,956 ms waiting for a test app to announce its window. It never reached the menu or planner. **All 11 runs that reached the menu verified the change.** The foreground app stayed the same throughout those runs, so these data cannot establish behavior across app switches. Separate tabs in one browser process were outside the test.
+
+| Two simultaneous jobs | First accepted action | Verified result |
+| --- | ---: | ---: |
+| Built-in Qwen option | 525 ms | 1,075 ms |
+| Optional community variant | 442 ms | 953 ms |
+
+Medians across the five completed pairs start when the two jobs are submitted, after launch and model readiness. Each job reads a window, selects a control and checks the changed counter. These real-window jobs took longer than the simulated warm task. Neither configuration met a 300 ms first-action target here. The tests do not use a microphone.
+
+For both series during compilation, the test guard allowed switching between unrelated apps. It stopped on activation of Cloudy or any test target. The standalone series required an unchanged foreground app. The fixture records whether the pointer moved and excludes app names and content.
 
 The window motion check used Cloudy’s own moving test panel. VideoToolbox encoded five frames, the motion detector retrieved two earlier images and the buffer was cleared on stop. Audio was disabled. No camera, microphone or user application was captured.
 
@@ -159,6 +199,13 @@ The first public recording initially gained an extra word with the shorter buffe
 
 ## Reproduce on a development Mac
 
+To check the two local series from the committed data, run each report separately. The two-step task is labelled `wizard`. For text-only answers, a first-action value of `-1` means no press was expected.
+
+```sh
+python3 -IB tools/benchmark-report.py benchmarks/turns-local.csv
+python3 -IB tools/benchmark-report.py benchmarks/turns-local-recheck.csv
+```
+
 Follow the [build prerequisites](README.md#build-on-your-mac) first. Use a signed debug build with the project’s local model files. Quit any running copy first. The first two commands install the pinned local files and build the app. Skip the download when files are already verified.
 
 ```sh
@@ -173,6 +220,8 @@ To include hosted requests, sign in using ChatGPT in Codex and explicitly opt in
 tools/benchmark-planners --include-codex
 ```
 
+The current harness asks the image question three times. The archived six-call Terra recheck used one image question. Its CSV identifies the provider only, so keep the model selection with the run notes. The CSV alone cannot verify the resolved model ID.
+
 Exit 0 means every scenario passed, 1 means at least one failed and 2 means incomplete results or missing prerequisites. Keep CSV files from every attempt. The harness is excluded from release builds.
 
 Run `python3 -IB tools/benchmark-report.py` to recompute the comparison from the archived results without starting Cloudy. The archive includes nine failed trials in earlier builds. The comparison groups are the final runs identified above. To compare new results, pass the paths of the matching `.build/Benchmarks/run.*/results.csv` files as arguments. Keep different builds, devices and model configurations separate. The report rejects incomplete or duplicated trials and counts failures in the denominator. Latencies use successful trials. P95 uses the nearest rank and is omitted for groups under 20 successful samples. A first timing for the wizard means a simulated press. For the tile it means the first text. The two counting tasks record only the complete answer.
@@ -184,5 +233,7 @@ tools/build-window-fixture
 open -g -W Build/Cloudy.app --args --workspace-self-test --while-working --combined-client --with-local-planner --background-menu --four-windows
 open -g -W Build/Cloudy.app --args --workspace-self-test --while-working --combined-client --with-local-planner --background-menu --four-windows --infer-control
 ```
+
+The background CSV records four launches per series. Run the second command twice, once without `--combined-client` and once with it. Repeat that pair with both `--with-local-planner` and `--infer-control` removed. The two series under compilation also used `--switch-apps`, a debug fixture option that requires `--while-working`. Blank timing cells mean that stage was not reached or requested. A false stage flag on a failed launch means it never passed that stage.
 
 For a broader release study, use fresh documents and unseen tasks, repeat across multiple Macs, report failures alongside median and p95 timings, and separate cold from warm starts. Include end-of-speech, recognition, first action, verification, timeouts and the proportion of tasks that need intervention. This round did not test a real microphone, paid API comparison, independent users or continuous two-hour use.

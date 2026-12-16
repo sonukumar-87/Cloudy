@@ -7,7 +7,7 @@ public enum LocalRequest: Equatable, Sendable {
     case chromeProfile(ChromeProfileRequest)
     public static func parse(_ input:String, recentChrome:Bool = false) -> Self? {
         guard input.count < 360, LogRedactor.clean(input) == input else { return nil }
-        let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:",.!?\"“”"))
+        let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:",.!?"))
         var s = input.trimmingCharacters(in:trim)
         guard !s.contains(where:\.isNewline) else { return nil }
         s = s.replacingOccurrences(of:#"\h+"#,with:" ",options:.regularExpression)
@@ -25,8 +25,13 @@ public enum LocalRequest: Equatable, Sendable {
         let action = s[verb].lowercased().trimmingCharacters(in:.whitespaces)
         s = String(s[verb.upperBound...]).trimmingCharacters(in:trim)
         strip(#"\s+(?:for me|please|(?:in|on|using|with) (?:my |the )?(?:browser|safari|(?:google )?chrome))$"#)
-        guard !s.isEmpty, !s.lowercased().contains(" and then "),
-              s.lowercased().range(of:#"\band (?:open|launch|go to|start|visit)\b"#,options:.regularExpression) == nil else { return nil }
+        let search = action.hasPrefix("search") || action == "look up" || action == "find"
+        if !search {
+            if s.first=="\"" || s.first=="“" {s=s.trimmingCharacters(in:CharacterSet(charactersIn:"\"“”"))}
+            guard !s.lowercased().contains(" and then "),
+                  s.lowercased().range(of:#"\band (?:open|launch|go to|start|visit)\b"#,options:.regularExpression) == nil else {return nil}
+        }
+        guard !s.isEmpty else {return nil}
         let launch = ["open","start","launch"].contains(action)
         if launch {
             strip(#"^(?:up for me |up |me )"#)
@@ -36,8 +41,8 @@ public enum LocalRequest: Equatable, Sendable {
             }
         }
         let target = s.lowercased()
-        if target.range(of:#"\.(?:pdf|jpe?g|docx?|pptx?|xlsx?|mp4|mov|png|txt|zip|dmg|csv|md|swift)$"#,options:.regularExpression) != nil { return nil }
-        if ["youtube","you tube","youtube.com"].contains(target) {
+        if target.trimmingCharacters(in:CharacterSet(charactersIn:"\"“”")).range(of:#"\.(?:pdf|jpe?g|docx?|pptx?|xlsx?|mp4|mov|png|txt|zip|dmg|csv|md|swift)$"#,options:.regularExpression) != nil { return nil }
+        if action != "find", ["youtube","you tube","youtube.com"].contains(target) {
             return .website(URL(string:"https://www.youtube.com/")!)
         }
         if let url = safeLink(s), action != "search", action != "search for", action != "find" {
@@ -45,22 +50,38 @@ public enum LocalRequest: Equatable, Sendable {
         }
         guard !s.contains("://"), !s.contains("@"), !s.contains("\\") else { return nil }
         let onVideo = target.range(of:#"\byou\s?tube\b"#,options:.regularExpression) != nil
+        let videoSuffix = #"\s+(?:on|from|in|using)\s+you\s?tube(?:\.com)?$"#
+        if search {
+            let original = s
+            strip(#"^(?:the web |google )(?:for )?"#)
+            strip(#"\s+on google$"#)
+            let explicit = s != original
+            // Find belongs to the current responder unless a provider is
+            // explicit. A provider name inside a literal is just query text.
+            if !explicit && onVideo && s.first != "\"" && s.first != "“" {
+                if action != "find" {strip(#"^you\s?tube(?:\.com)? (?:for )?"#)}
+                strip(videoSuffix)
+                guard s != original, let query = searchSubject(s) else {return nil}
+                return .youtube(query,play:false)
+            }
+            guard explicit || action != "find",
+                  let query = searchSubject(s,bareSearch:!explicit && action=="search") else {return nil}
+            return .search(query)
+        }
         let song = target.range(of:#"\b(?:music|song|track|video|by)\b"#,options:.regularExpression) != nil
         if onVideo || (action == "play" && song) {
-            let lookup = action.hasPrefix("search") || action == "find" || action == "look up" ||
-                target.contains("and search") || target.contains("and find")
+            let lookup = target.contains("and search") || target.contains("and find")
             strip(#"^(?:up |the |a )?you\s?tube(?:\.com)?\s*(?:and\s+)?(?:(?:search|find|play) )?(?:for )?"#)
             strip(#"^(?:(?:the |a )?(?:official )?(?:music )?(?:video|song|track) (?:for |called |of )?)"#)
-            strip(#"\s+(?:on|from|in|using)\s+you\s?tube(?:\.com)?$"#)
+            strip(videoSuffix)
+            if lookup {
+                guard let query = searchSubject(s) else {return nil}
+                return .youtube(query,play:false)
+            }
             guard !s.isEmpty else { return nil }
             let play = action == "play" || target.contains("and play ") ||
                 (action == "open" && song && !target.hasPrefix("youtube "))
-            return .youtube(s,play:play && !lookup)
-        }
-        if action.hasPrefix("search") || action == "look up" || action == "find" {
-            strip(#"^(?:the web |google )(?:for )?"#)
-            strip(#"\s+on google$"#)
-            return s.isEmpty ? nil : .search(s)
+            return .youtube(s,play:play)
         }
         guard ["open","launch","start","go to"].contains(action) else { return nil }
         strip(#"^(?:the app |the application |the )"#)
@@ -70,6 +91,34 @@ public enum LocalRequest: Equatable, Sendable {
         if let host = sites[s.lowercased()], let link = URL(string:"https://" + host + "/") { return .website(link) }
         guard (1...70).contains(s.count), s.range(of:#"^[\p{L}\p{N} +()\-]+$"#,options:.regularExpression) != nil else { return nil }
         return .app(s)
+    }
+
+    /// Accept one subject. Whole quoted queries preserve literal connectors.
+    /// An ambiguous clause or a local scope belongs to the contextual path.
+    private static func searchSubject(_ text:String,bareSearch:Bool = false) -> String? {
+        guard !text.isEmpty else {return nil}
+        let quotes="\"“”"
+        if text.contains(where:quotes.contains) {
+            guard text.count>2,
+                  (text.first=="\"" && text.last=="\"") || (text.first=="“" && text.last=="”") else {return nil}
+            let literal=text.dropFirst().dropLast()
+            guard !literal.contains(where:quotes.contains),literal.contains(where:{!$0.isWhitespace}) else {return nil}
+            return String(literal)
+        }
+        guard !text.contains(where:{",;!?".contains($0)}),!text.contains(". ") else {return nil}
+        let words = text.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber})
+        let connectors:Set<Substring> = ["and","or","then","also","before","after","without","instead","but","if"]
+        let references:Set<Substring> = ["my","our","this","that","these","those"]
+        let scope:Set<Substring> = ["on","in","inside","within","from"]
+        guard let first=words.first, connectors.isDisjoint(with:words),
+              !scope.contains(first), !references.contains(first) else {return nil}
+        // "Search X for Y" scopes the search to X. "Search for X" already
+        // consumed the preposition in the verb, so X may contain another "for".
+        if bareSearch && (first=="the" || words.contains("for")) {return nil}
+        for (word,next) in zip(words,words.dropFirst()) where scope.contains(word) {
+            if next=="the" || references.contains(next) {return nil}
+        }
+        return text
     }
 
     /// A named destination is resolved only after a direct user request.

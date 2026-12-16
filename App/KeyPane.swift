@@ -5,6 +5,8 @@ struct KeyPane: View {
     let vault: CredentialVault
     let model: String
     let compact: Bool
+    let speech: SpeechKeyUse?
+    @State private var loaded = false
     @State private var expanded = false
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var state: KeyState = .empty
@@ -15,7 +17,8 @@ struct KeyPane: View {
     @State private var confirmRemove = false
     @State private var operation: Task<Void, Never>?
 
-    init(profile: UUID, model: String, compact: Bool = false) {
+    init(profile: UUID, model: String, compact: Bool = false, speech: SpeechKeyUse? = nil) {
+        self.speech = speech
         self.compact = compact
         vault = CredentialVault(profile: profile)
         self.model = model
@@ -37,10 +40,11 @@ struct KeyPane: View {
                 if compact { RowSymbol(name:"key.fill",hue:0xefa42e) }
                 else { Image(systemName:"key").font(.system(size:16,weight:.medium)).frame(width:34,height:34) }
                 VStack(alignment:.leading,spacing:3) {
-                    Text(compact ? "API key" : "OpenAI API key").font(.system(size:15,weight:.medium,design:.rounded))
+                    Text(compact && speech == nil ? "API key" : "OpenAI API key").font(.system(size:15,weight:.medium,design:.rounded))
                     if compact && !expanded && state != .present {
-                        Text(state == .present ? "Saved in Keychain" : state == .empty ? "Offline setup available" : status)
-                            .foregroundStyle(.secondary).font(.system(size:12)).accessibilityIdentifier("key.status")
+                        Text(speech?.status(loaded ? state : nil) ?? (state == .empty ? "Offline setup available" : status))
+                            .foregroundStyle(.secondary).font(.system(size:12)).fixedSize(horizontal:false,vertical:true)
+                            .accessibilityIdentifier("key.status")
                     }
                 }
                 Spacer()
@@ -55,7 +59,7 @@ struct KeyPane: View {
                     Button(expanded ? "Close" : state == .present ? "Manage" : "Add key") {
                         if expanded { cancel() }
                         withAnimation(reduced ? nil : .easeOut(duration:0.16)) { expanded.toggle() }
-                    }.buttonStyle(SoftButton(primary: !expanded && state == .empty)).disabled(checking)
+                    }.buttonStyle(SoftButton(primary: !expanded && state == .empty)).disabled(checking || (speech != nil && !loaded))
                         .accessibilityIdentifier("key.manage")
                 }
             }
@@ -70,7 +74,12 @@ struct KeyPane: View {
                     .font(.system(size:11.5)).foregroundStyle(.secondary)
             }
         }
-        .task { state = await vault.state() }
+        .task {
+            let latest = await vault.state()
+            guard !Task.isCancelled else { return }
+            state = latest
+            loaded = true
+        }
         .onChange(of: draft) { _, _ in passed = false; notice = nil }
         .onChange(of: model) { _, _ in cancel() }
         .onDisappear { cancel() }

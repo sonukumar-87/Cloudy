@@ -164,7 +164,13 @@ enum ModelService:String,CaseIterable,Identifiable {
             }.scrollBounceBehavior(.basedOnSize)
             HStack {
                 if saved != nil {
-                    Button("Remove",role:.destructive) {removing=true}.buttonStyle(SoftButton()).disabled(busy || inUse)
+                    Button("Remove",role:.destructive) {removing=true}.buttonStyle(SoftButton())
+                        .disabled(busy || inUse || isSelected)
+                    if isSelected {
+                        Text("Choose another main bar model before removing this one.")
+                            .font(.caption).foregroundStyle(colors.footnote)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
                 }
                 Spacer()
                 Button("Cancel"){operation?.cancel();key="";dismiss()}.buttonStyle(SoftButton())
@@ -232,14 +238,12 @@ enum ModelService:String,CaseIterable,Identifiable {
         }
     }
     private func delete() {
-        guard let saved,!busy,!inUse else {return}
+        guard let saved,!busy,!inUse,!isSelected else {return}
         pending=true
-        let reset=isSelected
         operation=Task {
             defer {operation=nil;pending=false}
             do {
                 try await hub.profiles.remove(saved.id)
-                if reset {session.resetDestination()}
                 key=""
                 dismiss()
             } catch {issue=WindowAgent.reason(error)}

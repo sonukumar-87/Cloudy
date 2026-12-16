@@ -1,0 +1,328 @@
+import AssistantCore
+import SwiftUI
+import Observation
+
+/// On-demand receipts for the current session. This type accepts only
+/// enumerations and counts. It never receives speech, targets or screen data.
+@MainActor @Observable final class RecentWork {
+    enum Path: String {
+        case shortcut = "Mac shortcut"
+        case local = "Local action"
+        case drawing = "Screen drawing"
+        case desktop = "Desktop task"
+        case guide = "Guide"
+        case window = "Background task"
+        case shared = "MCP window"
+        case voice = "Voice input"
+
+        var icon: String {
+            switch self {
+            case .shortcut: "command"
+            case .local: "bolt"
+            case .drawing: "pencil.tip"
+            case .desktop: "desktopcomputer"
+            case .guide: "hand.point.up.left"
+            case .window: "macwindow.on.rectangle"
+            case .shared: "point.3.connected.trianglepath.dotted"
+            case .voice: "waveform"
+            }
+        }
+    }
+    enum State: String {
+        case running = "Working"
+        case finished = "Finished"
+        case paused = "Paused"
+        case stopped = "Stopped"
+        case question = "Needs an answer"
+        case failed = "Couldn’t finish"
+        case unverified = "Couldn’t verify"
+        case missed = "No clear words"
+        case mismatch = "Voice didn’t match"
+        case overlap = "Voices overlapped"
+        case unclear = "Unclear voice"
+        case address = "Not sure it was for me"
+        case noWindow = "Window unavailable"
+
+        var needsAttention: Bool { self != .running && self != .finished && self != .stopped }
+        var tip: String? {
+            switch self {
+            case .missed: "Check the level bars and selected microphone in Voice."
+            case .mismatch: "For another speaker, use guest mode or review your voice profile."
+            case .overlap: "Try again when one person is speaking."
+            case .unclear: "Move closer to the microphone or hold your talk shortcut."
+            case .address: "Start with “Cloudy” or hold your talk shortcut."
+            case .noWindow: "Check the app’s open windows in Agents & MCP."
+            case .unverified: "Check the result in the app before repeating the action."
+            default: nil
+            }
+        }
+    }
+    struct Entry: Identifiable {
+        let id: UUID
+        let path: Path
+        let start: ContinuousClock.Instant
+        let date: Date
+        var state: State
+        var totalMS: Int?
+        var firstActionMS: Int?
+        var captureMS: Int?
+        var steps = 0
+        var calls = 0
+        var waiting = false
+    }
+    private(set) var entries: [Entry] = []
+    @ObservationIgnored private let now: () -> ContinuousClock.Instant
+    init(now: @escaping () -> ContinuousClock.Instant = { .now }) { self.now = now }
+
+    private func insert(_ entry: Entry) {
+        entries.insert(entry, at: 0)
+        // A long-running window must survive a busy conversation.
+        if entries.count > 60, let old = entries.lastIndex(where: { $0.state != .running }) {
+            entries.remove(at: old)
+        }
+    }
+
+    func begin(_ id: UUID, _ path: Path) {
+        guard !entries.contains(where: { $0.id == id }) else { return }
+        insert(Entry(id: id, path: path, start: now(), date: Date(), state: .running))
+    }
+
+    func voiceMiss(_ state: State) {
+        guard [.missed, .mismatch, .overlap, .unclear, .address].contains(state) else { return }
+        insert(Entry(id: UUID(), path: .voice, start: now(), date: Date(), state: state))
+    }
+
+    private func elapsed(_ start: ContinuousClock.Instant) -> Int {
+        let value = start.duration(to: now()).components
+        return max(0, Int(value.seconds) * 1000 + Int(value.attoseconds / 1_000_000_000_000_000))
+    }
+
+    func action(_ id: UUID, step: Int, captureMS: Int) {
+        guard let i = entries.firstIndex(where: { $0.id == id && $0.state == .running }) else { return }
+        if entries[i].firstActionMS == nil {
+            let time = elapsed(entries[i].start)
+            entries[i].firstActionMS = time
+            entries[i].captureMS = max(0, captureMS)
+        }
+        entries[i].steps = max(entries[i].steps, step)
+    }
+
+    func pauseWindow(_ id: UUID, paused: Bool) {
+        guard let i = entries.firstIndex(where: { $0.id == id && $0.state == .running }) else { return }
+        entries[i].waiting = paused
+    }
+
+    func unavailableWindow() {
+        insert(Entry(id: UUID(), path: .window, start: now(), date: Date(), state: .noWindow))
+    }
+
+    func finish(_ id: UUID, _ state: State, steps: Int = 0, calls: Int = 0) {
+        guard state != .running,
+              let i = entries.firstIndex(where: { $0.id == id && $0.state == .running }) else { return }
+        let time = elapsed(entries[i].start)
+        entries[i].waiting = false
+        entries[i].totalMS = time
+        entries[i].state = state
+        entries[i].steps = max(entries[i].steps, steps)
+        entries[i].calls = max(0, calls)
+    }
+
+    // A shortcut that handed off before dispatch isn't a failed action.
+    func handoff(_ id: UUID) { entries.removeAll { $0.id == id && $0.state == .running } }
+    func clearFinished() { entries.removeAll { $0.state != .running } }
+}
+
+struct RecentWorkView: View {
+    let work: RecentWork
+    let session: ComposerSession
+    @State private var requested: SavedTaskScope?
+    @Environment(\.colorScheme) private var scheme
+    @State private var attention = false
+    private var colors: SurfaceColors { SurfaceColors(scheme) }
+
+    var body: some View {
+        let scope = SavedTaskScope.current(session)
+        Group {
+            if let requested, requested == scope {
+                SavedTaskList(scope: requested, session: session) { self.requested = nil }
+            } else {
+                activity
+            }
+        }
+        .frame(minWidth: 470, minHeight: 320)
+        .background(colors.canvas)
+        .onChange(of: scope) { _, _ in requested = nil }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in requested = nil }
+        .onDisappear { requested = nil }
+    }
+
+    private var activity: some View {
+        let rows = attention ? work.entries.filter { $0.state.needsAttention || $0.waiting } : work.entries
+        return VStack(spacing: 0) {
+            HStack {
+                Picker("Show", selection: $attention) {
+                    Text("All activity").tag(false)
+                    Text("Needs attention").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                Spacer()
+                Button("Clear finished") { work.clearFinished() }
+                    .buttonStyle(SoftButton())
+                    .disabled(!work.entries.contains { $0.state != .running })
+            }
+            .padding(.horizontal, 20).padding(.vertical, 14)
+            Divider()
+            if rows.isEmpty {
+                ContentUnavailableView(
+                    attention ? "Nothing needs attention" : "No recent activity",
+                    systemImage: attention ? "checkmark.circle" : "clock",
+                    description: Text(attention ? "Missed requests and paused tasks will appear here." :
+                        "Ask Cloudy to do something, then come back here to see how it went.")
+                )
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 9) {
+                        ForEach(rows) { item in
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: item.path.icon)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(colors.accent)
+                                    .frame(width: 34, height: 34)
+                                    .background(colors.accent.opacity(0.10), in: Circle())
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(alignment: .firstTextBaseline) {
+                                        Text(item.path.rawValue).font(.headline)
+                                        Spacer()
+                                        Text(item.date, format: .dateTime.hour().minute().second())
+                                            .font(.caption).monospacedDigit().foregroundStyle(colors.footnote)
+                                    }
+                                    Text(item.waiting ? RecentWork.State.paused.rawValue : item.state.rawValue).font(.callout.weight(.medium))
+                                    if let hint = item.state.tip {
+                                        Text(hint).font(.callout).foregroundStyle(colors.footnote)
+                                    }
+                                    let timing = timings(item)
+                                    if !timing.isEmpty {
+                                        Text(timing).font(.caption).monospacedDigit().foregroundStyle(colors.footnote)
+                                    }
+                                }
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(14)
+                            .background(colors.panel, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .accessibilityElement(children: .combine)
+                        }
+                    }.padding(16)
+                }
+            }
+            Divider()
+            HStack(spacing: 12) {
+                Text("Since launch · Timings start when work begins. No words, audio or screenshots appear here.")
+                    .font(.caption).foregroundStyle(colors.footnote)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Saved tasks") { requested = SavedTaskScope.current(session) }
+                    .buttonStyle(SoftButton()).fixedSize()
+                    .accessibilityHint("Read dates and status from the current on-device model’s encrypted journal.")
+            }.padding(16)
+        }
+    }
+
+    private func timings(_ item: RecentWork.Entry) -> String {
+        var data: [String] = []
+        if let t = item.totalMS { data.append(time(t) + " total") }
+        if let t = item.firstActionMS { data.append(time(t) + " to first action") }
+        if let t = item.captureMS { data.append(time(t) + " capture") }
+        if item.steps > 0 { data.append("\(item.steps) " + (item.steps == 1 ? "step" : "steps")) }
+        if item.calls > 0 { data.append("\(item.calls) " + (item.calls == 1 ? "model call" : "model calls")) }
+        return data.joined(separator: "  ·  ")
+    }
+
+    private func time(_ ms: Int) -> String {
+        if ms < 1_000 { return "\(ms) ms" }
+        if ms < 60_000 { return String(format: "%.2f s", Double(ms) / 1_000) }
+        return "\(ms / 60_000)m \(ms / 1_000 % 60)s"
+    }
+}
+
+/// Legacy hosted journals can span accounts or model choices. A custom
+/// loopback address alone cannot identify the upstream destination either.
+private enum SavedTaskScope: Equatable {
+    case unavailable
+    case local(UUID, days: Int)
+
+    @MainActor static func current(_ session: ComposerSession) -> Self {
+        guard session.mayChangeDestination, !session.speaking, let hub = session.hub,
+              hub.running == 0, hub.pinned == nil, hub.owner == hub.store.profile,
+              hub.store.value("workMode") == "Foreground",
+              let model = hub.profiles.selected, model.managedQwen,
+              let days = Int(hub.store.value("retention")), (1...3650).contains(days) else { return .unavailable }
+        let route = hub.route
+        guard route.custom == model, route.context != hub.owner else { return .unavailable }
+        return .local(route.context, days: days)
+    }
+}
+
+private struct SavedTaskList: View {
+    let scope: SavedTaskScope
+    let session: ComposerSession
+    let back: () -> Void
+    @State private var rows: [AgentJournalStore.SavedTask]?
+    @State private var failed = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button(action: back) { Label("Activity", systemImage: "chevron.left") }
+                    .buttonStyle(SoftButton()).keyboardShortcut(.cancelAction)
+                Spacer()
+                Text("Saved tasks").font(.headline).accessibilityAddTraits(.isHeader)
+            }.padding(16)
+            Divider()
+            if scope == .unavailable {
+                ContentUnavailableView("Saved tasks unavailable", systemImage: "lock",
+                    description: Text("Choose a built-in on-device model in Foreground mode while Cloudy is idle. Other providers can share history across accounts or models."))
+            } else if failed {
+                ContentUnavailableView("Can’t read saved tasks", systemImage: "lock",
+                    description: Text("Return to Activity and try again when the journal is available."))
+            } else if let rows {
+                if rows.isEmpty {
+                    ContentUnavailableView("No eligible saved tasks", systemImage: "clock")
+                } else {
+                    List(Array(rows.enumerated()), id: \.offset) { index, item in
+                        HStack {
+                            Text("Task \(index + 1)").monospacedDigit()
+                            Spacer()
+                            Text(item.closed, format: .dateTime.year().month().day())
+                            Spacer()
+                            Text(item.finished ? "Finished" : "Incomplete")
+                        }
+                        .padding(.vertical, 5).accessibilityElement(children: .combine)
+                    }.listStyle(.plain)
+                }
+            } else {
+                ProgressView("Reading saved tasks…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            if case .local = scope {
+                Divider()
+                Text("Latest 20 records for this built-in model. Voice tasks and entries outside your history limit are hidden.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+            }
+        }
+        .task {
+            guard case .local(let profile, let days) = scope, scope == .current(session), !Task.isCancelled else { return }
+            do {
+                let result = try await AgentJournalStore.savedTasks(profile: profile, days: days)
+                guard !Task.isCancelled, scope == .current(session) else { return }
+                rows = result
+                // Dismiss at the first expiry. Never poll or automatically reopen a journal.
+                if let oldest = result.last {
+                    let remaining = oldest.closed.addingTimeInterval(Double(days * 86400 + 1)).timeIntervalSinceNow
+                    try await Task.sleep(for: .seconds(max(0, remaining)))
+                    if !Task.isCancelled { back() }
+                }
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+    }
+}

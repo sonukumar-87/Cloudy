@@ -60,14 +60,17 @@ struct AgentProfileTests {
     }
 
     @Test func noKeyInstallAndLegacyHostedSelectionStayOnDevice() async throws {
+        let settings = SettingsStore(defaults: defaults)
         func launch()->AgentProfiles {
-            AgentProfiles(owner:owner,defaults:defaults,credentials:credentials,includesLocalModel:true)
+            let profiles = AgentProfiles(owner:settings.profile,defaults:defaults,credentials:credentials,includesLocalModel:true)
+            profiles.speechSettings = settings
+            return profiles
         }
         let fresh=launch()
         #expect(fresh.localOnly && fresh.selected == .onDevice)
         #expect(try await fresh.key(for:.onDevice) == nil)
         #expect(await credentials.calls==0)
-        let legacy=open()
+        let legacy=open(settings.profile)
         try await legacy.save(hosted,newKey:token)
         legacy.select(hosted.id)
         let imported=launch()
@@ -75,7 +78,9 @@ struct AgentProfileTests {
         imported.select(nil)
         imported.select(hosted.id)
         #expect(imported.selected == .onDevice)
-        imported.setLocalOnly(false)
+        #expect(imported.setLocalOnly(false))
+        #expect(launch().selected == .onDevice)
+        #expect(imported.choose(hosted, localOnly: false))
         #expect(launch().selected == hosted)
         imported.setLocalOnly(true)
         #expect(launch().selected == .onDevice)
@@ -85,6 +90,11 @@ struct AgentProfileTests {
         try await imported.save(custom,newKey:nil)
         imported.select(custom.id)
         #expect(launch().selected == custom)
+        #expect(imported.setLocalOnly(false))
+        #expect(imported.setLocalOnly(true))
+        #expect(launch().selected == custom)
+        await #expect(throws: (any Error).self) { try await imported.remove(custom.id) }
+        imported.select(AgentProfile.onDevice.id)
         try await imported.remove(custom.id)
         #expect(launch().selected == .onDevice)
         #expect(await credentials.calls==1)
@@ -123,6 +133,7 @@ struct AgentProfileTests {
         defer { hub.shutdown() }
         let route = try hub.checkedRoute(using: local.id)
         #expect(route.local)
+        profiles.select(nil)
         try await profiles.remove(local.id)
         #expect(throws: WindowPlanError.missing) { try route.checkDispatch() }
         let target = WindowWorkspace.Choice(id: 42, pid: 43, name: "Fixture")
@@ -198,6 +209,12 @@ struct AgentProfileTests {
         #expect(try await open(otherOwner).key(for: hosted) == "other-owner-fixture")
         try await first.remove(another.id)
         #expect(open().selected == hosted)
+        let calls = await credentials.calls
+        let writes = defaults.writes
+        await #expect(throws: (any Error).self) { try await first.remove(hosted.id) }
+        #expect(await credentials.calls == calls)
+        #expect(defaults.writes == writes && open().selected == hosted)
+        first.select(nil)
         try await first.remove(hosted.id)
         #expect(open().selectedID == nil && open().entries.isEmpty)
         #expect(await credentials.keys.count == 1)
@@ -331,9 +348,12 @@ struct AgentProfileTests {
         var edited = hosted
         edited.baseURL = "https://different.example/team/v1"
         await #expect(throws: CredentialIssue.locked) { try await store.save(edited, newKey: "new-fixture") }
-        await #expect(throws: CredentialIssue.locked) { try await store.remove(hosted.id) }
         await #expect(throws: CredentialIssue.locked) { try await store.save(hosted, newKey: nil) }
         #expect(defaults.writes == writes && store.selected == hosted)
+        store.select(nil)
+        let beforeRemoval = defaults.writes
+        await #expect(throws: CredentialIssue.locked) { try await store.remove(hosted.id) }
+        #expect(defaults.writes == beforeRemoval && store.entries.contains(hosted))
         await credentials.setLocked(false)
         #expect(try await open().key(for: hosted) == token)
     }

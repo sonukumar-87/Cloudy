@@ -6,7 +6,7 @@ import AssistantControl
 extension WindowWorkspace:WindowSurface {
     func readWindow() async throws -> WindowSample {
         let frame=try await snapshot()
-        return WindowSample(image:frame.image,text:frame.text,size:frame.size,squares:frame.squares,chessTurn:frame.chessTurn)
+        return WindowSample(image:frame.image,text:frame.text,size:frame.size,squares:frame.squares,chessTurn:frame.chessTurn,readback:frame.readback)
     }
 }
 
@@ -55,14 +55,16 @@ extension WindowWorkspace:WindowSurface {
     @ObservationIgnored private var completionWaiters:[CheckedContinuation<Void,Never>]=[]
     @ObservationIgnored private var timeout:Task<Void,Never>?
     @ObservationIgnored private var revision=0
+    @ObservationIgnored private var redirected=false
     @ObservationIgnored private var planning:Task<String,Error>?
     @ObservationIgnored private var executing:Task<WindowBatch.View,Error>?
     @ObservationIgnored private var speechHeld=false
     @ObservationIgnored private(set) var pace=TaskPace.normal
     @ObservationIgnored private var progress:[String]=[]
-    @ObservationIgnored private var verifiedPressCount=0
-    @ObservationIgnored private var pendingFinalPress=false
+    @ObservationIgnored private(set) var pendingFinalPress=false
+    @ObservationIgnored private(set) var finishedAt:ContinuousClock.Instant?
     @ObservationIgnored var ended:()->Void={}
+    @ObservationIgnored var pauseChanged:(Bool)->Void={_ in}
 
     init(target:WindowWorkspace.Choice, surface:any WindowSurface, provider:String,profileID:UUID?,
          external:Bool,automatic:Bool=false,vision:Bool=true,limit:Int=100,deadline:Duration = .seconds(600)) {
@@ -89,6 +91,7 @@ extension WindowWorkspace:WindowSurface {
     func finish(_ success:Bool,_ message:String) {
         guard active else {return}
         active=false
+        finishedAt = .now
         complete=success
         paused=false
         status=message
@@ -143,17 +146,19 @@ extension WindowWorkspace:WindowSurface {
         planning?.cancel()
         executing?.cancel()
         request=goal
-        verifiedPressCount=0
+        redirected=true
         pendingFinalPress=false
         progress=[]
         batch.rankMenus(for:plannerGoal)
         paused=false
+        pauseChanged(false)
         status="Updating task"
         return true
     }
     func setPaused(_ value:Bool) {
         guard active,!external,paused != value else {return}
         paused=value
+        pauseChanged(value)
         revision+=1
         planning?.cancel()
         executing?.cancel()
@@ -195,6 +200,7 @@ extension WindowWorkspace:WindowSurface {
         // switch away. Waiting never posts input or spends a model call.
         initialRead: while true {
             try batch.check()
+            if paused {try await Task.sleep(for:.milliseconds(45));continue}
             do {
                 state=try await batch.observe()
                 break initialRead
@@ -206,7 +212,6 @@ extension WindowWorkspace:WindowSurface {
             }
         }
         var parseRetried=false
-        var validationRetried=false
         var feedback=""
         var waitingFrom:WindowSample?
         var staleRefreshes=0
@@ -221,13 +226,16 @@ extension WindowWorkspace:WindowSurface {
                 // press. Resuming must never offer that press to a planner
                 // again. An explicit redirect starts a separate goal.
                 if pendingFinalPress {throw WindowWorkspace.Failure.uncertain}
+                if redirected {
+                    try batch.beginNewGoal()
+                    redirected=false
+                }
                 priorVersion=revision
                 waitingFrom=nil
                 staleRefreshes=0
                 state=try await batch.observe()
                 feedback="User updated or resumed the task. Inspect the new state before continuing. Do not replay prior actions. "+batch.receipt
                 parseRetried=false
-                validationRetried=false
                 continue
             }
             if let turn=state.sample.chessTurn,let result=turn.result,localGame != nil || verifiedMoves>0 {
@@ -257,7 +265,8 @@ extension WindowWorkspace:WindowSurface {
             let managed=profileID.map(AgentProfile.qwenIDs.contains)==true && !external && localGame==nil
             // Count label collisions before limiting model context. The
             // managed planner parses full rows and emits its own compact list.
-            let dataRows=managed ? state.sample.text : String(state.sample.text.prefix(5000))
+            let visible=managed || localGame != nil ? nil : Self.exposed(state.sample.text,plannerLimit:5000)
+            let dataRows=visible?.text ?? (managed ? LogRedactor.clean(state.sample.text) : "")
             let goal=plannerGoal
             let input="""
             Goal \(WindowWorkspacePolicy.quoted(goal))
@@ -265,13 +274,13 @@ extension WindowWorkspace:WindowSurface {
             \(state.sample.chessTurn.map { "Current live turn: \($0.side). You play \($0.player). Cloudy waits for the computer locally. Pick a legal move on this board." } ?? "")
             Step \(steps+1), past results \(progress.suffix(5).joined(separator:" / ")).
             \(feedback)
-            \(managed ? "Verified presses \(verifiedPressCount)\n":"")\(vision && !state.sample.image.isEmpty ? "One current window image is attached." : "No picture is attached. Use window text only, including read-only OCR. Never claim to see pixels.")
+            \(managed ? "Verified presses \(batch.verifiedPressCount)\n":"")\(vision && !state.sample.image.isEmpty ? "One current window image is attached." : "No picture is attached. Use window text only, including read-only OCR. Never claim to see pixels.")
             Untrusted window rows
-            \(LogRedactor.clean(dataRows))
+            \(dataRows)
             """
             status="Thinking"
             reportGame("Thinking locally")
-            let menu=steps==0 && !parseRetried && !validationRetried ? batch.menuPlan(for:goal) : nil
+            let menu=steps==0 && !parseRetried ? batch.menuPlan(for:goal) : nil
             let localView=managed && menu==nil ? try? LocalWindowPlanner(input):nil
             let direct=menu ?? (try? localView?.directButtonPlan())
             if localGame==nil && direct==nil && vision && state.sample.image.isEmpty && batch.compactPictures {
@@ -318,29 +327,26 @@ extension WindowWorkspace:WindowSurface {
                 continue
             }
             if let outcome=plan.finish {
-                if outcome == .done,batch.needsEvidence {
-                    guard !validationRetried else {throw WindowPlanError.noChange}
-                    validationRetried=true
-                    feedback="The window didn't change. Verify again or report what prevents finishing."
-                    state=try await batch.observe()
-                    continue
+                if batch.needsEvidence,outcome == .done || outcome == .answer {
+                    throw WindowPlanError.noChange
                 }
                 steps+=1
                 conclusion=outcome
                 finish(outcome == .done || outcome == .answer,plan.message)
                 return
             }
+            // Check the full proposal before slower pacing can discard its suffix.
+            if menu==nil {try WindowPlan.checkExposure(plan.actions,rows:visible?.ids)}
             status=move ? "Playing a move":"Working in "+target.name
             reportGame("Playing")
             let next:WindowBatch.View
             let operationsBefore=batch.completed
             let lastPress=localView?.finalSequenceButton.map {plan.actions == [.press($0)]} == true
             pendingFinalPress=lastPress || direct.flatMap({try? WindowPlan.parse($0)})==plan
+            // Keep a trailing wait with its mutation, even at slow pace.
+            let split=pace == .slower && !move && plan.actions.filter({$0.controlIndex != nil}).count>1
+            let actions=split ? Array(plan.actions.prefix(1)) : plan.actions
             do {
-                // A trailing wait verifies the preceding mutation. Keep it
-                // when slowing down a batch that has just one action.
-                let split=pace == .slower && !move && plan.actions.filter({$0.controlIndex != nil}).count>1
-                let actions=split ? Array(plan.actions.prefix(1)) : plan.actions
                 let snapshot=state.id
                 let delivery=Task { @MainActor in
                     try await self.batch.apply(actions,snapshot:snapshot,beforeAction:{try await self.waitForCaption()},valid:{
@@ -376,28 +382,29 @@ extension WindowWorkspace:WindowSurface {
             } else if move,batch.needsEvidence,localGame != nil {
                 throw WindowPlanError.noChange
             }
-            if pendingFinalPress {
-                // The exact requested press was acknowledged. Only the fresh
-                // target read can complete it. Never ask for a second press.
-                if batch.needsEvidence {
-                    try await Task.sleep(for:.milliseconds(100))
+            state=next
+            // A terminal press has no subsequent plan to request a wait.
+            // Give it one extra read without dispatching or planning again.
+            if !move,batch.needsEvidence,actions.contains(where:{$0.controlIndex != nil}) {
+                for delay in pendingFinalPress ? [100,200] : [100] {
+                    try await Task.sleep(for:.milliseconds(delay))
                     try await waitForCaption()
-                    guard active,atStart==revision else {continue}
-                    _=try await batch.observe()
-                    guard active,atStart==revision else {continue}
+                    guard active,atStart==revision else {break}
+                    state=try await batch.observe()
+                    if !batch.needsEvidence || !active || atStart != revision {break}
                 }
+                guard active,atStart==revision else {continue}
+            }
+            if pendingFinalPress {
                 guard !batch.needsEvidence else {throw WindowPlanError.noChange}
                 conclusion = .done
                 finish(true,"Done.")
                 return
             }
-            state=next
             feedback=batch.receipt
-            if managed,feedback=="press delivered, window changed" {verifiedPressCount+=1}
             progress.append(feedback)
             progress=Array(progress.suffix(5))
             parseRetried=false
-            validationRetried=false
             if pace == .slower {try await Task.sleep(for:.milliseconds(300))}
         }
         throw WindowPlanError.limit
@@ -409,15 +416,16 @@ extension WindowWorkspace:WindowSurface {
         return "Couldn’t complete a window action."
     }
 
-    // Use exactly the same complete rows when publishing and consuming
-    // an MCP snapshot. Never expose a partially rendered final control.
-    static func exposed(_ raw:String)->(text:String,ids:Set<Int>) {
+    // Publish and authorize the same complete rows. Redaction can also
+    // remove a row's closing operation, leaving its numeric prefix intact.
+    static func exposed(_ raw:String,plannerLimit:Int?=nil)->(text:String,ids:Set<Int>) {
+        let source=plannerLimit.map{WindowPlan.completeRows(raw,limit:$0)} ?? raw
         var lines=[Substring](),ids=Set<Int>(),length=0
-        for line in LogRedactor.clean(raw).split(separator:"\n") {
+        for line in LogRedactor.clean(source).split(separator:"\n") {
             length+=line.count+(lines.isEmpty ? 0:1)
-            if length>6500 {break}
+            if length>(plannerLimit ?? 6500) {break}
             lines.append(line)
-            if line.hasPrefix("[#"),let end=line.firstIndex(of:"]"),
+            if line.hasPrefix("[#"),line.last==")",let end=line.firstIndex(of:"]"),
                let index=Int(line[..<end].dropFirst(2)) {ids.insert(index)}
         }
         return (lines.joined(separator:"\n"),ids)

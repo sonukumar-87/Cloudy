@@ -3,6 +3,12 @@ import AssistantCore
 import AssistantControl
 import AssistantScreenText
 
+/// An app adapter that can identify its focused control without taking a new
+/// picture. Use its focus identity for repeat commands on that surface.
+@MainActor protocol FocusedAgentWorld:AgentWorld {
+    var focusedControl:FocusLease {get}
+}
+
 /// One observation and one streaming request per step. Incomplete lines never execute.
 @MainActor protocol AgentWorld:AnyObject {
     func observe() async throws -> AgentFrame
@@ -80,6 +86,8 @@ extension AgentJournal:AgentHistory {}
         var partialGoal=false
         var needsReadback=false
         var acted=false
+        // A repeat is still bound across retries, read-only steps and pauses.
+        var repeatingTarget:FocusLease?
         var pace:TaskPace = .normal
         mutating func append(_ words:String) {
             additions.append(AgentContext.excerpt(words,bytes:8192))
@@ -97,6 +105,9 @@ extension AgentJournal:AgentHistory {}
         }
     }
     var checkpoint = Checkpoint()
+    // Identity from the observation we already made. Never take a second
+    // screenshot or perform a preflight AX read just to support "again".
+    private(set) var firstRecipient: FocusLease?
     private var revision = 0
     func setPace(_ value:TaskPace) {
         checkpoint.pace = value
@@ -134,7 +145,13 @@ extension AgentJournal:AgentHistory {}
               preset.efforts.contains("low") else { return "none" }
         return "low"
     }
-    private var effort:String {Self.useLowEffort.contains(compatibility) ? "low" : Self.ordinaryEffort(model:model)}
+    static func automaticEffort(profile:UUID,model:String,speed:String) -> String {
+        useLowEffort.contains(.init(profile:profile,model:model,speed:speed)) ? "low" : ordinaryEffort(model:model)
+    }
+    private let chosenEffort:String?
+    private var effort:String {
+        chosenEffort ?? Self.automaticEffort(profile:profile,model:model,speed:speed)
+    }
     private let profile:UUID
     private let transport:ComposerSession.Responder
     private let settings:String
@@ -161,6 +178,9 @@ extension AgentJournal:AgentHistory {}
         self.limit = limit; self.maxCalls = maxCalls
         self.status = status; self.transport = transport
         self.route=route
+        // Snapshot the user’s API choice once. A live settings edit cannot
+        // change the current task or a separate provider’s reasoning policy.
+        chosenEffort = route == nil ? store.reasoning : route?.reasoning
         profile = route?.context ?? store.profile; model = route?.model ?? store.value("agent"); speed = route?.speed ?? store.value("speed")
         self.preferLocal=preferLocal || store.enabled("localFast")
         preferBindings=route != nil
@@ -330,7 +350,10 @@ extension AgentJournal:AgentHistory {}
         try check()
     }
 
-    func run(_ request:String,spoken:Bool,previous:String? = nil,recent:[String] = [],unresolved:String? = nil) async throws -> Result {
+    func run(_ request:String,spoken:Bool,previous:String? = nil,recent:[String] = [],unresolved:String? = nil,
+             repeatingTarget:FocusLease? = nil) async throws -> Result {
+        firstRecipient=nil
+        if let repeatingTarget {checkpoint.repeatingTarget=repeatingTarget}
         guard request.utf8.count <= 8192, LogRedactor.clean(request) == request else { throw ComposerFailure.tooLarge }
         let task = try history?.begin(spoken ? "[Voice task]" : request,spoken:spoken) ?? 1
         var succeeded = false
@@ -383,6 +406,10 @@ extension AgentJournal:AgentHistory {}
                     try check()
                     finding=checkpoint.evidence?.observe(frame)
                 }
+                if !checkpoint.acted,let target=checkpoint.repeatingTarget,frame.ax.lease != target {
+                    throw WindowPlanError.expired
+                }
+                if firstRecipient==nil {firstRecipient=frame.ax.lease}
                 checkpoint.lastApplication = frame.app
                 guard frame.image.starts(with:[0xff,0xd8]), frame.image.count > 4,
                       frame.image.suffix(2) == Data([0xff,0xd9]), !frame.space.size.equalTo(.zero)
@@ -659,6 +686,7 @@ extension AgentJournal:AgentHistory {}
                 var pendingGesture = [DesktopCommand]()
                 var deferredEdit = false
                 var results:[String] = [], sent:[String] = []
+                var observation = AgentEvidence.Observation(frame)
                 var position = frame.pointer
                 var consumed = 0, changed = false, inspecting = false, streamEnded = false
                 var prepared = false, first = true
@@ -851,7 +879,7 @@ extension AgentJournal:AgentHistory {}
                                 }
                                 let endedGesture = command.kind == .release && held.contains(where:{$0.hasPrefix("mouse.")})
                                 if command.kind == .release {held.removeAll();canDoubleClick=false}
-                                if let evidence=AgentEvidence(command:command,frame:frame,pointer:position,
+                                if let evidence=AgentEvidence(command:command,observation:&observation,pointer:position,
                                                               uncertain:unconfirmed,endedGesture:endedGesture,goal:goal) {
                                     checkpoint.evidence=evidence
                                     checkpoint.acted=true
@@ -1008,7 +1036,15 @@ extension AgentJournal:AgentHistory {}
                     }
                     if let failure = error as? AgentFailure,![.invalid,.stale].contains(failure) {throw failure}
                     if let failure = error as? WindowReader.Failure,case .sensitive = failure {throw failure}
-                    if let failure = error as? ComposerFailure,[.forbidden,.quota,.filtered,.refused].contains(failure) {throw failure}
+                    // A fresh frame cannot fix a rejected request or provider.
+                    // Keep command recovery separate, including invalid desktop input.
+                    if let failure = error as? ComposerFailure,
+                       [.model,.limited,.tooLarge,.forbidden,.quota,.filtered,.refused].contains(failure) ||
+                       (failure == .invalid && pending == nil) {throw failure}
+                    if let failure=error as? CompatibleEndpoint.Failure,
+                       [.endpoint,.request,.localKey,.localAccess,.access,.limited,.tooLarge].contains(failure) {throw failure}
+                    if let failure=error as? WindowPlanError,failure == .localOnly || failure == .missing {throw failure}
+                    if error is LocalModelServer.Issue {throw error}
                     try world.settle()
                     if compatibilityRetry {
                         feedback = "No input posted. Continue on the fresh screen."

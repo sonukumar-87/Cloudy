@@ -42,12 +42,18 @@ private final class InteractionDefaults: UserDefaults {
 
         func readWindow() async throws -> WindowSample {
             try check()
+            let label=delivered.compactMap { if case .set(2,let value)=$0 {return value};return nil }.last ?? ""
+            let evidence=WindowReadback(controls:[
+                1:.init(id:1,role:"AXButton",label:"Increment",group:1),
+                2:.init(id:2,role:"AXTextField",label:"Label",value:label,group:1),
+                4:.init(id:4,role:"AXStaticText",label:"Count \(delivered.count)",group:1)
+            ],complete:true)
             return .init(image: Data([1, 2, 3]), text: """
                 [#1] AXButton "Increment" (press)
-                [#2] AXTextField "Label" (set)
+                [#2] AXTextField "Label" value="\(label)" (set)
                 [#3] AXScrollBar "Rows" (scroll)
                 [#4] AXStaticText "Count \(delivered.count)" (read)
-                """, size: CGSize(width: 320, height: 240))
+                """, size: CGSize(width: 320, height: 240), readback:evidence)
         }
 
         private func deliver(_ action: WindowOperation) async throws {

@@ -11,6 +11,7 @@ import Observation
     enum Mode { case draft, waiting, recording, transcribing, answering, preview, acting, capturing }
     var mode = Mode.draft {
         didSet {
+            if mode == .acting,voiceTask {failedTypedDraft?.submitted=draft}
             if mode != oldValue, mode == .waiting || mode == .recording || (oldValue == .answering && mode == .draft) {
                 dockReaction()
             }
@@ -130,7 +131,23 @@ import Observation
     private(set) var voiceSharing:VoiceSharing = .off
     var settings: () -> Void = {}
     var agents: () -> Void = {}
-    var hub:AgentHub?
+    var hub:AgentHub? {
+        didSet {
+            // A capture-only child borrows the hub without owning its cancellations.
+            guard returnToTask == nil else {return}
+            oldValue?.onWindowStop=nil
+            oldValue?.onPinLost=nil
+            hub?.onPinLost={ [weak self] in
+                guard let self else {return}
+                // Edit can only fill the draft. Ask and live input still belong to the pin.
+                let request=mode == .transcribing && draftTranscription != generation
+                if preparingVoice || autoAsk || followUpMic != nil || mode == .recording || request {
+                    stop()
+                } else {clearPhrase()}
+            }
+            hub?.onWindowStop={ [weak self] id in self?.cancelWindowWork(id) }
+        }
+    }
     // Hosted settings and explicit audio clips require a loaded, opted-in profile.
     var allowsHostedRequests:Bool {hub?.profiles.localOnly == false && hub?.profiles.selected != .codex}
     private var permitsOpenAI:Bool {
@@ -141,9 +158,13 @@ import Observation
         if let choice=hub?.pinned {return "In "+choice.name}
         return "Talk or type"
     }
+    // A held follow-up can outlive the task that opened it.
+    var mayChangeVoiceInput:Bool {
+        !busy && !preparingVoice && followUpMic == nil && !autoAsk
+    }
     var mayChangeDestination:Bool {
-        !busy && !preparingVoice && followUpMic == nil && !agentActive && pausedRequest==nil &&
-        handoff==nil && upcoming.isEmpty && !autoAsk && hub?.pinnedTask==nil
+        mayChangeVoiceInput && !agentActive && pausedRequest==nil &&
+        handoff==nil && upcoming.isEmpty && hub?.pinnedTask==nil
     }
     func resetDestination() {
         guideHistory.removeAll()
@@ -155,7 +176,6 @@ import Observation
         unresolvedGoal=nil
         lastSpokenRequest=nil
         lastVoiceInput=nil
-        lastCompletedRequest=nil
         agentCursor.hide()
         speedTarget = nil
         clearSpeakerContext()
@@ -175,14 +195,89 @@ import Observation
     var relayout: () -> Void = {}
     var focusID = 0
     var currentMotion = "Balanced"
-    private var generation = UUID()
+    private let personalActivity = RecentWork()
+    var activity:RecentWork {hub?.activity ?? personalActivity}
+    private var generation = UUID() {
+        didSet {
+            if oldValue != generation {activity.finish(oldValue,.stopped)}
+        }
+    }
     @ObservationIgnored private var work: Task<Void,Never>?
     typealias Delta = @MainActor @Sendable (String,Int) -> Void
     typealias Responder = @MainActor (UUID, TextTrial, @escaping Delta) async throws -> String?
     typealias Runner = @MainActor (LocalRequest) async throws -> MacActions.Result
     private let run:Runner?
     @ObservationIgnored var runInstant:((InstantCommand) async throws -> MacActions.Result)?
-    private var lastCompletedRequest:String?
+    // Controls follow the newest live job. A continuation belongs only
+    // to the last request in this conversation, even after it completes.
+    private struct WindowTurn {
+        let id:UUID,context:UUID,mode:String
+        var goal:String
+    }
+    private enum LastRequest {
+        case window(WindowTurn)
+        // A failed correction may leave a live task to amend. It grants
+        // no permission to repeat that task or to fall back to the desktop.
+        case unavailable(WindowTurn?)
+        case foreground(ForegroundTurn)
+    }
+    private struct ForegroundTurn {
+        enum Action {case instant(InstantCommand), desktop, drawing(InkScene)}
+        let goal:String,action:Action,target:Recipient,context:UUID,finished:ContinuousClock.Instant
+    }
+    private var lastRequest:LastRequest?
+    private var windowTurn:WindowTurn? {
+        switch lastRequest {
+        case .window(let turn):turn
+        case .unavailable(let turn):turn
+        default:nil
+        }
+    }
+    private enum Recipient:Equatable {
+        case window(FocusLease)
+        case runner(pid_t?)
+        var lease:FocusLease? {
+            if case .window(let value)=self {return value}
+            return nil
+        }
+        func sameWindow(as other:Self)->Bool {
+            if case .window(let before)=self,case .window(let after)=other {return before.sameWindow(as:after)}
+            return self==other
+        }
+    }
+    // An injected runner owns its own surface. Never inspect the real
+    // desktop for that runner. Live repeats need the same focused window.
+    private func recipient()->Recipient? {
+        if let surface=injectedWorld as? any FocusedAgentWorld {return .window(surface.focusedControl)}
+        let pid=hub?.foregroundPID()
+        if runInstant != nil || injectedWorld != nil {
+            guard hub==nil || (pid ?? 0)>0 else {return nil}
+            return .runner(pid)
+        }
+        guard let pid,pid>0,let lease=try? WindowReader.lease(pid:pid),
+              lease.window != 0,lease.bounds != nil else {return nil}
+        return .window(lease)
+    }
+    private func matches(_ turn:ForegroundTurn,store:SettingsStore)->Bool {
+        store.value("workMode")=="Foreground" && hub?.pinned==nil &&
+        (hub==nil || hub?.owner==store.profile) && turn.context==(hub?.route.context ?? store.profile) &&
+        turn.finished.duration(to:conversationNow()) < Self.followUpPeriod && recipient()==turn.target
+    }
+    private func rememberForeground(_ goal:String,_ action:ForegroundTurn.Action,from target:Recipient?,store:SettingsStore) {
+        // A new tab may move focus within its window. Save the resulting
+        // focus and require an exact match before delivering a repeat.
+        guard let target,let current=recipient(),target.sameWindow(as:current) else {return}
+        lastRequest = .foreground(ForegroundTurn(goal:goal,action:action,target:current,
+            context:hub?.route.context ?? store.profile,finished:conversationNow()))
+    }
+    private func owner(of turn:WindowTurn,in hub:AgentHub)->WindowAgent? {
+        guard self.hub===hub,hub.pinned==nil,hub.store.profile==hub.owner,
+              hub.store.value("workMode")==turn.mode,hub.route.context==turn.context,
+              let job=hub.latestAutomatic,job.id==turn.id,job.profileID==hub.profiles.selectedID,
+              hub.tasks.contains(where:{$0===job}),hub.permits(job.target),
+              job.active || job.finishedAt.map({$0.duration(to:conversationNow()) < Self.followUpPeriod}) == true else {return nil}
+        return job
+    }
     private var recentResults:[String] = []
     // An explicit clarification is conversational state, even if the
     // rendered reply has no question mark or its overlay was dismissed.
@@ -195,7 +290,7 @@ import Observation
             unresolvedGoal=nil
             lastSpokenRequest = nil
             lastVoiceInput = nil
-            lastCompletedRequest = nil
+            lastRequest=nil
         }
         contextProfile = profile
     }
@@ -240,13 +335,28 @@ import Observation
     private(set) var echoEnabled = false
     private(set) var switchingInput = false
     @ObservationIgnored private var inputChange:Task<Void,Never>?
+    @ObservationIgnored private var liveInput:(session:VoiceSession,store:SettingsStore,profile:UUID)?
+    private var handsFree:VoiceSession? {liveInput?.session}
+
+    struct InputRecovery {
+        private var lastAttempt:ContinuousClock.Instant?
+        mutating func retry(at now:ContinuousClock.Instant = .now)->Bool {
+            if let lastAttempt,lastAttempt.duration(to:now) < .seconds(15) {return false}
+            lastAttempt=now
+            return true
+        }
+    }
     func retryInput() {
         guard sessionStatus == "No mic signal",let uid=recording?.selectedDevice else {return}
         switchInput(uid,reconnect:true)
     }
     func switchInput(_ uid:String,reconnect:Bool=false) {
         guard let input = handsFree,autoAsk,!switchingInput else {return}
+        // A held utterance and a partial address belong to one input only.
+        guard heldKey==nil,heldRelease==nil else {stop();return}
         switchingInput = true
+        clearVoiceMiss()
+        if unfinished != nil {reportVoiceMiss("Didn’t catch that")}
         input.suspendInput()
         _ = recording?.finish(keep:false)
         recording = nil
@@ -254,13 +364,17 @@ import Observation
         sessionStatus = "Switching microphone"
         if reconnect {MicTrace.shared.event("input_retry")} else {MicTrace.shared.event("input_change")}
         inputChange = Task { [weak self,weak input] in
-            guard let self,let input else {return}
+            guard let self,let input,!Task.isCancelled,handsFree === input else {return}
             defer {if handsFree === input {switchingInput = false}}
             do {
                 let next = try await VoiceRecorder.open(live:true,preferred:uid,reconnecting:reconnect)
-                guard handsFree === input,autoAsk,let sample = next.liveSample else {
+                guard !Task.isCancelled,handsFree === input,autoAsk else {
                     _ = next.finish(keep:false)
                     return
+                }
+                guard let sample=next.liveSample else {
+                    _ = next.finish(keep:false)
+                    throw ComposerFailure.paused
                 }
                 recording = next
                 inputTitle = next.inputTitle
@@ -269,18 +383,57 @@ import Observation
             } catch {
                 guard !Task.isCancelled,handsFree === input else {return}
                 MicTrace.shared.event("input_change_failed",(error as NSError).code)
-                voiceFailure("Couldn’t switch microphones. Choose an available input in Settings.")
+                inputRecoveryFailed(input,permission:missingInputPermission)
             }
         }
     }
-    @ObservationIgnored private var handsFree:VoiceSession?
+    private var missingInputPermission:Capability? {
+        Capability.allCases.first {access.inspect($0) != .authorized}
+    }
+    // Only a failed live device replacement or exhausted stall retry reaches
+    // here. The decoder owns unverified speech. The task owns accepted turns.
+    func inputRecoveryFailed(_ input:VoiceSession,permission:Capability?) {
+        guard let liveInput,liveInput.session === input else {return}
+        let reason="Microphone unavailable. Choose an input in Settings."
+        guard permission==nil,canRecord(),liveInput.store.profile==liveInput.profile,
+              autoAsk,heldKey==nil,heldRelease==nil else {
+            voiceFailure(permission.map { "Allow "+$0.title+" to start voice." } ?? reason,permission:permission)
+            return
+        }
+        inputChange=nil
+        switchingInput=false
+        clearPhrase()
+        discardCapture(deviceFailed:true)
+        meter=0
+        echoEnabled=false
+        inputTitle="Default microphone"
+        sessionStatus="Microphone off"
+        if mode == .recording {mode = .draft;cue(nil)}
+        if pausedRequest != nil {
+            if pauseLabel=="Listening" {pauseLabel="Control paused"}
+            notice="Microphone off. Use Resume or Cancel."
+        } else if busy {
+            signalControl("Microphone off",for:.seconds(3))
+        } else {
+            signalControl(nil)
+            notice=reason
+        }
+        // Keep the editor clear for the original queue, including deferred
+        // work. Use the same restoration point as a parked typed request.
+        if let parkedDraft,!parkedDraft.isEmpty,failedTypedDraft==nil {
+            failedTypedDraft=(parkedDraft,nil)
+        }
+        parkedDraft=nil
+        restoreTypedDraft()
+        relayout()
+    }
     private var speakerHandoffIdle:Bool {
         // hasOngoingTask includes pauses and the actual cancellation handoff.
         // A completed closingWork handle can outlive an ended session.
         !switchingInput && !hasOngoingTask && reviewPill == nil && upcoming.isEmpty
     }
     var canArmGuest:Bool {
-        !busy && !autoAsk && !preparingVoice && handsFree == nil && speakerHandoffIdle
+        mayChangeVoiceInput && handsFree == nil && speakerHandoffIdle
     }
     func setNextGuest(_ enabled:Bool,profile:UUID) {
         if enabled {
@@ -310,7 +463,7 @@ import Observation
         lastVoiceTime=nil
         lastVoiceInput=nil
         lastSpokenRequest=nil
-        lastCompletedRequest=nil
+        lastRequest=nil
         recentResults.removeAll()
         lastChrome=nil
         nextToClarify=nil
@@ -322,6 +475,7 @@ import Observation
         stopVoiceReply()
     }
     @ObservationIgnored private var parkedDraft:String?
+    @ObservationIgnored private var failedTypedDraft:(text:String,submitted:String?)?
     @ObservationIgnored private let speaker = AVSpeechSynthesizer()
     @ObservationIgnored private var replyPreparation = LocalReplyPreparation()
     private(set) var liveText = ""
@@ -340,6 +494,8 @@ import Observation
     private var preparingCheckpoint:AgentLoop.Checkpoint?
     private var findingWindow:UUID?
     private var windowPace:TaskPace?
+    private var windowPaused=false
+    @ObservationIgnored private var escapeDelay:Task<Void,Never>?
     private var speechHoldOwner:UUID?
     @ObservationIgnored private weak var heldWindow:WindowAgent?
     private(set) var controlHint:String?
@@ -350,6 +506,7 @@ import Observation
         return { [weak self] in
             guard let self else {return}
             upcoming.removeAll { $0.interruption == nil }
+            restoreTypedDraft()
             nextToClarify = nil
             signalControl("Cleared")
         }
@@ -357,7 +514,22 @@ import Observation
     /// One short hint can be shown over the existing activity pill. A
     /// rejected turn must not cancel an action or flood a busy desktop.
     @ObservationIgnored private var lastMissHint:ContinuousClock.Instant?
-    @ObservationIgnored private var missHint:String?
+    private enum HintKind {
+        case control, completion(deferredMiss:String?), miss
+    }
+    @ObservationIgnored private var hintKind=HintKind.control
+    private func clearVoiceMiss() {
+        lastMissHint=nil
+        switch hintKind {
+        case .completion:hintKind = .completion(deferredMiss:nil)
+        case .miss:signalControl(nil)
+        case .control:break
+        }
+    }
+    private func showVoiceMiss(_ hint:String,for duration:Duration = .milliseconds(1950)) {
+        lastMissHint=conversationNow()
+        signalControl(hint,for:duration,kind:.miss)
+    }
     private func reportVoiceMiss(_ hint:String) {
         if heldKey == generation {held.reject(hint)}
         // Joining around an inaudible section changes the user's words.
@@ -370,27 +542,33 @@ import Observation
             let intro=lead == nil ? Array(SpeechPhrase.terms(unfinished).prefix(8)) : []
             brokenClause=(lead,intro,conversationNow().advanced(by:.milliseconds(2200)))
             clearPhrase()
-            let retry="Missed part. Repeat the request."
-            missHint=retry
-            lastMissHint=conversationNow()
-            signalControl(retry,for:.seconds(4))
+            showVoiceMiss("Missed part. Repeat the request.",for:.seconds(4))
             return
         }
         let now=conversationNow()
         if hasOngoingTask,let lastMissHint,lastMissHint.duration(to:now) < .seconds(6) {return}
-        guard controlHint == nil || controlHint == missHint else {return}
-        lastMissHint=now
-        missHint=hint
-        signalControl(hint,for:.milliseconds(1950))
+        // Let a brief success finish first. Keep at most one miss and
+        // discard it if a retry succeeds or another control takes over.
+        switch hintKind {
+        case .completion:hintKind = .completion(deferredMiss:hint)
+        case .control where controlHint != nil:return
+        default:showVoiceMiss(hint)
+        }
     }
-    private func signalControl(_ hint:String?,for duration:Duration = .milliseconds(1100)) {
+    private func signalControl(_ hint:String?,for duration:Duration = .milliseconds(1100),kind:HintKind = .control) {
         hintTimer?.cancel()
+        hintKind=kind
         controlHint = hint
         guard hint != nil else {return}
         hintTimer = Task { [weak self] in
             do {try await Task.sleep(for:duration)} catch {return}
-            self?.controlHint = nil
+            guard !Task.isCancelled else {return}
+            self?.expireControlHint()
         }
+    }
+    func expireControlHint() {
+        if case .completion(let hint?)=hintKind {showVoiceMiss(hint)}
+        else {signalControl(nil)}
     }
     private func redirectWindow(_ request:String,to job:WindowAgent) {
         guard let hub else {return}
@@ -406,6 +584,7 @@ import Observation
     private var lastVoiceInput:String?
     private var handoff:Task<Void,Never>?
     private var unfinished:String?
+    private var continuingFailedDraft=false
     private var lastVoiceTime:ContinuousClock.Instant?
     private var lastFragment:ContinuousClock.Instant?
     @ObservationIgnored var conversationNow:()->ContinuousClock.Instant = {.now}
@@ -417,6 +596,7 @@ import Observation
     private static let continueHint="Go on…"
     private func clearPhrase() {
         unfinished = nil
+        continuingFailedDraft=false
         lastFragment = nil
         liveText = ""
         if controlHint == Self.continueHint {signalControl(nil)}
@@ -472,9 +652,7 @@ import Observation
         }
         if intent != .ignore {
             brokenClause=nil
-            if let missHint,controlHint == missHint {signalControl(nil)}
-            missHint=nil
-            lastMissHint=nil
+            clearVoiceMiss()
         }
         // "Close it." / "I don't want to play anymore." explains the
         // choice to leave the earlier activity. It must not cancel Close.
@@ -529,17 +707,19 @@ import Observation
         let plan = instruction.plan
         // A background job can continue while the user asks for another
         // action. Only explicit corrections or stop commands replace it.
-        if !agentActive, pausedRequest==nil, hub?.pinned==nil, hub?.controlledTask != nil,
+        if !agentActive, pausedRequest==nil, hub?.pinned==nil, (windowTurn != nil || hub?.controlledTask != nil),
            let separate=instruction.parallelRequest {
             clearPhrase()
             lastVoiceTime=conversationNow()
             receiveSpokenTurn(separate,store:store,turn:turn)
             return
         }
-        let incompleteLater:Bool
-        if case .later(let task)=plan { incompleteLater = task.isEmpty || SpeechPhrase.unfinished(task) }
-        else {incompleteLater=false}
-        if (SpeechPhrase.unfinished(combined) || incompleteLater) && combined.utf8.count < 7800 {
+        switch SpeechPhrase.completion(combined,plan:plan) {
+        case .ready:break
+        case .tooLong:
+            reportVoiceMiss("Request too long. Try shorter parts.")
+            return
+        case .needsMore:
             unfinished = combined
             lastFragment = conversationNow()
             MicTrace.shared.event("phrase_open",turn)
@@ -558,10 +738,12 @@ import Observation
         case .clear:cancelCurrent(store,clear:true);return
         case .cancel:cancelCurrent(store,clear:false);return
         case .pause:
+            if findingWindow==generation {windowPaused=true;signalControl("Paused");return}
             if !agentActive,pausedRequest==nil,let job=hub?.controlledTask {job.setPaused(true);signalControl("Paused");return}
             if agentActive {pauseControl(reason:"Paused",source:.voice)}
             return
         case .resume:
+            if findingWindow==generation {windowPaused=false;signalControl("Resuming");return}
             if !agentActive,pausedRequest==nil,let job=hub?.controlledTask {job.setPaused(false);signalControl("Resuming");return}
             if pausedRequest != nil {resumeControl(store);return}
             if hasOngoingTask {return}
@@ -585,12 +767,31 @@ import Observation
             return
         case .later(let task):
             guard !task.isEmpty else {return}
+            // A hold begun during the failed request can finish after it.
+            if failedTypedDraft != nil,!busy,pausedRequest==nil {return}
             if hasOngoingTask {signalControl("Up next")}
+            if !agentActive,hub?.pinned==nil,
+               SpokenInstruction(task).followsWindow || InstantCommand.parse(task) == .again {
+                switch lastRequest {
+                case .window,.unavailable:
+                    // With no confirmed target, ask immediately rather than
+                    // attaching a relative command to an unrelated live job.
+                    enqueue(SpokenTurn(text:task,number:turn,afterWindow:windowTurn?.id),store:store)
+                    return
+                default:break
+                }
+            }
             enqueue(SpokenTurn(text:task,number:turn,isDeferred:true),store:store)
             return
         case .replace:
-            if !agentActive,pausedRequest==nil,let job=hub?.controlledTask {
-                if hub?.pinned==nil {
+            if !agentActive,pausedRequest==nil,let hub,hub.pinned==nil,let turnContext=windowTurn,
+               instruction.followsWindow || WindowDispatch.correctedTab(combined,previous:turnContext.goal) != nil {
+                receiveSpokenTurn(combined,store:store,turn:turn)
+                return
+            }
+            if !agentActive,pausedRequest==nil,let hub,let job=hub.controlledTask,
+               hub.pinned != nil || windowTurn.flatMap({owner(of:$0,in:hub)}) === job {
+                if hub.pinned==nil {
                     // An automatic game is not a permanent pin. Leave that
                     // agent before resolving "close it and open ..." so the
                     // new request never targets whichever app the user opened.
@@ -600,7 +801,7 @@ import Observation
                 } else {redirectWindow(combined,to:job)}
                 return
             }
-            if hasOngoingTask {
+            if agentActive || pausedRequest != nil || handoff != nil || mode == .acting {
                 replaceTask(with:combined,turn:turn,store:store)
                 return
             }
@@ -610,7 +811,7 @@ import Observation
                 MicTrace.shared.event("queued_continuation",turn)
                 return
             }
-            if !agentActive,pausedRequest==nil,let job=hub?.controlledTask {
+            if !agentActive,pausedRequest==nil,let job=hub?.pinnedTask {
                 redirectWindow(SpeechPhrase.join(job.request,combined),to:job)
                 return
             }
@@ -742,6 +943,7 @@ import Observation
         cancelTimer()
         pausedRequest = draft
         pausedVoice = voiceTask
+        activity.finish(generation,.paused,steps:activeLoop?.stepCount ?? 0,calls:activeLoop?.callCount ?? 0)
         remember(draft,"Paused during control. Check what already changed before continuing. "+(activeLoop?.progress ?? ""))
         generation = UUID()
         activeLoop?.stop()
@@ -768,6 +970,23 @@ import Observation
         startAgent(store,start:DispatchTime.now().uptimeNanoseconds)
     }
     func cancelOne(_ store:SettingsStore) {cancelCurrent(store,clear:false)}
+    func cancelFromEscape(_ store:SettingsStore) {
+        deferQueueForEscape(store)
+        cancelOne(store)
+    }
+    // A global first press may be followed by a completion or a takeover
+    // before the second press. Delay only the dequeue, never cancellation.
+    func deferQueueForEscape(_ store:SettingsStore) {
+        if !upcoming.isEmpty {
+            escapeDelay?.cancel()
+            escapeDelay=Task { [weak self] in
+                do {try await Task.sleep(for:.seconds(1))} catch {return}
+                guard let self,!Task.isCancelled else {return}
+                escapeDelay=nil
+                drainSpokenQueue(store)
+            }
+        }
+    }
     private var sessionStatus = "Listening"
     private(set) var speaking = false
     var permissionNeeded:Capability?
@@ -780,6 +999,7 @@ import Observation
     /// A rejected middle or final segment might contain "except" or "don't".
     /// Never run just the surviving prefix as if it were the whole request.
     struct HeldUtterance {
+        var target:WindowWorkspace.Choice?
         private(set) var words=""
         private(set) var issue:String?
         mutating func append(_ fragment:String) {
@@ -798,7 +1018,7 @@ import Observation
     @ObservationIgnored private var followUpWatch:Task<Void,Never>?
     var acceptingHold:Bool {
         !preparingVoice && heldKey == nil && followUpMic == nil &&
-        (autoAsk || hasOngoingTask || (!busy && canAsk))
+        (autoAsk || hasOngoingTask || (!busy && (canAsk || continuingFailedDraft)))
     }
     /// Reuse the actual hold-to-talk flow during a foreground action without
     /// taking ownership of its work handle, generation, draft or checkpoint.
@@ -809,24 +1029,36 @@ import Observation
         guard returnToTask == nil,reviewPill==nil else {return}
         let mic=ComposerSession()
         let profile=store.profile,route=hub?.route.context
-        mic.hub=hub
         mic.canRecord={ [weak self] in
             guard let self else {return false}
             return store.profile==profile && self.hub?.route.context==route && self.canRecord()
         }
         mic.microphoneAccess=microphoneAccess
         mic.returnToTask = { [weak self,weak mic] words in
-            guard let self,let mic,self.followUpMic===mic,mic.canRecord() else {return}
-            self.releaseFollowUp()
-            self.finishHeldWords(words,store:store)
+            guard let mic else {return}
+            self?.finishFollowUp(mic,words:words,store:store)
         }
+        mic.hub=hub
         followUpMic=mic
         stopVoiceReply()
         mic.beginHeldSpeech(store)
-        watchFollowUp(mic)
+        watchFollowUp(mic,store:store)
         relayout()
     }
-    private func watchFollowUp(_ mic:ComposerSession) {
+    func finishFollowUp(_ mic:ComposerSession,words:String,store:SettingsStore) {
+        guard followUpMic===mic,mic.canRecord() else {return}
+        releaseFollowUp()
+        // The editor stays live between holds. Park its latest value (even a
+        // deletion) only when a valid final needs the composer for dispatch.
+        if !busy,pausedRequest==nil,continuingFailedDraft || (failedTypedDraft != nil && !draft.isEmpty) {
+            failedTypedDraft=(draft,nil)
+            draft=""
+            continuingFailedDraft=false
+        }
+        finishHeldWords(words,store:store)
+        drainSpokenQueue(store)
+    }
+    private func watchFollowUp(_ mic:ComposerSession,store:SettingsStore) {
         followUpWatch?.cancel()
         followUpWatch=Task { [weak self,weak mic] in
             guard let mic else {return}
@@ -838,6 +1070,7 @@ import Observation
             signalControl(message,for:.seconds(3))
             if !busy {notice=message}
             relayout()
+            drainSpokenQueue(store)
         }
     }
     private func releaseFollowUp() {
@@ -866,7 +1099,7 @@ import Observation
             if handsFree != nil {signalControl("Listening")}
             return
         }
-        if hasOngoingTask && (busy || pausedRequest != nil || !canAsk) {
+        if (!busy && continuingFailedDraft) || (hasOngoingTask && (busy || pausedRequest != nil || !canAsk)) {
             captureFollowUp(store)
             return
         }
@@ -874,16 +1107,43 @@ import Observation
         voice(store)
         guard preparingVoice else {return}
         heldKey=generation
-        held=HeldUtterance()
+        held=HeldUtterance(target:hub?.pinned)
+    }
+    // The shortcut owns this capture only. A hands-free session, a declined
+    // follow-up or a later generation cannot be ended by its release.
+    var heldSpeechID:UUID? {
+        let mic=followUpMic ?? self
+        guard mic.heldKey==mic.generation,mic.heldRelease==nil,!mic.releasedWhileOpening else {return nil}
+        return mic.heldKey
+    }
+    func cancelHeldSpeech(_ id:UUID,store:SettingsStore) {
+        guard heldSpeechID==id else {return}
+        if followUpMic != nil {
+            cancelFollowUp()
+        } else {
+            generation=UUID()
+            work?.cancel()
+            work=nil
+            discardCapture()
+            preparingVoice=false
+            meter=0
+            mode = .draft
+            if let parkedDraft,draft.isEmpty {draft=parkedDraft}
+            parkedDraft=nil
+            cue(nil)
+        }
+        relayout()
+        drainSpokenQueue(store)
     }
     func endHeldSpeech(_ store:SettingsStore) {
         if let mic=followUpMic {
             mic.endHeldSpeech(store)
-            if followUpMic===mic {watchFollowUp(mic)}
+            if followUpMic===mic {watchFollowUp(mic,store:store)}
             return
         }
         guard let token=heldKey,heldRelease==nil else {return}
         guard generation==token else {heldKey=nil;held=HeldUtterance();return}
+        guard held.target==hub?.pinned else {stop();return}
         if preparingVoice {
             // The recorder can already have a full phrase while speaker
             // identification is loading. Freeze that queue at key-up.
@@ -931,7 +1191,9 @@ import Observation
             speaking=false;liveText="";parkedDraft=nil
             LocalMedia.shared.cue(starting:false)
             MicTrace.shared.end()
-            guard profile==store.profile,canRecord(),canAsk else {stop();return}
+            guard profile==store.profile,canRecord(),canAsk,result.target==hub?.pinned else {stop();return}
+            // A dependent job may have completed while the key was down.
+            defer {drainSpokenQueue(store)}
             // Capture is already detached. Stopping the entire conversation
             // here used to erase a pending question on a recoverable miss.
             mode = .draft
@@ -951,14 +1213,30 @@ import Observation
             else {finishHeldWords(result.words,store:store)}
         }
     }
-    private func cancelStream() {
+    private func cancelFollowUp() {
         let mic=followUpMic
         releaseFollowUp()
         mic?.stop()
+    }
+    private func discardCapture(deviceFailed:Bool=false) {
         heldKey=nil;heldRelease=nil;held=HeldUtterance()
         _=openingMic?.finish(keep:false)
         openingMic=nil;releasedWhileOpening=false
         let active = autoAsk
+        unbindLiveVoice()
+        speaking = false
+        liveText = ""
+        activeClip=nil
+        if let recording {
+            // A failed engine must not enter the reusable input slot.
+            _ = recording.finish(keep:false,reuse:active && !deviceFailed)
+            self.recording = nil
+            if active { LocalMedia.shared.cue(starting:false) }
+        }
+        MicTrace.shared.end()
+    }
+    private func cancelStream() {
+        cancelFollowUp()
         cancelTimer()
         pausedRequest = nil
         savedProgress = nil
@@ -967,18 +1245,18 @@ import Observation
         brokenClause=nil
         clearPhrase()
         lastVoiceTime = nil
+        lastRequest=nil
         pendingQuestion=false
         unresolvedGoal=nil
+        escapeDelay?.cancel()
+        escapeDelay=nil
         handoff?.cancel()
         handoff = nil
         dropLink()
         inputChange?.cancel()
         inputChange = nil
         switchingInput = false
-        unbindLiveVoice()
-        speaking = false
-        liveText = ""
-        activeClip=nil
+        discardCapture()
         stopVoiceReply()
         upcoming.removeAll()
         redirectOrigin = nil
@@ -987,13 +1265,8 @@ import Observation
         speechHoldOwner = nil
         preparingCheckpoint = nil
         signalControl(nil)
-        if let recording {
-            _ = recording.finish(keep:false,reuse:active)
-            self.recording = nil
-        }
+        restoreTypedDraft(ending:true)
         if let parkedDraft { draft = parkedDraft; self.parkedDraft = nil }
-        if active { LocalMedia.shared.cue(starting:false) }
-        MicTrace.shared.end()
     }
     func receiveSpokenTurn(_ raw:String,store:SettingsStore,turn:Int = 0) {
         guard canRecord() else { return }
@@ -1014,17 +1287,54 @@ import Observation
     private func enqueue(_ incoming:SpokenTurn,store:SettingsStore) {
         MicTrace.shared.event(incoming.isDeferred ? "defer_request" : "enqueue",upcoming.count+1)
         var scheduled=incoming
-        if incoming.isDeferred && !agentActive && mode != .acting {
+        if incoming.isDeferred && findingWindow==generation {
+            scheduled.afterWindow=generation
+        } else if incoming.isDeferred && !agentActive && mode != .acting {
             scheduled.afterWindow=hub?.controlledTask?.id
         }
         upcoming.append(scheduled)
         nextToClarify = incoming.number
         drainSpokenQueue(store)
     }
+    private func cancelWindowWork(_ id:UUID?) {
+        if id==nil,findingWindow==generation,let hub {
+            // No job exists yet. Cancelling the lookup must not dispatch its backlog.
+            upcoming.removeAll()
+            cancelFollowUp()
+            cancelCurrent(hub.store,clear:false)
+        } else {
+            upcoming.removeAll { turn in
+                guard let owner=turn.afterWindow else {return false}
+                return id==nil || owner==id
+            }
+            restoreTypedDraft()
+        }
+    }
+    // Stop removes submitted speech. A later edit replaces the parked draft
+    // and is restored after cancellation or after the remaining queue drains.
+    private func discardSubmittedDraft() {
+        if let submitted=failedTypedDraft?.submitted,!draft.isEmpty,draft != submitted {
+            failedTypedDraft=(draft,nil)
+        }
+        draft=""
+    }
     private func cancelCurrent(_ store:SettingsStore,clear:Bool,redirecting:Bool = false) {
-        if clear {hub?.shutdown()} else if !redirecting && !agentActive && mode != .acting && pausedRequest==nil {hub?.controlledTask?.stop()}
+        // Stop current must not invalidate a held key while leaving its input live.
+        if heldKey != nil {
+            if clear {stopAll()} else {hub?.controlledTask?.stop();stop()}
+            return
+        }
+        if clear {
+            escapeDelay?.cancel()
+            escapeDelay=nil
+        } else if !redirecting && !agentActive && mode != .acting && pausedRequest==nil {hub?.controlledTask?.stop()}
+        let keepDraft = !busy && pausedRequest==nil && (continuingFailedDraft || failedTypedDraft != nil)
+        if keepDraft {cancelFollowUp()}
         clearPhrase()
-        let interruptedWork = (agentActive || mode == .acting ? work : nil) ?? closingWork
+        // A lookup owns no input. Revoke it without waiting for its resolver.
+        let resolving=findingWindow==generation
+        if resolving {upcoming.removeAll {$0.afterWindow==generation}}
+        let interruptedWork = (!resolving && (agentActive || mode == .acting) ? work : nil) ?? closingWork
         closingWork = nil
         preparingCheckpoint = nil
         if !redirecting {
@@ -1034,7 +1344,7 @@ import Observation
             lastVoiceTime=nil
             lastSpokenRequest=nil
             lastVoiceInput=nil
-            lastCompletedRequest=nil
+            lastRequest=nil
             if clear {recentResults.removeAll();guideHistory.removeAll()}
             redirectOrigin = nil
             upcoming.removeAll { clear || $0.interruption != nil }
@@ -1052,12 +1362,13 @@ import Observation
         if agentActive {measureCancel()}
         #endif
         generation = UUID()
+        if clear {hub?.shutdown()}
         activeLoop?.stop()
         activeLoop = nil
         agentActive = false
         work?.cancel()
         work = nil
-        draft = ""
+        if !keepDraft {discardSubmittedDraft()}
         answer = ""
         mode = .draft
         clearTray()
@@ -1072,8 +1383,28 @@ import Observation
             }
         } else {drainSpokenQueue(store)}
     }
+    // Keep the failed text editable once the accepted speech has drained.
+    // An edit made during that speech takes precedence over the parked text.
+    private func restoreTypedDraft(ending:Bool=false) {
+        guard let saved=failedTypedDraft,
+              ending || (!busy && pausedRequest==nil && followUpMic==nil && upcoming.isEmpty) else {return}
+        failedTypedDraft=nil
+        if draft.isEmpty {draft=saved.text}
+        continuingFailedDraft = !ending && unfinished != nil
+    }
     private func drainSpokenQueue(_ store:SettingsStore) {
-        guard handoff == nil,pausedRequest == nil,!upcoming.isEmpty,!agentActive,canRecord(),draft.isEmpty,
+        defer {restoreTypedDraft()}
+        guard !upcoming.isEmpty else {return}
+        // Completion and an exit can both precede the queued callback. Never
+        // reinterpret a lost pin or a removed job as a desktop destination.
+        upcoming.removeAll { turn in
+            guard let id=turn.afterWindow,id != findingWindow else {return false}
+            guard let job=hub?.tasks.first(where:{$0.id==id}) else {return true}
+            return hub?.pinned != (job.automatic ? nil : job.target) ||
+                   (!job.active && !job.complete && (turn.isDeferred || job.conclusion != .ask))
+        }
+        guard heldKey==nil,heldRelease==nil,followUpMic==nil,
+              escapeDelay == nil,handoff == nil,pausedRequest == nil,!upcoming.isEmpty,!agentActive,canRecord(),draft.isEmpty,
               mode == .draft || mode == .recording || mode == .transcribing else { return }
         // "After this" belongs to a specific job. It must not block the next
         // unrelated instruction or wait for a different, newer window.
@@ -1083,6 +1414,15 @@ import Observation
             return !live.contains(job)
         }) else {return}
         let next = upcoming.remove(at:ready)
+        // A continuation held for verification must not attach to a
+        // newer request that arrived while the window was repainting.
+        if let expected=next.afterWindow,!next.isDeferred || InstantCommand.parse(next.text) == .again {
+            guard let hub,let turn=windowTurn,turn.id==expected,owner(of:turn,in:hub) != nil else {
+                reportWindowIssue("The target changed. Name the window again.")
+                drainSpokenQueue(store)
+                return
+            }
+        }
         let words = next.text
         let turn = next.number
         currentVoiceTurn = turn
@@ -1102,7 +1442,24 @@ import Observation
         mode = .transcribing
         acceptTranscript(words,ask:true,preferences:store,start:DispatchTime.now().uptimeNanoseconds)
     }
+    // Local and planned failures must release the same queue. A transcript
+    // is submitted, while typed text stays editable after the queue drains.
+    private func releaseFailedDraft(_ original:String) {
+        if voiceTask {
+            if draft==original {draft=""}
+            return
+        }
+        guard !upcoming.isEmpty || followUpMic != nil else {return}
+        // Only drop turns that depended on this failed foreground task.
+        upcoming.removeAll {$0.isDeferred && $0.afterWindow==nil}
+        guard followUpMic != nil || !upcoming.isEmpty else {return}
+        failedTypedDraft=(draft,nil)
+        draft=""
+        lastRequest=nil
+        unresolvedGoal=nil
+    }
     private func resumeConversation(_ store:SettingsStore) {
+        restoreTypedDraft()
         // A follow-up may have arrived via the shortcut while the original
         // typed task owned the composer. Its queue is independent of the
         // capture mode used for the original request.
@@ -1144,18 +1501,26 @@ import Observation
     #endif
     func connectVoicePolicy(_ input:VoiceSession,store:SettingsStore) {
         input.onEmptyResult = { [weak self] in
+            self?.activity.voiceMiss(.missed)
             self?.reportVoiceMiss("Didn’t catch that")
         }
         input.onFocusMiss = { [weak self] reason in
             guard let self else {return}
             switch reason {
-            case .otherSpeaker: self.reportVoiceMiss("Voice didn’t match")
-            case .multipleSpeakers: self.reportVoiceMiss("Voices overlapped")
-            case .unclearSpeaker: self.reportVoiceMiss("Couldn’t hear clearly")
+            case .otherSpeaker:
+                activity.voiceMiss(.mismatch)
+                reportVoiceMiss("Voice didn’t match")
+            case .multipleSpeakers:
+                activity.voiceMiss(.overlap)
+                reportVoiceMiss("Voices overlapped")
+            case .unclearSpeaker:
+                activity.voiceMiss(.unclear)
+                reportVoiceMiss("Couldn’t hear clearly")
             default: break
             }
         }
         input.onMiss = { [weak self] in
+            self?.activity.voiceMiss(.address)
             self?.reportVoiceMiss("For me? Say “Cloudy”")
         }
         input.reception = { [weak self,weak input] text,background in
@@ -1192,6 +1557,14 @@ import Observation
         }
     }
     private(set) var recognitionTitle="On this Mac"
+    private(set) var finishOption:UUID?
+    func finishRequest(_ id:UUID) {
+        guard id==finishOption,autoAsk,!switchingInput,!preparingVoice,
+              heldKey==nil,heldRelease==nil,followUpMic==nil,reviewPill==nil,
+              let handsFree else {return}
+        handsFree.requestFinish(id)
+        finishOption=nil
+    }
     func bindLiveVoice(_ input:VoiceSession,store:SettingsStore,reference:VoiceReference?) {
         let profile=store.profile
         refreshContext(hub?.route.context ?? profile)
@@ -1202,12 +1575,14 @@ import Observation
         if guest {clearSpeakerContext()}
         autoAsk=true
         input.explicitlyAddressed = heldKey == generation
-        handsFree = input
+        liveInput=(input,store,profile)
         connectVoicePolicy(input,store:store)
         input.focusChanged = { [weak self] title in self?.voiceFocusTitle=title }
         input.configureFocus(reference,guest:guest)
-        input.onDisplay = { [weak self] status,text,hearing in
-            guard let self else { return }
+        input.onDisplay = { [weak self,weak input] status,text,hearing in
+            guard let self,let input,handsFree === input else { return }
+            let option=input.activity.finishOption
+            if finishOption != option {finishOption=option}
             if sessionStatus != status { sessionStatus = status }
             let visible = unfinished.map { prior in
                 text.isEmpty ? prior+" …" : SpeechPhrase.join(prior,text)
@@ -1217,14 +1592,14 @@ import Observation
         }
     }
     func unbindLiveVoice() {
+        // Release a speech hold before guest cleanup forgets its owner.
+        handsFree?.stop()
         if case .guest = voiceSharing {clearSpeakerContext()}
         if handsFree != nil || preparingVoice {voiceSharing = .off}
-        if let missHint,controlHint==missHint {signalControl(nil)}
-        lastMissHint=nil
-        missHint=nil
+        clearVoiceMiss()
         recognitionTitle="On this Mac"
-        handsFree?.stop()
-        handsFree=nil
+        finishOption=nil
+        liveInput=nil
         autoAsk=false
         voiceFocusTitle="Listening for your first request"
     }
@@ -1235,19 +1610,22 @@ import Observation
         bindLiveVoice(input,store:store,reference:reference)
         // Report the decoder attached to this session, even if the user
         // subsequently switches the preference for the next session.
-        if prepared?.hosted != nil {recognitionTitle="GPT Live"}
-        else if let engine=prepared?.engine {recognitionTitle = engine == .parakeet ? "Parakeet v3" : "Mac dictation"}
+        input.onRecognition = { [weak self,weak input] title in
+            guard let self,let input,handsFree === input,store.profile == profile else {return}
+            recognitionTitle=title
+        }
         // A dropped input tap must not end a long desktop task. Reopen only
         // this same mic once per outage and retire its old decoder first.
-        var lastReconnect:ContinuousClock.Instant?
+        var recovery=InputRecovery()
         input.onCaptureStall = { [weak self,weak input] in
             guard let self,let input,handsFree === input,!generated,autoAsk,
                   !switchingInput,heldKey==nil,heldRelease==nil,
-                  canRecord(),store.profile==profile,let uid=recording?.selectedDevice,
+                  canRecord(),store.profile==profile,
                   AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return false}
-            let now=ContinuousClock.now
-            if let lastReconnect,lastReconnect.duration(to:now) < .seconds(15) {return false}
-            lastReconnect=now
+            guard let uid=recording?.selectedDevice,recovery.retry() else {
+                inputRecoveryFailed(input,permission:missingInputPermission)
+                return true
+            }
             signalControl("Reconnecting mic")
             switchInput(uid,reconnect:true)
             return true
@@ -1260,10 +1638,10 @@ import Observation
             }
             acceptLocalFinal(text,turn:turn,store:store,accepted:input.acceptedDirective)
         }
-        input.onError = { [weak self] reason in
+        input.onError = { [weak self,weak input] reason in
+            guard let self,let input,handsFree === input else {return}
             if reason.contains("permission") || reason.contains("access") {MicTrace.shared.event("voice_access_error")}
             else {MicTrace.shared.event("voice_error")}
-            guard let self else { return }
             let missing = [Capability.microphone,.accessibility,.screen].first { access.inspect($0) != .authorized }
             voiceFailure(missing.map { "Allow "+$0.title+" to start voice." } ?? reason,permission:missing)
         }
@@ -1410,8 +1788,12 @@ import Observation
         answer = ""; notice = ""; timing = ""
         relayout()
     }
+    func stopAll() {
+        stop()
+        hub?.shutdown()
+    }
     func suspendVoice() {
-        if agentActive { stop(); return }
+        if mode == .acting || agentActive { stop(); return }
         lastChrome = nil
         cancelStream()
         if onScreen && !busy { clearTray() }
@@ -1419,6 +1801,8 @@ import Observation
         if preparingVoice || mode == .recording || mode == .capturing || mode == .transcribing { stop() }
     }
     func stop() {
+        // Discard submitted speech before restoring any parked draft.
+        if mode == .acting && voiceTask {discardSubmittedDraft()}
         guideHistory.removeAll()
         agentCursor.hide()
         activeLoop?.stop()
@@ -1440,7 +1824,7 @@ import Observation
     }
 
     private func inspect(_ reading:ScreenReading, preferences:SettingsStore) {
-        let id = UUID(), target = screenID(display)
+        let id = UUID(), target = screenID(display), original = draft
         generation = id
         mode = .acting
         notice = "Reading screen"
@@ -1469,10 +1853,12 @@ import Observation
             } catch {
                 guard generation == id, !Task.isCancelled else { return }
                 mode = .draft
+                releaseFailedDraft(original)
                 notice = error.localizedDescription
                 cue(.error("Check screen access"))
                 writeOnDisplay(notice)
                 relayout()
+                resumeConversation(preferences)
             }
         }
     }
@@ -1493,6 +1879,7 @@ import Observation
     private func perform(_ request:LocalRequest, preferences:SettingsStore, start:UInt64, chromePID:pid_t?) {
         let id = UUID()
         generation = id
+        activity.begin(id,.local)
         let original = draft
         expanded = false
         connectionIssue = nil
@@ -1522,8 +1909,10 @@ import Observation
                 timing = result.problem ? "" : "Completed in \(ms) ms"
                 mode = .draft
                 notice = ""
+                activity.finish(id,result.problem ? .unverified : .finished)
                 cue(result.problem ? .missing : .done)
-                if !result.problem {
+                if result.problem {releaseFailedDraft(original)}
+                else {
                     if let pid = result.chromePID, pid > 0 {
                         lastChrome = (pid,.now.advanced(by:.seconds(90)))
                     }
@@ -1537,21 +1926,26 @@ import Observation
                 else if result.problem { writeOnDisplay(result.title) }
                 statusVisible = true
                 relayout()
-                if !result.problem { resumeConversation(preferences) }
+                resumeConversation(preferences)
             } catch {
                 guard let self, generation == id, !Task.isCancelled else { return }
                 mode = .draft
+                releaseFailedDraft(original)
                 notice = ActivityStatus.connection(error) ?? (error as? ComposerFailure)?.localizedDescription ?? "Couldn’t open that. Check the app or browser."
+                activity.finish(id,.failed)
                 cue(.error((error as? ComposerFailure)?.badge ?? "Couldn’t open"))
                 writeOnDisplay(notice)
                 relayout()
+                resumeConversation(preferences)
             }
         }
     }
 
-    private func instant(_ command:InstantCommand,store:SettingsStore,start:UInt64) {
+    private func instant(_ command:InstantCommand,store:SettingsStore,start:UInt64,repeating:ForegroundTurn?=nil) {
         let id = UUID(), original = draft
         generation = id
+        if case .shortcut = command {activity.begin(id,.shortcut)}
+        else {activity.begin(id,.local)}
         timeTask(id,store)
         mode = .acting
         statusVisible = true
@@ -1562,18 +1956,40 @@ import Observation
         work = Task { [weak self] in
             guard let self, generation == id,!Task.isCancelled else { return }
             do {
+                if let repeating,!matches(repeating,store:store) {throw WindowPlanError.expired}
+                // A native shortcut already resolves its own validated AX
+                // destination while reading the menu. Do not serialise an
+                // extra window query in front of those concurrent reads.
+                let target:Recipient?
+                if let repeating {target=repeating.target}
+                else if runInstant==nil,injectedWorld==nil,case .shortcut=command {target=nil}
+                else if case .quit=command {target=nil}
+                else {target=recipient()}
                 let result:MacActions.Result
                 if let runInstant {result = try await runInstant(command)}
                 else if let run,case .open(let name) = command {result = try await run(.app(name))}
-                else {result = try await command.run(allowBrowserActivation:store.value("workMode")=="Foreground")}
+                else {
+                    result = try await command.run(allowBrowserActivation:repeating==nil && store.value("workMode")=="Foreground",
+                                                   repeatingTarget:repeating?.target.lease)
+                }
                 guard generation == id,!Task.isCancelled else { return }
                 onStep(1,0,Int((DispatchTime.now().uptimeNanoseconds-start)/1_000_000))
                 if case .shortcut = command {MicTrace.shared.event("shortcut_sent",result.problem ? 0 : 1)}
                 MicTrace.shared.event("instant_done",result.problem ? 0 : 1)
+                activity.finish(id,result.problem ? .unverified : .finished)
                 onTaskEnd(!result.problem,0,0)
                 timing = "Local · \((DispatchTime.now().uptimeNanoseconds-start)/1_000_000) ms"
                 if let pid = result.chromePID {lastChrome = (pid,.now.advanced(by:.seconds(90)))}
-                if !result.problem {lastCompletedRequest = original}
+                // A window lease cannot identify an individual tab after
+                // closing it, or a new instance of an app that just quit.
+                if !result.problem {
+                    switch command {
+                    case .quit,.shortcut(.closeTab,_):break
+                    default:
+                        let verified=target ?? result.deliveredTo.map(Recipient.window)
+                        rememberForeground(original,.instant(command),from:verified,store:store)
+                    }
+                }
                 if voiceTask {lastSpokenRequest = original}
                 remember(original,result.title)
                 actionSummary = result.title
@@ -1581,10 +1997,11 @@ import Observation
                 notice = ""
                 cue(result.problem ? .error("Check action") : .done)
                 if !autoAsk {SelectionAudio.shared.play(.confirm,enabled:store.enabled("effectSound"))}
-            } catch InstantCommand.Fallback.needsAgent {
+            } catch InstantCommand.Fallback.needsAgent where repeating==nil {
                 // Only available before any key was sent. Never replay a
                 // shortcut if the target changed during dispatch.
                 guard generation==id,!Task.isCancelled,draft==original else {return}
+                activity.handoff(id)
                 MicTrace.shared.event("shortcut_needs_screen")
                 startAgent(store,start:start)
                 return
@@ -1595,6 +2012,7 @@ import Observation
                 onTaskEnd(false,0,0)
                 notice = (error as? LocalizedError)?.errorDescription ?? "Couldn’t complete the shortcut."
                 writeOnDisplay(notice)
+                activity.finish(id,.failed)
                 cue(.error("Check action"))
             }
             cancelTimer()
@@ -1618,7 +2036,7 @@ import Observation
             if voiceTask {speakVoiceReply(answer,store:store)}
             relayout()
         } else if job.complete {
-            signalControl("Done")
+            signalControl("Done",kind:.completion(deferredMiss:nil))
         } else {
             reportWindowIssue(job.status)
         }
@@ -1630,49 +2048,154 @@ import Observation
         if autoAsk {writeOnDisplay(message)}
         relayout()
     }
-    private func background(_ request:WindowDispatch,hub:AgentHub,store:SettingsStore) {
+    private func requestTarget(_ store:SettingsStore) {
+        lastSpokenRequest=nil
+        lastVoiceInput=nil
+        reportWindowIssue("Name the app and request again.")
+        if voiceTask {draft="";resumeConversation(store)}
+    }
+    private func repeatRequest(_ prior:LastRequest?,store:SettingsStore,start:UInt64) {
+        switch prior {
+        case .window(let turn):
+            _=continueWindow(turn,store:store,repeatLast:true)
+        case .foreground(let turn):
+            guard savedProgress==nil,matches(turn,store:store) else {requestTarget(store);return}
+            switch turn.action {
+            case .instant(let command):
+                draft=turn.goal
+                instant(command,store:store,start:start,repeating:turn)
+            case .desktop:
+                if !pendingQuestion,unresolvedGoal==nil {draft=turn.goal}
+                startAgent(store,start:start,repeating:turn)
+            case .drawing(let scene):
+                guard display != nil,store.enabled("localFast") else {requestTarget(store);return}
+                draft=turn.goal
+                drawBasic(scene,store:store,target:turn.target)
+            }
+        case .unavailable,nil:
+            lastRequest=prior
+            requestTarget(store)
+        }
+    }
+    private func continueWindow(_ turn:WindowTurn,store:SettingsStore,repeatLast:Bool=false)->Bool {
+        let correction=WindowDispatch.correctedTab(draft,previous:turn.goal)
+        guard repeatLast || correction != nil || SpokenInstruction(draft).followsWindow ||
+              (pendingQuestion && SpeechPhrase.shortAnswer(draft)) else {return false}
+        lastSpokenRequest=nil
+        lastVoiceInput=nil
+        lastRequest = .window(turn)
+        func decline()->Bool {
+            if correction != nil {lastRequest = .unavailable(turn)}
+            requestTarget(store)
+            return true
+        }
+        guard let hub,let job=owner(of:turn,in:hub),job.active || job.complete || job.conclusion == .ask,
+              !repeatLast || job.complete else {return decline()}
+        if let correction {
+            guard WindowDispatch.shortcut(correction)?.app?.browser==true,
+                  let request=WindowDispatch(correction,automatic:true) else {return decline()}
+            draft=correction
+            background(.find(request),hub:hub,store:store,replacing:turn)
+        } else if job.active,job.pendingFinalPress {
+            // Do not cancel readback or put an acknowledged action back into the goal.
+            guard voiceTask,let number=currentVoiceTurn else {return decline()}
+            let next=SpokenTurn(text:draft,number:number,afterWindow:job.id)
+            draft=""
+            enqueue(next,store:store)
+            resumeConversation(store)
+        } else if job.active {
+            redirectWindow(SpeechPhrase.join(job.request,draft),to:job)
+            var revised=turn
+            revised.goal=job.request
+            lastRequest = .window(revised)
+            draft=""
+            resumeConversation(store)
+        } else {
+            if repeatLast {draft=turn.goal}
+            else if job.conclusion == .ask {draft=SpeechPhrase.join(turn.goal,draft)}
+            background(.previous(turn),hub:hub,store:store)
+        }
+        return true
+    }
+
+    private enum Destination {
+        case find(WindowDispatch)
+        case previous(WindowTurn)
+    }
+    private func background(_ destination:Destination,hub:AgentHub,store:SettingsStore,replacing:WindowTurn?=nil) {
         let token=UUID(),goal=draft,profile=hub.profiles.selectedID
+        let context=hub.route.context,workMode=store.value("workMode")
+        let replacingLive=replacing.flatMap {owner(of:$0,in:hub)}?.active
+        lastRequest=nil
+        pendingQuestion=false
+        unresolvedGoal=nil
+        // Never export a window goal into a later desktop prompt.
+        lastSpokenRequest=nil
+        lastVoiceInput=nil
         generation=token
         findingWindow=token
         windowPace=nil
+        windowPaused=false
         mode = .acting
         notice="Finding window"
         answer="";timing=""
         relayout()
         work=Task { [weak self,weak hub] in
-            guard let self,let hub else {return}
+            guard let self,let hub,generation==token,!Task.isCancelled else {return}
             do {
                 defer {
-                    if findingWindow==token {findingWindow=nil;windowPace=nil}
+                    if findingWindow==token {
+                        upcoming.removeAll {$0.afterWindow==token}
+                        findingWindow=nil
+                        windowPace=nil
+                    }
                 }
                 _ = try hub.checkedRoute(using:profile)
-                let target=try await hub.findTarget(request)
+                let target:WindowWorkspace.Choice
+                switch destination {
+                case .find(let request):target=try await hub.findTarget(request)
+                case .previous(let turn):
+                    guard let prior=owner(of:turn,in:hub),!prior.active,
+                          prior.complete || prior.conclusion == .ask else {throw WindowPlanError.revised}
+                    target=prior.target
+                }
                 try Task.checkCancellation()
                 guard generation==token else {return}
-                guard hub.owner==store.profile,hub.profiles.selectedID==profile,hub.pinned==nil else {throw WindowPlanError.revised}
+                guard self.hub===hub,hub.owner==store.profile,hub.profiles.selectedID==profile,
+                      hub.pinned==nil,hub.route.context==context,store.value("workMode")==workMode else {throw WindowPlanError.revised}
+                let old=replacing.flatMap {owner(of:$0,in:hub)}
+                if replacing != nil {
+                    guard let old,old.active==replacingLive,!old.pendingFinalPress || !old.active else {throw WindowPlanError.expired}
+                }
                 let job=try hub.submitAutomatic(goal,to:target)
+                old?.stop()
+                lastRequest = .window(WindowTurn(id:job.id,context:context,mode:workMode,goal:goal))
+                if windowPaused {job.setPaused(true)}
                 if let windowPace {job.setPace(windowPace)}
-                for i in upcoming.indices where upcoming[i].isDeferred && upcoming[i].afterWindow==nil {
+                for i in upcoming.indices where upcoming[i].isDeferred &&
+                    (upcoming[i].afterWindow==token || upcoming[i].afterWindow==nil) {
                     upcoming[i].afterWindow=job.id
                 }
                 signalControl("Background · "+(target.name.components(separatedBy:" · ").first ?? "Window"))
-                lastSpokenRequest=goal
                 savedProgress=nil
                 draft="";notice=""
                 Task { [weak self,weak hub] in
                     await job.waitUntilDone()
-                    guard let self,let hub,hub.tasks.contains(where:{$0 === job}) else {return}
+                    guard let self,let hub,self.hub===hub else {return}
+                    defer {if self.canRecord() && !self.queuedSpeech.isEmpty {self.drainSpokenQueue(store)}}
+                    guard hub.tasks.contains(where:{$0===job}) else {return}
                     MicTrace.shared.event(job.complete ? "background_done":"background_ended",job.steps)
                     self.onTaskEnd(job.complete,job.steps,job.calls)
-                    if hub.latestAutomatic===job,self.generation==token,self.hub===hub {
+                    if self.generation==token,let turn=self.windowTurn,self.owner(of:turn,in:hub)===job {
                         self.showWindowResult(job,store:store)
                     }
-                    if self.canRecord() && !self.queuedSpeech.isEmpty {self.drainSpokenQueue(store)}
                 }
             } catch {
                 guard generation==token,!Task.isCancelled else {return}
+                lastRequest = .unavailable(replacing)
                 notice=(error as? WindowDispatch.Failure)?.errorDescription ?? WindowAgent.reason(error)
                 reportWindowIssue(notice)
+                activity.unavailableWindow()
                 MicTrace.shared.event("background_unavailable")
                 onTaskEnd(false,0,0)
                 if voiceTask {draft=""}
@@ -1693,6 +2216,7 @@ import Observation
             guideHistory.joined(separator:"\n")+"\nCurrent question\n"+request
         generation=id
         mode = .acting
+        activity.begin(id,.guide)
         notice="Looking for the next step"
         answer="";timing="";statusVisible=true
         agentCursor.hide()
@@ -1717,10 +2241,12 @@ import Observation
                 writeOnDisplay(answer)
                 if voiceTask {speakVoiceReply(answer,store:store)}
                 cue(.done)
+                activity.finish(id,.finished,calls:1)
                 onTaskEnd(true,0,1)
             } catch {
                 guard generation==id,!Task.isCancelled else {return}
                 notice=WindowAgent.reason(error)
+                activity.finish(id,.failed)
                 cue(.error("Guide paused"))
                 onTaskEnd(false,0,0)
             }
@@ -1739,6 +2265,10 @@ import Observation
         }
         guard !optionsOpen, !busy, !preparingVoice,
               !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }
+        if continuingFailedDraft,voiceStartTime==nil {
+            cancelFollowUp()
+            clearPhrase()
+        }
         hint(nil)
         removeInk()
         voiceTask = voiceStartTime != nil
@@ -1755,6 +2285,24 @@ import Observation
             cue(.error("Check request"))
             relayout()
             return
+        }
+        let prior=lastRequest,priorWindow=windowTurn
+        lastRequest=nil
+        var quick=InstantCommand.parse(draft)
+        if quick == .again {
+            repeatRequest(prior,store:preferences,start:start)
+            return
+        }
+        if case .unavailable=prior {
+            let instruction=SpokenInstruction(draft)
+            if instruction.followsWindow || instruction.correction || instruction.body.last=="instead" {
+                // A live original task may still be amended after a failed replacement.
+                guard let hub,let priorWindow,owner(of:priorWindow,in:hub)?.active==true else {
+                    lastRequest=prior
+                    requestTarget(preferences)
+                    return
+                }
+            }
         }
         if preferences.value("workMode")=="Guide" {
             guard let hub,hub.owner==preferences.profile else {notice="Choose a planner for Guide.";relayout();return}
@@ -1781,7 +2329,11 @@ import Observation
                     signalControl("Working in background")
                     Task { [weak self,weak hub] in
                         await job.waitUntilDone()
-                        guard let self,let hub,hub.pinned==target,hub.tasks.contains(where:{$0.id==job.id}) else {return}
+                        guard let self,let hub,self.hub===hub else {return}
+                        guard hub.pinned==target,hub.tasks.contains(where:{$0.id==job.id}) else {
+                            self.cancelWindowWork(job.id)
+                            return
+                        }
                         self.onTaskEnd(job.complete,job.steps,job.calls)
                         self.showWindowResult(job,store:preferences)
                         if self.canRecord() && !self.queuedSpeech.isEmpty {self.drainSpokenQueue(preferences)}
@@ -1800,11 +2352,11 @@ import Observation
             }
             return
         }
-        if let hub,let request=WindowDispatch(draft) {
-            background(request,hub:hub,store:preferences)
+        if let turn=priorWindow,continueWindow(turn,store:preferences) {return}
+        if let hub,let request=WindowDispatch(draft,automatic:preferences.value("workMode")=="Background") {
+            background(.find(request),hub:hub,store:preferences)
             return
         }
-        var quick = InstantCommand.parse(draft)
         if let progress = savedProgress,progress.interruptedContext != nil {
             // A standalone focused-app keyboard operation belongs to the
             // new goal. Pronouns and multi-part requests still need context.
@@ -1817,25 +2369,16 @@ import Observation
             if independent,progress.completed==0,progress.additions.isEmpty {savedProgress=nil}
             else {quick=nil}
         }
-        if quick == .again, pendingQuestion || unresolvedGoal != nil {
-            // Ask the planner about the unfinished task with its context,
-            // never replay an unrelated successful shortcut.
-            quick=nil
-        }
-        if quick == .again, let lastCompletedRequest {
-            draft = lastCompletedRequest
-            quick = InstantCommand.parse(draft)
-        }
         // A named inactive browser in Automatic can create a tab via
         // its own menu without activating it or redirecting the user's keys.
         if case .shortcut(.newTab,target:.some)=quick,let hub,
            preferences.value("workMode")=="Foreground",injectedWorld==nil,runInstant==nil,
            let request=WindowDispatch(draft,automatic:true),
            let scope=request.independent(in:hub.runningApps(),front:hub.foregroundPID(),browserTab:true) {
-            background(scope,hub:hub,store:preferences)
+            background(.find(scope),hub:hub,store:preferences)
             return
         }
-        if let quick, quick != .again {
+        if let quick {
             pendingQuestion=false
             unresolvedGoal=nil
             instant(quick,store:preferences,start:start)
@@ -1843,17 +2386,7 @@ import Observation
         }
         if preferences.enabled("localFast") && autoAsk && savedProgress == nil,display != nil,
            let intent=InkIntent.parse(draft),case let .basic(shape,color)=intent {
-            let request=draft
-            draft="";notice="";timing=""
-            paint(.basic(shape,color),preferences:preferences)
-            pendingQuestion=false
-            unresolvedGoal=nil
-            onTaskEnd(true,0,0)
-            cue(.done)
-            lastSpokenRequest=request
-            lastCompletedRequest=request
-            remember(request,"Drawn on screen")
-            resumeConversation(preferences)
+            drawBasic(.basic(shape,color),store:preferences,target:recipient())
             return
         }
         if preferences.enabled("localFast") && !autoAsk && savedProgress?.interruptedContext == nil {
@@ -1870,7 +2403,10 @@ import Observation
                     return
                 case let .basic(shape,color):
                     draft = ""; notice = ""; timing = ""
+                    let drawingID=UUID()
+                    activity.begin(drawingID,.drawing)
                     paint(.basic(shape,color),preferences:preferences)
+                    activity.finish(drawingID,.finished)
                     cue(.done)
                     resumeConversation(preferences)
                     return
@@ -1898,37 +2434,35 @@ import Observation
         startAgent(preferences,start:start)
     }
 
-    private func startAgent(_ store:SettingsStore,start:UInt64) {
+    private func startAgent(_ store:SettingsStore,start:UInt64,repeating:ForegroundTurn?=nil) {
         // The persisted desktop mode is Automatic. Resolve a qualified
         // independent app before starting any desktop input monitor.
-        if let hub,store.value("workMode")=="Foreground",injectedWorld==nil,
+        if repeating==nil,let hub,store.value("workMode")=="Foreground",injectedWorld==nil,
            savedProgress==nil,let request=WindowDispatch(draft,automatic:true),
            let scoped=request.independent(in:hub.runningApps(),front:hub.foregroundPID()) {
-            background(scoped,hub:hub,store:store)
+            background(.find(scoped),hub:hub,store:store)
             return
         }
-        // Never turn a failed explicit window lookup into desktop control.
-        if let hub,store.value("workMode")=="Background",injectedWorld==nil {
-            if let request=WindowDispatch(draft,automatic:true) {
-                background(request,hub:hub,store:store)
-            } else {
-                mode = .draft
-                notice="Name the app or choose Automatic in Settings → General."
-                if voiceTask {draft="";resumeConversation(store)}
-                relayout()
-            }
+        // A failed shortcut must never escalate a Background request.
+        if store.value("workMode")=="Background" {
+            mode = .draft
+            reportWindowIssue("Name the app or choose Automatic in Settings → General.")
+            if voiceTask {draft="";resumeConversation(store)}
             return
         }
         let route=hub?.route
         refreshContext(route?.context ?? store.profile)
         let id = UUID(), original = draft, spoken = voiceTask
         let unfinishedContext=unresolvedGoal
+        let target=repeating?.target ?? (injectedWorld != nil ? recipient():nil)
         pendingQuestion=false
         preparingCheckpoint = savedProgress
+        if let lease=repeating?.target.lease {preparingCheckpoint=AgentLoop.Checkpoint(repeatingTarget:lease)}
         savedProgress = nil
         let previousWork = closingWork
         closingWork = nil
         generation = id
+        activity.begin(id,.desktop)
         drawing = false
         statusVisible = true
         connectionIssue = nil
@@ -1968,12 +2502,13 @@ import Observation
                         try await Task.sleep(for:.milliseconds(35))
                     }
                     try Task.checkCancellation()
+                    if let repeating,!matches(repeating,store:store) {throw WindowPlanError.expired}
                     guard generation == id, canRecord() else { throw AgentFailure.inactive }
                     agentInk.speedMultiplier = Double(store.value("drawSpeed")) ?? 4
                     agentInk.smoothing = Double(store.value("smoothing")) ?? 1
                     let desktop = AgentDesktop(settings:store,ink:agentInk,marker:agentCursor) { [weak self] in
                         guard let self, self.generation == id else { return }
-                        if self.reviewPill != nil {self.cancelOne(store)} else {self.pauseControl(source:.takeover)}
+                        if self.reviewPill != nil {self.cancelFromEscape(store)} else {self.pauseControl(source:.takeover)}
                     }
                     desktop.countdown = { [weak self] name in
                         guard let self,generation == id else {throw AgentFailure.cancelled}
@@ -2068,6 +2603,7 @@ import Observation
                     MicTrace.shared.event("step_number",step)
                     MicTrace.shared.event("capture_ms",cap)
                     MicTrace.shared.event("action_ms",action)
+                    self?.activity.action(id,step:step,captureMS:cap)
                     self?.onStep(step,cap,action)
                 }
                 loop.event = { [weak self] name in
@@ -2080,6 +2616,7 @@ import Observation
                 #if CLOUDY_MEASURE
                 loop.measureGuard = measureGuard
                 #endif
+                if let repeating,!matches(repeating,store:store) {throw WindowPlanError.expired}
                 activeLoop = loop
                 let prior=spoken ? lastSpokenRequest : nil
                 let result = try await loop.run(original,spoken:spoken,previous:prior,recent:recentResults,
@@ -2101,7 +2638,9 @@ import Observation
                     lastSpokenRequest=AgentContext.excerpt(completed,bytes:12288)
                     lastVoiceInput=lastSpokenRequest
                 }
-                if result.completed {lastCompletedRequest = completed}
+                if loop.checkpoint.uncertain.isEmpty {
+                    rememberForeground(completed,.desktop,from:target ?? loop.firstRecipient.map(Recipient.window),store:store)
+                }
                 remember(completed,result.answer)
                 answer = result.answer
                 let ms = (DispatchTime.now().uptimeNanoseconds-start)/1_000_000
@@ -2112,6 +2651,8 @@ import Observation
                 if result.completed {MicTrace.shared.event("agent_done",result.steps)}
                 else if result.outcome == .ask {MicTrace.shared.event("agent_question",result.steps)}
                 else {MicTrace.shared.event("agent_unverified",result.steps)}
+                activity.finish(id,result.completed ? .finished : (result.outcome == .ask ? .question : .unverified),
+                                steps:result.steps,calls:result.calls)
                 onTaskEnd(result.completed,result.steps,result.calls)
                 if let checked = result.verification { timing += " · " + checked }
                 mode = .draft; notice = ""
@@ -2122,7 +2663,7 @@ import Observation
                     }
                 } else if spoken && handsFree != nil && !result.operations.isEmpty &&
                             result.answer.count <= 32 && !result.answer.hasSuffix("?") {
-                    signalControl(result.answer)
+                    signalControl(result.answer,kind:result.completed ? .completion(deferredMiss:nil) : .control)
                 } else { writeOnDisplay(result.answer) }
                 if result.completed {cue(.done)}
                 else if result.outcome == .blocked {cue(.error("Check result"))}
@@ -2159,6 +2700,10 @@ import Observation
                 spentSteps = 0
                 let attempted=activeLoop?.checkpoint.goal(original) ?? original
                 unresolvedGoal=Self.contextForRepair(attempted,prior:unfinishedContext)
+                // Both typed failure paths discard repeat authority.
+                if spoken,(error as? WindowPlanError) != .expired,activeLoop?.checkpoint.uncertain.isEmpty==true {
+                    rememberForeground(attempted,.desktop,from:target ?? activeLoop?.firstRecipient.map(Recipient.window),store:store)
+                }
                 if spoken,handsFree != nil {
                     lastVoiceInput=AgentContext.excerpt(attempted,bytes:12288)
                     lastSpokenRequest=lastVoiceInput
@@ -2169,16 +2714,19 @@ import Observation
                 else if error is AgentFailure {MicTrace.shared.event("desktop_failure")}
                 else if error is ComposerFailure {MicTrace.shared.event("request_failure")}
                 MicTrace.shared.event("agent_failed",activeLoop?.stepCount ?? 0)
+                activity.finish(id,.failed,steps:activeLoop?.stepCount ?? 0,calls:activeLoop?.callCount ?? 0)
                 onTaskEnd(false,activeLoop?.stepCount ?? 0,activeLoop?.callCount ?? 0)
+                guard generation==id,!Task.isCancelled else {return}
                 timing = activeLoop?.progress ?? ""
                 activeLoop = nil
                 agentActive = false
-                if spoken, handsFree != nil || !queuedSpeech.isEmpty {
+                releaseFailedDraft(original)
+                if (spoken && handsFree != nil) || followUpMic != nil || !upcoming.isEmpty {
                     mode = .draft
-                    draft = ""
                     let message = (error as? CredentialIssue) == .missing
                         ? "This task needs an API key in Settings. Local commands still work."
                         : (error as? LocalizedError)?.errorDescription ?? "Couldn’t complete this task."
+                    if handsFree == nil {notice=message}
                     writeOnDisplay(message)
                     resumeConversation(store)
                 } else { fail(error,id:id) }
@@ -2186,6 +2734,22 @@ import Observation
         }
     }
 
+    private func drawBasic(_ scene:InkScene,store preferences:SettingsStore,target:Recipient?) {
+        let request=draft
+        draft="";notice="";timing=""
+        let drawingID=UUID()
+        activity.begin(drawingID,.drawing)
+        paint(scene,preferences:preferences)
+        activity.finish(drawingID,.finished)
+        pendingQuestion=false
+        unresolvedGoal=nil
+        onTaskEnd(true,0,0)
+        cue(.done)
+        lastSpokenRequest=request
+        rememberForeground(request,.drawing(scene),from:target,store:preferences)
+        remember(request,"Drawn on screen")
+        resumeConversation(preferences)
+    }
     private func paint(_ scene:InkScene,preferences:SettingsStore) {
         answer = scene.summary
         guard let display,canRecord() else { return }
@@ -2220,9 +2784,11 @@ import Observation
             } catch {
                 guard generation == id,!Task.isCancelled else { return }
                 drawing = false; mode = .draft; notice = error.localizedDescription
+                releaseFailedDraft(text)
                 writeOnDisplay(notice)
                 cue(.error("Try again"))
                 relayout()
+                resumeConversation(preferences)
             }
         }
     }
@@ -2234,6 +2800,14 @@ import Observation
     }
 
     @ObservationIgnored private let hostedReplies=VoiceReplies()
+    @ObservationIgnored private var fallbackPlayback:FallbackPlayback?
+    private(set) var lastVoiceFallback:VoiceFallback?
+
+    private func endFallbackPlayback() {
+        fallbackPlayback=nil
+        speaker.delegate=nil
+        lastVoiceFallback?.finish()
+    }
     // A subscription authorizes planning only. Live API audio has its own
     // opt-in. A legacy clip preference never opts Codex users into billing.
     func permitsSpeechAPI(_ store:SettingsStore)->Bool {
@@ -2247,9 +2821,11 @@ import Observation
             (allowsHostedRequests && store.value("speechReply")=="OpenAI"))
     }
     private var activeClip:VoiceClipConsent?
+    @ObservationIgnored private var draftTranscription:UUID?
 
     func stopVoiceReply() {
         hostedReplies.stop()
+        endFallbackPlayback()
         speaker.stopSpeaking(at:.immediate)
     }
 
@@ -2259,6 +2835,7 @@ import Observation
     }
 
     private func speakVoiceReply(_ answer:String,store:SettingsStore) {
+        lastVoiceFallback=nil
         guard let line=VoiceReplyRoute.excerpt(answer) else {return}
         let profile=store.profile,turn=generation
         let route=replyRoute(store)
@@ -2272,8 +2849,16 @@ import Observation
             guard let self else {return false}
             return generation==turn && !speaking && queuedSpeech.isEmpty && canRecord() &&
                 usesReplyAPI(store) && store.profile==profile && store.enabled("spokenStatus")
-        },fallback:{ [weak self] in
-            self?.speaker.speak(AVSpeechUtterance(string:line))
+        },fallback:{ [weak self] reason in
+            guard let self else {return}
+            let utterance=AVSpeechUtterance(string:line)
+            fallbackPlayback=FallbackPlayback(utterance) { [weak self] started in
+                guard let self else {return}
+                if started {lastVoiceFallback=VoiceFallback(profile:profile,reason:reason)}
+                else {endFallbackPlayback()}
+            }
+            speaker.delegate=fallbackPlayback
+            speaker.speak(utterance)
         })
     }
 
@@ -2331,7 +2916,7 @@ import Observation
         let id = UUID()
         generation = id
         work = Task { [weak self] in
-            guard let self else { return }
+            guard let self,generation==id,!Task.isCancelled else { return }
             defer { if generation == id { preparingVoice = false } }
             if clip,!permitsClip(consent,preferences) {
                 fail(ClipDisabled(),id:id)
@@ -2481,6 +3066,15 @@ import Observation
             }
         }
     }
+    func beginClipTranscription(ask:Bool) -> UUID {
+        let id=UUID()
+        generation=id
+        draftTranscription=ask ? nil : id
+        expanded=false
+        mode = .transcribing
+        return id
+    }
+
     func finishVoice(_ preferences: SettingsStore, ask:Bool = false) {
         guard mode == .recording,let recording,handsFree == nil else {return}
         // Consume consent synchronously. A second click or key up is inert.
@@ -2494,10 +3088,7 @@ import Observation
         meter = 0
         work?.cancel()
         LocalMedia.shared.cue(starting:false)
-        let id = UUID()
-        generation = id
-        expanded = false
-        mode = .transcribing
+        let id=beginClipTranscription(ask:ask)
         cue(.thinking)
         notice = "Transcribing"
         relayout()
@@ -2566,7 +3157,8 @@ import Observation
         if let message = ActivityStatus.connection(error) {
             connectionIssue = message
             statusVisible = true
-            notice = audio ? message + ". Record again when connected." : message + ". Review your text and try again."
+            let retryByVoice = audio || (voiceTask && draft.isEmpty)
+            notice = retryByVoice ? message + ". Record again when connected." : message + ". Review your text and try again."
         } else if let error = error as? CredentialIssue {
             notice = error == .missing ? "Add your API key in Settings" : error.localizedDescription
         } else if let error = error as? ComposerFailure { notice = error.localizedDescription }

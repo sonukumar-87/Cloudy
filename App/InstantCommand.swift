@@ -146,7 +146,7 @@ enum InstantCommand:Equatable {
     }
     /// Only the foreground caller can authorize switching apps. Background
     /// requests must stay with the window router if the named app is inactive.
-    @MainActor func run(allowBrowserActivation:Bool = false) async throws -> MacActions.Result {
+    @MainActor func run(allowBrowserActivation:Bool = false,repeatingTarget:FocusLease? = nil) async throws -> MacActions.Result {
         try Task.checkCancellation()
         switch self {
         case let .open(name),let .quit(name):
@@ -190,6 +190,7 @@ enum InstantCommand:Equatable {
             async let matching=narrow ? LiveMenu.tabCommand(shortcut,pid:pid) : nil
             async let before=BrowserTabState.relevant(shortcut) ? BrowserTabState.read(pid:pid,budget:.milliseconds(105)) : nil
             let target = try await shortcut.target(pid:pid,bundleID:id)
+            if let repeatingTarget, target != repeatingTarget {throw AgentFailure.stale}
             guard let rect = target.bounds else {throw Fallback.needsAgent}
             if let item=await matching {
                 directMenu=true
@@ -214,7 +215,7 @@ enum InstantCommand:Equatable {
             point = CGPoint(x:rect.midX,y:rect.midY)
         } else {
             guard let mouse = CGEvent(source:nil)?.location else {throw AgentFailure.blocked}
-            lease = nil
+            lease = repeatingTarget
             point = mouse
         }
         guard let screen = NSScreen.screens.compactMap(AgentCapture.displayID).first(where:{CGDisplayBounds($0).contains(point)}) else {throw AgentFailure.stale}
@@ -248,9 +249,9 @@ enum InstantCommand:Equatable {
                 try validateRecipient()
             }
             MicTrace.shared.event("tab_verified",verified ? 1:0)
-            return .init(verified ? "Tab change verified" : "Couldn’t verify the tab change",problem:!verified)
+            return .init(verified ? "Tab change verified" : "Couldn’t verify the tab change",problem:!verified,deliveredTo:verified ? lease:nil)
         }
         if uncertain {return .init("Couldn’t verify that menu action",problem:true)}
-        return .init("Shortcut sent")
+        return .init("Shortcut sent",deliveredTo:lease)
     }
 }

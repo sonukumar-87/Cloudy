@@ -71,6 +71,16 @@ struct AgentCaptureTests {
         #expect(AgentFrame.activeDisplay(rects,window:CGRect(x:-900,y:10,width:980,height:800),mouse:.zero) == 0)
         #expect(AgentFrame.activeDisplay(rects,window:nil,mouse:.zero) == 1)
     }
+    @Test func equalDisplaySplitRetainsTheChosenScreenOnlyWhileTied() {
+        let left=CGRect(x:-1000,y:0,width:1000,height:850), right=CGRect(x:0,y:0,width:1000,height:850)
+        let split=CGRect(x:-100,y:60,width:200,height:280), mouse=CGPoint(x:40,y:180)
+        let screens=[left,right]
+        #expect(AgentFrame.activeDisplay(screens,window:split,mouse:mouse) == 1)
+        #expect(AgentFrame.activeDisplay(screens,window:split,mouse:mouse,keeping:0) == 0)
+        #expect(AgentFrame.activeDisplay(screens,window:split.offsetBy(dx:3,dy:0),mouse:mouse,keeping:0) == 1)
+        #expect(AgentFrame.activeDisplay(screens,window:split,mouse:mouse,keeping:2) == 1)
+        #expect(AgentFrame.activeDisplay(screens,window:nil,mouse:mouse,keeping:0) == 1)
+    }
     @Test func briefScreenTextKeepsOriginalNumbersForSelectedAndFocusedRows() {
         let box = CGRect(x:0,y:0,width:1024,height:640)
         let lease = FocusLease(pid:3,window:7,bounds:box,focus:8)

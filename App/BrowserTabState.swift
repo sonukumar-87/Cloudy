@@ -41,6 +41,13 @@ struct BrowserTabState:Equatable,Sendable {
     }
 
     @concurrent static func read(pid:pid_t,budget:Duration = .milliseconds(55)) async -> Self? {
+        try? scan(pid:pid,budget:budget,mainWindow:nil)
+    }
+
+    // Background reads run synchronously on the actor that owns the pinned
+    // AX window. A known switch must stop verification even if it switches back.
+    static func scan(pid:pid_t,budget:Duration = .milliseconds(55),
+                     mainWindow:WindowWorkspaceAX.Handle?) throws -> Self? {
         guard pid>0,AXIsProcessTrusted() else {return nil}
         let until=ContinuousClock.now.advanced(by:budget)
         func values(_ element:AXUIElement,_ names:[String])->[Any]? {
@@ -51,9 +58,13 @@ struct BrowserTabState:Equatable,Sendable {
                   let fields=raw as? [Any],fields.count==names.count else {return nil}
             return fields
         }
-        guard let focused=values(AXUIElementCreateApplication(pid),[kAXFocusedWindowAttribute])?.first,
+        let attribute=mainWindow == nil ? kAXFocusedWindowAttribute:kAXMainWindowAttribute
+        guard let focused=values(AXUIElementCreateApplication(pid),[attribute])?.first,
               CFGetTypeID(focused as CFTypeRef)==AXUIElementGetTypeID() else {return nil}
         let window=focused as! AXUIElement
+        if let mainWindow {
+            try WindowWorkspaceAX.requireRecipient(WindowWorkspaceAX.Handle(window),expected:mainWindow)
+        }
         let id=Int(bitPattern:CFHash(window))
         var queue=[window]
         var i=0
@@ -107,13 +118,13 @@ struct BrowserTabState:Equatable,Sendable {
     /// Retry read-only queries to tolerate a delayed tab strip. Never send a
     /// second keystroke. A possibly delivered command is not safe to replay.
     @MainActor func verify(_ action:NativeShortcut,
-                           read:(pid_t) async -> Self? = {await Self.read(pid:$0)},
+                           read:(pid_t) async throws -> Self? = {await Self.read(pid:$0)},
                            check:()throws->Void) async throws ->Bool {
         for delay in [0,30,55,100,150] {
             if delay>0 {try await Task.sleep(for:.milliseconds(delay))}
             try Task.checkCancellation()
             try check()
-            guard let next=await read(pid) else {continue}
+            guard let next=try await read(pid) else {continue}
             // A switch to another window invalidates this receipt, even if
             // the original window becomes focused again during the wait.
             guard next.pid==pid,next.window==window else {return false}

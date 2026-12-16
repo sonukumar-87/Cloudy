@@ -297,18 +297,20 @@ private struct ComposerSurface: View {
     private var activityCaption: String? {
         if let mic=session.followUpMic {
             return CloudActivity.liveCaption(mic.liveText, speaking:mic.speaking) ??
-                (mic.preparingVoice ? "Starting mic" : mic.mode == .transcribing ? "Finishing…" : mic.controlHint ?? "Listening")
+                (mic.preparingVoice ? "Starting mic" : mic.mode == .transcribing ? "Finishing…" : mic.controlHint ??
+                 mic.lastVoiceFallback?.caption(for:preferences.profile) ?? "Listening")
         }
         guard session.reviewPill == nil, session.pausedRequest == nil else { return nil }
         if session.autoAsk, !session.switchingInput,
            let words = CloudActivity.liveCaption(session.liveText, speaking: session.speaking) { return words }
         if let hint = session.controlHint, !hint.isEmpty { return hint }
         if session.autoAsk && session.listeningStatus == "No mic signal" {return "No mic signal"}
-        return session.notice == "Press Escape again to stop" ? "Esc again to stop" : nil
+        if session.notice == "Press Escape again to stop" {return "Esc again to stop"}
+        return session.lastVoiceFallback?.caption(for:preferences.profile)
     }
 
     func escape() {
-        if session.pausedRequest != nil || session.reviewPill != nil { session.cancelOne(preferences) }
+        if session.pausedRequest != nil || session.reviewPill != nil { session.cancelFromEscape(preferences) }
         else { session.escape() }
     }
 
@@ -592,6 +594,11 @@ private struct PanelActivity: View {
         else { session.stop() }
     }
 
+    private var finishTurn:(()->Void)? {
+        guard session.followUpMic==nil,session.reviewPill==nil,let id=session.finishOption else {return nil}
+        return {session.finishRequest(id)}
+    }
+
     var body: some View {
         let input=session.followUpMic ?? session
         let listening = input.mode == .recording || (input.autoAsk && !input.busy)
@@ -601,7 +608,7 @@ private struct PanelActivity: View {
                       motion: preferences.enabled("motionFX"), expand: open, stop: stop,
                       handsFree: input.autoAsk, issue: session.connectionIssue != nil,
                       sharing: session.agentActive, caption: caption, prompt: prompt, enteringFromBar:true,
-                      stage:session.agentActive ? session.activityStage : nil)
+                      stage:session.agentActive ? session.activityStage : nil,finishTurn:finishTurn)
             .frame(maxWidth: 420)
             .popover(isPresented: $detailsOpen, attachmentAnchor: .point(.bottom), arrowEdge: .bottom) {
                 ActivityDetails(session: session, preferences: preferences)

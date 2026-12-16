@@ -7,8 +7,17 @@ import CoreMedia
 /// advances this boundary. Store time, never a copy of the previous words.
 struct CaptionBoundary {
     private var through:CMTime?
+    private(set) var retainedStart:Int?
+
+    // A decoder range may include padding beyond the pause that owns it.
+    // Keep the next turn's timed runs available even if they arrive shorter.
+    mutating func limitFinal(to sample:Int) {
+        let limit=CMTime(value:Int64(sample),timescale:16000)
+        if let through,through>limit {self.through=limit}
+    }
 
     mutating func portion(_ text:AttributedString,range:CMTimeRange,final:Bool) -> String? {
+        retainedStart=nil
         let valid = range.start.isNumeric && range.duration.isNumeric && range.duration > .zero
         var start = text.startIndex
         if valid,let through {
@@ -24,7 +33,12 @@ struct CaptionBoundary {
                 for run in text.runs {
                     guard let time=run.audioTimeRange,time.start.isNumeric,
                           time.duration.isNumeric,time.duration > .zero else {continue}
-                    if time.end > through {break}
+                    if time.end > through {
+                        // A cumulative range can begin in an earlier turn.
+                        // Only timed runs can establish a newer origin.
+                        if time.start>=through {retainedStart=CaptionAudio.sampleRange(time)?.lowerBound}
+                        break
+                    }
                     oldEnd=run.range.upperBound
                 }
                 if let oldEnd {
@@ -33,9 +47,11 @@ struct CaptionBoundary {
                 }
             }
         }
-        if final && valid { through=range.end }
         let words=String(text[start...].characters).trimmingCharacters(in:.whitespacesAndNewlines)
-        return words.contains(where:{$0.isLetter || $0.isNumber}) ? words : nil
+        // An entirely retired replay cannot advance past the owning pause.
+        guard words.contains(where:{$0.isLetter || $0.isNumber}) else {return nil}
+        if final && valid { through=range.end }
+        return words
     }
 }
 
@@ -224,13 +240,45 @@ struct DictationTurn {
         let words:String
         let samples:Range<Int>
     }
+    struct Delivery {
+        // A single result can retire an earlier turn and then miss its own
+        // cut. Preserve both outcomes in acoustic order, before any preview.
+        enum Event { case final(Segment), missing(Int) }
+        var events=[Event]()
+        var preview:Segment?
+        var committed:[Segment] {
+            events.compactMap { event in
+                if case .final(let segment)=event {return segment}
+                return nil
+            }
+        }
+    }
     private var pending:Segment?
     // Some native ranges end just before the last voiced detector window.
     private static let tolerance=VoiceExcerpt.rate/10
-    private var cuts:[(voice:Int,end:Int)] = []
-    private var preview:Segment?
-    private var through=0
+    // Apple may preview the next turn before returning this turn's first
+    // final. Keep one replaceable hypothesis per outstanding acoustic cut.
+    private struct Cut {
+        let voice:Int
+        let end:Int
+        var preview:Segment?
+    }
+    private var cuts=[Cut]()
+    private var openPreview:Segment?
+    private(set) var through=0
+    private var overrun:Range<Int>?
     private var waitingSince:ContinuousClock.Instant?
+
+    private subscript(previewAt start:Int) -> Segment? {
+        get {
+            if let cut=cuts.first(where:{$0.end>start}) {return cut.preview}
+            return openPreview
+        }
+        set {
+            if let i=cuts.firstIndex(where:{$0.end>start}) {cuts[i].preview=newValue}
+            else {openPreview=newValue}
+        }
+    }
 
     // Apple revises case, spacing and sentence punctuation as it trims
     // trailing silence. Keep internal punctuation, symbols and repeats.
@@ -241,7 +289,8 @@ struct DictationTurn {
     }
     private func hasUnresolvedTail(_ segment:Segment,drainedThrough:Int?=nil)->Bool {
         let end=segment.samples.upperBound
-        guard let preview,preview.samples.upperBound>end else {return false}
+        guard let preview=self[previewAt:segment.samples.lowerBound],
+              preview.samples.upperBound>end else {return false}
         // A larger timing change needs a confirmed boundary. A later
         // drain must never expand a previous pause into the next turn.
         let limit=cuts.first(where:{$0.end>=end})?.end ?? drainedThrough ?? (end+Self.tolerance)
@@ -249,9 +298,20 @@ struct DictationTurn {
             preview.samples.upperBound>limit || Self.wording(preview.words) != Self.wording(segment.words)
     }
 
-    mutating func pause(signalEnd:Int,through end:Int) -> Segment? {
-        cuts.append((signalEnd,end))
-        if cuts.count>32 {cuts.removeFirst()}
+    mutating func pause(signalEnd:Int,through end:Int,expired:(Int)->Void = {_ in}) -> Segment? {
+        cuts.append(Cut(voice:signalEnd,end:end,preview:openPreview))
+        openPreview=nil
+        if cuts.count>32 {
+            // Never reassess a prefix against the next turn's draft after
+            // its own timing and correction evidence have aged out.
+            let oldest=cuts[0].end
+            if let pending,pending.samples.upperBound<=oldest {
+                _=take()
+                expired(oldest)
+            }
+            through=max(through,oldest)
+            cuts.removeFirst()
+        }
         guard let pending,pending.samples.upperBound+Self.tolerance>=signalEnd else {return nil}
         return finished(through:end)
     }
@@ -270,28 +330,70 @@ struct DictationTurn {
         return take()
     }
     private mutating func take() -> Segment? {
-        defer {pending=nil;preview=nil;waitingSince=nil}
+        if let pending {self[previewAt:pending.samples.lowerBound]=nil}
+        defer {pending=nil;waitingSince=nil}
         return pending
     }
+    // A pause drain can race a queued correction. Only a later turn or the
+    // end of the result stream makes it safe to retire an unresolved prefix.
+    mutating func retire(through end:Int) -> Delivery {
+        guard let pending,pending.samples.upperBound<=end else {return Delivery()}
+        // The detector may already have queued several pauses. The missing
+        // result belongs to the first cut containing this final.
+        let cut=cuts.first(where:{$0.end>=pending.samples.upperBound && $0.end<=end})?.end ?? end
+        if let complete=finished(through:cut) {return Delivery(events:[.final(complete)])}
+        _=take()
+        through=cut
+        return Delivery(events:[.missing(cut)])
+    }
     mutating func receive(_ words:String,samples:Range<Int>,final:Bool,
-                          inSpeech:(String,Int)->Bool) -> (committed:[Segment],preview:Segment?) {
-        let end=samples.upperBound
-        guard end>through else {return ([],nil)}
-        var ready=[Segment]()
-        let start=max(through,samples.lowerBound)
-        // A later turn can arrive before our finalize call returns.
-        if let cut=cuts.last(where:{$0.end<=start}),let pending,
-           pending.samples.upperBound<=cut.end {
-            if let earlier=finished(through:cut.end) {
-                ready.append(earlier)
-            } else {
-                // An unresolved preview superseded this prefix. Retire
-                // its range so a late final cannot displace the new turn.
+                          inSpeech:(String,Int)->Bool) -> Delivery {
+        var end=samples.upperBound
+        var result=Delivery()
+        guard end>through else {return result}
+        // A replay of a clipped final is still old. A new range starting
+        // at the cut (even with the same words or an earlier end) is not.
+        if let overrun,samples.lowerBound<overrun.lowerBound,end<=overrun.upperBound {return result}
+        // A newer preview may already have retired a missing correction.
+        if let retired=cuts.last(where:{$0.end==through}),samples.lowerBound<retired.voice {return result}
+        var start=max(through,samples.lowerBound)
+        if let cut=cuts.first(where:{$0.end>start}),end>cut.end,start>=cut.voice {
+            start=cut.end // leading silence belongs to neither speaker
+        }
+        // A later preview can retire a known prefix, but cannot consume
+        // a pause still waiting for its first final. Apple finals advance
+        // in sample order even when provisional results run ahead.
+        if let cut=cuts.last(where:{$0.end<=start}) {
+            result=retire(through:cut.end)
+        }
+        if final {cuts.removeAll{$0.end<=start}}
+        let origin=pending?.samples.lowerBound ?? start
+        let owner=cuts.first(where:{$0.end>origin})
+        if let cut=owner,end>cut.end {
+            // Keep drafts and finals on the same clock. Accept only brief
+            // decoder padding that stops before the next known words.
+            if final {overrun=cut.voice..<end}
+            let nextStart=self[previewAt:cut.end]?.samples.lowerBound ?? Int.max
+            if end-cut.end<=Self.tolerance,end<=nextStart {
+                end=cut.end
+            } else if final {
+                // No safe word boundary. Retire only the affected pause.
                 _=take()
+                self[previewAt:origin]=nil
                 through=cut.end
+                result.events.append(.missing(cut.end))
+                return result
             }
         }
-        cuts.removeAll{$0.end<=start}
+        let preview=self[previewAt:origin]
+        // An older provisional result can protect its own correction but
+        // must not replace a newer turn's display or interruption hold.
+        let newer=owner.map { cut in
+            samples.upperBound>cut.end || openPreview != nil || cuts.contains{$0.end>cut.end && $0.preview != nil}
+        } ?? false
+        // A delayed draft cannot erase a longer, unresolved correction.
+        // Finals can still revise its range and wording.
+        if !final,let preview,preview.samples.upperBound>end {return result}
         // An interruption can hold work on preview, but only its final
         // may displace the pending request or publish the control.
         if final || pending != nil {
@@ -303,12 +405,17 @@ struct DictationTurn {
             } ?? false)
             if control && !literal {
                 let interrupt=Segment(words:words,samples:start..<end)
-                _=inSpeech(words,end)
-                if !final {preview=interrupt;return (ready,interrupt)}
+                if !newer {_=inSpeech(words,end)}
+                if !final {
+                    self[previewAt:origin]=interrupt
+                    if !newer {result.preview=interrupt}
+                    return result
+                }
+                self[previewAt:origin]=nil
                 through=end
                 _=take()
-                ready.append(interrupt)
-                return (ready,nil)
+                result.events.append(.final(interrupt))
+                return result
             }
         }
         let prefix=pending.map{$0.words+" "} ?? ""
@@ -318,22 +425,26 @@ struct DictationTurn {
         // rejected whole. Never execute a truncated command.
         let joined=prefix+words
         let bounded=joined.utf8.count>8192 ? String(decoding:joined.utf8.prefix(8193),as:UTF8.self) : joined
-        let segment=Segment(words:bounded,samples:(pending?.samples.lowerBound ?? start)..<end)
-        let active=inSpeech(segment.words,end)
-        if !final {preview=segment;return (ready,segment)}
-        if !hasUnresolvedTail(segment) {preview=nil}
+        let segment=Segment(words:bounded,samples:origin..<end)
+        let active = !newer && inSpeech(segment.words,end)
+        if !final {
+            self[previewAt:origin]=segment
+            if !newer {result.preview=segment}
+            return result
+        }
+        let unresolved=hasUnresolvedTail(segment)
+        if !unresolved {self[previewAt:origin]=nil}
         through=end
         pending=segment
         let cut=cuts.first(where:{$0.end>=end})
         // The pause can arrive first. It must not bypass the same unresolved
         // correction check used by finished(through:).
-        let unresolved=preview.map{$0.samples.lowerBound<end && $0.samples.upperBound>end} ?? false
         let waiting=unresolved || (cut.map{end+Self.tolerance<$0.voice} ?? active)
         if waiting {
             waitingSince = .now
-            return (ready,segment)
-        } else if let complete=take() {ready.append(complete)}
-        return (ready,nil)
+            if !newer {result.preview=segment}
+        } else if let complete=take() {result.events.append(.final(complete))}
+        return result
     }
 }
 
@@ -360,13 +471,22 @@ struct DictationTurn {
     private let cloud:CloudLiveCaption?
     let hosted:Hosted?
     let engine:LocalSpeechEngine
-    private(set) var failureReason="Mac dictation stopped. Check the language under System Settings › Keyboard › Dictation."
+    private(set) var selectedRecognition:Recognition?
+    var recognitionTitle:String {
+        if hosted != nil {return "GPT Live"}
+        if local != nil {return "Parakeet v3"}
+        return selectedRecognition?.title ?? "Apple recognition"
+    }
+    private(set) var failureReason="Apple recognition stopped. Check the language in Settings › Voice."
     init(locale:Locale = .current,hosted:Hosted?=nil,engine:LocalSpeechEngine?=nil,
-         injected:LocalCaptionStream?=nil) {
+         injected:LocalCaptionStream?=nil,injectedLive:CloudLiveCaption.Factory?=nil) {
         self.locale=locale
         self.hosted=hosted
         self.engine=engine ?? LocalSpeechEngine.current(locale)
-        cloud=hosted.map{CloudLiveCaption(profile:$0.profile,allowed:$0.allowed)}
+        cloud=hosted.map { host in
+            if let injectedLive {return CloudLiveCaption(allowed:host.allowed,make:injectedLive)}
+            return CloudLiveCaption(profile:host.profile,allowed:host.allowed)
+        }
         if hosted != nil {local=nil}
         else if let injected {local=injected}
         else if self.engine == .parakeet {local=LocalCaptionStream()}
@@ -395,6 +515,15 @@ struct DictationTurn {
         var localeLabel:String {
             Locale.current.localizedString(forIdentifier:locale.identifier) ?? locale.identifier
         }
+        var title:String {modelLabel+" · "+localeLabel}
+        func changesLanguage(from requested:Locale)->Bool {
+            requested.language.languageCode != locale.language.languageCode
+        }
+        func summary(for requested:Locale)->String {
+            guard changesLanguage(from:requested) else {return title+" · On this Mac"}
+            let name=Locale.current.localizedString(forIdentifier:requested.identifier) ?? requested.identifier
+            return "Requested "+name+". This Mac will use "+title+" instead."
+        }
     }
     nonisolated static func selectRecognition(locale:Locale,dictation:[Locale],speech:[Locale],
                                 dictationMatch:Locale?,speechMatch:Locale?) -> Recognition? {
@@ -419,6 +548,9 @@ struct DictationTurn {
     nonisolated static func installedRecognition(locale:Locale = .current) async -> Recognition? {
         let dictation=await DictationTranscriber.installedLocales
         let speech=await SpeechTranscriber.installedLocales
+        return await installedRecognition(locale:locale,dictation:dictation,speech:speech)
+    }
+    nonisolated static func installedRecognition(locale:Locale,dictation:[Locale],speech:[Locale]) async -> Recognition? {
         return await selectRecognition(locale:locale,dictation:dictation,speech:speech,
             dictationMatch:DictationTranscriber.supportedLocale(equivalentTo:locale),
             speechMatch:SpeechTranscriber.supportedLocale(equivalentTo:locale))
@@ -477,6 +609,10 @@ struct DictationTurn {
         }
         if let cloud {
             cloud.failure={ [weak self] reason in self?.failureReason=reason;self?.unavailable() }
+            cloud.empty={ [weak self] end in
+                guard let self,state == .ready,attached else {return}
+                empty(end)
+            }
             cloud.output={ [weak self] in self?.receiveRecognized($0,$1,$2,$3) }
             becameReady()
             return
@@ -490,7 +626,13 @@ struct DictationTurn {
             // for short commands. Only one decoder consumes the mic.
             let selected=await Self.installedRecognition(locale:requested)
             guard !Task.isCancelled else {return}
-            guard let selected else {self?.unavailable();return}
+            guard let selected else {
+                self?.failureReason="No matching Apple speech model. Choose an installed language in Settings › Voice or install one in macOS."
+                self?.unavailable()
+                return
+            }
+            self?.selectedRecognition=selected
+            self?.failureReason=selected.title+" stopped. Check the language in Settings › Voice."
             do {
                 if selected.model == .dictation {
                     var preset = DictationTranscriber.Preset.progressiveLongDictation
@@ -527,7 +669,7 @@ struct DictationTurn {
             if !Task.isCancelled,self?.finishingHeld != true {self?.unavailable()}
         }
     }
-    private func emit(_ text:AttributedString,range:CMTimeRange,final:Bool) {
+    func emit(_ text:AttributedString,range:CMTimeRange,final:Bool) {
         // A short caption can have a valid end even without enough audio
         // for speaker identification. A future end must not advance either
         // the text boundary or the audio cursor past the next phrase.
@@ -537,9 +679,23 @@ struct DictationTurn {
             update(words,final,nil,nil)
             return
         }
-        let result=turn.receive(words,samples:span,final:final,inSpeech:inSpeech)
-        for segment in result.committed {publish(segment,final:true)}
-        if let preview=result.preview {publish(preview,final:false)}
+        let start=boundary.retainedStart.flatMap{span.contains($0) ? $0:nil} ?? span.lowerBound
+        let result=turn.receive(words,samples:start..<span.upperBound,final:final,inSpeech:inSpeech)
+        if final,turn.through<span.upperBound {boundary.limitFinal(to:turn.through)}
+        publishApple(result)
+    }
+    func publishApple(_ result:DictationTurn.Delivery) {
+        // A callback can synchronously stop or replace this decoder.
+        for event in result.events {
+            guard state != .stopped,!Task.isCancelled else {return}
+            switch event {
+            case .final(let segment):publish(segment,final:true)
+            case .missing(let end):empty(end)
+            }
+        }
+        if let preview=result.preview,state != .stopped,!Task.isCancelled {
+            publish(preview,final:false)
+        }
     }
     private func publish(_ segment:DictationTurn.Segment,final:Bool) {
         let excerpt=audio.excerpt(samples:segment.samples,final:final)
@@ -579,9 +735,12 @@ struct DictationTurn {
         while state == .preparing {try await Task.sleep(for:.milliseconds(15))}
         try Task.checkCancellation()
         guard state == .ready else {throw CancellationError()}
+        // release can close the measured interval itself. Snapshot ownership
+        // first so an already sealed or discarded turn is only drained.
+        let open=audio.speech.onset != nil
         audio.speech.release(through:audio.end)
         if local != nil || cloud != nil {
-            finalizePause(signalEnd:audio.end)
+            if open {finalizePause(signalEnd:audio.end)}
             try await local?.drain()
             try await cloud?.drain()
             return
@@ -594,13 +753,25 @@ struct DictationTurn {
         try await analyzer.finalizeAndFinishThroughEndOfInput()
         await worker?.value
         guard state == .ready,!Task.isCancelled else {throw CancellationError()}
-        if let segment=turn.finished(through:end) {publish(segment,final:true)}
+        retireApple(through:end)
     }
-    func finalizePause(signalEnd:Int) {
+    func retireApple(through end:Int) {
+        publishApple(turn.retire(through:end))
+    }
+    // Key-up drains buffered pauses on the same sample clock as live input.
+    // Apple needs the cuts for attribution, but finishes its analyzer once.
+    func recordPause(signalEnd:Int) {
         audio.speech.close(signalEnd:signalEnd,through:audio.end)
         if let local {local.advance(&audio,signalEnd:signalEnd,final:true);return}
         if let cloud {cloud.advance(&audio,signalEnd:signalEnd,final:true);return}
-        if let segment=turn.pause(signalEnd:signalEnd,through:audio.end) {publish(segment,final:true)}
+        var expiredEnd:Int?
+        let segment=turn.pause(signalEnd:signalEnd,through:audio.end){expiredEnd=$0}
+        if let expiredEnd {empty(expiredEnd)}
+        if let segment {publish(segment,final:true)}
+    }
+    func finalizePause(signalEnd:Int) {
+        recordPause(signalEnd:signalEnd)
+        guard local==nil,cloud==nil else {return}
         if state == .preparing {deferredPause=audio.end;return}
         finalize(through:audio.end)
     }

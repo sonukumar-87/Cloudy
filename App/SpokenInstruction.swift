@@ -168,6 +168,36 @@ struct SpokenInstruction {
         }
         return ""
     }
+    // Window references can occur anywhere in a full request. Preserve token
+    // boundaries so quoted content cannot supply or join parts of an address.
+    private var locationWords:[String] {
+        let quotes=SpeechPhrase.quotedRanges(raw)
+        let punctuation=CharacterSet(charactersIn:",.!?;:")
+        return raw.split(whereSeparator:\.isWhitespace).map {
+            quotes.contains($0.startIndex) ? "" : $0.lowercased().trimmingCharacters(in:punctuation)
+        }
+    }
+    var followsWindow:Bool {
+        // “Now” changes scheduling. Explicit stops and replacements still win.
+        let intent=plan(immediate:false)
+        if intent == .clarify {return true}
+        guard intent == .ordinary,!reported,
+              !["type","dictate","transcribe","write"].contains(body.first) else {return false}
+        let words=locationWords
+        for i in words.indices {
+            var tail=words[(i+1)...]
+            if words[i]=="there" {
+                if tail.last=="please" {tail=tail.dropLast()}
+                if tail.isEmpty || tail.elementsEqual(["for","me"]) || ["and","then"].contains(tail.first) {return true}
+            }
+            guard ["in","on","inside","within"].contains(words[i]) else {continue}
+            if tail.first=="that" {tail=tail.dropFirst()}
+            else if tail.starts(with:["the","same"]) {tail=tail.dropFirst(2)}
+            else {continue}
+            if ["tab","window","app"].contains(tail.first) {return true}
+        }
+        return false
+    }
     /// A conjunction by itself can modify the current task. A second
     /// standalone imperative can run alongside an unpinned window job.
     var parallelRequest:String? {
@@ -176,8 +206,11 @@ struct SpokenInstruction {
         guard i>0 || immediate, i<body.count else {return nil}
         let words=suffix(after:i)
         let next=SpokenInstruction(words)
-        guard next.direct, next.plan == .ordinary, !SpeechPhrase.unfinished(words),
-              !next.body.contains(where:{["it","that","this","there","same","instead"].contains($0)}) else {return nil}
+        guard next.direct, next.plan == .ordinary, !SpeechPhrase.unfinished(words) else {return nil}
+        let quotes=SpeechPhrase.quotedRanges(words)
+        for j in next.body.indices where ["it","that","this","there","same","instead"].contains(next.body[j]) {
+            if !quotes.contains(next.ranges[j].lowerBound) {return nil}
+        }
         return words
     }
     private var pace: TaskPace? {
@@ -190,7 +223,8 @@ struct SpokenInstruction {
             (body.contains("speed") && body.contains("up")) || (body.contains("fast") && body.contains("go")) {return .faster}
         return nil
     }
-    var plan:Plan {
+    var plan:Plan {plan(immediate:immediate)}
+    private func plan(immediate:Bool)->Plan {
         guard let head = body.first else {return .ordinary}
         if let next = deferred {return .later(next)}
         switch phrase {

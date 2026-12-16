@@ -9,10 +9,23 @@ actor WindowWorkspaceAX {
     typealias Policy = WindowWorkspacePolicy
     typealias Failure = WindowWorkspace.Failure
 
-    private struct Handle: Hashable {
-        let element: AXUIElement
+#if DEBUG
+    // Bound only by the signed fixture. Its four fixed side names are the
+    // only identifiers logged. No row text, values, handles or process IDs.
+    @TaskLocal static var fixtureSide: String?
+#endif
+
+    // Compare AX objects within their owning actor. A hash or a rectangle
+    // alone cannot distinguish two documents belonging to the same app.
+    struct Handle: Hashable {
+        fileprivate let element: AXUIElement
+        init(_ element: AXUIElement) { self.element = element }
         static func == (a: Self, b: Self) -> Bool { CFEqual(a.element, b.element) }
         func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
+    }
+
+    static func requireRecipient<Window: Equatable>(_ current: Window, expected: Window) throws {
+        guard current == expected else { throw Failure.stale }
     }
 
     private typealias Entry = WindowWorkspaceRows<Handle>.Entry
@@ -30,15 +43,31 @@ actor WindowWorkspaceAX {
     // Let the existing bounded re-read give that app one longer opportunity.
     // This applies only to reads. A failed dispatch is never repeated.
     struct ReadBudget {
-        private(set) var seconds:Float
+        // A retry restarts at the first scan, even if the second scan or
+        // the last recipient check timed out. Retire only the allowance
+        // belonging to the phase that just succeeded.
+        enum Phase: String, Hashable { case prepare, publish, rescan, recipient }
+        private(set) var timedOut = false
+        var phase: Phase = .prepare { didSet { timedOut = false } }
+        private let normal: Float
+        private var delayed = Set<Phase>()
+        var seconds: Float { delayed.contains(phase) ? 0.8 : normal }
 
-        init(seconds: Float = 0.25) { self.seconds = seconds }
+        init(seconds: Float = 0.25) { normal = seconds }
 
         mutating func accepted(_ status:AXError) throws -> Bool {
+            timedOut = status == .cannotComplete
+#if DEBUG
+            if let side = WindowWorkspaceAX.fixtureSide, status == .cannotComplete || status == .invalidUIElement {
+                print("Workspace fixture AX read", side, phase.rawValue,
+                      status == .cannotComplete ? "cannotComplete" : "invalidUIElement",
+                      "timeout-ms", Int((seconds * 1000).rounded()))
+            }
+#endif
             switch status {
             case .success: return true
             case .cannotComplete:
-                seconds = 0.8
+                delayed.insert(phase)
                 throw Failure.stale
             case .apiDisabled: throw Failure.permissions
             case .invalidUIElement: throw Failure.stale
@@ -46,44 +75,71 @@ actor WindowWorkspaceAX {
             }
         }
 
-        mutating func completedScan() { seconds = 0.25 }
+        mutating func completedScan() {
+            timedOut = false
+            guard delayed.remove(phase) != nil else { return }
+#if DEBUG
+            if let side = WindowWorkspaceAX.fixtureSide {
+                print("Workspace fixture AX read recovered", side, phase.rawValue)
+            }
+#endif
+        }
     }
     private var budget = ReadBudget()
 
-    // Called only inside performMainWindowMenu, after the driver has matched
-    // the selected window to a unique AX window. Keep that exact main window
-    // across the remaining synchronous menu reads, even for sibling documents.
-    @MainActor static func menuRecipient(pid: pid_t, matching id: CGWindowID? = nil) throws -> some Equatable {
+    // This flag is meaningful for the current snapshot only. A timeout
+    // verifying or delivering input is never an invitation to send it twice.
+    var snapshotReadTimedOut: Bool {
+        budget.timedOut && (budget.phase == .prepare || budget.phase == .publish)
+    }
+
+    // Only discovery may distinguish a busy process from a stale recipient.
+    // Input delivery always fails shut, even on a transient timeout.
+    struct MenuReadTimeout: Error {}
+    @MainActor static func menuRecipient(pid: pid_t, timeout: Float = 0.08,
+                                         discovering: Bool = false) throws -> Handle {
+        try Task.checkCancellation()
+        guard pid > 0 else { throw Failure.stale }
+        guard AXIsProcessTrusted() else { throw Failure.permissions }
+        guard !IsSecureEventInputEnabled() else { throw Failure.blocked }
         let app = AXUIElementCreateApplication(pid)
         let keys = [kAXMainWindowAttribute, kAXFrontmostAttribute]
         var raw: CFArray?
-        guard AXUIElementSetMessagingTimeout(app, 0.08) == .success,
-              AXUIElementCopyMultipleAttributeValues(app, keys as CFArray, [], &raw) == .success,
-              let values = raw as? [Any], values.count == keys.count,
+        guard AXUIElementSetMessagingTimeout(app, timeout) == .success else { throw Failure.stale }
+        let status = AXUIElementCopyMultipleAttributeValues(app, keys as CFArray, [], &raw)
+        if discovering, status == .cannotComplete { throw MenuReadTimeout() }
+        guard status == .success, let values = raw as? [Any], values.count == keys.count,
               CFGetTypeID(values[0] as CFTypeRef) == AXUIElementGetTypeID() else { throw Failure.stale }
         guard values[1] as? Bool == false else { throw Failure.foreground }
         let main = values[0] as! AXUIElement
         var owner: pid_t = 0
         guard AXUIElementGetPid(main, &owner) == .success, owner == pid else { throw Failure.stale }
-        if let id {
-            // Don't adopt a sibling that became main just after the driver's check.
-            let frameKeys = [kAXPositionAttribute, kAXSizeAttribute]
-            var frame: CFArray?
-            guard let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String:Any]],
-                  rows.count == 1, let row = rows.first,
-                  row[kCGWindowNumber as String] as? CGWindowID == id,
-                  row[kCGWindowOwnerPID as String] as? pid_t == pid,
-                  row[kCGWindowIsOnscreen as String] as? Bool == true,
-                  let box = row[kCGWindowBounds as String] as? NSDictionary,
-                  let selected = CGRect(dictionaryRepresentation: box),
-                  AXUIElementSetMessagingTimeout(main, 0.08) == .success,
-                  AXUIElementCopyMultipleAttributeValues(main, frameKeys as CFArray, [], &frame) == .success,
-                  let parts = frame as? [Any], parts.count == frameKeys.count,
-                  let actual = Self.bounds(Dictionary(uniqueKeysWithValues: zip(frameKeys, parts))),
-                  Policy.matches(actual, selected) else { throw Failure.stale }
-        }
         guard !IsSecureEventInputEnabled() else { throw Failure.blocked }
-        return Handle(element: main)
+        return Handle(main)
+    }
+
+    @MainActor static func verifyMenuWindow(_ expected: Handle, pid: pid_t, id: CGWindowID) throws {
+        let frameKeys = [kAXPositionAttribute, kAXSizeAttribute]
+        var frame: CFArray?
+        guard let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String:Any]],
+              rows.count == 1, let row = rows.first,
+              row[kCGWindowNumber as String] as? CGWindowID == id,
+              row[kCGWindowOwnerPID as String] as? pid_t == pid,
+              row[kCGWindowIsOnscreen as String] as? Bool == true,
+              let box = row[kCGWindowBounds as String] as? NSDictionary,
+              let selected = CGRect(dictionaryRepresentation: box),
+              AXUIElementSetMessagingTimeout(expected.element, 0.08) == .success,
+              AXUIElementCopyMultipleAttributeValues(expected.element, frameKeys as CFArray, [], &frame) == .success,
+              let parts = frame as? [Any], parts.count == frameKeys.count,
+              let actual = Self.bounds(Dictionary(uniqueKeysWithValues: zip(frameKeys, parts))),
+              Policy.matches(actual, selected) else { throw Failure.stale }
+        guard !IsSecureEventInputEnabled() else { throw Failure.blocked }
+    }
+
+    func browserTabs(pid: pid_t) throws -> BrowserTabState? {
+        try check()
+        guard let pinned else { throw Failure.stale }
+        return try BrowserTabState.scan(pid: pid, mainWindow: pinned)
     }
 
     nonisolated func close() { closed.store(true, ordering: .releasing) }
@@ -94,14 +150,18 @@ actor WindowWorkspaceAX {
         guard !IsSecureEventInputEnabled() else { throw Failure.blocked }
     }
 
-    func prepare(_ window: Policy.Window) throws {
+    func prepare(_ window: Policy.Window, firstScan: Bool = true, requireMain: Bool = false) throws {
+        if firstScan { budget = ReadBudget() }
         chessWindow = nil
         staged = nil
-        staged = try scan(window)
+        budget.phase = .prepare
+        staged = try scan(window, requireMain: requireMain)
+        budget.completedScan()
     }
 
-    func publish(_ window: Policy.Window, chess:Bool) throws -> (text: String, squares: [Int: String], turn:ChessTurn?, centers: [Int: CGPoint]) {
+    func publish(_ window: Policy.Window, chess:Bool) throws -> (text: String, squares: [Int: String], turn:ChessTurn?, centers: [Int: CGPoint], readback: WindowReadback) {
         defer { staged = nil }
+        budget.phase = .publish
         let entries = try scan(window)
         guard let staged, WindowWorkspaceRows<Handle>.consistent(staged, entries) else { throw Failure.stale }
         var turn:ChessTurn?
@@ -111,7 +171,17 @@ actor WindowWorkspaceAX {
             guard !Policy.privateText(title) else { throw Failure.blocked }
             turn = ChessTurn(title)
         }
-        let text=try rows.publish(entries)
+        var published=rows
+        let text=try published.publish(entries)
+        // Do not let a long list of toggles add an unbounded IPC pass.
+        // Missing levels leave those actions unverified.
+        let until=ContinuousClock.now.advanced(by:.milliseconds(100))
+        let readback=try published.withLevels { handle in
+            guard ContinuousClock.now<until else {return nil}
+            let value=try attributes(handle.element,[kAXValueAttribute])[kAXValueAttribute]
+            return (value as? NSNumber)?.doubleValue
+        }
+        rows=published
         if turn != nil && rows.squares.count != 64 {throw Failure.stale}
         chessWindow = chess && rows.squares.count == 64 ? window : nil
         var centers=rows.centers
@@ -135,7 +205,8 @@ actor WindowWorkspaceAX {
                 }
             }
         }
-        return (text, rows.squares, turn, centers)
+        budget.completedScan()
+        return (text, rows.squares, turn, centers, readback)
     }
 
     nonisolated static func projectedCenter(_ p:CGPoint,in view:CGRect)->CGPoint {
@@ -230,10 +301,13 @@ actor WindowWorkspaceAX {
                   chessWindow==window else {throw Failure.unsupported}
         }
         _ = try rows.lookup(index, operation)
+        budget.phase = .rescan
         let fresh = try scan(window)
+        budget.completedScan()
         let reference = try rows.verify(index, operation, fresh: fresh)
         try await validate()
 
+        budget.phase = .recipient
         // The window, owning process and element are verified again after the
         // last suspension. Use the exact object, never a path or an ordinal.
         let root = try resolve(window)
@@ -253,10 +327,16 @@ actor WindowWorkspaceAX {
 
     func perform(_ index: Int, _ operation: Policy.Operation, window: Policy.Window,
                  validate: @MainActor @Sendable () throws -> Void) async throws {
+        defer { budget = ReadBudget() }
         let element:AXUIElement
         do {
             element=try await verifiedElement(index,operation,window:window,validate:validate)
         } catch Failure.stale {
+#if DEBUG
+            if let side = Self.fixtureSide {
+                print("Workspace fixture AX verification retry", side, "last-phase", budget.phase.rawValue)
+            }
+#endif
             // A delayed Accessibility read is recoverable *before* delivery.
             // Keep the pinned window, published row and requested operation.
             // Never use a new index or a newly resolved substitute control.
@@ -279,10 +359,16 @@ actor WindowWorkspaceAX {
             result = AXUIElementPerformAction(element, action as CFString)
         }
         switch result {
-        case .success: rows.completed(index, operation)
+        case .success:
+            rows.completed(index, operation)
+            budget.completedScan()
         case .actionUnsupported, .attributeUnsupported: throw Failure.unsupported
         case .apiDisabled: throw Failure.permissions
-        case .invalidUIElement: throw Failure.stale
+        case .invalidUIElement:
+#if DEBUG
+            if let side = Self.fixtureSide { print("Workspace fixture AX dispatch", side, "invalidUIElement") }
+#endif
+            throw Failure.stale
         default: throw Failure.uncertain
         }
     }
@@ -294,10 +380,12 @@ actor WindowWorkspaceAX {
         guard flags[kAXHiddenAttribute] as? Bool != true else { throw Failure.stale }
     }
 
-    private func resolve(_ window: Policy.Window) throws -> AXUIElement {
+    private func resolve(_ window: Policy.Window, requireMain: Bool = false) throws -> AXUIElement {
         try check()
         let app = AXUIElementCreateApplication(window.pid)
-        let info = try attributes(app, [kAXFrontmostAttribute, kAXWindowsAttribute])
+        var keys = [kAXFrontmostAttribute, kAXWindowsAttribute]
+        if requireMain { keys.append(kAXMainWindowAttribute) }
+        let info = try attributes(app, keys)
         guard localMatch || info[kAXFrontmostAttribute] as? Bool == false else { throw Failure.foreground }
         let windows = try elements(info[kAXWindowsAttribute])
         guard (1...64).contains(windows.count) else { throw Failure.stale }
@@ -334,8 +422,14 @@ actor WindowWorkspaceAX {
         }
         let index = try window.pair(frames)
         guard standard.contains(index) else { throw Failure.stale }
-        let target = Handle(element: candidates[index])
+        let target = Handle(candidates[index])
         if let pinned, pinned != target { throw Failure.stale }
+        // For menu dispatch compare AXMainWindow to the actual selected
+        // AXWindows entry from this same read, including on a rescan.
+        if requireMain {
+            guard let main = handle(info[kAXMainWindowAttribute]) else { throw Failure.stale }
+            try Self.requireRecipient(Handle(main), expected: target)
+        }
         pinned = target
         return target.element
     }
@@ -346,9 +440,9 @@ actor WindowWorkspaceAX {
         let restricted: Bool
     }
 
-    private func scan(_ window: Policy.Window) throws -> [Entry] {
+    private func scan(_ window: Policy.Window, requireMain: Bool = false) throws -> [Entry] {
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(1500))
-        let root = try resolve(window)
+        let root = try resolve(window, requireMain: requireMain)
         var queue: [(AXUIElement, Bool, Handle?)] = [(root, false, nil)]
         var entries = [Entry]()
         var seen = Set<Handle>()
@@ -357,7 +451,7 @@ actor WindowWorkspaceAX {
             guard ContinuousClock.now < deadline else { throw Failure.stale }
             let (element, inherited, parent) = queue[cursor]
             cursor += 1
-            let identity = Handle(element: element)
+            let identity = Handle(element)
             guard seen.insert(identity).inserted else { throw Failure.stale }
             let node = try inspect(element, root: root, window: window, inherited: inherited)
             if let control = node.control {
@@ -380,7 +474,6 @@ actor WindowWorkspaceAX {
             try readField(element, control: &entries[index].control)
         }
         try background(window.pid)
-        budget.completedScan()
         return entries
     }
 

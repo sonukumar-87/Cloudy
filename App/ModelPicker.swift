@@ -14,7 +14,7 @@ struct ModelPicker: View {
     var body: some View {
         Button { visible = true } label: {
             HStack(spacing:9) {
-                Text(ModelCatalog.name(selection)).lineLimit(1).truncationMode(.middle)
+                Text(ModelCatalog.matches(selection,role:role) ? ModelCatalog.name(selection) : "Choose a compatible model").lineLimit(1).truncationMode(.middle)
                     .font(.system(size:14,weight:.medium,design:.rounded))
                 Image(systemName:"chevron.down").font(.system(size:10,weight:.semibold))
                     .rotationEffect(.degrees(visible ? 180 : 0))
@@ -102,7 +102,12 @@ private struct ModelChoices: View {
             .onExitCommand { dismiss() }
             .task(id:refresh) { await discover() }
     }
-    private func choose(_ id:String) { selection = id; dismiss() }
+    private func choose(_ id:String) {
+        guard session.allowsHostedRequests, store.allowed(id,for:role),
+              list.choices(for:role,search:search).contains(id) else {return}
+        selection = id
+        dismiss()
+    }
     private func discover() async {
         guard session.allowsHostedRequests, !Task.isCancelled else { return }
         loading = true

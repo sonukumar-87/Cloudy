@@ -9,7 +9,7 @@ Open **Welcome → Model**. Choose **ChatGPT plan** to use an existing Codex sig
 | Choice | What happens |
 | --- | --- |
 | ChatGPT plan | Cloudy asks the installed Codex CLI about its sign-in. With **Signed in** showing, click the card once. Requests and applicable screen context go to OpenAI under your plan limits. Planning uses your ChatGPT sign-in, with no API fallback. Speech starts on this Mac. Selecting GPT Live or a hosted voice separately in Voice settings enables API billing for that feature. |
-| Fully local | The bundled setup installs Qwen3.5 0.8B Q8 and the optional Chess engine. The model, speech and window actions run here. Cloudy won’t send difficult tasks to a hosted model. You can choose another local model for more complex work. |
+| Fully local | Use the Terminal build and click **Download Qwen and Stockfish · 1.05 GB**. For offline use, also pick on-device speech or type. A custom local server can forward data. Cloudy does not upgrade a hard task to a paid service on its own. |
 | OpenAI API key | Configure a key in Keychain, then select the API planner. Speech clips and hosted spoken replies are separate opt-ins under Voice. |
 | Other providers | Connect a compatible local or hosted endpoint. Fetch the models, pick a vision model for the main bar and check the recipient before continuing. An independently operated server may forward requests. |
 
@@ -29,6 +29,8 @@ Tap your open shortcut to show the composer. Hold for at least 200 ms, wait for 
 [Planner and desktop benchmark](BENCHMARKS.md) · [Setup details](docs/local-setup.md)
 
 ## Using voice for several tasks
+
+For live voice, allow Microphone, Accessibility, Screen Recording, Input Monitoring and permission to send clicks and keystrokes. If the mic is moving but no task starts, open **Cloudy → Recent Activity**. A voice entry tells you whether Cloudy heard no clear words, heard overlapping voices, or could not tell that you were speaking to it. These entries last for this session and contain status and counts. They do not contain your words or screenshots.
 
 1. Tap the mic once and look for the moving level bars. If you pause after “Cloudy, click”, finish the request with a target like “the blue button”. Cloudy now tracks each phrase by where it starts and ends in the microphone stream. A delayed caption for an earlier phrase should leave the next phrase active. Speak normally. Cloudy uses one recognition source per turn. A partial caption can hold an action while you finish speaking. Only a final caption starts a task. A later server transcript cannot cancel or restart that task.
 2. “Open Notes and…” keeps the sentence open. “And win the match” can update a running goal. Say “After this, open Notes” to save the next task quietly. One task controls the desktop at a time. Independent window agents can keep working in other apps.
@@ -63,6 +65,12 @@ If a final caption fails the speaker check, Cloudy can show “Voice didn’t ma
 If Cloudy shows **Missed part. Repeat the request.**, say the whole request again. You can start with “Cloudy” right away. When Cloudy asks a question, a missed answer leaves the question open for another try. You can switch between typing, holding the shortcut and hands-free voice. Say “Cancel” to clear the pending action.
 
 For a long instruction in a noisy room, hold the shortcut until you finish. A hold tells Cloudy you are speaking to it. If you saved a voice, the speaker check still applies. Select **Guest for one session** to let another person try it without replacing your saved voice.
+
+### Finish a long request
+
+With hands-free Parakeet, **Finish** can appear after an accepted caption has been active for about two seconds. Click it once when you finish speaking, especially in a room with steady background sound. Cloudy drains the last audio and checks the final words. Listening stays on for the next request. If the final is empty, repeat the request. Cloudy does not run a partial caption as if it were complete.
+
+If a typed task fails, its draft comes back. An independent spoken request can still run. A short follow-up like “again” needs the same focused target. If you switch windows or fields, say what to do in the new one.
 
 ### Hearing Cloudy’s replies
 
@@ -110,7 +118,7 @@ The screen agent can request a new menu search if a command is missing. Search o
 
 ### Other providers
 
-Open **Settings → Agents → Models → Add model**. Choose a provider, enter its own key if needed, choose **Fetch models**, and select the exact model from the list. A nickname is optional. Confirm whether the model accepts images and select **Use for the main bar** if appropriate. The OpenAI key control is in General when hosted access is enabled. Keys for additional hosted services have separate Keychain entries.
+Open **Settings → Agents → Models**. For a hosted service, choose **Other providers → Allow hosted providers** if prompted. Click **Add model**. Choose a provider, enter its own key if needed, choose **Fetch models**, and select the exact model from the list. A nickname is optional. Confirm whether the model accepts images and select **Use for the main bar** if appropriate. The OpenAI key control is in General when hosted access is enabled. Keys for additional hosted services have separate Keychain entries.
 
 * **On this Mac** works with a running OpenAI-compatible server. Presets include Ollama on port 11434, LM Studio on 1234 and llama.cpp on 8080. Choose a downloaded vision model such as a Qwen VL variant for the main bar. No Cloudy API key is needed for unauthenticated loopback servers. For these custom endpoints, start your own server and load the model first. A local proxy can still forward requests. A model tagged as cloud may send content off this Mac.
 * **Hosted** presets include OpenRouter, Gemini, Groq and DeepSeek. The custom option accepts a compatible HTTPS API base. The service needs a compatible model list and streaming Chat Completions. A model appearing in the list does not establish that it can handle images or follow the command format. Text-only models can work with accessible controls in an assigned window.

@@ -24,6 +24,88 @@ struct WindowWorkspaceTests {
         #expect(slow.seconds == 0.25)
     }
 
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func windowPictureAndRowsJoinBeforeFinalValidation() async throws {
+        let size=CGSize(width:640,height:480)
+        let (started,encoder)=AsyncStream<Void>.makeStream()
+        let (tokens,scan)=AsyncStream<UInt8>.makeStream()
+        defer {encoder.finish();scan.finish()}
+        var validated=0
+        let (image,rows)=try await WindowWorkspace.finishRead(size:size,encode:{
+            // Each side needs the other to start. No clocks or live pixels.
+            encoder.finish()
+            for await token in tokens {return (Data([token]),size)}
+            throw CancellationError()
+        },publish:{
+            for await _ in started {}
+            try Task.checkCancellation()
+            #expect(validated==1)
+            scan.yield(7)
+            return ["row 7"]
+        },validate:{validated+=1})
+        #expect(image.data==Data([7]) && image.size==size && rows==["row 7"])
+        #expect(validated==2)
+        let (empty,native)=try await WindowWorkspace.finishRead(size:size,encode:nil,
+            publish:{["native"]},validate:{validated+=1})
+        #expect(empty.data.isEmpty && empty.size==size && native==["native"] && validated==3)
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func protectedSecondScanCancelsTheEncoderAndReturnsNoPicture() async throws {
+        let (started,encoder)=AsyncStream<Void>.makeStream()
+        let (hold,gate)=AsyncStream<Void>.makeStream()
+        defer {encoder.finish();gate.finish()}
+        do {
+            _=try await WindowWorkspace.finishRead(size:.zero,encode:{
+                encoder.finish()
+                for await _ in hold {}
+                #expect(Task.isCancelled)
+                throw CancellationError()
+            },publish:{ () async throws -> String in
+                for await _ in started {}
+                throw Failure.blocked
+            },validate:{})
+            Issue.record("Protected rows must reject the whole observation")
+        } catch let error as Failure {#expect(error == .blocked)}
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func cancelledWindowReadDiscardsTheCompletedHalf() async {
+        let (started,encoder)=AsyncStream<Void>.makeStream()
+        let (hold,gate)=AsyncStream<Void>.makeStream()
+        defer {encoder.finish();gate.finish()}
+        let task=Task { @MainActor in
+            try await WindowWorkspace.finishRead(size:.zero,encode:{
+                encoder.finish()
+                return (Data([9]),.zero)
+            },publish:{
+                for await _ in hold {}
+                return "late rows"
+            },validate:{})
+        }
+        for await _ in started {}
+        task.cancel()
+        await #expect(throws:CancellationError.self) { _=try await task.value }
+    }
+
+    @MainActor @Test func failedWindowReadCannotExposeEitherHalf() async throws {
+        for failure in [Failure.closed,.capture,.foreground] {
+            var scans=0
+            do {
+                _=try await WindowWorkspace.finishRead(size:.zero,encode:{
+                    if failure == .closed {Issue.record("Encoded after the target closed")}
+                    if failure == .capture {throw failure}
+                    return (Data([7]),.zero)
+                },publish:{scans+=1;return "rows"},validate:{
+                    if failure == .closed || (scans>0 && failure == .foreground) {throw failure}
+                })
+                Issue.record("Accepted an incomplete observation")
+            } catch let error as Failure {
+                #expect(error==failure && scans==(failure == .closed ? 0:1))
+            }
+        }
+    }
+
     @MainActor @Test func temporaryReadFailuresRecoverButStoppingAndChangesAreBounded() async throws {
         var attempts=0,time=ContinuousClock.now
         var delays:[Duration]=[]

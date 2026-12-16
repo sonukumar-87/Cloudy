@@ -1,6 +1,7 @@
 import AssistantCore
 import Darwin
 import Foundation
+import Observation
 
 /// An isolated CLI thread per turn. Codex owns authentication, the account default and
 /// hosted processing. Ephemeral mode suppresses local thread history, not provider
@@ -16,19 +17,13 @@ import Foundation
     }
 
     static func status() async -> String {
-        do {
-            return try await CodexProcess().login().rawValue
-        } catch is CancellationError {
-            return "Codex check cancelled"
-        } catch {
-            return error.localizedDescription
-        }
+        await CodexAvailability.probe().message
     }
 
     private static let pool = CodexWorkerPool { CodexProcess() }
     static func discardIdle() { pool.discardIdle() }
     static func prewarm() { pool.prewarm() }
-    static func run(_ trial: TextTrial, delta: @escaping ComposerSession.Delta) async throws -> String {
+    static func run(_ trial: TextTrial, delta: ComposerSession.Delta?) async throws -> String {
         try Task.checkCancellation()
         // Prewarming only initializes the transport. Snapshot the choice at dispatch.
         let model = UserDefaults.standard.string(forKey: modelKey)
@@ -83,7 +78,7 @@ import Foundation
 protocol CodexWorker: Actor {
     func prime() async throws
     var running: Bool { get }
-    func run(_ trial:TextTrial, model:String?, delta:@escaping ComposerSession.Delta) async throws -> (String,Bool)
+    func run(_ trial:TextTrial, model:String?, delta:ComposerSession.Delta?) async throws -> (String,Bool)
     func finish()
 }
 
@@ -135,7 +130,7 @@ protocol CodexWorker: Actor {
     func prewarm() {
         if idle.isEmpty && !Task.isCancelled { park(Worker(make())) }
     }
-    func run(_ trial:TextTrial, model:String?, delta:@escaping ComposerSession.Delta) async throws -> String {
+    func run(_ trial:TextTrial, model:String?, delta:ComposerSession.Delta?) async throws -> String {
         try Task.checkCancellation()
         let version = generation
         let warm = idle.popLast()
@@ -162,6 +157,54 @@ protocol CodexWorker: Actor {
             worker.stop()
             throw error
         }
+    }
+}
+
+/// All model pickers use the same CLI result. This is a snapshot of the
+/// local login check only. The selected route is still verified at use time.
+@MainActor @Observable final class CodexAvailability {
+    enum Result:Equatable {
+        case known(CodexLogin), unavailable(CodexFailure)
+        var message:String {
+            switch self {
+            case .known(let state):state.rawValue
+            case .unavailable(let issue):issue.localizedDescription
+            }
+        }
+    }
+    private(set) var result:Result?
+    private(set) var checking=false
+    private(set) var revision=0
+    var ready:Bool { !checking && result == .known(.ready) }
+    var message:String {checking ? "Checking Codex…" : result?.message ?? "Checking Codex…"}
+    func allows(_ id:UUID?) -> Bool {id != AgentProfile.codex.id || ready}
+    static func probe() async -> Result {
+        do {return .known(try await CodexProcess().login())}
+        catch let issue as CodexFailure {return .unavailable(issue)}
+        catch {return .known(.unknown)}
+    }
+    // Reuse a verified login across panels. A manual refresh always probes.
+    func check(ifNeeded:Bool = false,
+               _ read:@escaping @MainActor () async -> Result = { await CodexAvailability.probe() }) async {
+        guard !Task.isCancelled,!checking, !ifNeeded || !ready else {return}
+        checking=true
+        // The bounded check belongs to the hub. Closing the initiating
+        // view must not cancel the probe or strand another observer.
+        let value=await Task { @MainActor in await read() }.value
+        checking=false
+        result=value
+        revision += 1
+    }
+    struct CatalogID:Equatable {
+        let source:ObjectIdentifier
+        let revision:Int
+    }
+    var catalogID:CatalogID? {
+        ready ? CatalogID(source:ObjectIdentifier(self),revision:revision) : nil
+    }
+    func loginFailed(_ login:CodexLogin) {
+        guard !checking,login != .ready else {return}
+        result = .known(login)
     }
 }
 
@@ -783,7 +826,7 @@ private actor CodexProcess: CodexWorker {
         return discovery.models
     }
 
-    func run(_ trial:TextTrial, model:String?, delta:@escaping ComposerSession.Delta) async throws -> (String,Bool) {
+    func run(_ trial:TextTrial, model:String?, delta:ComposerSession.Delta?) async throws -> (String,Bool) {
         var session=try CodexExchange(trial, model:model, workerTurn:turns)
         guard !closed,child.isRunning else {throw CodexFailure.interrupted}
         deadline=clock.now.advanced(by:.seconds(90))
@@ -794,7 +837,9 @@ private actor CodexProcess: CodexWorker {
             let frame = try await nextFrame(limit: 12 * 1024 * 1024)
             let outbound = try session.receive(frame)
             for request in outbound { try await send(request) }
-            if let part = session.takeOutput() {
+            // A window plan uses only the validated final text. Always process
+            // every RPC above, including the authoritative item and turn end.
+            if let delta, let part = session.takeOutput() {
                 let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
                 try await MainActor.run {
                     try Task.checkCancellation()

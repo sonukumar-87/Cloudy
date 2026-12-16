@@ -1,12 +1,365 @@
 #if SWIFT_PACKAGE
 import Foundation
 import AVFoundation
+import CoreMedia
 import Synchronization
 import Testing
 @testable import DesktopAssistant
 
 @MainActor struct LocalSpeechTests {
     nonisolated private static var root:URL {URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()}
+
+    // Drive Apple result delivery on the sample clock without starting a
+    // recognizer. The same callbacks receive missing, partial and final turns.
+    @MainActor private final class AppleResults {
+        let caption=VoiceCaption(locale:Locale(identifier:"en_US"),engine:.apple)
+        var turn=DictationTurn()
+        var events=[String]()
+        var finalEnds=[Int]()
+        init() {
+            caption.empty={ [weak self] end in self?.events.append("missing \(end)") }
+            caption.update={ [weak self] text,final,_,end in
+                if final,let end {self?.finalEnds.append(end)}
+                self?.events.append((final ? "final " : "preview ")+text)
+            }
+        }
+        func send(_ words:String,_ samples:Range<Int>,final:Bool,active:Bool=true) {
+            let result=turn.receive(words,samples:samples,final:final){_,_ in active}
+            caption.publishApple(result)
+        }
+    }
+
+    @Test(arguments:[false,true],[false,true])
+    func appleFirstFinalSurvivesTheNextPreview(firstPreview:Bool,repeated:Bool) {
+        let next=repeated ? "Open Notes":"Open Calendar"
+        for previewFirst in [false,true] {
+            let input=AppleResults()
+            if firstPreview {input.send("Open Notes",0..<12000,final:false)}
+            #expect(input.turn.pause(signalEnd:12000,through:16720)==nil)
+            #expect(input.turn.finished(through:16720)==nil)
+            input.events.removeAll()
+            if previewFirst {input.send(next,20000..<30000,final:false)}
+            input.send("Open Notes",0..<12000,final:true,active:false)
+            if !previewFirst {input.send(next,20000..<30000,final:false)}
+            #expect(input.turn.pause(signalEnd:32000,through:36720)==nil)
+            input.send(next,20000..<32000,final:true,active:false)
+            let earlier=["final Open Notes","preview "+next]
+            let expected=previewFirst ? Array(earlier.reversed()):earlier
+            #expect(input.events==expected+["final "+next])
+            #expect(input.finalEnds==[12000,32000])
+        }
+    }
+
+    @Test(arguments:[12719,12720,12721,12880,12960])
+    func appleLateFinalCannotCloseTheNextGate(end:Int) {
+        var gate=LiveSpeechGate()
+        let input=AppleResults()
+        _=gate.hear(true,samples:0..<8000)
+        input.send("Open Notes",0..<8000,final:false)
+        #expect(gate.hear(false,samples:8000..<12720) == .quiet(1,finalize:true))
+        _=input.turn.pause(signalEnd:8000,through:12720)
+        _=gate.hear(true,samples:12720..<20720)
+        input.send("Open Mail",12960..<20720,final:false)
+        input.events.removeAll()
+        input.send("Open Notes",0..<end,final:false)
+        for _ in 0..<2 {input.send("Open Notes",0..<end,final:true)}
+        #expect(input.events==["final Open Notes"])
+        #expect(input.finalEnds==[min(end,12720)])
+        for sample in input.finalEnds {_=gate.final(endingAt:sample)}
+        #expect(gate.speaking==2)
+        input.send("Open Mail",12960..<20720,final:true,active:gate.confirmed)
+        #expect(input.finalEnds.count==1)
+        #expect(gate.hear(false,samples:20720..<25440) == .quiet(2,finalize:true))
+        let second=input.turn.pause(signalEnd:20720,through:25440)
+        #expect(second?.words=="Open Mail" && second?.samples==12960..<20720)
+        #expect(input.turn.finished(through:25440)==nil)
+    }
+
+    @Test(arguments:[12961,18000,20720,40000])
+    func appleAmbiguousSpanRetiresOnlyItsOwnPause(end:Int) {
+        let input=AppleResults()
+        _=input.turn.pause(signalEnd:8000,through:12720)
+        input.send("Open Notes",12960..<20720,final:false)
+        input.events.removeAll()
+        for _ in 0..<2 {input.send("Open Notes",0..<end,final:true)}
+        #expect(input.events==["missing 12720"])
+        #expect(input.turn.finished(through:12720)==nil)
+        input.send("Open Notes",12960..<20720,final:true)
+        #expect(input.finalEnds.isEmpty)
+        let next=input.turn.pause(signalEnd:20720,through:25440)
+        #expect(next?.words=="Open Notes" && next?.samples==12960..<20720)
+    }
+
+    @Test(arguments:[14320,14321])
+    func applePaddingHasABoundEvenBeforeAnotherPreview(end:Int) {
+        let input=AppleResults()
+        _=input.turn.pause(signalEnd:8000,through:12720)
+        input.send("Stop",0..<end,final:true)
+        #expect(input.events == (end==14320 ? ["final Stop"]:["missing 12720"]))
+        #expect(input.finalEnds == (end==14320 ? [12720]:[]))
+        input.send("Open Mail",12720..<20720,final:true)
+        #expect(input.turn.pause(signalEnd:20720,through:25440)?.samples==12720..<20720)
+    }
+
+    @Test func appleLongOverlapCannotConsumeAPausedCorrectionOrLaterTurn() {
+        let input=AppleResults()
+        _=input.turn.pause(signalEnd:8000,through:12720)
+        input.send("Open Mail instead",12960..<23000,final:false)
+        _=input.turn.pause(signalEnd:23000,through:43000)
+        input.send("Open Notes",44000..<52000,final:false)
+        input.events.removeAll()
+        input.send("Stop",0..<50000,final:true)
+        input.send("Open Mail",12960..<20720,final:true,active:false)
+        #expect(input.turn.finished(through:43000)==nil)
+        #expect(input.events==["missing 12720"])
+        input.send("instead open Calendar",20720..<23000,final:true,active:false)
+        input.send("Open Notes",44000..<52000,final:true)
+        #expect(input.finalEnds==[23000])
+        #expect(input.events==["missing 12720","final Open Mail instead open Calendar","preview Open Notes"])
+        #expect(input.turn.pause(signalEnd:52000,through:56720)?.words=="Open Notes")
+    }
+
+    @Test func appleRetiredCorrectionCannotReturnAcrossItsCut() {
+        let input=AppleResults()
+        input.send("Open Notes instead",0..<8000,final:false)
+        input.send("Open Notes",0..<6200,final:true)
+        _=input.turn.pause(signalEnd:8000,through:12720)
+        input.events.removeAll()
+        input.send("Open Mail",12960..<20720,final:false)
+        input.send("Stop",6200..<12880,final:true)
+        #expect(input.events==["missing 12720","preview Open Mail"])
+        input.send("Open Mail",12960..<20720,final:true)
+        #expect(input.turn.pause(signalEnd:20720,through:25440)?.words=="Open Mail")
+    }
+
+    @Test func appleLateFirstFinalLeavesTheNextCorrectionIntact() {
+        let input=AppleResults()
+        #expect(input.turn.pause(signalEnd:12000,through:16720)==nil)
+        input.send("Open Calendar instead",20000..<35000,final:false)
+        input.send("Open Notes",0..<12000,final:true,active:false)
+        input.send("Open Calendar",20000..<32000,final:true)
+        #expect(input.turn.pause(signalEnd:35000,through:39720)==nil)
+        #expect(input.turn.finished(through:39720)==nil)
+        // The final tail straddles the last committed run. Its old timed
+        // words have already been trimmed by CaptionBoundary.
+        input.send("instead open Mail",31000..<35400,final:true,active:false)
+        #expect(input.events==["preview Open Calendar instead","final Open Notes",
+                               "preview Open Calendar","final Open Calendar instead open Mail"])
+        #expect(input.finalEnds==[12000,35400])
+    }
+
+    @Test func appleOlderCorrectionCanArriveAfterANewerPreviewBeforeRetirement() {
+        let input=AppleResults()
+        input.send("Open Notes instead",0..<14400,final:false)
+        #expect(input.turn.pause(signalEnd:14400,through:19120)==nil)
+        input.send("Open Calendar",22000..<32000,final:false)
+        input.events.removeAll()
+        // Neither turn had a final when the second preview arrived.
+        input.send("Open Notes",0..<12000,final:true,active:false)
+        #expect(input.turn.finished(through:19120)==nil)
+        #expect(input.events.isEmpty)
+        input.send("instead open Mail",11000..<15000,final:true,active:false)
+        input.send("Open Calendar",22000..<32000,final:true,active:false)
+        #expect(input.events==["final Open Notes instead open Mail","final Open Calendar"])
+    }
+
+    @Test(arguments:[false,true])
+    func appleRetiredCorrectionReportsItsPauseBeforeTheNextPreview(pauseFirst:Bool) {
+        let input=AppleResults()
+        input.send("Open Notes instead",0..<14400,final:false)
+        if pauseFirst {#expect(input.turn.pause(signalEnd:14400,through:19120)==nil)}
+        input.send("Open Notes",0..<12000,final:true,active:!pauseFirst)
+        if !pauseFirst {#expect(input.turn.pause(signalEnd:14400,through:19120)==nil)}
+        #expect(input.turn.finished(through:19120)==nil)
+        #expect(input.turn.recoverFinal(through:64000,at:.now.advanced(by:.seconds(3)))==nil)
+        #expect(input.events.allSatisfy{$0.hasPrefix("preview ")})
+        input.events.removeAll()
+        input.send("Open Calendar",22000..<32000,final:false)
+        input.send("instead",12000..<14400,final:true,active:false)
+        input.send("instead open Mail",11000..<17000,final:true,active:false)
+        input.send("Open Notes",0..<12000,final:true,active:false)
+        input.send("Open Notes instead",0..<14400,final:false)
+        #expect(input.turn.finished(through:19120)==nil)
+        input.send("Open Calendar",22000..<32000,final:true,active:false)
+        #expect(input.events==["missing 19120","preview Open Calendar","final Open Calendar"])
+    }
+
+    @Test func appleExpiringAPauseCannotPromoteOrRestartItsIncompletePrefix() {
+        let input=AppleResults()
+        input.send("Open Notes instead",0..<14400,final:false)
+        input.send("Open Notes",0..<12000,final:true)
+        #expect(input.turn.pause(signalEnd:14400,through:19120)==nil)
+        input.events.removeAll()
+        var expired=[Int]()
+        for n in 1...32 {
+            let end=19120+n*32000
+            let result=input.turn.pause(signalEnd:end-4720,through:end){expired.append($0)}
+            #expect(result==nil)
+        }
+        #expect(expired==[19120])
+        #expect(input.turn.finished(through:19120)==nil)
+        input.send("instead open Mail",11000..<15000,final:true,active:false)
+        input.send("Open Calendar",1060000..<1072000,final:true,active:false)
+        #expect(input.events==["final Open Calendar"])
+    }
+
+    @Test func appleDelayedDraftCannotReplaceANewerPausedPreview() {
+        let input=AppleResults()
+        #expect(input.turn.pause(signalEnd:12000,through:16720)==nil)
+        input.send("Open Calendar instead",20000..<35000,final:false)
+        #expect(input.turn.pause(signalEnd:35000,through:39720)==nil)
+        input.send("Open Notes",0..<12000,final:false)
+        input.send("Open Notes",0..<12000,final:true,active:false)
+        input.send("Open Calendar",20000..<32000,final:true,active:false)
+        #expect(input.turn.finished(through:39720)==nil)
+        input.send("Open Mail",41000..<52000,final:true,active:false)
+        #expect(input.events==["preview Open Calendar instead","final Open Notes",
+                               "preview Open Calendar","missing 39720","final Open Mail"])
+    }
+
+    @Test func appleRetiredCorrectionUsesItsOwnCutBeforeADirectFinal() {
+        let input=AppleResults()
+        input.send("Open Notes",0..<12000,final:true)
+        input.send("actually open Safari",12000..<23000,final:false)
+        #expect(input.turn.pause(signalEnd:23000,through:43000)==nil)
+        // The detector is two pauses ahead of the recognizer.
+        #expect(input.turn.pause(signalEnd:49000,through:53720)==nil)
+        input.events.removeAll()
+        input.send("Stop",56000..<62000,final:true)
+        input.send("Stop",56000..<62000,final:true)
+        #expect(input.events==["missing 43000","final Stop"])
+    }
+
+    private func appleWithTwoPendingCuts(correction:Bool) -> AppleResults {
+        let input=AppleResults()
+        if correction {input.send("Open Notes instead",0..<8000,final:false)}
+        input.send("Open Notes",0..<6200,final:true)
+        // The first final ends too early for the pause to commit it. Both
+        // pauses have arrived before the analyzer returns its next final.
+        let first=input.turn.pause(signalEnd:8000,through:12720)
+        let second=input.turn.pause(signalEnd:20720,through:25440)
+        #expect(first==nil && second==nil)
+        input.events.removeAll()
+        return input
+    }
+
+    @Test(arguments:[false,true])
+    func appleOverrunPreservesTheEarlierFinalOrMissInOrder(correction:Bool) {
+        let input=appleWithTwoPendingCuts(correction:correction)
+        let first=correction ? "missing 12720":"final Open Notes"
+        // The second final exceeds its pause by more than 100 ms.
+        for _ in 0..<2 {input.send("Open Mail",12960..<27200,final:true,active:false)}
+        input.caption.publishApple(input.turn.retire(through:27200))
+        #expect(input.events==[first,"missing 25440"])
+        input.send("Open Calendar",28000..<36000,final:true,active:false)
+        #expect(input.events==[first,"missing 25440","final Open Calendar"])
+    }
+
+    @Test(arguments:[false,true])
+    func appleDeliveryStopsBetweenTwoMisses(cancel:Bool) async {
+        let task=Task { @MainActor in
+            let input=appleWithTwoPendingCuts(correction:true)
+            defer {input.caption.stop()}
+            var ends=[Int]()
+            input.caption.empty={ end in
+                ends.append(end)
+                if cancel {withUnsafeCurrentTask {$0?.cancel()}}
+                else {input.caption.stop()}
+            }
+            input.send("Open Mail",12960..<27200,final:true,active:false)
+            return ends
+        }
+        let ends=await task.value
+        #expect(ends==[12720])
+    }
+
+    @Test(arguments:[false,true])
+    func heldAppleCorrectionUsesThePauseBeforeTrailingSilence(finalAfterPause:Bool) throws {
+        let session=VoiceSession()
+        defer {session.stop()}
+        let caption=VoiceCaption(locale:Locale(identifier:"en_US"),engine:.apple)
+        let bound=session.bindDecoder(caption)
+        try #require(bound)
+        var misses=0,ends=[Int](),finals=[String]()
+        session.onEmptyResult={misses+=1}
+        let empty=caption.empty
+        caption.empty={end in ends.append(end);empty(end)}
+        caption.update={words,final,_,_ in if final {finals.append(words)}}
+
+        // Only advance the sample clock. The onset and Apple hypotheses
+        // are explicit, with no microphone or recognizer running.
+        let span=caption.feed(Data(count:8000*2),rate:16000)
+        session.observeSpeech(true,samples:span) {}
+        func result(_ words:String,_ end:Int64,final:Bool) {
+            let range=CMTimeRange(start:.zero,duration:CMTime(value:end,timescale:16000))
+            caption.emit(AttributedString(words),range:range,final:final)
+        }
+        result("Open Notes instead",8000,final:false)
+        if !finalAfterPause {result("Open Notes",6200,final:true)}
+        let quiet=session.activity.untilPause
+        let cut=span.upperBound+quiet
+        session.consumeHeldPacket(Data(count:(quiet+320)*2),rate:16000)
+        #expect(session.activity.idle && session.activity.submitted==cut+320)
+        if finalAfterPause {result("Open Notes",6200,final:true)}
+        #expect(ends.isEmpty && finals.isEmpty)
+        for _ in 0..<2 {caption.retireApple(through:session.activity.submitted)}
+        #expect(ends==[cut] && misses==1 && finals.isEmpty)
+    }
+
+    @Test func appleOverlappingTailCanStillCompleteAfterAPauseDrain() {
+        let input=AppleResults()
+        input.send("Open Notes instead",0..<16000,final:false)
+        input.send("Open Notes",0..<12000,final:true)
+        #expect(input.turn.pause(signalEnd:17500,through:22220)==nil)
+        #expect(input.turn.finished(through:22220)==nil)
+        input.events.removeAll()
+        // CaptionBoundary already removed any fully committed timed runs.
+        input.send("instead open Calendar",11000..<17500,final:true,active:false)
+        input.send("Open Mail",24000..<32000,final:true,active:false)
+        #expect(input.events==["final Open Notes instead open Calendar","final Open Mail"])
+    }
+
+    @Test func appleOlderDraftCannotEraseTheCorrection() {
+        let input=AppleResults()
+        input.send("Open Notes instead",0..<14400,final:false)
+        input.send("Open Notes",0..<12800,final:false)
+        #expect(input.events==["preview Open Notes instead"])
+        input.send("Open Notes",0..<12000,final:true)
+        #expect(input.turn.pause(signalEnd:12480,through:17200)==nil)
+        input.events.removeAll()
+        input.send("Open Mail",18000..<32000,final:true,active:false)
+        #expect(input.events==["missing 17200","final Open Mail"])
+    }
+
+    @Test func appleEndOfInputRetiresAnUnresolvedPrefixOnlyOnce() {
+        let input=AppleResults()
+        input.send("Open Notes instead",0..<14400,final:false)
+        input.send("Open Notes",0..<12000,final:true)
+        input.events.removeAll()
+        for _ in 0..<2 {input.caption.publishApple(input.turn.retire(through:16000))}
+        input.send("instead",12000..<14400,final:true,active:false)
+        #expect(input.events==["missing 16000"])
+    }
+
+    @Test func appleSameTurnInterruptionReplacesThePrefixWithoutAMiss() {
+        let input=AppleResults()
+        input.send("Open Notes instead",0..<14400,final:false)
+        input.send("Open Notes",0..<12000,final:true)
+        input.events.removeAll()
+        input.send("Stop",11800..<16000,final:true)
+        input.caption.publishApple(input.turn.retire(through:16000))
+        #expect(input.events==["final Stop"])
+    }
+
+    @Test func appleStalePreviewAloneCannotRetireTheNextRequest() {
+        let input=AppleResults()
+        #expect(input.turn.pause(signalEnd:12480,through:17200)==nil)
+        input.send("Open Notes instead",0..<24000,final:false)
+        input.events.removeAll()
+        input.send("Open Mail",18000..<23000,final:false)
+        input.send("Open Mail",18000..<22500,final:true,active:false)
+        #expect(input.events==["preview Open Mail","final Open Mail"])
+    }
 
     @Test func onlyInstalledEnglishDefaultsToParakeet() {
         let english=Locale(identifier:"en_IN"), hindi=Locale(identifier:"hi_IN")
@@ -300,14 +653,16 @@ import Testing
             return try await pipe.request(data)
         },shutdown:{pipe.stop()})
         let caption=VoiceCaption(engine:.parakeet,injected:decoder)
-        let session=VoiceSession(),input=VoiceSample(rate:16000)
+        let session=VoiceSession()
         let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
         var misses=0,turns=[Int]()
         session.recognizeVoice={try await encoder.extract($0)}
         session.personalSpeech={_ in false}
+        session.onError={reason in Issue.record("Replay failed. \(reason)")}
+        session.onFocusMiss={reason in Issue.record("Speaker check rejected the turn. \(reason)")}
         session.onEmptyResult={misses+=1}
         session.onWords={turn,_ in turns.append(turn)}
-        session.start(sample:input,prepared:caption,permitted:{true})
+        session.attachDecoder(caption)
         defer {session.stop()}
         try await decoder.drain()
         for i in 0..<2 {
@@ -317,7 +672,9 @@ import Testing
             try await decoder.drain()
             await session.waitForCaptions()
             #expect(session.activity.idle)
-            #expect(misses==1 && turns==(i==0 ? []:[2]))
+            #expect(misses==1)
+            let expected:[Int]=i==0 ? []:[2]
+            #expect(turns==expected)
         }
     }
 
@@ -534,7 +891,6 @@ import Testing
                    FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)))
     func publicRecordingRepeatsAcrossALongRoomPauseOnOneWorker() async throws {
         let speech=try publicSpeech()
-        let input=VoiceSample(rate:16000)
         let decoder=LocalCaptionStream(directory:Self.root.appendingPathComponent("Build/LocalSpeech"))
         let caption=VoiceCaption(engine:.parakeet,injected:decoder)
         let session=VoiceSession()
@@ -545,7 +901,7 @@ import Testing
         session.onWords={_,text in results.append(text)}
         session.onReady={ready+=1}
         session.onError={errors.append($0)}
-        session.start(sample:input,prepared:caption,permitted:{true})
+        session.attachDecoder(caption)
         defer {session.stop()}
         try await decoder.drain()
         // Advance the audio clock through a gap longer than the PCM ring.

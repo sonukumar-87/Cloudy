@@ -32,6 +32,7 @@ import UniformTypeIdentifiers
         let size: CGSize
         var squares: [Int: String] = [:]
         var chessTurn:ChessTurn?
+        var readback=WindowReadback()
     }
 
     enum Failure: LocalizedError, Equatable, Sendable {
@@ -90,7 +91,7 @@ import UniformTypeIdentifiers
     private var ax: WindowWorkspaceAX?
     private var observed: Policy.Window?
     private var observedMain: MainWindow?
-    var hasMainMenu:Bool {observedMain != nil}
+    var menuRecipient: WindowWorkspaceAX.Handle? { observedMain?.recipient }
     private var actions = 0
     private var busy = false
 
@@ -246,38 +247,67 @@ import UniformTypeIdentifiers
         centers.removeAll(keepingCapacity:true)
         // WindowServer and AX can momentarily disagree during a transition.
         // A retry restarts both scans and the image. It never repeats input.
-        return try await Self.stableRead {
+        var firstScan = true
+        var startedScan = false
+        return try await Self.stableRead(axTimeout: {
+            guard startedScan else {return false}
+            return await ax.snapshotReadTimedOut
+        }) {
+            startedScan = false
             // Reacquire geometry only for a fresh observation of the same
             // chosen ID and process. Actions still require observed bounds.
             let window = try self.validate()
-            return try await self.readSnapshot(window,ax:ax,nativeLookup:nativeLookup)
+            startedScan = true
+            defer { firstScan = false }
+            return try await self.readSnapshot(window,ax:ax,nativeLookup:nativeLookup,firstScan:firstScan)
         }
     }
 
     static func stableRead<T>(now:@MainActor ()->ContinuousClock.Instant = {.now},
                               wait:@MainActor (Duration) async throws ->Void = {try await Task.sleep(for:$0)},
+                              axTimeout:@MainActor () async -> Bool = {false},
                               _ read:@MainActor () async throws -> T) async throws -> T {
-        let deadline=now().advanced(by:.milliseconds(650))
-        for attempt in 0...2 {
+        let start = now()
+        let deadline=start.advanced(by:.milliseconds(650))
+        let recoveryLimit=start.advanced(by:.milliseconds(3200))
+        var recovering = false
+        for attempt in 0...3 {
             try Task.checkCancellation()
             do {return try await read()}
             catch let error as Failure {
                 let delay=Duration.milliseconds(attempt == 0 ? 42:98)
-                guard (error == .stale || error == .capture),attempt<2,
-                      now().advanced(by:delay) < deadline else {throw error}
-                try await wait(delay)
-                guard now()<deadline else {throw error}
+#if DEBUG
+                if let side = WindowWorkspaceAX.fixtureSide {
+                    let remaining = Int(now().duration(to: deadline) / Duration.milliseconds(1))
+                    print("Workspace fixture read failure", side, error,
+                          "attempt", attempt + 1, "retry-window-ms", remaining)
+                }
+#endif
+                guard !recovering, error == .stale || error == .capture else {throw error}
+                if attempt < 2, now().advanced(by:delay) < deadline {
+                    try await wait(delay)
+                    guard now() < deadline else {throw error}
+                    continue
+                }
+                // Cold applications can consume the entire transition budget
+                // within one blocking AX call. Give just that failure one new
+                // pair of scans. This path never performs an input operation.
+                guard error == .stale, now() < recoveryLimit, await axTimeout(),
+                      now() < recoveryLimit else {throw error}
+                try Task.checkCancellation()
+                recovering = true
+                await Task.yield()
             }
         }
         throw Failure.stale
     }
 
-    private func readSnapshot(_ window:Policy.Window,ax:WindowWorkspaceAX,nativeLookup:Bool) async throws -> Observation {
+    private func readSnapshot(_ window:Policy.Window,ax:WindowWorkspaceAX,nativeLookup:Bool,firstScan:Bool) async throws -> Observation {
         if localMatch {
             // Stockfish needs the square map, never pixels or OCR. Preserve
             // the two independent AX scans and revalidate the window between
             // them. These observations never reach a hosted planner.
-            try await ax.prepare(window)
+            try await ax.prepare(window,firstScan:firstScan)
             _=try validate(window)
             let rows=try await ax.publish(window,chess:true)
             _=try validate(window)
@@ -287,9 +317,9 @@ import UniformTypeIdentifiers
             actions=0
             gesture?.observe(window,centers:centers,owner:owner)
             return Observation(image:Data(),text:rows.text,size:window.bounds.size,
-                               squares:rows.squares,chessTurn:rows.turn)
+                               squares:rows.squares,chessTurn:rows.turn,readback:rows.readback)
         }
-        async let traversal:Void = ax.prepare(window)
+        async let traversal:Void = ax.prepare(window,firstScan:firstScan)
         let matches = try await Self.shareable().filter { $0.windowID == window.id }
         // Inspect the whole selected AX subtree for private panes both before
         // taking pixels and before returning them to the caller.
@@ -299,18 +329,19 @@ import UniformTypeIdentifiers
         try Self.verify(source, window: window, app: owner)
         // The two AX scans bracket this optional main-window identity. Both
         // require a unique AXWindows match and the same pinned AX object.
-        let main = localMatch ? nil : try? mainWindow(window)
-        let image:(data:Data,size:CGSize)
+        let main = localMatch ? nil : try? mainWindow(window, discovering: true)
+        let encode: PictureEncoder?
         if nativeLookup && compactPicture && !choice.appleChess {
             // A native lookup can use AX alone. A miss or post-action
             // verification always takes a fresh picture.
-            image=(Data(),window.bounds.size)
+            encode=nil
         } else {
-            image = try await Self.capture(source,compact:compactPicture || localMatch)
-            _ = try validate(window)
+            let pixels = try await Self.capture(source,compact:compactPicture || localMatch)
+            encode = { try await Self.jpeg(pixels) }
         }
-        let rows = try await ax.publish(window,chess:owner.bundleIdentifier=="com.apple.Chess")
-        _ = try validate(window)
+        let (image,rows) = try await Self.finishRead(size:window.bounds.size,encode:encode,publish:{
+            try await ax.publish(window,chess:owner.bundleIdentifier=="com.apple.Chess")
+        },validate:{ _ = try self.validate(window) })
         var text = rows.text
         if !image.data.isEmpty && WindowScreenText.sparse(text) {
             text = try await WindowScreenText.enrich(text,image:image.data,size:image.size)
@@ -321,10 +352,33 @@ import UniformTypeIdentifiers
         centers = rows.centers
         gesture?.observe(window,centers:centers,owner:owner)
         actions = 0
-        return Observation(image: image.data, text: text, size: image.size, squares: rows.squares,chessTurn:rows.turn)
+        return Observation(image: image.data, text: text, size: image.size, squares: rows.squares,chessTurn:rows.turn,readback:rows.readback)
     }
 
-    private static func capture(_ source: SCWindow,compact:Bool) async throws -> (data: Data, size: CGSize) {
+    typealias EncodedPicture = (data: Data, size: CGSize)
+    typealias PictureEncoder = @Sendable () async throws -> EncodedPicture
+
+    // Only encoding may overlap the second scan. Both AX scans still bracket
+    // the pixels, and the window must remain valid after both jobs finish.
+    static func finishRead<Rows:Sendable>(size:CGSize,encode:PictureEncoder?,
+                                          publish:@MainActor () async throws -> Rows,
+                                          validate:() throws -> Void) async throws -> (EncodedPicture,Rows) {
+        let image:EncodedPicture, rows:Rows
+        if let encode {
+            try validate()
+            async let encoded = encode()
+            rows = try await publish()
+            image = try await encoded
+        } else {
+            image = (Data(),size)
+            rows = try await publish()
+        }
+        try Task.checkCancellation()
+        try validate()
+        return (image,rows)
+    }
+
+    private static func capture(_ source: SCWindow,compact:Bool) async throws -> CGImage {
         let filter = SCContentFilter(desktopIndependentWindow: source)
         let config = SCStreamConfiguration()
         let size = source.frame.size
@@ -348,10 +402,10 @@ import UniformTypeIdentifiers
             throw Failure.capture
         }
         try preflight()
-        return try await jpeg(pixels)
+        return pixels
     }
 
-    @concurrent nonisolated static func jpeg(_ pixels: CGImage) async throws -> (data: Data, size: CGSize) {
+    @concurrent nonisolated static func jpeg(_ pixels: CGImage) async throws -> EncodedPicture {
         try Task.checkCancellation()
         let buffer = NSMutableData()
         guard pixels.width > 0, pixels.height > 0, max(pixels.width, pixels.height) <= 1536,
@@ -399,35 +453,54 @@ import UniformTypeIdentifiers
     // App menus can act on a different document from the window that owns
     // a control. Keep this additional identity entirely on the main actor.
     private struct MainWindow: Equatable {
-        let element: AXUIElement
+        let recipient: WindowWorkspaceAX.Handle
         let bounds: CGRect
-
-        static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.bounds == rhs.bounds && CFEqual(lhs.element, rhs.element)
-        }
     }
 
-    private func mainWindow(_ window: Policy.Window) throws -> MainWindow {
-        guard ax != nil else { throw Failure.closed }
-        func read(_ element: AXUIElement, _ keys: [String]) throws -> [Any] {
-            var raw: CFArray?
-            guard AXUIElementSetMessagingTimeout(element, 0.08) == .success,
-                  AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &raw) == .success,
-                  let result = raw as? [Any], result.count == keys.count else { throw Failure.unsupported }
-            return result
+    // Observation and post-dispatch verification can retry one read on
+    // timeout, after revalidating the target. Dispatch is never retried.
+    // AX objects stay in the same main-actor call for the entire read.
+    private func menuAttributes(_ element: AXUIElement, _ keys: [String],
+                                window: Policy.Window, retry: inout Bool) throws -> [Any] {
+        var raw: CFArray?
+        guard AXUIElementSetMessagingTimeout(element, 0.08) == .success else { throw Failure.unsupported }
+        var status = AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &raw)
+        if retry, status == .cannotComplete {
+            retry = false
+            _ = try validate(window)
+#if DEBUG
+            if let side = WindowWorkspaceAX.fixtureSide { print("Workspace fixture AX menu verification retry", side) }
+#endif
+            raw = nil
+            status = AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &raw)
+            _ = try validate(window)
         }
+        guard status == .success, let values = raw as? [Any], values.count == keys.count else {
+            throw Failure.unsupported
+        }
+        return values
+    }
+
+    private func mainWindow(_ window: Policy.Window, confirming expected: MainWindow? = nil,
+                            discovering: Bool = false) throws -> MainWindow {
+        guard ax != nil else { throw Failure.closed }
+        // A single read retry is safe during observation and receipt checks.
+        // Never extend or repeat the dispatch itself.
+        var retry = discovering || expected != nil
         let app = AXUIElementCreateApplication(window.pid)
-        let info = try read(app, [kAXFrontmostAttribute,kAXMainWindowAttribute,kAXWindowsAttribute])
+        let info = try menuAttributes(app, [kAXFrontmostAttribute,kAXMainWindowAttribute,kAXWindowsAttribute], window: window, retry: &retry)
         guard info[0] as? Bool == false else { throw Failure.foreground }
         guard CFGetTypeID(info[1] as CFTypeRef) == AXUIElementGetTypeID(),
               let list = info[2] as? [Any], (1...64).contains(list.count) else { throw Failure.unsupported }
         let main = info[1] as! AXUIElement
+        let recipient = WindowWorkspaceAX.Handle(main)
+        if let expected, recipient != expected.recipient { throw Failure.stale }
         var pid: pid_t = 0
         guard AXUIElementGetPid(main, &pid) == .success, pid == window.pid,
               list.filter({ CFGetTypeID($0 as CFTypeRef) == AXUIElementGetTypeID() &&
                   CFEqual($0 as CFTypeRef, main) }).count == 1 else { throw Failure.unsupported }
-        let fields = try read(main, [kAXRoleAttribute,kAXSubroleAttribute,kAXModalAttribute,
-                                     kAXMinimizedAttribute,kAXPositionAttribute,kAXSizeAttribute])
+        let fields = try menuAttributes(main, [kAXRoleAttribute,kAXSubroleAttribute,kAXModalAttribute,
+                                     kAXMinimizedAttribute,kAXPositionAttribute,kAXSizeAttribute], window: window, retry: &retry)
         guard fields[0] as? String == kAXWindowRole, fields[1] as? String == kAXStandardWindowSubrole,
               fields[2] as? Bool == false, fields[3] as? Bool == false,
               CFGetTypeID(fields[4] as CFTypeRef) == AXValueGetTypeID(),
@@ -439,16 +512,18 @@ import UniformTypeIdentifiers
         guard Policy.matches(bounds, window.bounds) else { throw Failure.unsupported }
         // A document can become main while the window attributes are in
         // flight. Recheck both the recipient and foreground state together.
-        let latest = try read(app, [kAXFrontmostAttribute,kAXMainWindowAttribute])
+        let latest = try menuAttributes(app, [kAXFrontmostAttribute,kAXMainWindowAttribute], window: window, retry: &retry)
         guard latest[0] as? Bool == false, owner?.isActive == false else { throw Failure.foreground }
         guard CFGetTypeID(latest[1] as CFTypeRef) == AXUIElementGetTypeID(),
               CFEqual(latest[1] as CFTypeRef, main) else { throw Failure.stale }
-        return MainWindow(element: main, bounds: bounds)
+        return MainWindow(recipient: recipient, bounds: bounds)
     }
 
     /// The caller supplies one vetted menu action. Never dispatch it through
     /// a keyboard shortcut or retry it after an uncertain result.
-    func performMainWindowMenu(_ operation: () throws -> Void) async throws {
+    @discardableResult
+    func performMainWindowMenu(shortcut:NativeShortcut?=nil,
+                               _ operation: (WindowWorkspaceAX.Handle) throws -> Void) async throws -> Bool {
         let ax = try begin()
         defer { busy = false }
         guard let window = observed else { throw Failure.stale }
@@ -456,22 +531,45 @@ import UniformTypeIdentifiers
             guard actions < 8 else { throw Failure.limit }
             guard let expected = observedMain else { throw Failure.unsupported }
             _ = try validate(window)
+            let tabs:BrowserTabState?
+            if let shortcut,BrowserTabState.relevant(shortcut) {
+                tabs=try await ax.browserTabs(pid:window.pid)
+                _ = try validate(window)
+            } else {tabs=nil}
             // Revalidate the pinned AX window and its complete subtree without
             // publishing a new observation or changing any numbered controls.
-            try await ax.prepare(window)
+            try await ax.prepare(window, requireMain: true)
             _ = try validate(window)
             guard try mainWindow(window) == expected else { throw Failure.stale }
             try Self.preflight()
             guard self.ax != nil else { throw Failure.closed }
-            try operation()
+            try operation(expected.recipient)
             actions += 1
             guard self.ax != nil else { throw Failure.closed }
             do {
                 _ = try validate(window)
-                guard try mainWindow(window) == expected else { throw Failure.uncertain }
+                guard try mainWindow(window, confirming: expected) == expected else { throw Failure.uncertain }
+                // A repaint cannot override a readable tab strip. Only retry
+                // reads, with the same recipient before and after the wait.
+                var verified=false
+                if let shortcut,let tabs,tabs.canCheck(shortcut) {
+                    guard try await tabs.verify(shortcut,read:{
+                        try await ax.browserTabs(pid:$0)
+                    },check:{
+                        _ = try self.validate(window)
+                        guard try self.mainWindow(window)==expected else {throw Failure.uncertain}
+                    }) else {throw Failure.uncertain}
+                    verified=true
+                }
                 // Background menus have no visible AX position in the window.
                 gesture?.park()
+                return verified
             } catch {
+#if DEBUG
+                if let side = WindowWorkspaceAX.fixtureSide {
+                    print("Workspace fixture AX menu verification failed", side, (error as? Failure).map { String(describing:$0) } ?? "interrupted")
+                }
+#endif
                 // The action has already been delivered. A changed recipient
                 // at this point cannot be reported as safe to retry.
                 throw Failure.uncertain

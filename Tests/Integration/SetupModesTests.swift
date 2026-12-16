@@ -285,8 +285,36 @@ private struct SetupNoCredentials: AgentCredentialStore {
         #expect(f.hub.tasks.isEmpty && f.surface.reads == 0)
         let local = reopen()
         #expect(local.localOnly && local.selected == .onDevice)
-        local.setLocalOnly(false)
+        local.speechSettings = f.store
+        #expect(local.setLocalOnly(false))
+        #expect(reopen().selected == .onDevice)
+        #expect(local.choose(.codex, localOnly: false))
         #expect(reopen().selected == .codex)
+    }
+
+    @Test func onlyLeavingLocalOnlyRequiresFreshSpeechConsent() throws {
+        let f = try Fixture(managed: true)
+        defer { f.hub.shutdown() }
+        try #require(f.profiles.setLocalOnly(false))
+        try #require(f.store.set("spokenStatus", "1"))
+        try #require(f.store.set("speechInput", "GPT Live"))
+        try #require(f.store.set("speechReply", "Realtime API"))
+        // Changing planners without toggling the policy keeps paid choices intact.
+        try #require(f.profiles.choose(.codex, localOnly: false))
+        #expect(f.session.usesLiveAPI(f.store) && f.session.usesReplyAPI(f.store))
+        try #require(f.profiles.setLocalOnly(true))
+        #expect(!f.session.usesLiveAPI(f.store) && !f.session.usesReplyAPI(f.store))
+        try #require(f.profiles.setLocalOnly(false))
+        #expect(f.profiles.selected == .onDevice && f.store.enabled("spokenStatus"))
+        #expect(!f.session.usesLiveAPI(f.store) && !f.session.usesReplyAPI(f.store))
+        try #require(f.store.set("speechInput", "OpenAI"))
+        try #require(f.store.set("speechReply", "OpenAI"))
+        #expect(f.session.usesHostedVoice(f.store) && f.session.usesReplyAPI(f.store))
+        try #require(f.profiles.setLocalOnly(true))
+        try #require(f.profiles.choose(nil, localOnly: false))
+        #expect(!f.session.usesHostedVoice(f.store) && !f.session.usesReplyAPI(f.store))
+        let saved = SettingsStore(defaults: f.defaults)
+        #expect(saved.value("speechInput") == "On this Mac" && saved.value("speechReply") == "On this Mac")
     }
 }
 #endif

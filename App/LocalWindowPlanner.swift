@@ -41,7 +41,7 @@ struct LocalWindowPlanner {
         if let direct=try view.directButtonPlan() {return direct}
         let trial=TextTrial(model:route.model,text:view.input,speed:route.speed,effort:nil,
                             image:route.vision && !image.isEmpty ? image:nil,agentInstructions:view.instructions)
-        let reply=try await route.compatible(trial,localThinking:view.question) { _,_ in }
+        let reply=try await route.compatible(trial,localThinking:view.question,delta:nil)
         try Task.checkCancellation()
         do {return try view.resolve(reply)}
         catch WindowPlanError.invalid {

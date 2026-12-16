@@ -5,7 +5,7 @@
   const scenes = [...comic.querySelectorAll('.scene')];
   const bubble = comic.querySelector('.speech span');
   const confetti = comic.querySelector('.celebrate');
-  const reader = document.querySelector('.reader');
+  const reader = document.querySelector('.intro .reader');
   const play = document.querySelector('#play');
   const motion = document.querySelector('.motion-key');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
@@ -119,6 +119,7 @@
   }));
   // Stop panel announcements when the reader moves to the Mac instructions.
   document.querySelector('.details-link').addEventListener('click', manualStop);
+  document.querySelector('.primary').addEventListener('click', manualStop);
   document.querySelector('#knight-shift video')?.addEventListener('play', manualStop);
   motion.addEventListener('click', () => setPaused(!paused));
   document.addEventListener('keydown', event => { if (event.key === 'Escape') manualStop(); });
@@ -162,4 +163,51 @@
   }
 
   document.querySelector('.footnote a[href="#cover"]').addEventListener('click', () => film.pause());
+})();
+
+// Every command is present as plain selectable text even without JavaScript.
+// Copying only writes the snippet from the chosen panel. It never runs it.
+(() => {
+  const snippets = document.querySelectorAll('.setup .snippet');
+  snippets.forEach(box => {
+    const code = box.querySelector('code');
+    const button = document.createElement('button');
+    button.type = 'button';
+    const label = box.closest('details').querySelector('summary').lastChild.textContent.trim();
+    button.setAttribute('aria-label', 'Copy commands for ' + label);
+    button.innerHTML = '<svg viewBox="0 0 20 20" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M4 13H2V2h11v2"/></svg><span>Copy</span>';
+    const notice = document.createElement('span');
+    notice.setAttribute('role', 'status');
+    notice.className = 'reader';
+    let timer = 0;
+    button.addEventListener('click', async () => {
+      clearTimeout(timer);
+      notice.textContent = '';
+      delete button.dataset.done;
+      const caption = button.querySelector('span');
+      try {
+        await navigator.clipboard.writeText(code.textContent);
+        notice.className = 'reader';
+        notice.textContent = 'Commands copied.';
+        button.dataset.done = 'true';
+        caption.textContent = 'Copied';
+      } catch {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        notice.className = 'copy-help';
+        notice.textContent = 'Text selected. Press ⌘C or use Copy on your device.';
+        caption.textContent = 'Selected';
+      }
+      timer = setTimeout(() => {
+        caption.textContent = 'Copy';
+        delete button.dataset.done;
+        notice.className = 'reader';
+        notice.textContent = '';
+      }, 4000);
+    });
+    box.append(button, notice);
+  });
 })();

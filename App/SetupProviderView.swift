@@ -1,6 +1,36 @@
 import AssistantCore
 import SwiftUI
 
+extension LocalModelInstallation {
+    func title(for download: Download) -> String {
+        let retry = self != .idle && self != .installedStockfish
+        switch download {
+        case .both: return retry ? "Retry Qwen and Stockfish" : "Download Qwen and Stockfish · 1.05 GB"
+        case .qwen: return retry ? "Retry Qwen only · 967 MB" : "Download Qwen only · 967 MB"
+        case .stockfish: return retry ? "Retry Stockfish only · 82 MB" : "Download Stockfish only · 82 MB"
+        }
+    }
+}
+
+extension LocalModelServer {
+    var installationNotice: String? {
+        // A manual repair can change which component is missing between visits.
+        switch installation {
+        case .idle, .downloading(.both), .downloading(.qwen): nil
+        case .downloading(.stockfish): "Downloading and checking Stockfish…"
+        case .installedStockfish where download == .stockfish || download == .both: nil
+        case .installedStockfish: "Stockfish is installed."
+        case .failedToStart: "Couldn’t start the local installer."
+        case .missing(let component) where download != component: nil
+        case .missing(.stockfish): "Qwen is installed. Stockfish is missing."
+        case .missing(.qwen): "Stockfish is installed. Qwen is missing."
+        case .missing(.both): "Download failed. Check your connection and free space."
+        case .unverified(.stockfish): "Stockfish verification failed. You can keep using Qwen."
+        case .unverified: "The installer couldn’t verify all the requested files. Try again."
+        }
+    }
+}
+
 /// Shared by Welcome and Agents. The parent supplies the card surface and scrolling.
 @MainActor
 struct SetupProviderView: View {
@@ -17,8 +47,10 @@ struct SetupProviderView: View {
     @Environment(\.colorScheme) private var scheme
     @State private var expanded: Section?
     @State private var editor: Editor?
-    @State private var loginStatus: String?
-    @State private var loginCheck = 0
+    private var loginStatus:String? {
+        guard let access=hub?.codexAccess,!access.checking else {return nil}
+        return access.result?.message
+    }
 
     init(session: ComposerSession, store: SettingsStore) {
         self.session = session
@@ -32,7 +64,7 @@ struct SetupProviderView: View {
     }
     private var profiles: AgentProfiles? { hub?.profiles }
     private var canChange: Bool { session.mayChangeDestination && hub?.running == 0 }
-    private var signedIn: Bool { loginStatus == "Ready with ChatGPT" }
+    private var signedIn: Bool { hub?.codexAccess.ready == true }
     private var localModels: [AgentProfile] {
         profiles?.entries.filter { $0.runsLocally && $0.vision } ?? []
     }
@@ -40,11 +72,16 @@ struct SetupProviderView: View {
         profiles?.entries.filter { !AgentProfile.reservedIDs.contains($0.id) } ?? []
     }
 
-    private var localSummary: String {
-        if let runtime = profiles?.selected?.runtime, !runtime.installed {
-            return runtime.installing ? runtime.status : "Set up Qwen or connect a model on this Mac. No key needed."
+    private func mainBarName(_ profiles: AgentProfiles) -> String {
+        guard let model = profiles.selected else {
+            return profiles.localOnly ? "Choose a local vision model" : "OpenAI · " + store.value("agent")
         }
-        return "Keep requests on this Mac without an API key or paid fallback."
+        if let runtime = model.runtime {
+            let missing = !runtime.installed && !runtime.installing && runtime.status == "On demand"
+            return model.name + " · " + (missing ? "Setup needed" : runtime.status)
+        }
+        if model == .codex || model.name == model.model { return model.name }
+        return model.name + " · " + model.model
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -53,6 +90,9 @@ struct SetupProviderView: View {
         guard let profiles else {return nil}
         if profiles.localOnly {return .local}
         if profiles.selected == .codex {return .codex}
+        // Qwen is still the planner with hosts allowed, but neither the
+        // Fully local policy nor an Other providers entry is selected.
+        if profiles.selected?.managedQwen == true { return nil }
         return profiles.selectedID == nil ? .openAI:.other
     }
 
@@ -60,14 +100,15 @@ struct SetupProviderView: View {
         HStack(spacing:8) {
             if signedIn {
                 Image(systemName:"checkmark.circle.fill").foregroundStyle(Color(rgb:scheme == .dark ? 0x67dabb:0x167465))
-                Text("Signed in").fontWeight(.semibold)
-                Text("Codex CLI found on this Mac").foregroundStyle(colors.footnote)
+                Text("ChatGPT signed in").fontWeight(.semibold)
+                Text(selection == .codex ? "Codex in use" : "Codex available")
+                    .foregroundStyle(colors.footnote)
             } else {
                 if loginStatus==nil {ProgressView().controlSize(.small)}
                 Text(loginStatus ?? "Checking Codex…").foregroundStyle(colors.footnote)
             }
             Spacer(minLength:0)
-            Button("Check again") {loginStatus=nil;loginCheck+=1}
+            Button("Check again") {if let hub {Task {await hub.codexAccess.check()}}}
                 .buttonStyle(.plain).fontWeight(.semibold).foregroundStyle(colors.accent)
                 .disabled(loginStatus==nil).accessibilityIdentifier("setup.codex.retry")
         }.font(.callout).padding(.vertical,4)
@@ -89,7 +130,26 @@ struct SetupProviderView: View {
                     option(.other,"Other providers","square.grid.2x2.fill",0x518bd0,
                            "Connect a compatible model.","Your chosen provider")
                     option(.local,"Fully local","laptopcomputer",0x329d90,
-                           "Use Qwen, Ollama or LM Studio.","Stays on your Mac")
+                           "Use Qwen, Ollama or LM Studio.","Block hosted providers")
+                }
+            }
+            if let profiles {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Main bar · " + mainBarName(profiles))
+                        .font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("setup.currentModel")
+                    hint(profiles.localOnly
+                         ? "Local only is on. Speech stays on this Mac until you choose a paid option again in Voice."
+                         : "Local only is off. Hosted providers are allowed.")
+                    if expanded != .local, let runtime = profiles.selected?.runtime {
+                        if let notice = runtime.installationNotice { hint(notice) }
+                        if runtime.download == .stockfish {
+                            hint("Open Fully local to download Stockfish for chess.")
+                        }
+                    }
+                    if let current = profiles.selected, current.runsLocally && !current.managedQwen {
+                        hint("This server runs on your Mac. Check that it doesn’t forward requests to a cloud service.")
+                    }
                 }
             }
             accountStatus
@@ -107,19 +167,14 @@ struct SetupProviderView: View {
                 .disabled(!canChange)
             } else if selection == .codex {
                 hint("Cloudy uses your ChatGPT plan for requests and screen images. Plan limits apply. Speech is configured separately in Voice.")
-            } else if selection == .local {
-                hint(localSummary)
             }
         }
         .fontDesign(.rounded)
         .foregroundStyle(Color.primary)
         .multilineTextAlignment(.leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .task(id: loginCheck) {
-            loginStatus = nil
-            let status = await CodexPlanner.status()
-            guard !Task.isCancelled else { return }
-            loginStatus = status
+        .task(id: hub.map(ObjectIdentifier.init)) {
+            if let hub {await hub.codexAccess.check(ifNeeded:true)}
         }
         .sheet(item: $editor) { item in
             if item.hub === hub {
@@ -151,10 +206,12 @@ struct SetupProviderView: View {
             if section == .codex,signedIn {
                 if !selected {choose(.codex,localOnly:false)}
                 expanded=nil
-            } else if section == .local,!selected,let local=localModels.first {
-                choose(local,localOnly:true)
-                local.runtime?.prewarm()
-                expanded=local.runtime?.installed == true ? nil:.local
+            } else if section == .local, !selected, let profiles, !localModels.isEmpty {
+                guard canChange, profiles.setLocalOnly(true) else { return }
+                session.resetDestination()
+                let runtime = profiles.selected?.runtime
+                runtime?.prewarm()
+                expanded = runtime?.installed == true && runtime?.download == nil ? nil : .local
             } else {
                 expanded=expanded==section ? nil:section
             }
@@ -192,7 +249,10 @@ struct SetupProviderView: View {
         if localModels.isEmpty {
             hint("Add a local model that accepts images to use it on the main bar.")
             if profiles?.localOnly == false {
-                Button("Use local only") { choose(nil, localOnly: true) }
+                Button("Use local only") {
+                    guard canChange, profiles?.setLocalOnly(true) == true else { return }
+                    session.resetDestination()
+                }
                     .buttonStyle(SoftButton())
             }
         }
@@ -203,10 +263,11 @@ struct SetupProviderView: View {
                 useButton(model, localOnly: true)
             }
             if let runtime = model.runtime {
-                if runtime.canInstall {
-                    Button("Download Qwen and Stockfish · 1.05 GB") {
+                if let notice = runtime.installationNotice { hint(notice) }
+                if let download = runtime.download {
+                    Button(runtime.installation.title(for: download)) {
                         guard canChange else { return }
-                        runtime.install()
+                        runtime.install(download)
                     }.buttonStyle(SoftButton())
                 } else if !runtime.installed && !runtime.installing {
                     hint("Run tools/setup-local-models --download in the Cloudy project or add your own local model.")
@@ -250,12 +311,11 @@ struct SetupProviderView: View {
         hint("Choose a provider, then fetch models or enter a model ID. The main bar needs a model that accepts images.")
         hint("Hosted providers can receive task text and screen images and may charge for use.")
         if let profiles, profiles.localOnly {
-            if let current = profiles.selected, current.runsLocally {
-                hint("Turn off Local only to fetch hosted models. Your main bar will keep using this Mac.")
+            if profiles.selected?.runsLocally == true {
+                hint("Allow hosted models without changing your main bar model. Speech stays on this Mac.")
                 Button("Allow hosted providers") {
-                    // Turning off Local only can restore a previous host. Keep the current
-                    // local model until the user explicitly chooses another main bar.
-                    choose(current, localOnly: false)
+                    guard canChange, profiles.setLocalOnly(false) else { return }
+                    session.resetDestination()
                 }.buttonStyle(SoftButton()).accessibilityIdentifier("setup.other.allowHosted")
             } else {
                 hint("Local only is on. Choose a main bar model above before enabling hosted setup.")
@@ -295,20 +355,8 @@ struct SetupProviderView: View {
 
     private func choose(_ model: AgentProfile?, localOnly: Bool) {
         guard canChange, let profiles else { return }
-        if let model {
-            guard model.vision, profiles.entries.contains(model),
-                  !localOnly || model.runsLocally else { return }
-            if model.id == AgentProfile.codex.id && !signedIn { return }
-        }
-        profiles.setLocalOnly(localOnly)
-        // setLocalOnly reloads changes made in other windows. Never fall back
-        // to a different host if the requested entry disappeared or changed.
-        if let model, !profiles.entries.contains(model) {
-            profiles.setLocalOnly(true)
-            session.resetDestination()
-            return
-        }
-        profiles.select(model?.id)
+        guard model != .codex || signedIn else { return }
+        guard profiles.choose(model, localOnly: localOnly) else { return }
         session.resetDestination()
     }
 
