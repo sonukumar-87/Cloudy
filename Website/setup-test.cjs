@@ -7,7 +7,7 @@ const {chromium}=require(require.resolve('playwright-core', {paths:[__dirname,pa
 const output=path.resolve(process.env.CLOUDY_TEST_OUTPUT || path.join(__dirname,'../.build/WebReview/setup'));
 const start=pathToFileURL(path.join(__dirname,'index.html')).href;
 const repo='https://github.com/sonukumar-87/Cloudy';
-const version='0.1.0-preview.1';
+const version='0.1.0-preview.2';
 const dmg=repo+'/releases/download/v'+version+'/Cloudy-'+version+'-arm64.dmg';
 fs.mkdirSync(path.join(output,'tmp'),{recursive:true});
 process.env.TMPDIR=path.join(output,'tmp');

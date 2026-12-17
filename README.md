@@ -17,12 +17,12 @@
 
 <p align="center">
   <a href="https://cloudy-for-mac.netlify.app/#four-moves"><img alt="Watch Four Moves, the 50-second animated demo" src="https://img.shields.io/badge/Watch_the_demo-50_seconds-ffd3a9?style=for-the-badge&amp;labelColor=25264f"></a>
-  <a href="https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.1"><img alt="Releases and Mac installer" src="https://img.shields.io/badge/Releases-Preview_1-bae8d4?style=for-the-badge&amp;labelColor=25264f"></a>
+  <a href="https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.2"><img alt="Releases and Mac installer" src="https://img.shields.io/badge/Releases-Preview_2-bae8d4?style=for-the-badge&amp;labelColor=25264f"></a>
   <a href="https://www.linkedin.com/in/sonu-k-99a860354/"><img alt="Sonu Kumar on LinkedIn" src="https://img.shields.io/badge/LinkedIn-Sonu_Kumar-bad9ff?style=for-the-badge&amp;labelColor=0a66c2"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg"><strong>Download Preview 1 for Mac (DMG)</strong></a> ·
+  <a href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.2/Cloudy-0.1.0-preview.2-arm64.dmg"><strong>Download Preview 2 for Mac (DMG)</strong></a> ·
   <a href="#install-cloudy">Install</a> ·
   <a href="CLOUDY.md">User guide</a> ·
   <a href="#cloudy-and-skydive">Compare</a> ·
@@ -34,12 +34,18 @@
   <a href="https://cloudy-for-mac.netlify.app/#four-moves"><img src="Website/assets/cloudy-guide.webp" width="850" alt="Choose a model, say “Play chess while I work,” then keep editing a poster while Cloudy plays in Apple Chess."></a>
 </p>
 
+## New in Preview 2
+
+**Whispered requests.** If the mic moved but Cloudy missed you, try **Settings → Voice → Learn my whisper**. It adds a second local voice reference. A new startup path prepares echo cancellation on a stopped engine before you click.
+
+**Fewer round trips.** Direct browser searches, standalone drawings and unambiguous button labels can skip a screenshot. Apple Chess can reuse Stockfish between moves. In our Faster tests, median move planning fell from **189 ms to 60 ms**. [See the timings and limits][report] · [All changes](CHANGELOG.md)
+
 ## Install Cloudy
 
-**Apple silicon · macOS 26 or later** · [Download the DMG](https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg) · [Release notes][release] · [Checksum][checksum] · [Source][source]
+**Apple silicon · macOS 26 or later** · [Download the DMG](https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.2/Cloudy-0.1.0-preview.2-arm64.dmg) · [Release notes][release] · [Checksum][checksum] · [Source][source]
 
 > [!IMPORTANT]
-> Preview 1 has an ad hoc signature and no Apple notarization. Gatekeeper blocked the test copy. If macOS blocks yours, see [Apple’s guidance](https://support.apple.com/en-us/102445) or [build and sign Cloudy yourself](#build-on-your-mac).
+> Preview 2 has an ad hoc signature and no Apple notarization. Gatekeeper blocked the test copy. If macOS blocks yours, see [Apple’s guidance](https://support.apple.com/en-us/102445) or [build and sign Cloudy yourself](#build-on-your-mac).
 
 1. Open the DMG. Drag **Cloudy** into **Applications**, eject the disk image and open the installed copy.
 2. Choose **Cloudy → Welcome and practice… → Practice → Try an example**. Click the cloud when it says **Reply ready**. This offline walkthrough needs no model or microphone.
@@ -80,7 +86,7 @@ In **Welcome → Model**, check the **Main bar** line to see which model is acti
 
 <p align="center">
   <a href="Website/assets/cloudy-settings.webp"><img src="Website/assets/cloudy-settings.webp" width="444" alt="Cloudy settings showing ChatGPT plan, OpenAI API key, Other providers and Fully local, with Fully local selected"></a>
-  <br><sub>Model picker in Settings. Some labels differ in Preview 1.</sub>
+  <br><sub>Model picker in Settings. Some labels differ in Preview 2.</sub>
 </p>
 
 | Option | How to start |
@@ -115,7 +121,7 @@ In **Automatic** or **Background**, go to **Settings → Agents → MCP**. Pick 
 
 Both take spoken and typed requests. Cloudy lets you choose the model, run a task locally and connect an MCP client to a single window.
 
-| | Cloudy Preview 1 | OpenAI Skydive |
+| | Cloudy Preview 2 | OpenAI Skydive |
 | --- | --- | --- |
 | Getting started | Download Qwen, use a ChatGPT plan through Codex or connect a compatible provider. | OpenAI offers Skydive in the ChatGPT Mac app on eligible plans. |
 | Screen access | Choose the active display or limit access to one window with Private. | OpenAI describes a live desktop video feed during use. |
@@ -125,7 +131,7 @@ Based on OpenAI’s [Mac guide][skydive-guide] and [launch article][skydive]. Cl
 
 ## Benchmarks
 
-The [Preview 1 report][report] covers one M4 Pro Mac. Each test measures a different part of the task.
+The [Preview 2 report][report] covers one M4 Pro Mac. Each test measures a different part of the task.
 
 - **Chrome tabs.** Cloudy took a median **104 ms** from final text to a verified change across [15 tab operations][tabs] in a signed debug build. The shortcut skipped the model. The timer excluded speech recognition.
 - **Four windows.** [11 of 12 signed debug runs][windows] finished. One timed out waiting for a test window to open.
@@ -135,7 +141,7 @@ The [Preview 1 report][report] covers one M4 Pro Mac. Each test measures a diffe
 
 A menu shortcut can skip the model entirely. A visual question can take seconds. In a [six-task comparison](docs/codex-and-native.md) with the same Codex model, Cloudy Preview 1 and Freefall each chose all six correct targets. The first usable click arrived after a median **2.66 seconds** for Cloudy and **3.70 seconds** for Freefall. The sample is too small to rank the apps.
 
-[Paired timings](benchmarks/codex-matched.csv) · [Background button tests in the development build](docs/codex-and-native.md#recheck-after-fixing-pause-and-resume) · [Repeat voice requests in the development build](BENCHMARKS.md#does-a-second-voice-request-reload-parakeet)
+[Paired timings](benchmarks/codex-matched.csv) · [Background button tests in Preview 2](docs/codex-and-native.md#recheck-after-fixing-pause-and-resume) · [Repeat voice requests in Preview 2](BENCHMARKS.md#does-a-second-voice-request-reload-parakeet)
 
 ## FAQ
 
@@ -170,12 +176,12 @@ Say “Hold on” to pause and “Continue” to resume. Say “After this, open
 ## Build on your Mac
 
 <details>
-<summary><b>Build Preview 1 from the tagged source</b></summary>
+<summary><b>Build Preview 2 from the tagged source</b></summary>
 
 Use Apple silicon, macOS 26 or later, Apple Command Line Tools, Swift 6.2 or later and Python 3.9 or later. Clone the tag or extract the [source ZIP][source]. From the project folder, fetch the speaker model from Hugging Face and verify the project.
 
 ```sh
-git clone --branch v0.1.0-preview.1 https://github.com/sonukumar-87/Cloudy.git
+git clone --branch v0.1.0-preview.2 https://github.com/sonukumar-87/Cloudy.git
 cd Cloudy
 python3 -IB tools/fetch_speaker_model.py --fetch
 python3 -IB tools/verify_project.py
@@ -196,15 +202,15 @@ Keep this build in the project for local downloads. For Xcode, use the same team
 
 Built by [Sonu Kumar](https://www.linkedin.com/in/sonu-k-99a860354/). Inspired by [Skydive][skydive], [OpenSkydive](https://github.com/Mars-CRM-Agent/OpenSkydive), [Freefall](https://github.com/walidboulanouar/freefall) and [DeskDive](https://github.com/lymvista/DeskDive).
 
-Preview 1’s original code and technical documentation are available under [MIT][mit] or [Apache 2.0][apache], at your choice. The [license][license] excludes the Cloudy brand, mascot, screenshots and artwork. [Third-party terms][third] apply separately.
+Preview 2’s original code and technical documentation are available under [MIT][mit] or [Apache 2.0][apache], at your choice. The [license][license] excludes the Cloudy brand, mascot, screenshots and artwork. [Third-party terms][third] apply separately.
 
 [Report a bug](https://github.com/sonukumar-87/Cloudy/issues) · [Report a security or privacy concern privately][security] · [Website](https://cloudy-for-mac.netlify.app/)
 
-[release]: https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.1
-[checksum]: https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg.sha256
-[source]: https://github.com/sonukumar-87/Cloudy/archive/refs/tags/v0.1.0-preview.1.zip
+[release]: https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.2
+[checksum]: https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.2/Cloudy-0.1.0-preview.2-arm64.dmg.sha256
+[source]: https://github.com/sonukumar-87/Cloudy/archive/refs/tags/v0.1.0-preview.2.zip
 [background]: CLOUDY.md#work-while-cloudy-works
-[local]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/docs/local-setup.md
+[local]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/docs/local-setup.md
 [providers]: CLOUDY.md#other-providers
 [speech]: CLOUDY.md#choose-how-cloudy-listens
 [screen]: CLOUDY.md#what-the-agent-sees
@@ -212,10 +218,10 @@ Preview 1’s original code and technical documentation are available under [MIT
 [mcp]: CLOUDY.md#connect-an-mcp-client
 [skydive-guide]: https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac
 [skydive]: https://openai.com/index/meet-skydive/
-[report]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/BENCHMARKS.md
-[tabs]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/benchmarks/chrome-tab.csv
-[windows]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/benchmarks/background-recheck.csv
-[reading]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/BENCHMARKS.md#what-does-a-faster-answer-cost
+[report]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/BENCHMARKS.md
+[tabs]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/benchmarks/chrome-tab.csv
+[windows]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/benchmarks/background-recheck.csv
+[reading]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/BENCHMARKS.md#what-does-a-faster-answer-cost
 [office]: CLOUDY.md#in-a-shared-office
 [commands]: CLOUDY.md#using-voice-for-several-tasks
 [build]: CLOUDY.md#build-from-a-source-copy
