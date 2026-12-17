@@ -1,0 +1,13 @@
+pair,block,provider,first_output_ms,click_ms,turn_ms,x,y,hit,sequence,image_sha256,rpc_ms,synthetic_request,target_left,target_top,target_right,target_bottom
+1,1,cloudy,2539,2540,2618,649,307,1,move-click,0d230cd7a0ad0c9b847a6c42d24d7f994787351cc809fbeefdd71029153f2022,,Click the Drafts button once.,508,268,790,344
+1,1,freefall,4098,4099,8025,649,307,1,click-done,0d230cd7a0ad0c9b847a6c42d24d7f994787351cc809fbeefdd71029153f2022,95,Click the Drafts button once.,508,268,790,344
+2,1,freefall,4005,4005,7344,649,416,1,click-done,b883e4a3508c5197c2abf3052630b1707590f39e5d5629188bca10acfc7d1826,7,Click the button for snow.,508,378,790,454
+2,1,cloudy,3952,4025,4103,649,416,1,move-click,b883e4a3508c5197c2abf3052630b1707590f39e5d5629188bca10acfc7d1826,,Click the button for snow.,508,378,790,454
+3,2,cloudy,3301,3301,3302,649,307,1,move-click,0f85b76f09cd0643138d03ae4dccfb681bb7e23b40225d1bb9d6951cf60eb0df,,Click the button named for a tree.,508,268,790,344
+3,2,freefall,3108,3108,4223,649,306,1,click-done,0f85b76f09cd0643138d03ae4dccfb681bb7e23b40225d1bb9d6951cf60eb0df,85,Click the button named for a tree.,508,268,790,344
+4,2,freefall,2976,2976,4307,311,307,1,click-done,fbe6f21a0e2a7ca1f3ef8bb4d8ed9954929d8f1091d08ad204a733474b0c65e5,8,Click the answer to seven plus five.,170,268,452,344
+4,2,cloudy,2338,2401,2542,311,307,1,move-click,fbe6f21a0e2a7ca1f3ef8bb4d8ed9954929d8f1091d08ad204a733474b0c65e5,,Click the answer to seven plus five.,170,268,452,344
+5,2,cloudy,2580,2580,2580,649,416,1,move-click,7e4a2ef6cbb4d7f58a58446d28eaae97ed69ea9c75e94d7f62ccf26622cbcf99,,Click the largest planet listed.,508,378,790,454
+5,2,freefall,4311,4312,6121,649,417,1,click-done,7e4a2ef6cbb4d7f58a58446d28eaae97ed69ea9c75e94d7f62ccf26622cbcf99,8,Click the largest planet listed.,508,378,790,454
+6,2,freefall,3391,3391,5153,311,416,1,click-done,313e41b9b686327a66a44b83870de61ba772d5c8ec294000539df8d207ea1edd,7,Click the time unit equal to sixty minutes.,170,378,452,454
+6,2,cloudy,2745,2745,3437,311,416,1,move-click,313e41b9b686327a66a44b83870de61ba772d5c8ec294000539df8d207ea1edd,,Click the time unit equal to sixty minutes.,170,378,452,454
