@@ -1,0 +1,13 @@
+scenario,category,first_ms,pass,dispatches,planner_calls,images
+1,qwen,87,true,1,1,1
+2,qwen,38,true,1,1,1
+3,qwen,38,true,1,1,1
+4,qwen,38,true,1,1,1
+5,qwen,38,true,1,1,1
+6,qwen,39,true,1,1,1
+7,qwen,38,true,1,1,1
+8,qwen,37,true,1,1,1
+9,provider,0,true,0,1,1
+10,provider,0,true,0,1,1
+11,provider,0,true,0,1,1
+12,provider,0,true,0,1,1

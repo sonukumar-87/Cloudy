@@ -1,0 +1,45 @@
+run,id,request,passed,outcome,model_calls,total_ms
+first,two-steps-offline,Zoom in twice,False,invalid command,2,4388.72
+first,size-natural,Make the selected text larger,False,invalid command,2,4012.2
+first,bold-offline,Bold the selected text,False,invalid command,2,3282.18
+first,calculator-offline,Calculate 37 plus 58.,False,answer without action,1,1783.2
+first,note-body-offline,"Type ""Check tickets"" into Body",False,blocked,1,1248.78
+first,typing-offline,Type one  two  three,False,answer without action,1,1411.11
+first,keep-underline,Make the selected words bold and italic. Keep the underline.,False,invalid command,2,3909.28
+first,time-correction,Replace just the selected time with 16:45. Keep the platform in bold.,False,invalid command,2,4019.66
+first,lookalike-fields,"Type ""Aisle 6, bin B"" into Pickup location",False,blocked,1,1323.22
+first,copy-challenge,"Type the displayed typing test exactly, including punctuation.",False,answer without action,1,2871.02
+first,fare-comparison,Which train costs less after booking fees? Give only its departure time as HH:MM.,True,pass,1,14990.4
+discarded-echo,two-steps-offline,Zoom in twice,False,threw,5,3887.87
+discarded-echo,size-natural,Make the selected text larger,False,threw,4,5625.4
+discarded-echo,bold-offline,Bold the selected text,False,threw,2,3847.45
+discarded-echo,calculator-offline,Calculate 37 plus 58.,False,answer,1,1787.3
+discarded-echo,note-body-offline,"Type ""Check tickets"" into Body",False,blocked,1,1338.58
+discarded-echo,typing-offline,Type one  two  three,False,answer,1,2091.95
+discarded-echo,keep-underline,Make the selected words bold and italic. Keep the underline.,False,threw,2,4449.4
+discarded-echo,time-correction,Replace just the selected time with 16:45. Keep the platform in bold.,False,already,2,4002.2
+discarded-echo,lookalike-fields,"Type ""Aisle 6, bin B"" into Pickup location",False,blocked,1,1307.32
+discarded-echo,copy-challenge,"Type the displayed typing test exactly, including punctuation.",False,answer,1,3403.44
+discarded-echo,fare-comparison,Which train costs less after booking fees? Give only its departure time as HH:MM.,True,answer,1,15852.84
+discarded-first-echo,two-steps-offline,Zoom in twice,False,threw,3,1407.68
+discarded-first-echo,size-natural,Make the selected text larger,False,threw,3,1322.77
+discarded-first-echo,bold-offline,Bold the selected text,False,threw,2,800.75
+discarded-first-echo,calculator-offline,Calculate 37 plus 58.,False,answer,1,521.19
+discarded-first-echo,note-body-offline,"Type ""Check tickets"" into Body",True,done,0,87.79
+discarded-first-echo,typing-offline,Type one  two  three,False,answer,1,370.72
+discarded-first-echo,keep-underline,Make the selected words bold and italic. Keep the underline.,False,threw,2,839.2
+discarded-first-echo,time-correction,Replace just the selected time with 16:45. Keep the platform in bold.,False,already,2,835.74
+discarded-first-echo,lookalike-fields,"Type ""Aisle 6, bin B"" into Pickup location",True,done,0,84.74
+discarded-first-echo,copy-challenge,"Type the displayed typing test exactly, including punctuation.",False,answer,1,489.84
+discarded-first-echo,fare-comparison,Which train costs less after booking fees? Give only its departure time as HH:MM.,True,answer,1,1885.73
+retest,two-steps-offline,Zoom in twice,False,threw,2,1097.84
+retest,size-natural,Make the selected text larger,False,threw,2,907.81
+retest,bold-offline,Bold the selected text,False,threw,2,863.9
+retest,calculator-offline,Calculate 37 plus 58.,False,answer,1,495.69
+retest,note-body-offline,"Type ""Check tickets"" into Body",True,done,0,87.26
+retest,typing-offline,Type one  two  three,False,blocked,2,937.83
+retest,keep-underline,Make the selected words bold and italic. Keep the underline.,False,threw,2,1028.68
+retest,time-correction,Replace just the selected time with 16:45. Keep the platform in bold.,False,blocked,1,471.33
+retest,lookalike-fields,"Type ""Aisle 6, bin B"" into Pickup location",True,done,0,85.98
+retest,copy-challenge,"Type the displayed typing test exactly, including punctuation.",False,blocked,2,1144.33
+retest,fare-comparison,Which train costs less after booking fees? Give only its departure time as HH:MM.,True,answer,1,2351.71

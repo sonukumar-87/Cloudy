@@ -1,0 +1,27 @@
+seq,side,opponent_depth,adapter,queen_adapter,result,plies,legal_plies,planner_moves,median_ms,wall_ms
+pair1w,w,1,False,,checkmate by Cloudy,47,47,24,60.0,2219
+pair1b,b,1,False,,checkmate by Cloudy,70,70,35,60.0,2643
+depth4-w,w,4,False,,checkmate by Cloudy,49,49,25,60.0,2015
+depth4-b,b,4,False,,illegal or unsupported b2b1 faster,79,79,39,60.0,3020
+depth6-w,w,6,False,,illegal or unsupported e7e8 faster,94,94,47,61.0,4015
+depth6-b,b,6,False,,illegal or unsupported e2e1 faster,111,111,55,62.0,4512
+depth8-w,w,8,False,,illegal or unsupported a7a8 faster,80,80,40,60.0,3133
+depth8-b,b,8,False,,3-fold repetition,74,74,37,60.0,2855
+depth10-w,w,10,False,,3-fold repetition,101,101,51,60.0,4676
+depth10-b,b,10,False,,3-fold repetition,134,134,67,60.0,5523
+depth12-w,w,12,False,,3-fold repetition,103,103,52,60.0,4949
+depth12-b,b,12,False,,3-fold repetition,174,174,87,60.0,7952
+depth13-w,w,13,False,,3-fold repetition,128,128,64,60.0,5590
+depth13-b,b,13,False,,limit,200,200,100,60.0,8189
+retry4-w,w,4,True,1,checkmate by Cloudy,61,61,31,61.0,2694
+retry4-b,b,4,True,1,checkmate by Cloudy,112,112,56,60.0,3898
+retry6-w,w,6,True,1,checkmate by Cloudy,103,103,52,61.0,3820
+retry6-b,b,6,True,0,3-fold repetition,79,79,39,61.0,3267
+retry8-w,w,8,True,2,checkmate by Cloudy,139,139,70,60.0,4967
+retry8-b,b,8,True,1,checkmate by Cloudy,118,118,59,61.0,4898
+retry10-w,w,10,True,0,3-fold repetition,124,124,62,62.5,6359
+retry10-b,b,10,True,0,3-fold repetition,140,140,70,62.0,6688
+retry12-w,w,12,True,0,3-fold repetition,180,180,90,61.0,8961
+retry12-b,b,12,True,0,checkmate by opponent,165,165,82,60.5,6527
+retry13-w,w,13,True,1,checkmate by Cloudy,145,145,73,60.0,7759
+retry13-b,b,13,True,0,3-fold repetition,117,117,58,61.0,6554

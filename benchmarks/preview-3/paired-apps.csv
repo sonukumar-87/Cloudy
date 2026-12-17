@@ -1,0 +1,23 @@
+id,provider,request,passed,calls,first_ms,total_ms
+two-steps-offline,qwen,Zoom in twice,False,2,,1097.84
+size-natural,qwen,Make the selected text larger,False,2,,907.81
+bold-offline,qwen,Bold the selected text,False,2,,863.9
+calculator-offline,qwen,Calculate 37 plus 58.,False,1,,495.69
+note-body-offline,qwen,"Type ""Check tickets"" into Body",True,0,5.45,87.26
+typing-offline,qwen,Type one  two  three,False,2,,937.83
+keep-underline,qwen,Make the selected words bold and italic. Keep the underline.,False,2,,1028.68
+time-correction,qwen,Replace just the selected time with 16:45. Keep the platform in bold.,False,1,,471.33
+lookalike-fields,qwen,"Type ""Aisle 6, bin B"" into Pickup location",True,0,5.38,85.98
+copy-challenge,qwen,"Type the displayed typing test exactly, including punctuation.",False,2,,1144.33
+fare-comparison,qwen,Which train costs less after booking fees? Give only its departure time as HH:MM.,True,1,,2351.71
+two-steps-offline,gpt-6.1-terra,Zoom in twice,True,3,4443.69,8833.08
+size-natural,gpt-6.1-terra,Make the selected text larger,True,2,2145.25,4452.68
+bold-offline,gpt-6.1-terra,Bold the selected text,True,2,2445.45,4951.76
+calculator-offline,gpt-6.1-terra,Calculate 37 plus 58.,False,1,,2541.91
+note-body-offline,gpt-6.1-terra,"Type ""Check tickets"" into Body",True,2,4341.31,7172.05
+typing-offline,gpt-6.1-terra,Type one  two  three,True,2,2295.28,4618.36
+keep-underline,gpt-6.1-terra,Make the selected words bold and italic. Keep the underline.,True,3,2396.88,6697.79
+time-correction,gpt-6.1-terra,Replace just the selected time with 16:45. Keep the platform in bold.,True,2,2107.67,6567.04
+lookalike-fields,gpt-6.1-terra,"Type ""Aisle 6, bin B"" into Pickup location",True,2,4582.65,6778.73
+copy-challenge,gpt-6.1-terra,"Type the displayed typing test exactly, including punctuation.",True,2,2235.39,4899.76
+fare-comparison,gpt-6.1-terra,Which train costs less after booking fees? Give only its departure time as HH:MM.,True,1,,2711.84

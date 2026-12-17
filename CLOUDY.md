@@ -4,7 +4,7 @@ Open Cloudy after following the [install guide](README.md#install-cloudy). The b
 
 ## First launch
 
-**Using the DMG?** The [Apple silicon preview](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.2) runs on macOS 26 or later. Drag Cloudy into Applications, eject the image and open that copy. Apple hasn’t verified this preview. macOS blocked it in our install check. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or use the developer build below. Keep Cloudy open for global shortcuts. Only the developer build includes the optional login helper.
+**Using the DMG?** The [Apple silicon preview](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.3) runs on macOS 26 or later. Drag Cloudy into Applications, eject the image and open that copy. Apple hasn’t verified this preview. macOS blocked it in our install check. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or use the developer build below. Keep Cloudy open for global shortcuts. Only the developer build includes the optional login helper.
 
 Open **Cloudy → Welcome and practice…**. To preview the interface without a model or microphone, choose **Practice → Try an example**. For real requests, choose **Model** and check the **Main bar** line to see which planner is active. To change it later, finish active jobs, stop listening and open **Settings → Agents → Models**.
 
@@ -22,6 +22,18 @@ With **ChatGPT plan** selected, open **Settings → General → Codex model**. Y
 If Codex shows signed out, sign in with ChatGPT through Codex or run `codex login` with the CLI installed. Return to **Welcome → Model** and click **Check again**. An API-key login does not qualify for **ChatGPT plan**. [OpenAI authentication](https://developers.openai.com/codex/auth/) · [Codex app-server](https://developers.openai.com/codex/app-server/)
 
 **Desktop permissions.** For foreground control, even when typing, review **Welcome → Permissions**. Allow **Screen recording**, **Accessibility**, **Control the pointer and keyboard** and **Input monitoring**. macOS groups pointer and keyboard control under Accessibility. Live voice also requires **Microphone** under **Welcome → Voice**. Revisit these checks in **Settings → Permissions**.
+
+## Smart routing
+
+1. Install built-in Qwen in **Settings → Agents → Models → Fully local**. If it is already installed, keep that copy.
+2. Choose a hosted main model for harder tasks. Use your signed-in ChatGPT plan through Codex, the OpenAI API, or another hosted model with image support.
+3. Turn on **Smart routing** in **Models** between tasks. Each profile has its own switch. Your main planner and voice settings stay selected.
+
+Cloudy checks for an exact shortcut, window command or control first. A request like `Type "Check tickets" into Body` can run and verify locally in a background window with a single matching empty field. A warm Qwen can handle a short launch request, a shortcut question or a choice among named controls. A choice must match what Cloudy can verify on the Mac.
+
+If Qwen is still starting, times out or gives an uncertain answer, the selected main planner can take over. Visual questions, multi-step changes and confirmation of some actions may send your request, screenshots and window text to that provider. Smart routing does not start downloads, select a different hosted model or switch a Codex subscription to a paid API. API usage depends on the provider you selected. An explicitly configured request-only helper yields to built-in Qwen while Smart routing is active.
+
+For offline work, enable **Local only**. Use on-device speech input and replies too. Smart routing stays inactive while this setting is on.
 
 ## Choose a work mode
 
@@ -87,6 +99,8 @@ If Cloudy shows **Missed part. Repeat the request.**, say the whole request agai
 For a long instruction in a noisy room, hold the shortcut until you finish. A hold tells Cloudy you are speaking to it. If you saved a voice, the speaker check still applies. Select **Guest for one session** to let another person try it without replacing your saved voice.
 
 ### Finish a long request
+
+If Parakeet returns an empty result for part of a long request, Cloudy retries the same piece locally once with a short quiet margin. The retry needs speech in that piece. If a piece is still missing, repeat the request. Cloudy will not join fragments across the missing words.
 
 With hands-free Parakeet, **Finish** can appear after an accepted caption has been active for about two seconds. Click it once when you finish speaking, especially in a room with steady background sound. Cloudy drains the last audio and checks the final words. Listening stays on for the next request. If the final is empty, repeat the request. Cloudy does not run a partial caption as if it were complete.
 
@@ -215,6 +229,9 @@ Open **Settings → General → Advanced model settings** to adjust task limits 
 
 | Request | Expected behavior |
 |---|---|
+| “Move this window to the other display” | Move and center the active window when there is exactly one other extended display. If you restrict Cloudy to one display, turn that setting off before asking. |
+| “Move this window back to the main display” | Use the primary display. If the window is already there, leave it alone. |
+| “Make this window smaller” | Reduce width and height to 80% and keep the center where possible. Apps can impose minimum sizes. Say “window” to distinguish this from making text smaller. |
 | “Open webcam” | Launch Photo Booth. Camera permission belongs to the camera app. |
 | “Open Notes and write a shopping list” | Open Notes, create a new note, enter the list and check it on screen. |
 | “Play chess and win” | With [Stockfish and a supported Apple Chess game](#work-while-cloudy-works), continue from the current position and check each turn. A win is not guaranteed. |

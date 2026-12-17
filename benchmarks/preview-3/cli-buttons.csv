@@ -1,0 +1,13 @@
+case_id,provider,effort,order,correct,first_ms,total_ms
+1,gpt-6.1-terra,low,1,true,3488,3541
+1,gpt-6-luna,low,2,true,1359,1410
+2,gpt-6-luna,low,1,true,1809,1849
+2,gpt-6.1-terra,low,2,true,1399,1412
+3,gpt-6.1-terra,low,1,true,1418,1465
+3,gpt-6-luna,low,2,true,1486,1486
+4,gpt-6-luna,low,1,true,2150,2150
+4,gpt-6.1-terra,low,2,true,1512,1554
+5,gpt-6.1-terra,low,1,true,3330,3400
+5,gpt-6-luna,low,2,true,1539,1631
+6,gpt-6-luna,low,1,true,1396,1431
+6,gpt-6.1-terra,low,2,true,1600,1600

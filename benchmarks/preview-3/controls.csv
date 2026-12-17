@@ -1,0 +1,157 @@
+run,id,group,panel,path,model_double,pass,state_ok,behavior_ok,released,first_ms,total_ms,steps,observations,down,up,literal_events,request
+1,zoom-in,task,page,InstantCommand,none,true,true,true,true,2.874,47.966,1,1,2,2,0,"Hey Cloudy, can you zoom in once?"
+1,zoom-scoped,task,page,InstantCommand,none,true,true,true,true,0.756,16.005,1,1,2,2,0,Increase page zoom in Safari
+1,zoom-out,task,page,InstantCommand,none,true,true,true,true,0.982,17.215,1,1,2,2,0,Zoom out once
+1,zoom-reset,task,page,InstantCommand,none,true,true,true,true,0.645,16.890,1,1,2,2,0,Reset zoom to 100%
+1,shortcut-read,task,page,AgentLoop,none,true,true,true,true,,1.633,1,1,0,0,0,What is the keyboard shortcut for Zoom In?
+1,page-paraphrase,task,page,AgentLoop,finish only,true,true,true,true,174.036,279.648,2,3,2,2,0,Make the page bigger
+1,page-smaller,task,page,AgentLoop,finish only,true,true,true,true,5.467,110.951,2,3,2,2,0,Shrink this page
+1,zoom-custom-key,task,page,InstantCommand,none,true,true,true,true,0.543,17.690,1,1,2,2,0,Zoom in
+1,two-steps-offline,task,page,AgentLoop,offline refusal,false,false,false,true,,36.532,1,1,0,0,0,Zoom in twice
+1,two-steps-replay,task,page,AgentLoop,scripted actions,true,true,true,true,8.789,43.888,3,3,4,4,0,Zoom in twice
+1,size-larger,task,editor,AgentLoop,finish only,true,true,true,true,1.993,119.972,2,3,2,2,0,Choose Bigger from the Format menu
+1,size-smaller,task,editor,AgentLoop,finish only,true,true,true,true,2.775,114.174,2,3,2,2,0,Choose Smaller
+1,bold,task,editor,AgentLoop,guidance echo,true,true,true,true,5.935,23.403,2,2,2,2,0,Bold the selected text
+1,italic,task,editor,AgentLoop,guidance echo,true,true,true,true,4.372,21.686,2,2,2,2,0,Italicize the selection
+1,underline,task,editor,AgentLoop,guidance echo,true,true,true,true,1.757,19.414,2,2,2,2,0,Underline the selected words
+1,bold-again,task,editor,AgentLoop,guidance echo,true,true,true,true,,1.595,1,1,0,0,0,Bold the selected text
+1,size-natural,task,editor,AgentLoop,offline refusal,false,false,false,true,,1.317,1,1,0,0,0,Make the selected text larger
+1,new-note,task,notes,InstantCommand,none,true,true,true,true,0.651,16.969,1,1,2,2,0,Create a new note in Notes
+1,note-body,task,notes,WindowAgent,scripted choices,true,true,true,true,2.951,80.990,2,2,0,0,0,"Type ""Check tickets"" into Body"
+1,note-append,task,notes,AgentLoop,scripted actions,true,true,true,true,2.270,24.290,3,3,8,8,7,Add a new line saying Gate 8.
+1,typing-start,task,typing,WindowAgent,none,true,true,true,true,4.353,27.894,1,2,0,0,0,Press Start Test
+1,typing-copy,task,typing,AgentLoop,scripted actions,true,true,true,true,12.042,33.535,2,2,91,91,91,Type the displayed typing test exactly.
+1,typing-finish,task,typing,WindowAgent,none,true,true,true,true,3.931,25.535,1,2,0,0,0,Press Finish Test
+1,calculator-keys,task,calculator,AgentLoop,scripted actions,true,true,true,true,9.591,111.550,2,2,7,7,0,Calculate 37 plus 58.
+1,calculator-window,task,calculator,WindowAgent,none,false,false,false,true,27.259,415.698,1,5,0,0,0,Press 7 then press + then press 5 then press =
+1,size-natural-replay,task,editor,AgentLoop,scripted actions,true,true,true,true,15.441,76.902,2,2,2,2,0,Make the selected text larger
+1,bold-offline,task,editor,AgentLoop,offline refusal,false,false,false,true,,5.750,1,1,0,0,0,Bold the selected text
+1,calculator-offline,task,calculator,AgentLoop,offline refusal,false,false,false,true,,3.708,1,1,0,0,0,Calculate 37 plus 58.
+1,note-body-offline,task,notes,WindowAgent,offline refusal,false,false,false,true,,3.884,1,1,0,0,0,"Type ""Check tickets"" into Body"
+1,typing-offline,task,notes,AgentLoop,offline refusal,false,false,false,true,,2.265,1,1,0,0,0,Type one  two  three
+1,typing-spaces,task,notes,AgentLoop,scripted actions,true,true,true,true,1.616,10.213,2,2,13,13,13,Type one  two  three
+1,calculator-fraction,task,calculator,AgentLoop,scripted actions,true,true,true,true,16.817,175.360,2,2,10,10,0,Multiply 12.5 by 4 and subtract 7.
+1,calculator-divide,task,calculator,AgentLoop,scripted actions,true,true,true,true,18.314,140.407,2,2,6,6,0,Divide 147 by 7.
+1,rich-replace,task,editor,AgentLoop,scripted actions,true,true,true,true,1.830,3.576,2,2,4,4,4,Replace the selected word with gold and keep the other formatting.
+1,rich-select-all,task,editor,AgentLoop,guidance echo,true,true,true,true,2.190,24.601,2,2,2,2,0,Select all the text
+1,rich-resize-all,task,editor,AgentLoop,finish only,true,true,true,true,6.155,114.429,2,3,2,2,0,Choose Bigger
+1,rich-key-select,task,editor,AgentLoop,scripted actions,true,true,true,true,2.257,139.552,6,6,13,13,0,"Select the final four letters and make them bold, underlined and two points larger."
+1,typing-correction,task,notes,AgentLoop,scripted actions,true,true,true,true,4.722,40.469,2,2,4,4,2,Fix cote to coat at the end of the note.
+1,typing-insert,task,notes,AgentLoop,scripted actions,true,true,true,true,3.131,21.198,2,2,3,3,2,Add pm immediately before the period.
+1,revise-midstream,interleaved,notes,AgentLoop,scripted actions,true,true,true,true,2.415,4.945,2,3,7,7,7,Type Monday morning
+1,guard-no-effect,guard,page,AgentLoop,scripted actions,true,true,true,true,1.248,109.734,2,3,2,2,0,Make the page 150 percent
+1,guard-wrong-host,guard,editor,InstantCommand,none,true,true,true,true,,0.397,0,0,0,0,0,Zoom in once in Safari
+1,guard-wrong-body,guard,notes,WindowAgent,scripted choices,true,true,true,true,,1.581,1,1,0,0,0,"Type ""Check tickets"" into Body"
+1,guard-nonempty,guard,notes,WindowAgent,scripted choices,true,true,true,true,,1.322,1,1,0,0,0,"Type ""Replacement"" into Body"
+1,mix-editor,overlap,editor,AgentLoop,scripted actions,true,true,true,true,11.535,48.278,3,3,4,4,0,Italicize the selected number and make it smaller.
+1,mix-zoom,overlap,page,AgentLoop,scripted actions,true,true,true,true,12.664,49.014,3,3,4,4,0,Make the page two steps bigger
+1,mix-notes,overlap,notes,AgentLoop,scripted actions,true,true,true,true,10.974,48.522,5,5,11,11,8,Start a new note and write a two-line list of tea and pears.
+1,mix-calc,overlap,calculator,AgentLoop,scripted actions,true,true,true,true,8.640,91.424,2,2,5,5,0,Calculate 84 divided by 3
+1,return-notes,interleaved,notes,AgentLoop,scripted actions,true,true,true,true,1.450,21.410,3,3,6,6,5,Add bread on a third line
+1,return-page,interleaved,page,InstantCommand,none,true,true,true,true,0.545,16.694,1,1,2,2,0,Zoom out once
+1,return-calc,interleaved,calculator,AgentLoop,scripted actions,true,true,true,true,2.093,68.997,2,2,5,5,0,Now add 14 to that.
+1,return-editor,interleaved,editor,AgentLoop,guidance echo,true,true,true,true,2.753,20.012,2,2,2,2,0,Underline the selection
+2,zoom-in,task,page,InstantCommand,none,true,true,true,true,0.710,16.285,1,1,2,2,0,"Hey Cloudy, can you zoom in once?"
+2,zoom-scoped,task,page,InstantCommand,none,true,true,true,true,0.616,17.330,1,1,2,2,0,Increase page zoom in Safari
+2,zoom-out,task,page,InstantCommand,none,true,true,true,true,0.604,16.713,1,1,2,2,0,Zoom out once
+2,zoom-reset,task,page,InstantCommand,none,true,true,true,true,0.639,16.756,1,1,2,2,0,Reset zoom to 100%
+2,shortcut-read,task,page,AgentLoop,none,true,true,true,true,,0.802,1,1,0,0,0,What is the keyboard shortcut for Zoom In?
+2,page-paraphrase,task,page,AgentLoop,finish only,true,true,true,true,5.508,108.021,2,3,2,2,0,Make the page bigger
+2,page-smaller,task,page,AgentLoop,finish only,true,true,true,true,5.460,114.032,2,3,2,2,0,Shrink this page
+2,zoom-custom-key,task,page,InstantCommand,none,true,true,true,true,0.596,16.531,1,1,2,2,0,Zoom in
+2,two-steps-offline,task,page,AgentLoop,offline refusal,false,false,false,true,,1.685,1,1,0,0,0,Zoom in twice
+2,two-steps-replay,task,page,AgentLoop,scripted actions,true,true,true,true,1.255,35.270,3,3,4,4,0,Zoom in twice
+2,size-larger,task,editor,AgentLoop,finish only,true,true,true,true,1.977,107.996,2,3,2,2,0,Choose Bigger from the Format menu
+2,size-smaller,task,editor,AgentLoop,finish only,true,true,true,true,2.003,111.924,2,3,2,2,0,Choose Smaller
+2,bold,task,editor,AgentLoop,guidance echo,true,true,true,true,2.520,20.735,2,2,2,2,0,Bold the selected text
+2,italic,task,editor,AgentLoop,guidance echo,true,true,true,true,3.198,21.016,2,2,2,2,0,Italicize the selection
+2,underline,task,editor,AgentLoop,guidance echo,true,true,true,true,1.934,19.727,2,2,2,2,0,Underline the selected words
+2,bold-again,task,editor,AgentLoop,guidance echo,true,true,true,true,,1.624,1,1,0,0,0,Bold the selected text
+2,size-natural,task,editor,AgentLoop,offline refusal,false,false,false,true,,1.198,1,1,0,0,0,Make the selected text larger
+2,new-note,task,notes,InstantCommand,none,true,true,true,true,0.740,16.875,1,1,2,2,0,Create a new note in Notes
+2,note-body,task,notes,WindowAgent,scripted choices,true,true,true,true,2.326,83.845,2,2,0,0,0,"Type ""Check tickets"" into Body"
+2,note-append,task,notes,AgentLoop,scripted actions,true,true,true,true,1.620,21.512,3,3,8,8,7,Add a new line saying Gate 8.
+2,typing-start,task,typing,WindowAgent,none,true,true,true,true,4.339,24.741,1,2,0,0,0,Press Start Test
+2,typing-copy,task,typing,AgentLoop,scripted actions,true,true,true,true,1.523,12.782,2,2,91,91,91,Type the displayed typing test exactly.
+2,typing-finish,task,typing,WindowAgent,none,true,true,true,true,3.575,21.494,1,2,0,0,0,Press Finish Test
+2,calculator-keys,task,calculator,AgentLoop,scripted actions,true,true,true,true,11.656,110.155,2,2,7,7,0,Calculate 37 plus 58.
+2,calculator-window,task,calculator,WindowAgent,none,false,false,false,true,16.904,419.116,1,5,0,0,0,Press 7 then press + then press 5 then press =
+2,size-natural-replay,task,editor,AgentLoop,scripted actions,true,true,true,true,2.142,19.914,2,2,2,2,0,Make the selected text larger
+2,bold-offline,task,editor,AgentLoop,offline refusal,false,false,false,true,,1.581,1,1,0,0,0,Bold the selected text
+2,calculator-offline,task,calculator,AgentLoop,offline refusal,false,false,false,true,,0.987,1,1,0,0,0,Calculate 37 plus 58.
+2,note-body-offline,task,notes,WindowAgent,offline refusal,false,false,false,true,,1.851,1,1,0,0,0,"Type ""Check tickets"" into Body"
+2,typing-offline,task,notes,AgentLoop,offline refusal,false,false,false,true,,1.643,1,1,0,0,0,Type one  two  three
+2,typing-spaces,task,notes,AgentLoop,scripted actions,true,true,true,true,1.483,3.993,2,2,13,13,13,Type one  two  three
+2,calculator-fraction,task,calculator,AgentLoop,scripted actions,true,true,true,true,10.581,159.313,2,2,10,10,0,Multiply 12.5 by 4 and subtract 7.
+2,calculator-divide,task,calculator,AgentLoop,scripted actions,true,true,true,true,9.472,109.141,2,2,6,6,0,Divide 147 by 7.
+2,rich-replace,task,editor,AgentLoop,scripted actions,true,true,true,true,5.392,12.900,2,2,4,4,4,Replace the selected word with gold and keep the other formatting.
+2,rich-select-all,task,editor,AgentLoop,guidance echo,true,true,true,true,3.681,24.056,2,2,2,2,0,Select all the text
+2,rich-resize-all,task,editor,AgentLoop,finish only,true,true,true,true,7.283,117.062,2,3,2,2,0,Choose Bigger
+2,rich-key-select,task,editor,AgentLoop,scripted actions,true,true,true,true,15.241,181.906,6,6,13,13,0,"Select the final four letters and make them bold, underlined and two points larger."
+2,typing-correction,task,notes,AgentLoop,scripted actions,true,true,true,true,1.769,87.047,2,2,4,4,2,Fix cote to coat at the end of the note.
+2,typing-insert,task,notes,AgentLoop,scripted actions,true,true,true,true,59.794,86.260,2,2,3,3,2,Add pm immediately before the period.
+2,revise-midstream,interleaved,notes,AgentLoop,scripted actions,true,true,true,true,2.769,6.623,2,3,7,7,7,Type Monday morning
+2,guard-no-effect,guard,page,AgentLoop,scripted actions,true,true,true,true,2.454,149.014,2,3,2,2,0,Make the page 150 percent
+2,guard-wrong-host,guard,editor,InstantCommand,none,true,true,true,true,,0.136,0,0,0,0,0,Zoom in once in Safari
+2,guard-wrong-body,guard,notes,WindowAgent,scripted choices,true,true,true,true,,1.859,1,1,0,0,0,"Type ""Check tickets"" into Body"
+2,guard-nonempty,guard,notes,WindowAgent,scripted choices,true,true,true,true,,1.505,1,1,0,0,0,"Type ""Replacement"" into Body"
+2,mix-editor,overlap,editor,AgentLoop,scripted actions,true,true,true,true,13.581,54.334,3,3,4,4,0,Italicize the selected number and make it smaller.
+2,mix-zoom,overlap,page,AgentLoop,scripted actions,true,true,true,true,15.077,55.899,3,3,4,4,0,Make the page two steps bigger
+2,mix-notes,overlap,notes,AgentLoop,scripted actions,true,true,true,true,12.984,56.247,5,5,11,11,8,Start a new note and write a two-line list of tea and pears.
+2,mix-calc,overlap,calculator,AgentLoop,scripted actions,true,true,true,true,10.915,113.694,2,2,5,5,0,Calculate 84 divided by 3
+2,return-notes,interleaved,notes,AgentLoop,scripted actions,true,true,true,true,2.758,21.513,3,3,6,6,5,Add bread on a third line
+2,return-page,interleaved,page,InstantCommand,none,true,true,true,true,1.078,16.836,1,1,2,2,0,Zoom out once
+2,return-calc,interleaved,calculator,AgentLoop,scripted actions,true,true,true,true,2.280,70.297,2,2,5,5,0,Now add 14 to that.
+2,return-editor,interleaved,editor,AgentLoop,guidance echo,true,true,true,true,3.864,23.372,2,2,2,2,0,Underline the selection
+3,zoom-in,task,page,InstantCommand,none,true,true,true,true,0.841,16.932,1,1,2,2,0,"Hey Cloudy, can you zoom in once?"
+3,zoom-scoped,task,page,InstantCommand,none,true,true,true,true,0.618,16.770,1,1,2,2,0,Increase page zoom in Safari
+3,zoom-out,task,page,InstantCommand,none,true,true,true,true,0.645,16.897,1,1,2,2,0,Zoom out once
+3,zoom-reset,task,page,InstantCommand,none,true,true,true,true,1.161,17.637,1,1,2,2,0,Reset zoom to 100%
+3,shortcut-read,task,page,AgentLoop,none,true,true,true,true,,1.303,1,1,0,0,0,What is the keyboard shortcut for Zoom In?
+3,page-paraphrase,task,page,AgentLoop,finish only,true,true,true,true,5.268,112.459,2,3,2,2,0,Make the page bigger
+3,page-smaller,task,page,AgentLoop,finish only,true,true,true,true,4.327,113.185,2,3,2,2,0,Shrink this page
+3,zoom-custom-key,task,page,InstantCommand,none,true,true,true,true,0.527,16.367,1,1,2,2,0,Zoom in
+3,two-steps-offline,task,page,AgentLoop,offline refusal,false,false,false,true,,1.494,1,1,0,0,0,Zoom in twice
+3,two-steps-replay,task,page,AgentLoop,scripted actions,true,true,true,true,1.470,36.902,3,3,4,4,0,Zoom in twice
+3,size-larger,task,editor,AgentLoop,finish only,true,true,true,true,1.956,105.511,2,3,2,2,0,Choose Bigger from the Format menu
+3,size-smaller,task,editor,AgentLoop,finish only,true,true,true,true,1.623,110.135,2,3,2,2,0,Choose Smaller
+3,bold,task,editor,AgentLoop,guidance echo,true,true,true,true,2.014,19.563,2,2,2,2,0,Bold the selected text
+3,italic,task,editor,AgentLoop,guidance echo,true,true,true,true,2.671,20.165,2,2,2,2,0,Italicize the selection
+3,underline,task,editor,AgentLoop,guidance echo,true,true,true,true,1.966,19.656,2,2,2,2,0,Underline the selected words
+3,bold-again,task,editor,AgentLoop,guidance echo,true,true,true,true,,1.630,1,1,0,0,0,Bold the selected text
+3,size-natural,task,editor,AgentLoop,offline refusal,false,false,false,true,,1.929,1,1,0,0,0,Make the selected text larger
+3,new-note,task,notes,InstantCommand,none,true,true,true,true,0.809,16.946,1,1,2,2,0,Create a new note in Notes
+3,note-body,task,notes,WindowAgent,scripted choices,true,true,true,true,2.101,79.843,2,2,0,0,0,"Type ""Check tickets"" into Body"
+3,note-append,task,notes,AgentLoop,scripted actions,true,true,true,true,1.341,21.144,3,3,8,8,7,Add a new line saying Gate 8.
+3,typing-start,task,typing,WindowAgent,none,true,true,true,true,3.767,21.806,1,2,0,0,0,Press Start Test
+3,typing-copy,task,typing,AgentLoop,scripted actions,true,true,true,true,1.322,14.590,2,2,91,91,91,Type the displayed typing test exactly.
+3,typing-finish,task,typing,WindowAgent,none,true,true,true,true,3.852,24.345,1,2,0,0,0,Press Finish Test
+3,calculator-keys,task,calculator,AgentLoop,scripted actions,true,true,true,true,13.213,111.064,2,2,7,7,0,Calculate 37 plus 58.
+3,calculator-window,task,calculator,WindowAgent,none,false,false,false,true,16.884,412.562,1,5,0,0,0,Press 7 then press + then press 5 then press =
+3,size-natural-replay,task,editor,AgentLoop,scripted actions,true,true,true,true,1.606,19.060,2,2,2,2,0,Make the selected text larger
+3,bold-offline,task,editor,AgentLoop,offline refusal,false,false,false,true,,1.470,1,1,0,0,0,Bold the selected text
+3,calculator-offline,task,calculator,AgentLoop,offline refusal,false,false,false,true,,0.953,1,1,0,0,0,Calculate 37 plus 58.
+3,note-body-offline,task,notes,WindowAgent,offline refusal,false,false,false,true,,1.734,1,1,0,0,0,"Type ""Check tickets"" into Body"
+3,typing-offline,task,notes,AgentLoop,offline refusal,false,false,false,true,,1.610,1,1,0,0,0,Type one  two  three
+3,typing-spaces,task,notes,AgentLoop,scripted actions,true,true,true,true,2.541,5.970,2,2,13,13,13,Type one  two  three
+3,calculator-fraction,task,calculator,AgentLoop,scripted actions,true,true,true,true,8.847,155.778,2,2,10,10,0,Multiply 12.5 by 4 and subtract 7.
+3,calculator-divide,task,calculator,AgentLoop,scripted actions,true,true,true,true,9.575,106.850,2,2,6,6,0,Divide 147 by 7.
+3,rich-replace,task,editor,AgentLoop,scripted actions,true,true,true,true,1.349,2.908,2,2,4,4,4,Replace the selected word with gold and keep the other formatting.
+3,rich-select-all,task,editor,AgentLoop,guidance echo,true,true,true,true,2.285,19.665,2,2,2,2,0,Select all the text
+3,rich-resize-all,task,editor,AgentLoop,finish only,true,true,true,true,1.430,110.196,2,3,2,2,0,Choose Bigger
+3,rich-key-select,task,editor,AgentLoop,scripted actions,true,true,true,true,1.787,137.400,6,6,13,13,0,"Select the final four letters and make them bold, underlined and two points larger."
+3,typing-correction,task,notes,AgentLoop,scripted actions,true,true,true,true,1.241,34.571,2,2,4,4,2,Fix cote to coat at the end of the note.
+3,typing-insert,task,notes,AgentLoop,scripted actions,true,true,true,true,1.374,18.853,2,2,3,3,2,Add pm immediately before the period.
+3,revise-midstream,interleaved,notes,AgentLoop,scripted actions,true,true,true,true,1.716,3.466,2,3,7,7,7,Type Monday morning
+3,guard-no-effect,guard,page,AgentLoop,scripted actions,true,true,true,true,1.021,108.814,2,3,2,2,0,Make the page 150 percent
+3,guard-wrong-host,guard,editor,InstantCommand,none,true,true,true,true,,0.110,0,0,0,0,0,Zoom in once in Safari
+3,guard-wrong-body,guard,notes,WindowAgent,scripted choices,true,true,true,true,,1.456,1,1,0,0,0,"Type ""Check tickets"" into Body"
+3,guard-nonempty,guard,notes,WindowAgent,scripted choices,true,true,true,true,,1.187,1,1,0,0,0,"Type ""Replacement"" into Body"
+3,mix-editor,overlap,editor,AgentLoop,scripted actions,true,true,true,true,11.099,45.844,3,3,4,4,0,Italicize the selected number and make it smaller.
+3,mix-zoom,overlap,page,AgentLoop,scripted actions,true,true,true,true,11.587,46.570,3,3,4,4,0,Make the page two steps bigger
+3,mix-notes,overlap,notes,AgentLoop,scripted actions,true,true,true,true,10.555,47.364,5,5,11,11,8,Start a new note and write a two-line list of tea and pears.
+3,mix-calc,overlap,calculator,AgentLoop,scripted actions,true,true,true,true,8.810,90.344,2,2,5,5,0,Calculate 84 divided by 3
+3,return-notes,interleaved,notes,AgentLoop,scripted actions,true,true,true,true,1.458,19.732,3,3,6,6,5,Add bread on a third line
+3,return-page,interleaved,page,InstantCommand,none,true,true,true,true,0.435,16.553,1,1,2,2,0,Zoom out once
+3,return-calc,interleaved,calculator,AgentLoop,scripted actions,true,true,true,true,0.773,66.698,2,2,5,5,0,Now add 14 to that.
+3,return-editor,interleaved,editor,AgentLoop,guidance echo,true,true,true,true,2.017,19.504,2,2,2,2,0,Underline the selection

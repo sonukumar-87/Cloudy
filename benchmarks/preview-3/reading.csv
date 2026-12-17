@@ -1,0 +1,73 @@
+id,task,data,question,expected,policy,correct,total_ms
+1,calendar,Planning 08:00-09:00; Huddle 08:45-09:10; Reviews 13:00-14:00,Which meeting overlaps Planning? Give only its name.,Huddle,base,1,2033
+1,calendar,Planning 08:00-09:00; Huddle 08:45-09:10; Reviews 13:00-14:00,Which meeting overlaps Planning? Give only its name.,Huddle,alternate,1,2127
+1,calendar,Planning 08:00-09:00; Huddle 08:45-09:10; Reviews 13:00-14:00,Which meeting overlaps Planning? Give only its name.,Huddle,fast,1,97
+2,calendar,Walk 09:00-09:20; Swim 09:20-10:00; Lunch 13:00-14:00,Which event ends exactly when Swim starts? Name only.,Walk,alternate,0,2063
+2,calendar,Walk 09:00-09:20; Swim 09:20-10:00; Lunch 13:00-14:00,Which event ends exactly when Swim starts? Name only.,Walk,fast,0,96
+2,calendar,Walk 09:00-09:20; Swim 09:20-10:00; Lunch 13:00-14:00,Which event ends exactly when Swim starts? Name only.,Walk,base,1,1950
+3,calendar,Red 15:45-16:40; Blue 15:10-15:50; Gold 16:45-17:00,Which meeting conflicts with Blue? Give only the color.,Red,fast,0,65
+3,calendar,Red 15:45-16:40; Blue 15:10-15:50; Gold 16:45-17:00,Which meeting conflicts with Blue? Give only the color.,Red,base,0,1964
+3,calendar,Red 15:45-16:40; Blue 15:10-15:50; Gold 16:45-17:00,Which meeting conflicts with Blue? Give only the color.,Red,alternate,0,1901
+4,calendar,Training 09:05-09:35; Demo 09:25-10:10; Visit 10:15-10:45,Which appointment overlaps Demo? Name only.,Training,base,1,1676
+4,calendar,Training 09:05-09:35; Demo 09:25-10:10; Visit 10:15-10:45,Which appointment overlaps Demo? Name only.,Training,alternate,0,1851
+4,calendar,Training 09:05-09:35; Demo 09:25-10:10; Visit 10:15-10:45,Which appointment overlaps Demo? Name only.,Training,fast,0,108
+5,calendar,Cedar 11:00-11:15; Pine 09:00-09:30; Ash 09:28-09:55,Which event overlaps Pine? Name only.,Ash,alternate,0,1739
+5,calendar,Cedar 11:00-11:15; Pine 09:00-09:30; Ash 09:28-09:55,Which event overlaps Pine? Name only.,Ash,fast,0,105
+5,calendar,Cedar 11:00-11:15; Pine 09:00-09:30; Ash 09:28-09:55,Which event overlaps Pine? Name only.,Ash,base,0,1668
+6,calendar,Alpha 09:15-10:00; Beta 11:30-12:15; Delta 11:05-11:50,Which call has a conflict with Delta? Name only.,Beta,fast,0,45
+6,calendar,Alpha 09:15-10:00; Beta 11:30-12:15; Delta 11:05-11:50,Which call has a conflict with Delta? Name only.,Beta,base,0,1682
+6,calendar,Alpha 09:15-10:00; Beta 11:30-12:15; Delta 11:05-11:50,Which call has a conflict with Delta? Name only.,Beta,alternate,0,1797
+7,time,Flight departs 08:45. Boarding closes 08:25. Arrive at 07:50.,How many minutes from arrival until boarding closes? Digits only.,35,base,0,1820
+7,time,Flight departs 08:45. Boarding closes 08:25. Arrive at 07:50.,How many minutes from arrival until boarding closes? Digits only.,35,alternate,0,1692
+7,time,Flight departs 08:45. Boarding closes 08:25. Arrive at 07:50.,How many minutes from arrival until boarding closes? Digits only.,35,fast,0,37
+8,time,Assembly 11:05-11:20; Q&A 11:25-12:00; Tour 13:00-14:30,How many minutes does the Tour take? Digits only.,90,alternate,0,1732
+8,time,Assembly 11:05-11:20; Q&A 11:25-12:00; Tour 13:00-14:30,How many minutes does the Tour take? Digits only.,90,fast,0,70
+8,time,Assembly 11:05-11:20; Q&A 11:25-12:00; Tour 13:00-14:30,How many minutes does the Tour take? Digits only.,90,base,0,1653
+9,time,Bus arrives 10:15. Tour starts 10:50. Lunch 12:45.,How long before the tour do we arrive? Minutes only as digits.,35,fast,0,52
+9,time,Bus arrives 10:15. Tour starts 10:50. Lunch 12:45.,How long before the tour do we arrive? Minutes only as digits.,35,base,1,1757
+9,time,Bus arrives 10:15. Tour starts 10:50. Lunch 12:45.,How long before the tour do we arrive? Minutes only as digits.,35,alternate,0,2003
+10,time,Book pickup between 11:20 and 12:15. Cafe opens 10:00.,How long is the pickup window in minutes? Digits only.,55,base,0,1981
+10,time,Book pickup between 11:20 and 12:15. Cafe opens 10:00.,How long is the pickup window in minutes? Digits only.,55,alternate,0,1680
+10,time,Book pickup between 11:20 and 12:15. Cafe opens 10:00.,How long is the pickup window in minutes? Digits only.,55,fast,0,39
+11,billing,"Monday 4 rides, Tuesday 8 rides, Wednesday 12 rides.",How many rides across all days? Digits only.,24,alternate,0,1648
+11,billing,"Monday 4 rides, Tuesday 8 rides, Wednesday 12 rides.",How many rides across all days? Digits only.,24,fast,0,60
+11,billing,"Monday 4 rides, Tuesday 8 rides, Wednesday 12 rides.",How many rides across all days? Digits only.,24,base,1,1746
+12,billing,"Tickets $95, tax $15, credit $30.",How much remains to pay after credit? Digits only.,80,fast,0,52
+12,billing,"Tickets $95, tax $15, credit $30.",How much remains to pay after credit? Digits only.,80,base,1,1672
+12,billing,"Tickets $95, tax $15, credit $30.",How much remains to pay after credit? Digits only.,80,alternate,0,1695
+13,billing,"Ship 6 boxes of 8 red pens, 4 boxes of 9 blue pens.",How many pens are there in total? Digits only.,84,base,1,2080
+13,billing,"Ship 6 boxes of 8 red pens, 4 boxes of 9 blue pens.",How many pens are there in total? Digits only.,84,alternate,1,1702
+13,billing,"Ship 6 boxes of 8 red pens, 4 boxes of 9 blue pens.",How many pens are there in total? Digits only.,84,fast,0,38
+14,billing,"Notebook $8, pencil $3, eraser $1, marker $9",Which item costs the most? Name only.,marker,alternate,0,1698
+14,billing,"Notebook $8, pencil $3, eraser $1, marker $9",Which item costs the most? Name only.,marker,fast,1,87
+14,billing,"Notebook $8, pencil $3, eraser $1, marker $9",Which item costs the most? Name only.,marker,base,1,1770
+15,billing,Train $34 plus fees $9; taxi $48 all in; bus $35 plus fees $3.,Which option costs the least after fees? Name only.,bus,fast,0,124
+15,billing,Train $34 plus fees $9; taxi $48 all in; bus $35 plus fees $3.,Which option costs the least after fees? Name only.,bus,base,0,2031
+15,billing,Train $34 plus fees $9; taxi $48 all in; bus $35 plus fees $3.,Which option costs the least after fees? Name only.,bus,alternate,0,2278
+16,billing,Seat A $19 with $8 delivery. Seat B $26 pickup free.,Which seat is cheaper after fees? Letter only.,B,base,0,2133
+16,billing,Seat A $19 with $8 delivery. Seat B $26 pickup free.,Which seat is cheaper after fees? Letter only.,B,alternate,0,2467
+16,billing,Seat A $19 with $8 delivery. Seat B $26 pickup free.,Which seat is cheaper after fees? Letter only.,B,fast,0,97
+17,status,QA 12 planned 6 done. Dev 28 planned 22 done. UX 13 planned 10 done.,Which team has the fewest tasks left? Team name only.,UX,alternate,0,2026
+17,status,QA 12 planned 6 done. Dev 28 planned 22 done. UX 13 planned 10 done.,Which team has the fewest tasks left? Team name only.,UX,fast,0,49
+17,status,QA 12 planned 6 done. Dev 28 planned 22 done. UX 13 planned 10 done.,Which team has the fewest tasks left? Team name only.,UX,base,0,1830
+18,status,"North 31 total 22 closed, South 28 total 12 closed, West 22 total 19 closed.",How many tickets are still open across the three regions? Digits only.,28,fast,0,65
+18,status,"North 31 total 22 closed, South 28 total 12 closed, West 22 total 19 closed.",How many tickets are still open across the three regions? Digits only.,28,base,0,2262
+18,status,"North 31 total 22 closed, South 28 total 12 closed, West 22 total 19 closed.",How many tickets are still open across the three regions? Digits only.,28,alternate,0,2627
+19,status,Order CX-13 shipped; CX-14 returned; CX-15 pending.,What is the status of CX-14? One word.,returned,base,1,1934
+19,status,Order CX-13 shipped; CX-14 returned; CX-15 pending.,What is the status of CX-14? One word.,returned,alternate,1,1887
+19,status,Order CX-13 shipped; CX-14 returned; CX-15 pending.,What is the status of CX-14? One word.,returned,fast,1,45
+20,status,Inbox 6 unread. Updates 7 unread. Social 9 unread.,How many unread outside Inbox? Digits only.,16,alternate,0,2050
+20,status,Inbox 6 unread. Updates 7 unread. Social 9 unread.,How many unread outside Inbox? Digits only.,16,fast,0,54
+20,status,Inbox 6 unread. Updates 7 unread. Social 9 unread.,How many unread outside Inbox? Digits only.,16,base,0,2568
+21,reading,"Stock: size S in blue, M in green, L in orange.",Which color is medium? One word.,green,fast,0,67
+21,reading,"Stock: size S in blue, M in green, L in orange.",Which color is medium? One word.,green,base,1,2317
+21,reading,"Stock: size S in blue, M in green, L in orange.",Which color is medium? One word.,green,alternate,1,1899
+22,reading,Line 6 to Park; Line 9 to Airport; Line 2 to Garden.,Which line goes to the airport? Digits only.,9,base,1,1801
+22,reading,Line 6 to Park; Line 9 to Airport; Line 2 to Garden.,Which line goes to the airport? Digits only.,9,alternate,0,2012
+22,reading,Line 6 to Park; Line 9 to Airport; Line 2 to Garden.,Which line goes to the airport? Digits only.,9,fast,1,54
+23,reading,Table Oak 4 seats. Lake 6 seats. West 10 seats.,Which is the smallest table that fits five people? Name only.,Lake,alternate,0,2224
+23,reading,Table Oak 4 seats. Lake 6 seats. West 10 seats.,Which is the smallest table that fits five people? Name only.,Lake,fast,0,100
+23,reading,Table Oak 4 seats. Lake 6 seats. West 10 seats.,Which is the smallest table that fits five people? Name only.,Lake,base,0,2334
+24,reading,Warehouse West 4B. East 7C. North 1D.,Where are the East items? Code only.,7C,fast,0,90
+24,reading,Warehouse West 4B. East 7C. North 1D.,Where are the East items? Code only.,7C,base,0,1802
+24,reading,Warehouse West 4B. East 7C. North 1D.,Where are the East items? Code only.,7C,alternate,1,2383

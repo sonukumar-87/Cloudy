@@ -1,5 +1,27 @@
 # Cloudy benchmarks
 
+## Preview 3 · 18 December 2026
+
+[Read the 90-minute report and check the raw results](benchmarks/preview-3/README.md) · [Settings and timings](docs/cloudy-setup.png) · [Changes in this release](CHANGELOG.md)
+
+On an M4 Pro Mac, the built-in microphone started delivering audio in **1.497 s, 0.572 s and 0.361 s** with on-device recognition and spoken replies off. Those are three real starts. The task tests used supplied requests or recordings, so the table excludes the time spent speaking.
+
+| Test | Passed | Median elapsed |
+|---|---:|---:|
+| Read 24 different sets of sample data, Qwen3.5 0.8B Q8_0 | 11/24 | 5.64 s |
+| Same text questions, Codex CLI with gpt-6.1-terra | 24/24 | 2.14 s |
+| Harder app tasks, Fully local | 3/11 | 0.91 s |
+| Same app tasks, Codex CLI with gpt-6.1-terra | 10/11 | 4.95 s |
+| Smart routing with gpt-6-luna, candidate | 8/11 | 3.98 s |
+| Smart routing with gpt-6.1-terra, candidate | 10/11 | 6.38 s |
+
+These medians include failed attempts. An immediate refusal can have a low time. The comparison used isolated test controls and sample data. The continuous local test ran for 90 minutes. Both Codex models ran shorter samples. Qwen shared the machine and model server with other work. Release builds ran during the Smart routing comparison, so the timings cannot isolate the effects of switching models.
+
+**Settings to try.** Use installed Qwen with **Local only** for offline use. For a mix of requests, pair Qwen with a hosted planner under **Settings → Agents → Models → Smart routing**. On this small sample, Terra made fewer mistakes. Two verified background field edits used no CLI calls. Both models missed the calculator task. [Read the per-task results and limits](benchmarks/preview-3/README.md#smart-routing-with-your-codex-model).
+
+## Earlier results from Preview 2
+
+
 17 December 2026 · Apple M4 Pro · 48 GiB unified memory · macOS 26.6 (25G72)
 
 **How long until the first click?** In a simulated two-step task, local Qwen took a median **75 ms** to press Next. We launched the app five times and warmed the planner before timing each task. In an earlier separate Codex check, GPT-6.1 Terra took **2,054 ms** in one run. Both reached Finish. These timings start with the task in hand. They exclude speaking and transcription.

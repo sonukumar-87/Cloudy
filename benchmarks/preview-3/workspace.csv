@@ -1,0 +1,8 @@
+minute,windows,mode,completed,pointer_activity
+5,4,buttons,True,False
+15,2,menu,True,False
+30,4,buttons,True,True
+45,2,buttons,True,True
+60,4,buttons,True,True
+75,2,menu,False,True
+88,4,buttons,True,False
