@@ -449,6 +449,7 @@ import Observation
                 recording = next
                 inputTitle = next.inputTitle
                 echoEnabled = next.echoEnabled
+                MicTrace.shared.event("input_setup_discard_ms",sample.beginListening())
                 input.replaceInput(sample)
             } catch {
                 guard !Task.isCancelled,handsFree === input else {return}
@@ -697,6 +698,10 @@ import Observation
         liveText = ""
         if controlHint == Self.continueHint {signalControl(nil)}
     }
+    private func awaitingVoiceAnswer(at clock:ContinuousClock.Instant)->Bool {
+        !agentActive && pausedRequest == nil && (pendingQuestion || answer.last == "?") &&
+            (lastVoiceTime.map{$0.duration(to:clock) < Self.followUpPeriod} ?? false)
+    }
     private func directive(_ text:String,store:SettingsStore,background:Bool = false,
                            requestInContext:Bool = false,
                            rejected:(VoiceIntent.Rejection)->Void = {_ in})->VoiceIntent.Directive {
@@ -715,9 +720,9 @@ import Observation
         if let lastFragment,lastFragment.duration(to:clock) > Self.followUpPeriod {clearPhrase()}
         let continuing = unfinished != nil
         let fresh=lastFragment.map{$0.duration(to:clock) <= .seconds(12)} ?? false
-        let awaitingAnswer = !agentActive && pausedRequest == nil && (pendingQuestion || answer.last == "?") &&
-            (lastVoiceTime.map{$0.duration(to:clock) < Self.followUpPeriod} ?? false)
-        let fragment=(continuing || awaitingAnswer) && SpeechPhrase.shortAnswer(text)
+        let awaitingAnswer=awaitingVoiceAnswer(at:clock)
+        let fragment=(continuing && SpeechPhrase.shortAnswer(text)) ||
+            (awaitingAnswer && SpeechPhrase.identifiesChoice(text))
         return VoiceIntent.check(text,requireName:store.enabled("addressVoice") && !continuing,
                                  conversational:true,fragment:continuing || awaitingAnswer,
                                  background:background,joining:continuing && fresh || fragment,
@@ -1839,6 +1844,10 @@ import Observation
     }
     #endif
     func connectVoicePolicy(_ input:VoiceSession,store:SettingsStore) {
+        input.awaitingAnswer = { [weak self] in
+            guard let self,unfinished==nil else {return false}
+            return awaitingVoiceAnswer(at:conversationNow())
+        }
         input.onEmptyResult = { [weak self] in
             self?.activity.voiceMiss(.missed)
             self?.reportVoiceMiss("Didn’t catch that")
@@ -2454,7 +2463,7 @@ import Observation
     private func continueWindow(_ turn:WindowTurn,store:SettingsStore,repeatLast:Bool=false)->Bool {
         let correction=WindowDispatch.correctedTab(draft,previous:turn.goal)
         guard repeatLast || correction != nil || SpokenInstruction(draft).followsWindow ||
-              (pendingQuestion && SpeechPhrase.shortAnswer(draft)) else {return false}
+              (pendingQuestion && SpeechPhrase.identifiesChoice(draft)) else {return false}
         lastSpokenRequest=nil
         lastVoiceInput=nil
         lastRequest = .window(turn)
@@ -3444,6 +3453,9 @@ import Observation
                 preparingVoice = false
                 inputTitle = recorder.inputTitle
                 echoEnabled = recorder.echoEnabled
+                if !clip,!waiting,heldKey != id,!releasedWhileOpening,let liveSample {
+                    MicTrace.shared.event("input_setup_discard_ms",liveSample.beginListening())
+                }
                 if !waiting && !releasedWhileOpening {LocalMedia.shared.cue(starting:true)}
                 recording = recorder
                 voiceTask = true

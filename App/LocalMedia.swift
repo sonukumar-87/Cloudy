@@ -115,6 +115,21 @@ final class VoiceSample: @unchecked Sendable {
     private var rolling = false
     private var overrun = false
     func useRollingBuffer() { lock.withLock { rolling = true } }
+    // A newly opened hands-free mic can be delivering samples while Core ML
+    // and the input device are still starting. That backlog predates the
+    // listening cue. A held shortcut has an explicit earlier start boundary.
+    @discardableResult func beginListening() -> Int {
+        lock.withLock {
+            guard !ended,!rolling else {return 0}
+            let discarded=(pcm.count-sent)*1000/Int(rate)
+            pcm.removeAll(keepingCapacity:true)
+            sent=0
+            volume=0
+            overrun=false
+            rolling=true
+            return discarded
+        }
+    }
     var lostAudio:Bool { lock.withLock { overrun } }
     // A manual stop cuts the rolling stream under the same lock as append.
     // A later microphone callback belongs entirely to the next request.

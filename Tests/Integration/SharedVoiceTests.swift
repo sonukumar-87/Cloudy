@@ -315,6 +315,49 @@ import Testing
         #expect(session.voiceSharing == .owner(store.profile))
     }
 
+    @Test func enrolledShortAnswersUseOnlyTwoVerifiedTurnsOnTheCurrentMic() throws {
+        let goal="Open Notes"
+        var focus=VoiceFocus(owner)
+        func sample(_ x:Float,_ y:Float,_ seconds:Double) throws -> VoiceFeatures {
+            var values=[Float](repeating:0,count:256)
+            values[0]=x;values[1]=y;values[2]=sqrt(max(0,1-x*x-y*y))
+            let v=try #require(VoiceVector(values))
+            return VoiceFeatures(whole:v,leading:seconds>=1 ? v:nil,trailing:seconds>=1 ? v:nil,seconds:seconds)
+        }
+        let answer=try sample(0.31,0.7,0.58)
+        let first=try sample(0.60,0.80,1.6)
+        let second=try sample(0.64,0.76,1.4)
+        func assess(_ clip:VoiceFeatures)->VoiceFocus.Result {
+            focus.assess("Right",features:clip,personal:false,answering:true)
+        }
+        #expect(assess(answer) == .otherSpeaker)
+        for clip in [first,first,answer,features(1),features(0,end:1)] {
+            _=focus.learn(goal,features:clip)
+        }
+        _=focus.learn("I told him to open Notes",features:second)
+        #expect(assess(answer) == .otherSpeaker)
+        _=focus.learn(goal,features:second)
+        #expect(assess(answer) == .pass)
+        #expect(focus.assess("Right",features:answer,personal:false) == .otherSpeaker)
+        #expect(focus.assess("Open Notes",features:answer,personal:false,answering:true) == .otherSpeaker)
+        #expect(focus.reference?.center == owner.center)
+        // Neither the second nor the third match can revoke the baseline.
+        let priorMatch=try sample(0.34,0,0.70)
+        #expect(assess(priorMatch) == .pass)
+        let unrelated=try sample(0.35,0,0.90)
+        #expect(assess(unrelated) == .otherSpeaker)
+        let wrong=try sample(0.08,0.99,0.58)
+        #expect(assess(wrong) == .otherSpeaker)
+        #expect(assess(features(0,end:1)) == .multipleSpeakers)
+        #expect(focus.assess("Right",features:answer,personal:true,answering:true) == .conversation)
+        var handoff=focus
+        _=handoff.setGuest(true)
+        _=handoff.setGuest(false)
+        #expect(handoff.assess("Right",features:answer,personal:false,answering:true) == .otherSpeaker)
+        focus.changeInput()
+        #expect(assess(answer) == .otherSpeaker)
+    }
+
     @Test func changingToneNeedsTwoClearRequestsAndAgreementAtBothEnds() throws {
         let request="Open a new tab"
         var focus=VoiceFocus()

@@ -1173,6 +1173,30 @@ import AssistantControl
         }
         #expect(starts == 50 && ends == 50 && !sample.lostAudio)
     }
+    @Test func slowHandsFreeStartupDoesNotOverflowOrReconnectAndHeldAudioSurvives() throws {
+        let format=try #require(AVAudioFormat(standardFormatWithSampleRate:16000,channels:1))
+        let frame=try #require(AVAudioPCMBuffer(pcmFormat:format,frameCapacity:4000))
+        frame.frameLength=4000
+        let channel=try #require(frame.floatChannelData?[0])
+        let sample=VoiceSample(rate:16000)
+        channel.update(repeating:0.125,count:4000)
+        // The device has started, but model setup hasn't reached the listening cue.
+        for _ in 0..<32 {sample.append(frame)}
+        #expect(sample.beginListening()==8000)
+        let packets=VoicePacketBuffer(sample)
+        defer {packets.stop()}
+        #expect(packets.take()?.isEmpty==true && !sample.lostAudio)
+        channel.update(repeating:0.5,count:4000)
+        sample.append(frame)
+        #expect(sample.beginListening()==0)
+        #expect(packets.take()?.map{$0.0} == [level(4000,16383)])
+        let held=VoiceSample(rate:16000)
+        let buffered=VoicePacketBuffer(held)
+        defer {buffered.stop()}
+        held.append(frame)
+        #expect(held.beginListening()==0)
+        #expect(buffered.take()?.map{$0.0} == [level(4000,16383)])
+    }
     @Test func packetPrefetchSurvivesFourSecondsWithoutAMainActorPoll() throws {
         let sample=VoiceSample(rate:16000)
         let packets=VoicePacketBuffer(sample)

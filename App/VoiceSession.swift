@@ -26,6 +26,17 @@ enum SpeechPhrase {
         guard !tokens.contains(where:narration.contains) else {return false}
         return !SpokenInstruction(words).direct || ["on","the","in","to","with"].contains(tokens[0])
     }
+    /// Only a pending question can own a longer identifying reply. Keep
+    /// reported speech and unrelated conversation out of that context.
+    static func identifiesChoice(_ text:String) -> Bool {
+        if shortAnswer(text) {return true}
+        let words=terms(text)
+        guard (3...28).contains(words.count),!SpokenInstruction(text).reported else {return false}
+        let replies=[["i","mean"],["i","meant"],["the","one"],["the","other","one"],
+                     ["the","first","one"],["the","second","one"],["the","third","one"],
+                     ["the","last","one"]]
+        return replies.contains { words.starts(with:$0) && words.count>$0.count }
+    }
     static func terms(_ text:String)->[String] {
         text.lowercased().split{!$0.isLetter && !$0.isNumber}.map(String.init)
     }
@@ -675,6 +686,7 @@ struct SpeechLevels {
     private var inputGeneration=UUID()
     private var revision=0
     var focusChanged:(String)->Void = {_ in}
+    var awaitingAnswer:()->Bool = {false}
     var recognizeVoice:@Sendable (VoiceExcerpt) async throws -> VoiceFeatures = {try await VoiceEncoder.shared.extract($0)}
     // Holding the shortcut identifies the audience, not the speaker.
     var explicitlyAddressed=false
@@ -775,10 +787,11 @@ struct SpeechLevels {
         // A queue of valid pauses can take longer than a single decode.
         // Only time out if the same input has stopped making progress.
         while !Task.isCancelled,!done,source==inputGeneration,caption === decoder {
-            let revision=finalRevision
+            // A bounded retry is decoder progress, never a second final.
+            let revision=finalRevision,retry=decoder.localRetryRevision
             do {try await sleep(timeout)} catch {return false}
             guard !Task.isCancelled,!done,source==inputGeneration,caption === decoder else {return false}
-            if revision==finalRevision {return true}
+            if revision==finalRevision,retry==decoder.localRetryRevision {return true}
         }
         return false
     }
@@ -1170,9 +1183,10 @@ struct SpeechLevels {
             let personal=await likelyPersonal
             let evidence=await contextual
             guard !done,source==inputGeneration,!Task.isCancelled,final || revision==stamp else {return}
-            let result=focus.assess(words,features:features,personal:personal)
+            let result=focus.assess(words,features:features,personal:personal,answering:final && awaitingAnswer())
             if final {
                 MicTrace.shared.event("speaker_ms",Int((DispatchTime.now().uptimeNanoseconds-started)/1_000_000))
+                MicTrace.shared.event("voiced_ms",Int(((features?.seconds ?? 0)*1000).rounded()))
                 switch result {
                 case .otherSpeaker:MicTrace.shared.event("other_speaker",turn)
                 case .multipleSpeakers:MicTrace.shared.event("mixed_speakers",turn)
@@ -1219,7 +1233,7 @@ struct SpeechLevels {
                         endingAt end:Int? = nil) {
         guard !done else {return}
         let (turn,background)=beginCaption(words,final:final,endingAt:end)
-        let result=focus.assess(words,features:features,personal:personal && !explicitlyAddressed)
+        let result=focus.assess(words,features:features,personal:personal && !explicitlyAddressed,answering:final && awaitingAnswer())
         deliver(words,final:final,turn:turn,result:result,features:features,contextual:contextual,
                 endingAt:end,backgroundHint:background)
     }

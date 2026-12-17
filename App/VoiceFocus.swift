@@ -10,6 +10,13 @@ struct VoiceFocus {
     // One corroborating vector from a different accepted final. Never
     // persisted, averaged into the reference or updated by a tentative match.
     private var corroboration:VoiceVector?
+    // These two independent, accepted commands describe this microphone
+    // and room. Never replace the saved reference or train on a recovery.
+    private var verifiedOwnerTurns=[VoiceVector]()
+    private mutating func resetEvidence() {
+        corroboration=nil
+        verifiedOwnerTurns.removeAll()
+    }
     init(_ saved:VoiceReference? = nil, guest:Bool = false) {
         owner=saved?.enrolled == true ? saved : nil
         self.guest=guest && owner != nil
@@ -21,7 +28,7 @@ struct VoiceFocus {
     mutating func setGuest(_ enabled:Bool)->Bool {
         guard let owner,enabled != guest else {return false}
         guest=enabled
-        corroboration=nil
+        resetEvidence()
         reference=enabled ? nil : owner
         return true
     }
@@ -30,13 +37,16 @@ struct VoiceFocus {
         guard let reference else {return "Listening for your first request"}
         return reference.enrolled ? "My voice" : "Session voice"
     }
-    func assess(_ words:String,features:VoiceFeatures?,personal:Bool)->Result {
+    func assess(_ words:String,features:VoiceFeatures?,personal:Bool,answering:Bool=false)->Result {
         let spoken=SpokenInstruction(words)
         // Let anyone turn the microphone off. A clipped "stop" can halt
         // work without authorizing a new action or a replacement task.
         if spoken.plan == .end {return .pass}
         if let reference {
-            switch reference.compare(features) {
+            // Only a reply to Cloudy's outstanding question can use
+            // supplemental evidence. New commands use the original filter.
+            let reply=answering && !spoken.direct && !spoken.reported && SpeechPhrase.identifiesChoice(words)
+            switch reference.compare(features,witnesses:reply ? verifiedOwnerTurns : []) {
             case .accepted:break
             case .mixed:
                 guard !guest,!reference.enrolled,let corroboration,
@@ -67,6 +77,15 @@ struct VoiceFocus {
         if let reference {
             // The first reference stays fixed. Never learn from a guest,
             // a preview, a short fragment, or the recovery path itself.
+            if !guest,reference.enrolled,verifiedOwnerTurns.count<2,let features,
+               features.seconds>=1,(features.consistency ?? 0)>=0.32,
+               features.whole.similarity(reference.center)>=0.44,
+               reference.compare(features) == .accepted,
+               Self.canLearn(SpokenInstruction(words),features) {
+                if verifiedOwnerTurns.allSatisfy({$0 != features.whole && $0.similarity(features.whole)>=0.35}) {
+                    verifiedOwnerTurns.append(features.whole)
+                }
+            }
             if !guest,!reference.enrolled,corroboration==nil,let features,
                Self.canLearn(SpokenInstruction(words),features),
                features.whole != reference.center,
@@ -82,7 +101,7 @@ struct VoiceFocus {
     mutating func changeInput() {
         // Changing microphones in the same guest session isn't permission
         // to let a different person take over.
-        corroboration=nil
+        resetEvidence()
         if !guest && reference?.enrolled != true {reference=nil}
     }
 }

@@ -589,6 +589,47 @@ import Testing
         await Task.yield()
         #expect(calls==0)
     }
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
+                    FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)))
+    func shortSpokenCutsRecoverOneEmptyFinalWithoutReplayingACommand() async throws {
+        let source=try publicSpeech("237-134500-0020")
+        let pipe=SpeechPipe(directory:Self.root.appendingPathComponent("Build/LocalSpeech"))
+        let calls=Mutex([Int]())
+        let stream=LocalCaptionStream(decode:{pcm in
+            if let pcm {
+                let count=calls.withLock{$0.append(pcm.count);return $0.count}
+                // Only the second short request gets a transient empty result.
+                if count==2 {return ""}
+            }
+            return try await pipe.request(pcm)
+        },shutdown:{pipe.stop()})
+        defer {stream.stop()}
+        var audio=CaptionAudio()
+        var ends=[Int](),empty=[Int]()
+        stream.output={words,final,excerpt,end in
+            #expect(final && !words.isEmpty && excerpt != nil)
+            ends.append(end)
+        }
+        stream.empty={empty.append($0)}
+        stream.prepare()
+        try await stream.drain()
+        // Run several commands in one session with no intermediate reset.
+        let speech=Array(source.prefix(18640))
+        for turn in 1...5 {
+            let at=audio.end
+            audio.speech.begin(at)
+            stream.begin(at)
+            audio.append(speech)
+            audio.speech.close(signalEnd:audio.end,through:audio.end)
+            stream.advance(&audio,signalEnd:audio.end,final:true)
+            try await stream.drain()
+            #expect(ends.count==turn && ends.last==audio.end && empty.isEmpty)
+        }
+        let sizes=calls.withLock{$0}
+        try #require(sizes.count==6)
+        #expect(sizes[2]>sizes[1] && sizes[3]==sizes[0])
+    }
+
     @Test func emptyFinalReleasesItsPreviewWithoutExecutingIt() async throws {
         let decoder=LocalCaptionStream(decode:{pcm in
             guard let pcm else {return ""}
@@ -809,13 +850,18 @@ import Testing
 
     @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
                    FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)),
-          arguments:[false,true])
-    func recordedEmptyCutWithoutPreviewSignalsMissAndRearms(backlogged:Bool) async throws {
+          arguments:[false,true],[1,2])
+    func recordedEmptyCutWithoutPreviewSignalsMissAndRearms(backlogged:Bool,failures:Int) async throws {
         let pcm=try publicSpeech().withUnsafeBytes{Data($0)}
         let pipe=SpeechPipe(directory:Self.root.appendingPathComponent("Build/LocalSpeech"))
-        let miss=Mutex(true)
+        // Fail the first and fourth turns. A single empty result should
+        // recover. Two should signal one miss and leave the next turn intact.
+        let calls=Mutex(0)
         let decoder=LocalCaptionStream(decode:{data in
-            if data != nil,miss.withLock({first in defer {first=false};return first}) {return ""}
+            if data != nil {
+                let call=calls.withLock{$0+=1;return $0}
+                if call<=failures || (5..<(5+failures)).contains(call) {return ""}
+            }
             return try await pipe.request(data)
         },shutdown:{pipe.stop()})
         let caption=VoiceCaption(engine:.parakeet,injected:decoder)
@@ -831,17 +877,18 @@ import Testing
         session.attachDecoder(caption)
         defer {session.stop()}
         try await decoder.drain()
-        for i in 0..<2 {
+        for turn in 1...6 {
             session.consumeSpeech(pcm,rate:16000,submit:{caption.feed($0,rate:16000)},
                                   finalize:{caption.finalizePause(signalEnd:session.activity.signalEnd)})
-            if backlogged && i==0 {continue}
+            if backlogged && (turn==1 || turn==4) {continue}
             try await decoder.drain()
             await session.waitForCaptions()
             #expect(session.activity.idle)
-            #expect(misses==1)
-            let expected:[Int]=i==0 ? []:[2]
+            let expected=(1...turn).filter{failures==1 || ($0 != 1 && $0 != 4)}
+            #expect(misses==turn-expected.count)
             #expect(turns==expected)
         }
+        #expect(calls.withLock{$0}==8)
     }
 
     @Test func unrecognizedConversationReportsOnlyTheFinalRejection() {

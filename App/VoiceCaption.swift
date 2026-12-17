@@ -551,6 +551,7 @@ struct DictationTurn {
         let allowed:@MainActor ()->Bool
     }
     private var local:LocalCaptionStream?
+    var localRetryRevision:Int {local?.retryRevision ?? 0}
     private let cloud:CloudLiveCaption?
     let hosted:Hosted?
     let engine:LocalSpeechEngine

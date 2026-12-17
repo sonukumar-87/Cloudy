@@ -201,6 +201,7 @@ final class SpeechPipe:@unchecked Sendable {
     private var running=false,loaded=false
     private var start:Int?,onset=0,through=0,lastPreview=0,id=0
     private var latestSignalEnd=0
+    private(set) var retryRevision=0
     private var retiredID=0
     private var preview:Preview?
     private var prefix=""
@@ -317,6 +318,34 @@ final class SpeechPipe:@unchecked Sendable {
         else if kind == .part {start=cut}
         process()
     }
+    /// If the local decoder returned nothing on a short spoken turn, give
+    /// the same complete cut one more acoustic framing. Preserve consonants
+    /// and both margins. Never use an earlier preview as a substitute.
+    private func retryPCM(_ item:Job) -> Data? {
+        guard item.kind == .final,item.range.count<=rate*5/2,
+              let clip=item.excerpt,clip.voicedSeconds>=0.24,
+              prefix.isEmpty,!missingPart else {return nil}
+        let pcm=item.pcm
+        let peak=pcm.withUnsafeBytes { bytes in
+            bytes.bindMemory(to:Int16.self).reduce(0) {max($0,abs(Int(Int16(littleEndian:$1))))}
+        }
+        guard peak>0 else {return nil}
+        let gain=min(8.0,max(1.0,12000.0/Double(peak)))
+        var padded=Data(count:rate/10*2)
+        if gain>1 {
+            var boosted=pcm
+            boosted.withUnsafeMutableBytes { bytes in
+                let samples=bytes.bindMemory(to:Int16.self)
+                for i in samples.indices {
+                    let x=Double(Int16(littleEndian:samples[i]))*gain
+                    samples[i]=Int16(clamping:Int(x.rounded())).littleEndian
+                }
+            }
+            padded.append(boosted)
+        } else {padded.append(pcm)}
+        padded.append(Data(count:rate/4*2))
+        return padded
+    }
     private func isStale(_ item:Job)->Bool {
         latestSignalEnd-item.range.upperBound>=rate
     }
@@ -343,11 +372,21 @@ final class SpeechPipe:@unchecked Sendable {
                     let began=DispatchTime.now().uptimeNanoseconds
                     // The serial queue also covers an in-flight preview.
                     // Empty guesses fall back to the full committed PCM.
-                    let words:String
+                    var words:String
                     if let cached=item.preview?.words {words=cached}
                     else {words=try await decode(item.pcm)}
                     guard running,!Task.isCancelled else {return}
                     guard item.id>retiredID else {continue}
+                    if !words.contains(where:{$0.isLetter || $0.isNumber}),let pcm=retryPCM(item) {
+                        retryRevision &+= 1
+                        MicTrace.shared.event("parakeet_empty_retry",item.id)
+                        words=try await decode(pcm)
+                        guard running,!Task.isCancelled else {return}
+                        guard item.id>retiredID else {continue}
+                        if words.contains(where:{$0.isLetter || $0.isNumber}) {
+                            MicTrace.shared.event("parakeet_empty_recovered",item.id)
+                        }
+                    }
                     let elapsed=Int((DispatchTime.now().uptimeNanoseconds-began)/1_000_000)
                     if item.kind.provisional {
                         if words.contains(where:{$0.isLetter || $0.isNumber}) {item.preview?.words=words}

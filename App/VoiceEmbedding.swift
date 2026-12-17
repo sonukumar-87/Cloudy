@@ -169,7 +169,37 @@ struct VoiceReference:Sendable {
             a.similarity(reference)>=clearMatch && b.similarity(reference)>=clearMatch
     }
 
-    func compare(_ clip:VoiceFeatures?) -> Verdict {
+    // Supplemental evidence belongs to this microphone session only.
+    // The saved match always wins, even on the third or later command.
+    func compare(_ clip:VoiceFeatures?,witnesses:[VoiceVector] = []) -> Verdict {
+        let initial=compareSaved(clip)
+        guard enrolled,initial != .accepted,initial != .unclear,let clip,
+              witnesses.count==2,witnesses[0] != witnesses[1],
+              witnesses[0].similarity(witnesses[1])>=Self.enrollmentFloor,
+              witnesses.allSatisfy({$0.similarity(center)>=Self.clearMatch}) else {return initial}
+        let original=clip.whole.similarity(center)
+        if initial == .mixed {
+            // Keep a split with a genuinely different voice out. Both ends
+            // must match the owner and independently match both witnesses.
+            guard let first=clip.leading,let last=clip.trailing,
+                  min(first.similarity(center),last.similarity(center),original)>=Self.enrollmentFloor,
+                  witnesses.allSatisfy({Self.clearSessionMatch(clip,to:$0)}) else {return initial}
+            return .accepted
+        }
+        guard clip.seconds<1,clip.leading==nil,clip.trailing==nil else {return initial}
+        // Short answers have no separate leading and trailing views.
+        // Corroborate a narrow miss independently on two clear commands.
+        let a=clip.whole.similarity(witnesses[0]),b=clip.whole.similarity(witnesses[1])
+        if clip.seconds<0.8 {
+            guard original>=0.30,min(a,b)>=Self.clearMatch else {return initial}
+        } else {
+            guard original>=Self.enrollmentFloor,min(a,b)>=Self.enrollmentFloor,
+                  max(a,b)>=Self.clearMatch else {return initial}
+        }
+        return .accepted
+    }
+
+    private func compareSaved(_ clip:VoiceFeatures?) -> Verdict {
         guard let clip,clip.seconds>=0.24 else {return .unclear}
         if let stability=clip.consistency,stability<0.32 {
             // The two views can disagree on tone even for a single speaker.
