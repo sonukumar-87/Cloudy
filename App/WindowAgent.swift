@@ -64,7 +64,7 @@ extension WindowWorkspace:WindowSurface {
     @ObservationIgnored private var timeout:Task<Void,Never>?
     @ObservationIgnored private var revision=0
     @ObservationIgnored private var redirected=false
-    @ObservationIgnored private var planning:Task<String,Error>?
+    @ObservationIgnored private var planning:(task:Task<Void,Never>,reply:CheckedContinuation<String,Error>)?
     @ObservationIgnored private var executing:Task<WindowBatch.View,Error>?
     @ObservationIgnored private var speechHeld=false
     @ObservationIgnored private(set) var pace=TaskPace.normal
@@ -105,8 +105,7 @@ extension WindowWorkspace:WindowSurface {
         status=message
         if success {reportGame("Won")} else {reportGame("Stopped")}
         work?.cancel()
-        planning?.cancel()
-        planning=nil
+        cancelPlanning()
         executing?.cancel()
         executing=nil
         speechHeld=false
@@ -155,7 +154,7 @@ extension WindowWorkspace:WindowSurface {
         guard active,!external,!goal.isEmpty,goal.utf8.count<=8192,LogRedactor.clean(goal)==goal else {return false}
         if localGame != nil && !LocalChess.supports(goal) {return false}
         revision+=1
-        planning?.cancel()
+        cancelPlanning()
         executing?.cancel()
         request=goal
         redirected=true
@@ -173,7 +172,7 @@ extension WindowWorkspace:WindowSurface {
         paused=value
         pauseChanged(value)
         revision+=1
-        planning?.cancel()
+        cancelPlanning()
         executing?.cancel()
         status=value ? "Paused" : "Checking this window"
     }
@@ -204,6 +203,36 @@ extension WindowWorkspace:WindowSurface {
     func waitUntilDone() async {
         guard active,work != nil else {return}
         await withCheckedContinuation {completionWaiters.append($0)}
+    }
+
+    // Planning only proposes actions. Release the loop even if the provider
+    // ignores cancellation. Delivery still has to unwind before another read.
+    private func cancelPlanning() {
+        guard let pending=planning else {return}
+        planning=nil
+        pending.task.cancel()
+        pending.reply.resume(throwing:CancellationError())
+    }
+
+    private func requestPlan(for version:Int,_ generate:@escaping @MainActor () async throws -> String) async throws -> String {
+        try await withCheckedThrowingContinuation { reply in
+            guard active,revision==version else {
+                reply.resume(throwing:CancellationError())
+                return
+            }
+            let task=Task { @MainActor [weak self] in
+                let result:Result<String,Error>
+                do {
+                    try Task.checkCancellation()
+                    result = .success(try await generate())
+                } catch {result = .failure(error)}
+                // A late reply must never consume a newer plan's continuation.
+                guard let self,self.active,self.revision==version,let pending=self.planning else {return}
+                self.planning=nil
+                pending.reply.resume(with:result)
+            }
+            planning=(task,reply)
+        }
     }
 
     private func drive(planner:@escaping Planner) async throws {
@@ -381,15 +410,12 @@ extension WindowWorkspace:WindowSurface {
                 try Task.checkCancellation()
                 response=resolved
             } else {
-                let nextPlan=Task { @MainActor in
-                    try Task.checkCancellation()
-                    if let solver {return try await solver.plan(turnBoard,pace:self.pace)}
-                    return try await planner(input,Self.instructions,picture)
-                }
-                planning=nextPlan
-                defer {planning=nil}
-                do {response=try await nextPlan.value}
-                catch {
+                do {
+                    response=try await requestPlan(for:atStart) { [pace] in
+                        if let solver {return try await solver.plan(turnBoard,pace:pace)}
+                        return try await planner(input,Self.instructions,picture)
+                    }
+                } catch {
                     if active,atStart != revision {continue}
                     throw error
                 }

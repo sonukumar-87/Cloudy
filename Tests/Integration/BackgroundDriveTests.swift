@@ -1234,6 +1234,46 @@ import Testing
         #expect(agent.request.isEmpty && agent.status=="Zero.")
     }
 
+    @Test(arguments:[false,true])
+    func redirectOrResumeReplansWhileCancelledPlannerIsStillSuspended(_ redirect:Bool) async throws {
+        let surface=Surface(),agent=job(surface,deadline:.seconds(2))
+        var late:CheckedContinuation<String,Never>?
+        var returned=false
+        defer {
+            agent.stop()
+            late?.resume(returning:increase)
+        }
+        agent.run("Increment") { text,_,_ in
+            if agent.calls==1 {
+                let stale=await withCheckedContinuation {late=$0}
+                #expect(Task.isCancelled)
+                returned=true
+                return stale
+            }
+            #expect(text.contains("Score 7"))
+            let goal=redirect ? "Read the current score":"Increment"
+            #expect(text.hasPrefix("Goal "+WindowWorkspacePolicy.quoted(goal)+"\n"))
+            // Let the cancelled proposal arrive while the replacement is pending.
+            let reply=try #require(late)
+            late=nil
+            reply.resume(returning:increase)
+            while !returned {try await Task.sleep(for:.milliseconds(5))}
+            return #"{"finish":"answer","message":"Seven."}"#
+        }
+        for _ in 0..<100 where late==nil {try await Task.sleep(for:.milliseconds(5))}
+        try #require(late != nil)
+        surface.count=7
+        if redirect {
+            #expect(agent.redirect("Read the current score"))
+        } else {
+            agent.setPaused(true)
+            agent.setPaused(false)
+        }
+        await agent.waitUntilDone()
+        #expect(returned && agent.complete && agent.status=="Seven.")
+        #expect(agent.calls==2 && agent.steps==1 && surface.actions.isEmpty && surface.closed)
+    }
+
     @Test func localWaitDoesNotCostAnotherPlanningCall() async {
         let surface=Surface(),agent=job(surface)
         var calls=0
