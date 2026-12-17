@@ -1,6 +1,5 @@
 #if SWIFT_PACKAGE
 import Foundation
-import NaturalLanguage
 import ApplicationServices
 import Testing
 import AssistantCore
@@ -197,11 +196,7 @@ private final class BackgroundDefaults:UserDefaults {
         #expect(!sibling(false,main.offsetBy(dx:1,dy:0)))
     }
 
-    @Test func localWindowLayoutWorksWithTheInstalledEmbeddingAndNoAPI() async throws {
-        guard NLEmbedding.sentenceEmbedding(for:.english) != nil else {
-            print("No installed sentence embedding for English")
-            return
-        }
+    @Test func localWindowLayoutWorksWithoutAnEmbeddingOrAPI() async throws {
         let defaults=try #require(BackgroundDefaults(suiteName:UUID().uuidString))
         let store=SettingsStore(defaults:defaults)
         let profiles=AgentProfiles(owner:store.profile,defaults:defaults,credentials:AgentVault())

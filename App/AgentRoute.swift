@@ -161,7 +161,6 @@ actor LocalWindowIntent {
     static let shared=LocalWindowIntent()
     private var embedding:NLEmbedding?
     private var loaded=false
-    private var examples=[[Double]]()
     enum Proposal: Equatable, Sendable {
         case application(name:String, bundleID:String)
         case shortcut(String)
@@ -191,10 +190,6 @@ actor LocalWindowIntent {
         if !loaded {
             loaded=true
             embedding=NLEmbedding.sentenceEmbedding(for:.english)
-            examples=["make the tab half the size of the screen","make the window half the screen",
-                      "move the window to the right half","snap this window to the left",
-                      "put this window on the right half","center this window","fill this screen",
-                      "maximize the window","move to top left","tile right","tile left"].compactMap(vector)
             activation=["launch the application","open application","bring application to the front",
                         "switch to the application","pull up the application","activate application",
                         "focus application","bring up application","return to the application"].compactMap(vector)
@@ -207,12 +202,6 @@ actor LocalWindowIntent {
             }
         }
     }
-    func matches(_ goal:String)->Bool {
-        prepare()
-        guard let query=vector(goal.lowercased()) else {return false}
-        return examples.contains{vDSP.dot(query,$0)>0.58}
-    }
-
     private func score(_ query:[Double],_ samples:[[Double]]) -> Double {
         samples.reduce(-1) {max($0,vDSP.dot(query,$1))}
     }

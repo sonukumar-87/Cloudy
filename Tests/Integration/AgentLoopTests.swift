@@ -1490,9 +1490,73 @@ final class PlannerMemoryDefaults: UserDefaults {
         }
     }
 
-    @Test func aClickOrFocusChangeExpiresTheRestOfThePicture() async throws {
+    @Test(arguments:["Tile left","Snap right","Make the Chrome tab half of the screen",
+                     "Snap the window to the bottom-right corner","Fill the screen","Center this window"],
+          [false,true])
+    func directLayoutUsesTheCurrentDisplayAndSkipsSatisfiedRequests(_ words:String,satisfied:Bool) async throws {
         try await usingStore {store in
-            for first in ["click","focus #1","press #1","openApp Example"] {
+            let placement:WindowPlacement = switch words {
+            case "Snap right":.right
+            case "Snap the window to the bottom-right corner":.bottomRight
+            case "Fill the screen":.fill
+            case "Center this window":.center
+            default:.left
+            }
+            let area=CGRect(x:-1000,y:24,width:999,height:741)
+            let start=CGRect(x:-860,y:55,width:550,height:480)
+            let target=try #require(WindowPlacement.target(placement,in:area,current:start))
+            for profile in [AgentProfile.codex,.onDevice] {
+                let world=SimulatedDesktop()
+                world.app="Google Chrome";world.host = .chrome;world.bundleID=world.host?.rawValue
+                world.workArea=area
+                world.windowBounds=satisfied ? target:start
+                world.afterCommand={c,w in
+                    #expect(c.options["window"]==placement.rawValue)
+                    w.windowBounds=target
+                }
+                let route=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:profile)
+                let loop=AgentLoop(world:world,store:store,limit:3,route:route) {_,_,emit in
+                    emit("finish [blocked] No layout command was chosen\n",0)
+                    return nil
+                }
+                let r=try await loop.run(words,spoken:profile == .codex)
+                #expect(r.completed && r.calls==0)
+                #expect(world.frames==(satisfied ? 1:2))
+                #expect(world.performed.count==(satisfied ? 0:1))
+                #expect(world.windowBounds==target)
+            }
+        }
+    }
+
+    @Test func ambiguousLayoutRequestsAndRepeatsStayWithThePlanner() async throws {
+        try await usingStore {store in
+            let route=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:.codex)
+            for words in ["Move this to the top left corner of the window","Move to the window on the right",
+                          "Move this window to the right display","Fill in this window","Snap this to the left",
+                          "Make the Safari tab half of the screen","Move the tab left","Tile left then open Notes",
+                          "Snap to the left","Tile right","Move the window to the right half"] {
+                let world=SimulatedDesktop()
+                world.app="Google Chrome";world.host = .chrome;world.bundleID=world.host?.rawValue
+                world.workArea=CGRect(x:-1000,y:24,width:999,height:741)
+                let repeated=words=="Move the window to the right half"
+                let target=repeated ? try await world.observe().ax.lease:nil
+                let loop=AgentLoop(world:world,store:store,limit:3,route:route) {_,_,emit in
+                    emit("finish [ask] Which window?\n",0)
+                    return nil
+                }
+                let historyOnly=words=="Tile right"
+                let r=try await loop.run(words,spoken:true,previous:historyOnly ? nil:"Select the rectangle",
+                                         recent:historyOnly ? ["Select the rectangle"]:[],repeatingTarget:target)
+                #expect(r.calls==1,Comment(rawValue:words))
+                #expect(world.performed.isEmpty,Comment(rawValue:words))
+            }
+        }
+    }
+
+    @Test func scrollClickOrFocusChangeExpiresTheRestOfThePicture() async throws {
+        try await usingStore {store in
+            for first in ["click","focus #1","press #1","openApp Example","scroll -460",
+                          "press pagedown","press pageup","press home","press end"] {
                 let world=SimulatedDesktop()
                 var dispatchedOn=[Int]()
                 world.afterCommand={_,desktop in dispatchedOn.append(desktop.frames)}
@@ -1507,9 +1571,25 @@ final class PlannerMemoryDefaults: UserDefaults {
                     return nil
                 }
                 _=try await loop.run("Open the panel and choose the next control",spoken:false)
-                #expect(dispatchedOn == [1,2,2])
-                #expect(world.performed.dropFirst().first?.points.first == CGPoint(x:200,y:100))
+                #expect(dispatchedOn == [1,2,2],Comment(rawValue:first))
+                #expect(world.performed.dropFirst().first?.points.first == CGPoint(x:200,y:100),Comment(rawValue:first))
             }
+        }
+    }
+
+    @Test func releasedPageKeyVerifiesOnAnotherFrameBeforeAnswering() async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            let loop=AgentLoop(world:world,store:store,limit:3) {_,_,emit in
+                if world.frames==1 {
+                    emit("hold pagedown\n",0)
+                    emit("release\nfinish [answer] Old page\n",0)
+                } else {emit("finish [answer] New page\n",0)}
+                return nil
+            }
+            let result=try await loop.run("Read the next page",spoken:false)
+            #expect(result.answer=="New page" && world.frames==2)
+            #expect(world.performed.map(\.kind)==[.hold,.release])
         }
     }
 
@@ -1544,6 +1624,7 @@ final class PlannerMemoryDefaults: UserDefaults {
         try await usingStore {store in
             let batches=["move 50,30\ndrag 130,90","move 50,30\nhold left\nmove 130,90\nrelease",
                          "hold shift\npress right\npress right\nrelease","press a\npress a",
+                         "press pagedown\npress pagedown","hold shift\npress pageup\nrelease",
                          "click\nclick","click left 2"]
             for batch in batches {
                 let world=SimulatedDesktop()

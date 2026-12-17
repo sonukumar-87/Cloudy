@@ -597,15 +597,47 @@ extension AgentJournal:AgentHistory {}
                     let item=frame.offeredMenus[n-1]
                     return !item.needsEditorContext && (preferLocal || item.keyLabel != nil) ? n:nil
                 }
+                // Share eligibility between local routes so a rejected repeat
+                // or recovery cannot enter through the optional helper.
+                let proposalWords:[String]? = {
+                    guard route != nil,exactMenu==nil,steps==1,calls==0,!isRetry,
+                          version==0,unresolved==nil,!checkpoint.hasProgress,
+                          checkpoint.repeatingTarget==nil,checkpoint.interruptedContext==nil,
+                          checkpoint.additions.isEmpty,checkpoint.evidence==nil,!checkpoint.acted,
+                          !checkpoint.partialGoal,!checkpoint.needsReadback,!checkpoint.drew,
+                          frame.recent.isEmpty,frame.ax.lease.window != 0,
+                          let words=NativeShortcut.words(goal),words.count<=14 else {return nil}
+                    return words
+                }()
+                let followUp = previous != nil || !recent.isEmpty || checkpoint.drew
+                let directLayout=proposalWords.flatMap { words -> WindowPlacement? in
+                    // After "select the shape", "snap left" may refer to the
+                    // selection. Leave the choice to the contextual planner.
+                    if followUp && !words.contains("window") && !words.contains("tab") {return nil}
+                    return AgentEvidence.placement(words,app:frame.app,direct:true)
+                }
+                // Resolve before serializing AX or constructing a local model
+                // request. Preserve the user's choice of a dedicated helper.
+                let layoutPlan:String? = {
+                    guard let layout=directLayout,route?.localHelper==nil,let area=frame.workArea,
+                          frame.ax.lease.pid>0,let current=frame.ax.lease.bounds,
+                          let target=WindowPlacement.target(layout,in:area,current:current),
+                          let plan=Self.checkedProposal("window "+layout.rawValue,goal:goal,frame:frame)
+                    else {return nil}
+                    if WindowPlacement.matches(current,target:target) {
+                        return "finish [already] Window already in place.\n"
+                    }
+                    return plan
+                }()
                 let retryWithLow = compatibilityRetry
                 // Native menu selection cannot address AX rows. All element
                 // commands are still checked against this step's exact rendering.
-                let snapshot = exactMenu == nil ? frame.text : ""
-                let memory = exactMenu == nil ? try history?.context() ?? "" : ""
-                let followUp = previous != nil || !recent.isEmpty || checkpoint.drew
-                let ink = followUp && exactMenu == nil ? world.inkGeometry(in:frame.space)?.prompt : nil
+                let needsContext = exactMenu == nil && layoutPlan == nil
+                let snapshot = needsContext ? frame.text : ""
+                let memory = needsContext ? try history?.context() ?? "" : ""
+                let ink = followUp && needsContext ? world.inkGeometry(in:frame.space)?.prompt : nil
                 let localPrompt:LocalDesktopPrompt?
-                if exactMenu == nil,route?.custom?.managedQwen == true {
+                if needsContext,route?.custom?.managedQwen == true {
                     let context="""
                     App \(String(reflecting:frame.app)). Image \(Int(space.size.width))×\(Int(space.size.height)). \(frame.motionNote)
                     \(frame.layoutDescription) \(keyboard ?? "") \(verification ?? "")
@@ -631,7 +663,7 @@ extension AgentJournal:AgentHistory {}
                 // Keep the normal parser, policy, live AX recheck and next-frame verification.
                 // A direct press replaces only the model's choice, never the outcome.
                 let button:String? = {
-                    guard exactMenu==nil,calls==0,revision==version,observingRevision==version,unresolved==nil,
+                    guard needsContext,calls==0,revision==version,observingRevision==version,unresolved==nil,
                           checkpoint.additions.isEmpty,checkpoint.interruptedContext==nil,
                           !checkpoint.acted,!checkpoint.needsReadback,!checkpoint.partialGoal,
                           frame.recent.isEmpty
@@ -657,7 +689,10 @@ extension AgentJournal:AgentHistory {}
                 }()
                 // Native shortcuts win. Try the helper at most once on a fresh
                 // goal, never on a recovery, a continuation or a motion query.
-                if let transfer,onTarget==nil,exactMenu==nil,
+                if let layoutPlan {
+                    MicTrace.shared.event("local_window_intent")
+                    proposal=layoutPlan
+                } else if let transfer,onTarget==nil,exactMenu==nil,
                    AgentPolicy.decision([],frame:frame) == .ordinary,
                    let name=await transfer.installedName() {
                     try await awaitSilence()
@@ -668,25 +703,16 @@ extension AgentJournal:AgentHistory {}
                     proposal=Self.checkedProposal("openApp "+name,goal:"open "+name,frame:frame)
                 } else if let button {
                     proposal=button
-                } else if exactMenu==nil,let route,steps==1,calls==0,maxCalls>0,
-                   !isRetry,version==0,unresolved==nil,!checkpoint.hasProgress,
-                   checkpoint.additions.isEmpty,checkpoint.interruptedContext==nil,
-                   !checkpoint.acted,!checkpoint.partialGoal,!checkpoint.needsReadback,!checkpoint.drew,
-                   frame.recent.isEmpty,frame.ax.lease.window != 0,
-                   !AgentEvidence.hasMoreSteps(goal),let words=NativeShortcut.words(goal),words.count<=14,
+                } else if let words=proposalWords,let route,maxCalls>0,!AgentEvidence.hasMoreSteps(goal),
                    AgentPolicy.decision([],frame:frame) == .ordinary {
                     var reply:String?
                     var alreadyActive=false
                     if let helper=route.localHelper,!route.profiles.coolingDown(helper) {
                         calls+=1
                         reply=try await route.localProposal(goal)
-                    } else if route.localHelper==nil,frame.workArea != nil,
-                              words.contains("window") || words.contains("tab"),
-                              let placement=WindowPlacement.allCases.first(where:{
-                                  AgentEvidence.matchesPlacement($0.rawValue,goal:goal,app:frame.app)
-                              }),await LocalWindowIntent.shared.matches(words.joined(separator:" ")) {
-                        MicTrace.shared.event("local_window_intent")
-                        reply="window "+placement.rawValue
+                        if directLayout==nil,reply?.trimmingCharacters(in:.whitespacesAndNewlines).hasPrefix("window ")==true {
+                            reply=nil
+                        }
                     } else if route.localHelper==nil,intent==nil,!SpokenInstruction(goal).reported,
                               let plan=await LocalWindowIntent.shared.propose(words,menus:frame.menuComplete && !frame.menuItems.isEmpty) {
                         let pid=frame.ax.lease.pid
@@ -840,6 +866,7 @@ extension AgentJournal:AgentHistory {}
                 let previouslyActed=checkpoint.acted
                 var clickedButton:String?
                 var canDoubleClick=false
+                var scrolled=false,heldPageKey=false
                 var final:String?
                 var prefixForCheck=""
                 func record(_ part:String) {
@@ -915,9 +942,19 @@ extension AgentJournal:AgentHistory {}
                                 else {final = command.text.isEmpty ? "Done" : command.text}
                                 continue
                             }
-                            // A click can replace the page without changing the
-                            // window or focus lease. Allow the second half of a
-                            // double-click, never another target on this picture.
+                            // The viewport can move while the window and focus
+                            // stay unchanged. Allow a sequence of page keys,
+                            // then require a new picture before another target.
+                            let movesPage=command.kind == .scroll ||
+                                ((command.kind == .press || command.kind == .hold) &&
+                                 ["pageup","pagedown","home","end"].contains(command.name))
+                            if scrolled && !movesPage && ![.wait,.sleep,.release,.inspect].contains(command.kind) {
+                                results.append("The page scrolled. Use the new picture and fresh controls for the next action.")
+                                inspecting=true
+                                break
+                            }
+                            // A click can replace the page too. Allow only
+                            // the second half of a genuine double-click.
                             if command.kind == .sleep || command.kind == .wait {
                                 canDoubleClick=false
                             } else if let button=clickedButton,command.kind != .release,command.kind != .inspect {
@@ -1040,9 +1077,14 @@ extension AgentJournal:AgentHistory {}
                                 if command.kind == .hold {
                                     let prefix=AgentPolicy.targetsPointer(command) ? "mouse.":"key."
                                     held.insert(prefix+command.name)
+                                    if movesPage {heldPageKey=true}
                                 }
-                                let endedGesture = command.kind == .release && held.contains(where:{$0.hasPrefix("mouse.")})
-                                if command.kind == .release {held.removeAll();canDoubleClick=false}
+                                if movesPage {scrolled=true}
+                                // A held navigation key can change the viewport
+                                // until key-up. Verify only after its release.
+                                let endedGesture = command.kind == .release &&
+                                    (heldPageKey || held.contains(where:{$0.hasPrefix("mouse.")}))
+                                if command.kind == .release {held.removeAll();heldPageKey=false;canDoubleClick=false}
                                 if let evidence=AgentEvidence(command:command,observation:&observation,pointer:position,
                                                               uncertain:unconfirmed,endedGesture:endedGesture,goal:goal) {
                                     checkpoint.evidence=evidence

@@ -267,29 +267,75 @@ struct AgentEvidence:Sendable {
     }
 
     static func matchesPlacement(_ raw:String,goal:String,app:String)->Bool {
-        guard var words=NativeShortcut.words(goal) else {return false}
-        let verbs=["move","put","place","position","fit","tile","snap","resize","make"]
-        if let first=words.first,verbs.contains(first) {words.removeFirst()}
-        // Qualifying a request by app is valid only for the observed
-        // recipient. "Chrome tab" must never resize a different app.
-        let appName=app.lowercased().split(separator:" ").map(String.init)
-        if let noun=words.firstIndex(where:{$0=="window" || $0=="tab"}) {
-            let prefix=words[..<noun]
-            if !appName.isEmpty && prefix.suffix(appName.count).elementsEqual(appName) {
-                words.removeSubrange((noun-appName.count)..<noun)
-            } else if appName==["google","chrome"],prefix.last=="chrome" {
-                words.remove(at:noun-1)
-            }
+        guard let words=NativeShortcut.words(goal) else {return false}
+        return placement(words,app:app)?.rawValue==raw
+    }
+
+    /// A planner can resolve "move this" from context. Direct execution
+    /// needs an explicit window or a self-contained tiling instruction.
+    static func placement(_ tokens:[String],app:String,direct:Bool=false)->WindowPlacement? {
+        guard let verb=tokens.first else {return nil}
+        var words=tokens[...]
+        let tiling=verb=="snap" || verb=="tile"
+        let center=verb=="center" || verb=="centre"
+        let fill=["fill","maximize","maximise"].contains(verb)
+        if tiling || center || fill || ["move","put","place","position","fit","resize","make"].contains(verb) {
+            words=words.dropFirst()
+        } else if direct && verb != "window" {return nil}
+
+        // Parse the subject before the destination. Removing "window"
+        // anywhere in the sentence misreads "move this to the top left
+        // corner of the window" as a request to move the window itself.
+        func consume(_ options:String...)->Bool {
+            guard let first=words.first,options.contains(first) else {return false}
+            words=words.dropFirst()
+            return true
         }
-        let filler:Set<String> = ["this","the","it","my","current","active","window","tab","to","on","in","of","screen","display"]
-        let parts=words.filter{!filler.contains($0)}.joined(separator:" ").replacingOccurrences(of:"-",with:" ")
-        let direction=raw.replacingOccurrences(of:"-",with:" ")
-        if parts=="half",words.contains("screen") || words.contains("display") {return raw=="left"}
-        switch raw {
-        case "center":return ["center","centre","middle"].contains(parts)
-        case "fill":return ["fill","maximize","maximise"].contains(parts)
-        case "left","right","top","bottom":return [direction,direction+" half",direction+" side"].contains(parts)
-        default:return [direction,direction+" corner",direction+" quarter"].contains(parts)
+        let subject=words.first
+        let article=consume("the","this","my","it")
+        let modifier=consume("active","current")
+        let appName=app.lowercased().split(separator:" ").map(String.init)
+        let named:Bool
+        if !appName.isEmpty && words.starts(with:appName) {
+            words=words.dropFirst(appName.count)
+            named=true
+        } else {named=appName==["google","chrome"] && consume("chrome")}
+        let tab=consume("tab")
+        let window=tab || consume("window")
+        if !window {
+            guard !modifier,!named else {return nil}
+            if fill && consume("screen","display") {return words.isEmpty ? .fill:nil}
+            guard !direct || (tiling && !article) else {return nil}
+            if article && subject != "it" && subject != "this" {return nil}
+        } else if subject=="it" {return nil}
+        if center || fill {
+            guard words.isEmpty,!tab else {return nil}
+            return center ? .center:.fill
+        }
+
+        if consume("take") {_=consume("up")}
+        else {_=consume("to","on","in")}
+        _=consume("the")
+        // Match the whole destination. "Right display" means a monitor,
+        // whereas "right half of the display" means a region on this one.
+        let hasDisplay=words.last=="screen" || words.last=="display"
+        if hasDisplay {
+            words=words.dropLast()
+            if words.last=="the" {words=words.dropLast()}
+            if words.last=="of" || words.last=="on" {words=words.dropLast()}
+            else if words.last != "half" && words.last != "quarter" {return nil}
+        }
+        let suffix=words.last ?? ""
+        if tab && (!hasDisplay || !["half","quarter"].contains(suffix)) {return nil}
+        if words.elementsEqual(["half"]) {return hasDisplay ? .left:nil}
+        if ["half","side","corner","quarter"].contains(suffix) {words=words.dropLast()}
+        let direction=words.joined(separator:"-")
+        if ["centre","middle"].contains(direction) {return .center}
+        guard let value=WindowPlacement(rawValue:direction) else {return nil}
+        switch value {
+        case .center,.fill:return direction==suffix ? value:nil
+        case .left,.right,.top,.bottom:return ["corner","quarter"].contains(suffix) ? nil:value
+        default:return ["side","half"].contains(suffix) ? nil:value
         }
     }
 
