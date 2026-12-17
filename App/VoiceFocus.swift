@@ -7,6 +7,9 @@ struct VoiceFocus {
     private let owner:VoiceReference?
     private(set) var guest=false
     private(set) var reference:VoiceReference?
+    // One corroborating vector from a different accepted final. Never
+    // persisted, averaged into the reference or updated by a tentative match.
+    private var corroboration:VoiceVector?
     init(_ saved:VoiceReference? = nil, guest:Bool = false) {
         owner=saved?.enrolled == true ? saved : nil
         self.guest=guest && owner != nil
@@ -18,6 +21,7 @@ struct VoiceFocus {
     mutating func setGuest(_ enabled:Bool)->Bool {
         guard let owner,enabled != guest else {return false}
         guest=enabled
+        corroboration=nil
         reference=enabled ? nil : owner
         return true
     }
@@ -34,7 +38,10 @@ struct VoiceFocus {
         if let reference {
             switch reference.compare(features) {
             case .accepted:break
-            case .mixed:return .multipleSpeakers
+            case .mixed:
+                guard !guest,!reference.enrolled,let corroboration,
+                      VoiceReference.clearSessionMatch(features,to:reference.center),
+                      VoiceReference.clearSessionMatch(features,to:corroboration) else {return .multipleSpeakers}
             case .different:return .otherSpeaker
             case .unclear:return spoken.plan == .cancel ? .pass : .unclearSpeaker
             }
@@ -57,13 +64,25 @@ struct VoiceFocus {
         }
     }
     mutating func learn(_ words:String,features:VoiceFeatures?) -> Bool {
-        guard reference==nil,let features,Self.canLearn(SpokenInstruction(words),features) else {return false}
+        if let reference {
+            // The first reference stays fixed. Never learn from a guest,
+            // a preview, a short fragment, or the recovery path itself.
+            if !guest,!reference.enrolled,corroboration==nil,let features,
+               Self.canLearn(SpokenInstruction(words),features),
+               features.whole != reference.center,
+               VoiceReference.clearSessionMatch(features,to:reference.center) {
+                corroboration=features.whole
+            }
+            return false
+        }
+        guard let features,Self.canLearn(SpokenInstruction(words),features) else {return false}
         reference=VoiceReference(center:features.whole,enrolled:false)
         return true
     }
     mutating func changeInput() {
         // Changing microphones in the same guest session isn't permission
         // to let a different person take over.
+        corroboration=nil
         if !guest && reference?.enrolled != true {reference=nil}
     }
 }

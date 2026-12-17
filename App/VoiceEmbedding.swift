@@ -154,8 +154,19 @@ struct VoiceReference:Sendable {
     let center:VoiceVector
     let enrolled:Bool
     private static let enrollmentFloor:Float = 0.35
+    private static let clearMatch:Float = 0.44
+    private static let minimumAgreement:Float = 0.21
     enum Verdict:String,Sendable,Equatable {
         case accepted, different, mixed, unclear
+    }
+
+    /// A second clear request can corroborate the original session voice.
+    /// Check the full request and both ends against the same fixed reference.
+    static func clearSessionMatch(_ clip:VoiceFeatures?,to reference:VoiceVector)->Bool {
+        guard let clip,clip.seconds>=1.25,let a=clip.leading,let b=clip.trailing,
+              let consistency=clip.consistency,consistency>=minimumAgreement else {return false}
+        return clip.whole.similarity(reference)>=clearMatch &&
+            a.similarity(reference)>=clearMatch && b.similarity(reference)>=clearMatch
     }
 
     func compare(_ clip:VoiceFeatures?) -> Verdict {
@@ -165,18 +176,18 @@ struct VoiceReference:Sendable {
             // Keep the whole-turn and average owner score requirements.
             // Neither end may fall below the agreement required at enrollment.
             guard enrolled,let a=clip.leading,let b=clip.trailing,
-                  clip.whole.similarity(center)>=0.44 else {return .mixed}
+                  clip.whole.similarity(center)>=Self.clearMatch else {return .mixed}
             let first=a.similarity(center),last=b.similarity(center)
             guard min(first,last)>=Self.enrollmentFloor,(first+last)/2>=0.40 else {return .mixed}
             return .accepted
         }
         if let a=clip.leading,let b=clip.trailing,
-           min(a.similarity(center),b.similarity(center)) < 0.21 {return .different}
+           min(a.similarity(center),b.similarity(center)) < Self.minimumAgreement {return .different}
         let threshold:Float
         switch clip.seconds {
         case ..<0.8:threshold=0.325
         case ..<1.35:threshold=enrolled ? 0.40 : 0.35
-        default:threshold=enrolled ? 0.44 : 0.40
+        default:threshold=enrolled ? Self.clearMatch : 0.40
         }
         return clip.whole.similarity(center)>=threshold ? .accepted : .different
     }

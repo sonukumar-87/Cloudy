@@ -38,7 +38,7 @@ Tap your open shortcut to show the composer. Hold for at least 200 ms, wait for 
 
 ## Using voice for several tasks
 
-If the level bars move but no task starts, stop listening and wait for the main bar to be idle. Then open **Cloudy → Recent Activity…**. Cloudy hides this menu item during live listening and active desktop work. Voice entries can show **No clear words**, **Voice didn’t match**, **Voices overlapped** or **Not sure it was for me**. They contain status and counts for this session and omit your words and screenshots.
+If the level bars move but no task starts, stop listening and wait for the main bar to be idle. Then open **Cloudy → Recent Activity…**. Cloudy hides this menu item during live listening and active desktop work. Voice entries can show **No clear words**, **Voice didn’t match**, **Voice match uncertain** or **Not sure it was for me**. They contain status and counts for this session and omit your words and screenshots.
 
 1. Tap the mic once and look for the moving level bars. If you pause after “Cloudy, click”, finish the request with a target like “the blue button”. Cloudy now tracks each phrase by where it starts and ends in the microphone stream. A delayed caption for an earlier phrase should leave the next phrase active. Speak normally. Cloudy uses one recognition source per turn. A partial caption can hold an action while you finish speaking. Only a final caption starts a task. A later server transcript cannot cancel or restart that task.
 2. “Open Notes and…” keeps the sentence open. “And win the match” can update a running goal. Say “After this, open Notes” to save the next task quietly. One task controls the desktop at a time. Independent window agents can keep working in other apps.
@@ -78,7 +78,9 @@ A complete short command can end after 295 ms of quiet. Dictation, an unfinished
 
 **If the mic seems quiet**, watch the level bars as you speak. If they stay flat, check the input device and the input level in macOS Sound settings. If the bars move and no words appear, stop listening and check **Settings → Voice → Listen with**. For **Automatic** or **Apple Speech**, also check **Preferred language**. The input level alone cannot tell who spoke.
 
-If a final caption fails the speaker check, Cloudy can show “Voice didn’t match” or “Voices overlapped”. An empty turn can show “Didn’t catch that”. A stalled live input gets a reconnect attempt on the same device. A deliberate pause in speech should leave the session listening.
+If you see **Voice match uncertain**, Cloudy couldn’t confidently match the whole request to one speaker. This can happen when your tone changes, even if you’re alone. Move closer to the microphone and try again as soon as the bar says **Listening**. You only need to say “Cloudy” if **Require “Cloudy” before requests** is on.
+
+**Voice didn’t match** means the speaker check failed. **Didn’t catch that** means Cloudy got no clear words. If input stalls, Cloudy tries to reconnect to the same microphone.
 
 If Cloudy shows **Missed part. Repeat the request.**, say the whole request again. You can start with “Cloudy” right away. When Cloudy asks a question, a missed answer leaves the question open for another try. You can switch between typing, holding the shortcut and hands-free voice. Say “Cancel” to clear the pending action.
 
@@ -102,7 +104,9 @@ For the best separation, stop listening, open **Settings → Voice → Learn my 
 
 If someone else is using this Mac, choose **Settings → Voice → Guest for one session** after saving your voice. Or open the cloud between tasks and enable **Guest for this session**. The first clear guest instruction sets the temporary reference. Stopping listening restores the saved reference. A speaker change clears the short conversation context.
 
-Without setup, Cloudy uses the first clear, complete instruction long enough to compare as its reference for that microphone session. Someone else can be first. End and restart listening if the wrong voice was picked. Changing devices clears a temporary reference. A saved reference remains available.
+Without setup, Cloudy uses the first clear, complete instruction long enough to compare as its reference for that microphone session. Someone else can be first. End and restart listening if the wrong voice was picked.
+
+After another clear request from the same speaker, Cloudy can use both voice samples to check a change in tone. It keeps only the comparison values in memory for that microphone session. Both ends of the next request and the whole request must match both samples for this to work. Changing devices clears the temporary values. A saved voice remains available.
 
 Voice matching and intent are separate. A local language check can ignore questions or remarks addressed to a colleague. It works best in English. If two people could say the same command, turn on **Require “Cloudy” before requests** and say “Cloudy, open the new tab.” This also helps when you’re giving another person instructions. You can still say “Stop listening” to turn the mic off. The filter can miss short phrases and cannot reliably separate voices speaking over one another. It is unsuitable for authentication.
 

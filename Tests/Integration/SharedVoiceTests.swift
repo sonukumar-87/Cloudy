@@ -278,18 +278,20 @@ import Testing
         #expect(voice.reception?("Cloudy open a tab", false).accept == true)
     }
 
-    @Test func changingToneStillNeedsAnEnrolledMatchAtBothEndsAndAcrossTheTurn() {
-        // Independent unit vectors with known similarities to the saved voice.
+    private func turn(_ a:Float, _ b:Float, _ whole:Float) -> VoiceFeatures {
+        // Independent unit vectors with known similarities to the reference voice.
         func view(_ score:Float, _ axis:Int) -> VoiceVector {
             var values = [Float](repeating: 0, count: 256)
             values[0] = score
             values[axis] = sqrt(1 - score * score)
             return VoiceVector(values)!
         }
-        func turn(_ a:Float, _ b:Float, _ whole:Float) -> VoiceFeatures {
-            .init(whole:view(whole,3),leading:view(a,1),trailing:view(b,2),seconds:2)
-        }
-        let same = turn(0.37,0.52,0.58)
+        return .init(whole:view(whole,3),leading:view(a,1),trailing:view(b,2),seconds:2)
+    }
+    private var variableTone: VoiceFeatures { turn(0.37,0.52,0.58) }
+
+    @Test func changingToneStillNeedsAnEnrolledMatchAtBothEndsAndAcrossTheTurn() {
+        let same = variableTone
         #expect((same.consistency ?? 1) < 0.32)
         #expect(owner.compare(same) == .accepted)
         #expect(owner.compare(turn(0.52,0.37,0.58)) == .accepted)
@@ -311,6 +313,94 @@ import Testing
         voice.receiveCaption("Open a new tab",final:true,features:same)
         #expect(delivered == ["Open a new tab"])
         #expect(session.voiceSharing == .owner(store.profile))
+    }
+
+    @Test func changingToneNeedsTwoClearRequestsAndAgreementAtBothEnds() throws {
+        let request="Open a new tab"
+        var focus=VoiceFocus()
+        let varied=turn(0.51,0.49,0.62)
+        func verdict(_ sample:VoiceFeatures)->VoiceFocus.Result {
+            focus.assess(request,features:sample,personal:false)
+        }
+        #expect((varied.consistency ?? 1)<0.32)
+        #expect(verdict(varied) == .multipleSpeakers)
+        let uncertain=focus.learn(request,features:varied)
+        let first=focus.learn(request,features:features(0))
+        #expect(!uncertain && first && verdict(varied) == .multipleSpeakers)
+        var values=[Float](repeating:0,count:256)
+        values[0]=0.96; values[4]=0.28
+        let v=try #require(VoiceVector(values))
+        let clear=VoiceFeatures(whole:v,leading:v,trailing:v,seconds:1.6)
+        _=focus.learn("I told him to open Notes",features:clear)
+        _=focus.learn(request,features:features(0))
+        _=focus.learn(request,features:features(1))
+        _=focus.learn(request,features:varied)
+        #expect(verdict(varied) == .multipleSpeakers)
+        #expect(verdict(clear) == .pass)
+        let changed=focus.learn("Open Notes",features:clear)
+        #expect(!changed && focus.reference?.center == vector(0))
+        #expect(verdict(varied) == .pass)
+        #expect(verdict(turn(0.49,0.51,0.62)) == .pass)
+        // First reference alone agrees, the corroborating one does not.
+        #expect(verdict(turn(0.451,0.60,0.80)) == .multipleSpeakers)
+        #expect(verdict(turn(0.61,0.43,0.88)) == .multipleSpeakers)
+        #expect(verdict(turn(0.51,0.49,0.43)) == .multipleSpeakers)
+        #expect(verdict(turn(0.45,0.45,0.80)) == .multipleSpeakers)
+        let brief=VoiceFeatures(whole:varied.whole,leading:varied.leading,trailing:varied.trailing,seconds:1.01)
+        #expect(verdict(brief) == .multipleSpeakers)
+        #expect(focus.assess(request,features:varied,personal:true) == .conversation)
+        #expect(verdict(features(1)) == .otherSpeaker)
+        focus.changeInput()
+        _=focus.learn(request,features:features(0))
+        #expect(verdict(varied) == .multipleSpeakers)
+        var guest=VoiceFocus(owner,guest:true)
+        _=guest.learn(request,features:features(0))
+        _=guest.learn("Open Notes",features:clear)
+        #expect(guest.assess(request,features:varied,personal:false) == .multipleSpeakers)
+    }
+
+    @Test func immediateRetryClearsUncertainSessionVoiceWithoutWakeName() async throws {
+        let store = SettingsStore(defaults: Defaults())
+        try #require(!store.enabled("addressVoice"))
+        _ = store.set("effectSound","0")
+        _ = store.set("spokenStatus","0")
+        let session = ComposerSession()
+        session.injectedWorld = SimulatedDesktop()
+        session.canRecord = { true }
+        var actions = [InstantCommand]()
+        session.runInstant = { action in actions.append(action); return .init("Done") }
+        let voice = listen(session,store,saved:false)
+        defer { session.unbindLiveVoice() }
+
+        // Learn one session voice before connecting the simulated shortcut handler.
+        voice.receiveCaption("Open a new tab",final:true,features:features(0))
+        try #require(session.voiceFocusTitle == "Session voice")
+        var accepted = [String]()
+        voice.onWords = { [weak voice] turn,text in
+            accepted.append(text)
+            session.acceptLocalFinal(text,turn:turn,store:store,accepted:voice?.acceptedDirective)
+        }
+        let words = "Reset the zoom"
+        voice.receiveCaption(words,final:false,features:features(0))
+        try #require(session.speaking && session.liveText == words)
+        voice.receiveCaption(words,final:true,features:variableTone)
+        try #require(accepted.isEmpty && session.controlHint == "Voice match uncertain. Try again.")
+        #expect(session.activity.entries.first?.state.rawValue == "Voice match uncertain")
+        #expect(session.liveText.isEmpty && !session.speaking && session.listeningStatus == "Listening")
+
+        // Retry before yielding so the hint timer cannot clear the miss for us.
+        voice.receiveCaption(words,final:false,features:features(0))
+        #expect(session.speaking && session.liveText == words && accepted.isEmpty)
+        voice.receiveCaption(words,final:true,features:features(0))
+        #expect(accepted == [words] && session.controlHint == nil)
+        #expect(session.liveText.isEmpty && !session.speaking)
+        await session.waitForTask()
+        #expect(actions == [.shortcut(.resetZoom)])
+        #expect(session.autoAsk && session.mode == .recording && session.queuedSpeech.isEmpty)
+        #expect(session.listeningStatus == "Listening" && session.controlHint == nil)
+        session.expireControlHint()
+        #expect(session.controlHint == nil)
+        #expect(!session.activity.entries.contains { $0.state == .nameRequired })
     }
 
     @Test func ordinaryShortcutsReachTheComposerWithoutRequiringAnAddress() {
