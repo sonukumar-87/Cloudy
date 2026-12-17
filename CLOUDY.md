@@ -122,7 +122,9 @@ A moving level bar means the mic is receiving sound. **Voice didn’t match** me
 
 If someone else is using this Mac, choose **Settings → Voice → Guest for one session** after saving your voice. Or open the cloud between tasks and enable **Guest for this session**. The first clear guest instruction sets the temporary reference. Stopping listening restores the saved reference. A speaker change clears the short conversation context.
 
-Without setup, Cloudy uses the first clear, complete instruction long enough to compare as its reference for that microphone session. Someone else can be first. End and restart listening if the wrong voice was picked.
+Without setup, Cloudy uses the first clear, complete instruction long enough to compare as its reference for that microphone session. Someone else can be first. In Preview 3, end and restart listening if the wrong voice was picked.
+
+**Development build.** If the mic level moves but you see **Voice didn’t match**, wait for the current task to finish. Open the cloud or **Settings → Voice** and click **Relearn voice**. Say a clear request in your normal voice. This clears the temporary speaker match and recent conversation while keeping the microphone open. The button is only available for an automatic session voice. Saved voices and guest sessions use their own controls.
 
 After another clear request from the same speaker, Cloudy can use both voice samples to check a change in tone. It keeps only the comparison values in memory for that microphone session. Both ends of the next request and the whole request must match both samples for this to work. Changing devices clears the temporary values. A saved voice remains available.
 

@@ -164,6 +164,50 @@ import Testing
         #expect(!automatic.setGuest(true))
     }
 
+    @Test func onlyAnIdleSessionCanRelearnAndTheNextSpeakerIsBoundOnce() async {
+        let store=SettingsStore(defaults:Defaults())
+        let session=ComposerSession()
+        let voice=listen(session,store,saved:false)
+        defer {session.unbindLiveVoice()}
+        var accepted=[String]()
+        voice.onWords={_,words in accepted.append(words)}
+        #expect(!session.relearnVoice(profile:store.profile))
+        voice.receiveCaption("Open Notes",final:true,features:features(0))
+        #expect(session.hasTemporaryVoice)
+        voice.receiveCaption("Open Calendar",final:true,features:features(1))
+        #expect(accepted==["Open Notes"])
+        #expect(!session.relearnVoice(profile:UUID()))
+        session.draft="Unsaved"
+        #expect(!session.relearnVoice(profile:store.profile))
+        session.draft=""
+        voice.enqueueCaption("Old pending request",final:true,audio:nil)
+        #expect(session.relearnVoice(profile:store.profile))
+        await voice.waitForCaptions()
+        #expect(session.autoAsk && !session.hasTemporaryVoice && !voice.hasTemporaryVoice)
+        #expect(!session.relearnVoice(profile:store.profile))
+        voice.receiveCaption("Open Calendar",final:true,features:features(1))
+        voice.receiveCaption("Open Notes",final:true,features:features(0))
+        #expect(accepted==["Open Notes","Open Calendar"])
+        #expect(session.hasTemporaryVoice && voice.hasTemporaryVoice)
+        session.unbindLiveVoice()
+        #expect(!session.hasTemporaryVoice)
+    }
+
+    @Test func explicitVoiceChoicesCannotBeClearedByRelearning() {
+        let store=SettingsStore(defaults:Defaults())
+        let session=ComposerSession()
+        let voice=listen(session,store)
+        defer {session.unbindLiveVoice()}
+        voice.onWords={_,_ in}
+        #expect(!session.hasTemporaryVoice && !voice.forgetTemporaryVoice())
+        #expect(!session.relearnVoice(profile:store.profile))
+        #expect(session.setLiveGuest(true,profile:store.profile))
+        voice.receiveCaption("Open Notes",final:true,features:features(1))
+        #expect(!session.hasTemporaryVoice && !voice.forgetTemporaryVoice())
+        #expect(!session.relearnVoice(profile:store.profile))
+        #expect(session.voiceSharing == .guest(store.profile))
+    }
+
     @Test func firstRequestMustPassBothSpeakerAndAddressPolicy() {
         let store = SettingsStore(defaults: Defaults())
         #expect(store.set("addressVoice", "1"))

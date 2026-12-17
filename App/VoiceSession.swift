@@ -704,6 +704,21 @@ struct SpeechLevels {
         focusChanged(focus.description)
         MicTrace.shared.event(focus.reference == nil ? "speaker_automatic" : "speaker_saved")
     }
+    var hasTemporaryVoice:Bool {
+        !done && !explicitlyAddressed && !focus.guest && focus.reference?.enrolled == false
+    }
+    /// The user can correct a session lock without reopening the device,
+    /// reloading Parakeet, or changing a saved speaker or guest assignment.
+    func forgetTemporaryVoice()->Bool {
+        guard hasTemporaryVoice,!hearing,!holding,activity.idle else {return false}
+        retirePendingSpeech()
+        focus.changeInput()
+        continuity.reset()
+        signalBackground=false
+        focusChanged(focus.description)
+        MicTrace.shared.event("session_voice_reset")
+        return true
+    }
     // The input device stays attached across a manual Stop. Revoke work
     // already queued for speaker checks and decoder callbacks that still
     // belong to audio submitted before that stop. Sample clocks restart

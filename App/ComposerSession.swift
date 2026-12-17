@@ -185,6 +185,7 @@ import Observation
     var meter = 0.0
     private(set) var inputTitle = "Default microphone"
     private(set) var voiceFocusTitle = "Listening for your first request"
+    private(set) var hasTemporaryVoice=false
     /// A one-shot choice in this composer, never a preference. A live
     /// switch is offered only after the current profile's saved voice loaded.
     enum VoiceSharing:Equatable {
@@ -530,6 +531,23 @@ import Observation
     func canSwitchGuest(profile:UUID)->Bool {
         voiceSharing.live(for:profile) && mode == .recording && autoAsk && !preparingVoice &&
         speakerHandoffIdle && draft.isEmpty && handsFree != nil
+    }
+    func canRelearnVoice(profile:UUID)->Bool {
+        hasTemporaryVoice && liveInput?.profile==profile && voiceSharing == .off &&
+        mode == .recording && autoAsk && !preparingVoice && heldKey==nil && heldRelease==nil &&
+        !speaking && speakerHandoffIdle && draft.isEmpty && unfinished==nil && !pendingQuestion
+    }
+    @discardableResult func relearnVoice(profile:UUID)->Bool {
+        guard canRelearnVoice(profile:profile),let input=handsFree else {return false}
+        guard input.forgetTemporaryVoice(),handsFree === input else {
+            signalControl("Wait for a pause and try again.")
+            return false
+        }
+        clearSpeakerContext()
+        clearVoiceMiss()
+        finishOption=nil
+        signalControl("Say one clear request to set the session voice.")
+        return true
     }
     @discardableResult func setLiveGuest(_ enabled:Bool,profile:UUID)->Bool {
         guard canSwitchGuest(profile:profile),let input=handsFree,
@@ -1964,7 +1982,11 @@ import Observation
             guard (hub?.route.context ?? store.profile)==context else {voiceFailure(reason);return}
             inputRecoveryFailed(input,permission:checkAccess(access),reason:reason)
         }
-        input.focusChanged = { [weak self] title in self?.voiceFocusTitle=title }
+        input.focusChanged = { [weak self,weak input] title in
+            guard let self,let input,handsFree === input else {return}
+            voiceFocusTitle=title
+            hasTemporaryVoice=input.hasTemporaryVoice
+        }
         input.configureFocus(reference,guest:guest)
         input.onDisplay = { [weak self,weak input] status,text,hearing in
             guard let self,let input,handsFree === input else { return }
@@ -1997,6 +2019,7 @@ import Observation
         liveInput=nil
         autoAsk=false
         voiceFocusTitle="Listening for your first request"
+        hasTemporaryVoice=false
     }
     @discardableResult private func openHandsFree(_ sample:VoiceSample,store:SettingsStore,prepared:VoiceCaption? = nil,reference:VoiceReference? = nil,buffered:VoicePacketBuffer? = nil,generated:Bool = false,
             expected:@escaping (String)->Bool = {_ in true},allowed:@escaping (String)->Bool = {_ in true}) -> VoiceSession {

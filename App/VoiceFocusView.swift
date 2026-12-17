@@ -26,6 +26,10 @@ struct VoiceFocusView: View {
                         row(session.voiceFocusTitle) { EmptyView() }
                         GuestVoiceControl(session: session, profile: profile, live: true)
                     }
+                } else if session.hasTemporaryVoice {
+                    row("Using a session voice. Relearn between tasks if Cloudy picked up the wrong person.") {
+                        RelearnVoiceControl(session:session,profile:profile)
+                    }
                 } else if session.voiceSharing == .next(profile) {
                     row("Guest selected for the next listening session.") {
                         Button("Cancel guest") { session.setNextGuest(false, profile: profile) }
@@ -282,5 +286,21 @@ struct GuestVoiceControl: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+@MainActor
+struct RelearnVoiceControl: View {
+    let session: ComposerSession
+    let profile: UUID
+    var body: some View {
+        Button("Relearn voice") {
+            session.relearnVoice(profile:profile)
+        }
+        .buttonStyle(.borderless)
+        .disabled(!session.canRelearnVoice(profile:profile))
+        .font(.callout.weight(.medium))
+        .help("Between tasks, clear the temporary voice and recent conversation. Your next clear request sets the voice for this session.")
+        .accessibilityIdentifier("voiceFocus.relearn")
     }
 }
