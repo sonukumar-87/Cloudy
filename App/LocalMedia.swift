@@ -3,6 +3,9 @@ import AppKit
 import SwiftUI
 import AVFAudio
 import AVFoundation
+#if CLOUDY_RUST_AUDIO
+import CloudyPCM
+#endif
 
 /// Cloudy's two original, short sine chimes, synthesized in memory.
 @MainActor final class LocalMedia {
@@ -193,12 +196,22 @@ final class VoiceSample: @unchecked Sendable {
             guard !ended else { return false }
             let n = min(Int(buffer.frameLength), max(0, Int(rate) * (rolling ? 3 : 45) - pcm.count))
             if rolling && n < Int(buffer.frameLength) { overrun = true }
+            #if CLOUDY_RUST_AUDIO
+            // Optional native kernel. Account for the existing unsent prefix.
+            let base=pcm.count
+            pcm.append(contentsOf:repeatElement(Int16.zero,count:n))
+            let power:Double=pcm.withUnsafeMutableBufferPointer { output in
+                guard n>0,let address=output.baseAddress else {return 0}
+                return cloudy_pcm(input,address.advanced(by:base),n)
+            }
+            #else
             var power: Double = 0
             for i in 0..<n {
                 let value = input[i].isFinite ? max(-1, min(1, input[i])) : 0
                 pcm.append(Int16(value * 32767).littleEndian)
                 power += Double(value * value)
             }
+            #endif
             volume = min(1, sqrt(power / Double(max(n,1))) * 12)
             // Notify the consumer on the first block, then about every 50 ms.
             return n > 0 && (sent == 0 || pcm.count - sent >= Int(rate)/20)
