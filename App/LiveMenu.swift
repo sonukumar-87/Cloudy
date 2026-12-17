@@ -360,9 +360,8 @@ enum LiveMenu {
         return nil
     }
 
-    /// Answer a shortcut question from the focused application's menu.
-    /// No key or AX action is dispatched, even for an unchecked command.
-    static func shortcutAnswer(_ goal:String,catalog:[Item],pid:pid_t,app:String)->String? {
+    /// Share the same question grammar with the eager capture decision.
+    static func shortcutTitle(_ goal:String)->String? {
         guard let query=NativeShortcut.words(goal) else {return nil}
         let prefixes=[["what","is","the"],["what's","the"],["what’s","the"],["show","me","the"],["show"],[]]
         var words=query
@@ -371,7 +370,13 @@ enum LiveMenu {
         guard words.starts(with:["shortcut","for"]),words.count>2 else {return nil}
         words.removeFirst(2)
         if words.first=="the" {words.removeFirst()}
-        let title=words.joined(separator:" ")
+        return words.isEmpty ? nil : words.joined(separator:" ")
+    }
+
+    /// Answer a shortcut question from the focused application's menu.
+    /// No key or AX action is dispatched, even for an unchecked command.
+    static func shortcutAnswer(_ goal:String,catalog:[Item],pid:pid_t,app:String)->String? {
+        guard let title=shortcutTitle(goal) else {return nil}
         guard let id=direct(title,catalog:catalog,offered:catalog,pid:pid,app:app,lookup:true) else {return nil}
         let item=catalog[id-1]
         guard let key=item.keyLabel,LogRedactor.clean(item.route)==item.route else {return nil}

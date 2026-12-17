@@ -119,6 +119,25 @@ struct AgentFrame:Sendable {
         try Task.checkCancellation()
         return lease
     }
+    /// The menu-only path never arms DesktopInput. Retain its permission
+    /// requirements and use the same protected-focus and keyboard-owner checks.
+    static func shortcutOwner() async throws -> (app:String,lease:FocusLease) {
+        try Task.checkCancellation()
+        func permitted() -> Bool {
+            CGPreflightScreenCaptureAccess() && AXIsProcessTrusted() &&
+                CGPreflightListenEventAccess() && CGPreflightPostEventAccess()
+        }
+        guard permitted() else {throw AgentFailure.permissions}
+        let app=try checkedTarget(await DesktopFocus.observationTarget())
+        guard app.isActive else {throw AgentFailure.stale}
+        let lease=try await readLease(app.processIdentifier)
+        let current=try checkedTarget(await DesktopFocus.observationTarget())
+        guard permitted() else {throw AgentFailure.permissions}
+        guard app.isActive,!app.isTerminated,current.processIdentifier==lease.pid else {
+            throw AgentFailure.stale
+        }
+        return (app.localizedName ?? "Active application",lease)
+    }
     func validateObservation(_ frame:AgentFrame) async throws {
         let pid = frame.ax.lease.pid
         let current = try await Self.readLease(pid)

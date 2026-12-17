@@ -53,7 +53,7 @@ enum AgentPolicy {
     }
 }
 
-@MainActor final class AgentDesktop:AgentWorld {
+@MainActor final class AgentDesktop:ShortcutMenuWorld {
     private let capture:AgentCapture
     private var motionContext:DesktopMotion?
     func includeMotion() {motionContext=DesktopMotion()}
@@ -78,7 +78,15 @@ enum AgentPolicy {
     func startObservation(_ request:String) {
         capture.longest = 1024
         capture.menuGoal=request
-        capture.prepare()
+        // A shortcut question may finish from the menu alone. A miss still
+        // obtains a full, fresh observation through capture.next().
+        if LiveMenu.shortcutTitle(request)==nil {capture.prepare()}
+    }
+    func shortcutOwner() async throws -> (app:String,lease:FocusLease) {
+        try await AgentCapture.shortcutOwner()
+    }
+    func shortcutCatalog(pid:pid_t,goal:String) async -> LiveMenu.Catalog {
+        await LiveMenu.scan(pid:pid,goal:goal)
     }
     func rankMenus(for query:String) {capture.menuGoal=query}
     func cancelPreparation() { capture.cancelPreparation() }

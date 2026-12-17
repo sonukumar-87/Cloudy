@@ -9,6 +9,12 @@ import AssistantScreenText
     var focusedControl:FocusLease {get}
 }
 
+/// A foreground menu read carries no pixels, input handle or visual evidence.
+@MainActor protocol ShortcutMenuWorld:AgentWorld {
+    func shortcutOwner() async throws -> (app:String,lease:FocusLease)
+    func shortcutCatalog(pid:pid_t,goal:String) async -> LiveMenu.Catalog
+}
+
 /// One observation and one streaming request per step. Incomplete lines never execute.
 @MainActor protocol AgentWorld:AnyObject {
     func observe() async throws -> AgentFrame
@@ -389,6 +395,31 @@ extension AgentJournal:AgentHistory {}
             verifyRevision=nil
             if isRetry {MicTrace.shared.event("retry_step",steps)}
             else if verify == nil {steps += 1}
+            // Only a new read-only question may finish without a frame.
+            // Repeats, recovery and action verification keep their normal
+            // observation and evidence checks. Never retarget a stale read.
+            if steps==1,!isRetry,verify==nil,revision==0,unresolved==nil,!checkpoint.hasProgress,
+               checkpoint.additions.isEmpty,checkpoint.repeatingTarget==nil,
+               checkpoint.interruptedContext==nil,checkpoint.evidence==nil,
+               !checkpoint.acted,!checkpoint.needsReadback,!checkpoint.partialGoal,!checkpoint.drew,
+               let menus=world as? any ShortcutMenuWorld,LiveMenu.shortcutTitle(request) != nil {
+                let owner=try await menus.shortcutOwner()
+                try check()
+                let catalog=await menus.shortcutCatalog(pid:owner.lease.pid,goal:request)
+                try check()
+                let current=try await menus.shortcutOwner()
+                try check()
+                guard owner==current else {throw AgentFailure.stale}
+                if !pausedForVoice,revision==observingRevision,catalog.complete,!catalog.timedOut,
+                   let answer=LiveMenu.shortcutAnswer(request,catalog:catalog.items,pid:owner.lease.pid,app:owner.app) {
+                    firstRecipient=owner.lease
+                    checkpoint.lastApplication=owner.app
+                    try history?.finish(true)
+                    succeeded=true
+                    return Result(answer:answer,steps:steps,calls:calls,drew:drew,operations:operations,verification:nil,outcome:.answer)
+                }
+                try await awaitSilence()
+            }
             // Launch/selection warmups expire during idle periods. Overlap
             // transport startup with a permitted foreground observation only.
             // Injected worlds and local-only routes never launch a real CLI.
@@ -453,7 +484,7 @@ extension AgentJournal:AgentHistory {}
                         try world.validate(frame)
                         try history?.finish(true)
                         succeeded=true
-                        return Result(answer:answer,steps:steps,calls:calls,drew:drew,operations:operations,verification:nil)
+                        return Result(answer:answer,steps:steps,calls:calls,drew:drew,operations:operations,verification:nil,outcome:.answer)
                     }
                 }
                 let menuText=search != nil && frame.offeredMenus.isEmpty
