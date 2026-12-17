@@ -245,7 +245,9 @@ Built by [Sonu Kumar](https://www.linkedin.com/in/sonu-k-99a860354/). Inspired b
 
 **MIT OR Apache-2.0** · Copyright © 2026 Sonu Kumar
 
-Choose either license for Cloudy’s original software and technical documentation. The Cloudy name, mascot, artwork, screenshots, demo film, music and recordings are outside this grant. Third-party components keep their own terms and notices in `THIRD_PARTY.md`.
+Choose either license for Cloudy’s original software and technical documentation. Open **MIT** or **Apache-2.0** in the GitHub sidebar, or expand the full text below. The entry called **License** explains what the two options cover.
+
+The Cloudy name, mascot, artwork, screenshots, demo film, music and recordings are outside this grant. Third-party components keep their own terms and notices in `THIRD_PARTY.md`.
 
 <details>
 <summary><strong>MIT License</strong> · Read the full text here</summary>
