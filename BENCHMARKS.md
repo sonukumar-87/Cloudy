@@ -4,6 +4,32 @@
 
 **How long until the first click?** In a simulated two-step task, local Qwen took a median **75 ms** to press Next. We launched the app five times and warmed the planner before timing each task. In an earlier separate Codex check, GPT-6.1 Terra took **2,054 ms** in one run. Both reached Finish. These timings start with the task in hand. They exclude speaking and transcription.
 
+## How fast is Codex with just the button labels?
+
+Cloudy asked each model to pick one of three controls by letter. Each got the same three targets, Properties, Guides and Comments. We rotated both the correct letter and the model order. All nine choices were right.
+
+| Codex model | Median to first text | Median to completed choice |
+| --- | ---: | ---: |
+| GPT-6.1 Terra | 3,156 ms | 3,241 ms |
+| GPT-6 Luna | 3,297 ms | 3,335 ms |
+| GPT-6.2 Sol | 3,343 ms | 3,401 ms |
+
+These [nine text-only trials](benchmarks/codex-labels.csv) used Cloudy’s signed-in Codex adapter, CLI 0.178.0-alpha.5, standard speed and low reasoning. Each request used a fresh process with a 400 ms head start. That lead time is excluded. The timer includes any remaining setup, network and service time. It excludes voice, capture, clicking and verification. Three trials per model give a rough latency check. They cannot establish a general speed ranking or predict API latency.
+
+For a unique, directly actionable button, Cloudy can often skip model choice entirely. A grounded choice between labels can omit the image sent to Codex. A screen-relative target may still require a frame.
+
+## Does the chess engine need to start every move?
+
+Cloudy reads Apple Chess squares through Accessibility and runs Stockfish 19 locally when available. We timed planning from a prepared board to a proposed move. Reusing the verified engine within a game leaves more time for the opponent and the interface.
+
+| Pace | Restart each move | Reuse within a game |
+| --- | ---: | ---: |
+| Faster | 189 ms | 60 ms |
+| Normal | 267 ms | 140 ms |
+| Slower | 403 ms | 280 ms |
+
+The [72 measurements](benchmarks/stockfish-moves.csv) come from optimized builds. Each pace cycled through four synthetic positions three times, with identical search budgets before and after. The table shows the median of the 11 moves after the first in each run. No screen images were used. Reading the live board, input events, animation and the opponent’s turn are outside the timer.
+
 ## When does a screenshot help?
 
 We asked two local models to pick one of three labeled buttons. For example, “Click the Show Details button” had one exact match alongside Show Grid and Show Rulers. Each model received the same labels and instructions twice, once with a matching 1024 × 640 JPEG and once without it.
