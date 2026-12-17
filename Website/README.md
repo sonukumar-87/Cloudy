@@ -18,7 +18,7 @@ The preview is ad hoc signed and hasn’t been notarized by Apple. Gatekeeper re
 
 This 50-second animation (1080p60) combines sample documents and Cloudy views with staged controls, a prepared chess position and edited timing. It illustrates the workflow. See [benchmarks](../BENCHMARKS.md) for measured performance. The animation and edit use Blender, the narration is AI-generated in VoiceStudio, and the instrumental is “It’s Love” by Michael Ramir C. from Mixkit.
 
-The player waits for a click, pauses on return to the comic and offers replay when the film ends. The [English captions](assets/four-moves.en.vtt) contain 23 cues, including music. A copy in `comic.js` supports browsers that block local subtitle files.
+The player waits for a click, pauses on return to the comic and offers replay when the film ends. The [English captions](assets/four-moves.en.vtt) contain 22 cues, including music. A copy in `comic.js` supports browsers that block local subtitle files.
 
 ## Files
 
