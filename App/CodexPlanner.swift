@@ -554,10 +554,17 @@ struct CodexExchange {
         if commands && !messageEnded && waitForItem {return nil}
         let part = String(decoding:text.utf8.dropFirst(emitted).prefix(end-emitted),as:UTF8.self)
         if commands && !messageEnded {
+            let priorCount = sentLines.count
             for line in part.split(whereSeparator:\.isNewline) {
-                if sentLines.count >= 80 || !sentLines.insert(String(line)).inserted {
+                guard sentLines.count < 80 else {waitForItem = true; return nil}
+                if !sentLines.insert(String(line)).inserted {
                     waitForItem = true
-                    return nil
+                    // Treat a coalesced repeat like one arriving in a later
+                    // delta. Only LF (including CRLF) ends a complete command.
+                    let prefix = part[..<line.startIndex]
+                    guard sentLines.count > priorCount, prefix.utf8.last == 10 else {return nil}
+                    emitted += prefix.utf8.count
+                    return String(prefix)
                 }
             }
         }

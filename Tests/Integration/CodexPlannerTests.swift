@@ -364,6 +364,85 @@ import AssistantCore
         #expect(wire.takeOutput() == nil)
     }
 
+    @Test func repeatedKeyStreamsTheSamePrefixInOneOrSplitDeltas() throws {
+        let key = "press right\n"
+        for chunks in [[key + key], [key, key], ["press ri", "ght\npress ", "right\n"]] {
+            var wire = try active(commands:true)
+            _ = try wire.receive(item())
+            var early = [String]()
+            for part in chunks {
+                _ = try wire.receive(chunk(part))
+                if let output = wire.takeOutput() { early.append(output) }
+            }
+            #expect(early == [key])
+            #expect(wire.takeOutput() == nil)
+            _ = try wire.receive(chunk("inspect\n"))
+            #expect(wire.takeOutput() == nil)
+            let answer = key + key + "inspect\n"
+            _ = try wire.receive(item(answer))
+            #expect(wire.takeOutput() == key + "inspect\n")
+            _ = try wire.receive(item(answer))
+            #expect(wire.takeOutput() == nil)
+            _ = try wire.receive(completed)
+            #expect(wire.done && wire.text == answer)
+            #expect(wire.takeOutput() == nil)
+        }
+    }
+
+    @Test func repeatOfEarlierDeltaKeepsExactUTF8AndCRLFBoundaries() throws {
+        var wire = try active(commands:true)
+        _ = try wire.receive(item())
+        let first = "press right\n"
+        _ = try wire.receive(chunk(first))
+        #expect(wire.takeOutput() == first)
+        let prefix = "text café 🌤️\r\npress left\r\n"
+        let held = "press right\r\ninspect"
+        _ = try wire.receive(chunk("text café 🌤️\r"))
+        #expect(wire.takeOutput() == nil)
+        _ = try wire.receive(chunk("\npress left\r\npress right\r\nins"))
+        let output = wire.takeOutput()
+        let early = try #require(output)
+        #expect(early.utf8.elementsEqual(prefix.utf8))
+        #expect(wire.takeOutput() == nil)
+        let answer = first + prefix + held
+        _ = try wire.receive(item(answer))
+        #expect(wire.takeOutput() == held + "\n")
+        _ = try wire.receive(completed)
+        #expect(wire.text.utf8.elementsEqual(answer.utf8))
+        #expect(wire.takeOutput() == nil)
+    }
+
+    @Test func replayOrCorrectionCannotReleaseAnyHeldCommands() throws {
+        let key = "press right\n"
+        let prefix = "text caf\u{e9}\n" + key
+        var original = try active(commands:true)
+        _ = try original.receive(item())
+        _ = try original.receive(chunk(prefix + key + "inspect\n"))
+        #expect(original.takeOutput() == prefix)
+        // A shorter replay, an edit to the held suffix and a byte change
+        // to the emitted prefix all contradict the original deltas.
+        for correction in [prefix, prefix + "press left\ninspect\n", "text cafe\u{301}\n" + key + key + "inspect\n"] {
+            var wire = original
+            #expect(throws:CodexFailure.incompatible) { _ = try wire.receive(item(correction)) }
+            #expect(wire.takeOutput() == nil && !wire.done)
+            #expect(throws:CodexFailure.incompatible) { _ = try wire.receive(completed) }
+        }
+        #expect(throws:CodexFailure.interrupted) { _ = try original.receive(completed) }
+        #expect(original.takeOutput() == nil)
+    }
+
+    @Test func repeatedLineCannotPromoteBareCRorBypassTheLineLimit() throws {
+        let oversized = (1...81).map { "press #\($0)\n" }.joined()
+        for answer in ["press a\rpress a\n", "press a\u{2028}press a\n", oversized] {
+            var wire = try active(commands:true)
+            _ = try wire.receive(item())
+            _ = try wire.receive(chunk(answer))
+            #expect(wire.takeOutput() == nil)
+            _ = try wire.receive(item(answer))
+            #expect(wire.takeOutput() == answer)
+        }
+    }
+
     @Test func partialCommandNeverBecomesReadyOnFailureAndPlainTextStaysExact() throws {
         var broken = try active(commands:true)
         _ = try broken.receive(item())
