@@ -192,9 +192,23 @@ struct AgentFrame:Sendable {
     }
     func prepare(after delay:Duration = .zero) {
         cancelPreparation()
-        pending = Task { [weak self] in
-            if delay > .zero { try await Task.sleep(for:delay) }
+        pending = Self.schedule(after:delay) { [weak self] in
             guard let self else {throw CancellationError()}
+            return try await sample()
+        }
+    }
+    static func schedule(after delay:Duration,
+                         now:@escaping @MainActor () -> ContinuousClock.Instant = { .now },
+                         sleepUntil:@escaping @MainActor (ContinuousClock.Instant) async throws -> Void = {
+                             try await Task.sleep(until:$0,clock:.continuous)
+                         },
+                         sample:@escaping @MainActor () async throws -> AgentFrame) -> Task<AgentFrame,Error> {
+        // The display can settle while this task is queued on the main actor.
+        let deadline = now().advanced(by:delay)
+        return Task {
+            try Task.checkCancellation()
+            if now() < deadline { try await sleepUntil(deadline) }
+            try Task.checkCancellation()
             return try await sample()
         }
     }
@@ -245,7 +259,9 @@ struct AgentFrame:Sendable {
         try Task.checkCancellation()
         let fps = settings.value("fpsMode") == "Fixed" ? Int(settings.value("fps")) ?? 10 : 60
         if let lastTick {
-            try await Task.sleep(until:lastTick.advanced(by:.milliseconds(1000/max(1,min(60,fps)))),clock:.continuous)
+            let deadline = lastTick.advanced(by:.milliseconds(1000/max(1,min(60,fps))))
+            if ContinuousClock.Instant.now < deadline { try await Task.sleep(until:deadline,clock:.continuous) }
+            try Task.checkCancellation()
         }
         guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else { throw AgentFailure.permissions }
         let application = try Self.checkedTarget(await DesktopFocus.observationTarget())

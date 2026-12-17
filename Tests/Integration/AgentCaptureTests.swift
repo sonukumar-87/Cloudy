@@ -6,6 +6,37 @@ import AssistantControl
 @testable import DesktopAssistant
 
 struct AgentCaptureTests {
+    @MainActor @Test func preparationCountsTimeQueuedOnMainActorTowardsSettling() async throws {
+        for (delay,queued,remaining) in [(35,0,35),(35,20,15),(17,17,0),(17,40,0),(0,0,0)] {
+            let world = SimulatedDesktop()
+            let requested = ContinuousClock.Instant.now
+            var now = requested
+            var waits = [Duration]()
+            let pending = AgentCapture.schedule(after:.milliseconds(delay),now:{now},sleepUntil:{ deadline in
+                waits.append(now.duration(to:deadline))
+                now = deadline
+            },sample:world.observe)
+            // No suspension yet, so the queued main-actor task hasn't started.
+            now = requested.advanced(by:.milliseconds(queued))
+            _ = try await pending.value
+            let expected:[Duration] = remaining == 0 ? [] : [.milliseconds(remaining)]
+            #expect(waits == expected)
+            #expect(world.frames == 1)
+        }
+    }
+
+    @MainActor @Test func cancelledPreparationDoesNotSampleAfterDeadline() async throws {
+        let world = SimulatedDesktop()
+        var now = ContinuousClock.Instant.now
+        let pending = AgentCapture.schedule(after:.milliseconds(17),now:{now},sleepUntil:{ _ in
+            Issue.record("Cancelled preparation slept")
+        },sample:world.observe)
+        now = now.advanced(by:.milliseconds(40))
+        pending.cancel()
+        do { _ = try await pending.value; Issue.record("Cancelled preparation returned") } catch is CancellationError {}
+        #expect(world.frames == 0)
+    }
+
     @MainActor @Test func prefetchIsValidatedOnceAtConsumptionAndExpiredFramesAreReplaced() async throws {
         for (start,finish,stale,expected) in [(1.1,1.1,false,[1]),(1.1,1.3,false,[1,2]),
                                              (1.3,1.3,false,[2]),(0.9,0.9,false,[2]),(1.1,1.1,true,[1,2])] {
