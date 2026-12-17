@@ -5,7 +5,7 @@
   const scenes = [...comic.querySelectorAll('.scene')];
   const bubble = comic.querySelector('.speech span');
   const confetti = comic.querySelector('.celebrate');
-  const reader = document.querySelector('.reader');
+  const reader = document.querySelector('.intro .reader');
   const play = document.querySelector('#play');
   const motion = document.querySelector('.motion-key');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
@@ -34,6 +34,7 @@
   };
   function stop() {
     clearTimeout(timeout);
+    timeout = 0;
     next = null;
     playing = false;
     selected = -1;
@@ -67,9 +68,9 @@
     for (let i = 0; i < 23; i++) {
       const piece = document.createElement('i');
       const spread = (i - 11) * 3.7;
-      piece.style.setProperty('--x', spread + 'vw');
-      piece.style.setProperty('--end', 1.5 * spread + 'vw');
-      piece.style.setProperty('--y', -(5 + (i * 7 % 12)) + 'vh');
+      piece.style.setProperty('--x', spread + 'cqw');
+      piece.style.setProperty('--end', 1.5 * spread + 'cqw');
+      piece.style.setProperty('--y', -(5 + (i * 7 % 12)) + 'cqh');
       piece.style.setProperty('--delay', ((i * 67) % 240) + 'ms');
       piece.style.setProperty('--duration', (1200 + (i * 59) % 750) + 'ms');
       piece.style.setProperty('--color', ['#ff719c', '#91dcff', '#ffe575', '#e5b7ff'][i % 4]);
@@ -105,7 +106,8 @@
     auto=false;
     if (playing) return stop();
     setPaused(false);
-    if (comic.getBoundingClientRect().bottom > innerHeight + 24) {
+    const bounds = comic.getBoundingClientRect();
+    if (bounds.top < -24 || bounds.bottom > innerHeight + 24) {
       comic.scrollIntoView({block:'nearest',behavior:reduced.matches ? 'instant' : 'smooth'});
     }
     show(0, true);
@@ -117,7 +119,8 @@
   }));
   // Stop panel announcements when the reader moves to the Mac instructions.
   document.querySelector('.details-link').addEventListener('click', manualStop);
-  document.querySelector('#knight-shift video')?.addEventListener('play', manualStop);
+  document.querySelector('.primary').addEventListener('click', manualStop);
+  document.querySelector('#four-moves video')?.addEventListener('play', manualStop);
   motion.addEventListener('click', () => setPaused(!paused));
   document.addEventListener('keydown', event => { if (event.key === 'Escape') manualStop(); });
   document.addEventListener('visibilitychange', () => document.hidden ? suspendTimer() : resumeTimer());
@@ -125,7 +128,8 @@
   [play, motion, ...scenes].forEach(element => {element.hidden = false;});
   stop();
   if ('IntersectionObserver' in window) {
-    new IntersectionObserver(([entry])=>{
+    new IntersectionObserver(entries=>{
+      const entry = entries[entries.length - 1];
       inView=entry.isIntersecting && entry.intersectionRatio>=0.15;
       if (inView) resumeTimer(); else suspendTimer();
     },{threshold:[0,.15]}).observe(comic);
@@ -136,7 +140,7 @@
 // Local file previews cannot fetch a neighbouring text track in every browser.
 // Keep the standard track when served, and load the same cues offline by URL.
 (() => {
-  const film = document.querySelector('#knight-shift video');
+  const film = document.querySelector('#four-moves video');
   if (!film) return;
   const track = film.querySelector('track');
   const watch = document.querySelector('.watch-film');
@@ -155,8 +159,55 @@
   });
   film.addEventListener('ended', restorePoster);
   if (location.protocol === 'file:') {
-    track.src = 'data:text/vtt;charset=utf-8;base64,V0VCVlRUCgowMDowMDowMC4wMDAgLS0+IDAwOjAwOjAxLjAyMApbTXVzaWMgcmlzZXMgYXMgdGhlIGN1cnNvciB0YWtlcyBmbGlnaHQuXQoKMDA6MDA6MDEuMDcwIC0tPiAwMDowMDowMy4xMDUKV2hhdCBpZiB5b3VyIE1hYyBoYWQgYSBzZWNvbmQgY3Vyc29yPwoKMDA6MDA6MDQuMzEwIC0tPiAwMDowMDowNS44MTQKT25lIHlvdSBjb3VsZCB0YWxrIHRvLgoKMDA6MDA6MDcuNTQwIC0tPiAwMDowMDowOC45OTUKSGkhIEnigJltIENsb3VkeS4KCjAwOjAwOjA5Ljk1MCAtLT4gMDA6MDA6MTIuMzM1ClVzZSB5b3VyIENoYXRHUFQgcGxhbiwgb3IgZ28gbG9jYWwuCgowMDowMDoxMi4zNzAgLS0+IDAwOjAwOjEzLjkzMApJIGNhbiBwb2ludC4gWW91IGNsaWNrLgoKMDA6MDA6MTQuMTAwIC0tPiAwMDowMDoxNi4wNTkKT3IgSSBjYW4gd29yayBpbiB0aGUgYmFja2dyb3VuZC4KCjAwOjAwOjE2LjkzMCAtLT4gMDA6MDA6MTguNTA1ClBsYXkgY2hlc3Mgd2hpbGUgSSB3b3JrLgoKMDA6MDA6MjAuNDYwIC0tPiAwMDowMDoyMy4yODAKSeKAmWxsIGZpbmlzaCB0aGUgcG9zdGVyLiBDbG91ZHnigJlzIHBsYXlpbmcgd2hpdGUuCgowMDowMDoyNS4yNDAgLS0+IDAwOjAwOjI3LjM2MwpXYWl0LiBEaWQgeW91IGp1c3QgZ2l2ZSB1cCBteSBxdWVlbj8KCjAwOjAwOjI4Ljk2MCAtLT4gMDA6MDA6MzAuMzkwCk9oLCBJIHNlZSBpdCEKCjAwOjAwOjMxLjgyMCAtLT4gMDA6MDA6MzMuMjUwClNob3cgbWUgdGhlIG1hdGUuCgowMDowMDozMy45NTAgLS0+IDAwOjAwOjM1LjM4MApUaGUga25pZ2h0IGdpdmVzIGNoZWNrLgoKMDA6MDA6MzUuOTQwIC0tPiAwMDowMDozNy45MDAKQW5kIGhpcyBvd24gcGllY2VzIHRyYXAgdGhlIGtpbmcuCgowMDowMDozOS4yNDAgLS0+IDAwOjAwOjQwLjk4MApDaGVja21hdGUuIFBvc3RlciBkb25lLgoKMDA6MDA6NDIuMDAwIC0tPiAwMDowMDo0Ni45MDAKW0EgcnVzaCBvZiBhaXIsIHRoZW4gYSBicmlnaHQgY2hpbWUuXQoKMDA6MDA6NDcuMjEwIC0tPiAwMDowMDo0OS4wMDcKQ2xvdWR5LiBUaGluayBvdXQgbG91ZC4K';
+    track.src = 'data:text/vtt;charset=utf-8;base64,V0VCVlRUCgowMDowMDowMC4xNjcgLS0+IDAwOjAwOjAyLjAxNwpJIGxvc3QgYXQgY2hlc3MgaW4gZm91ciBtb3Zlcy4KCjAwOjAwOjAyLjExNyAtLT4gMDA6MDA6MDMuODgzCkFuZCBndWVzcyB3aG/igJlzIGhvc3RpbmcgdGhlIHJlbWF0Y2g/CgowMDowMDowNC40MTcgLS0+IDAwOjAwOjA2Ljc2NwpNZWV0IENsb3VkeSwgbXkgdm9pY2UgYXNzaXN0YW50IGZvciBNYWMuCgowMDowMDowNy4zMDAgLS0+IDAwOjAwOjA5LjM4MwpDbG91ZHksIHBsYXkgY2hlc3Mgd2hpbGUgSSB3b3JrLgoKMDA6MDA6MDkuODY3IC0tPiAwMDowMDoxMC45MTcKT29oLCBnbyBmYXN0ZXIhCgowMDowMDoxMS4zODMgLS0+IDAwOjAwOjE0LjM4MwpOb3csIEkgcHJvbWlzZWQgZXZlcnlvbmUgc25hY2tzCmZvciBmaXZlIGJ1Y2tzIGVhY2guCgowMDowMDoxNC42MzMgLS0+IDAwOjAwOjE2LjExNwpBbmQgdGhlbuKApiBJIGJvdWdodCBjb29raWVzLgoKMDA6MDA6MTYuNjMzIC0tPiAwMDowMDoxOC42MDAKQ2xvdWR5LCBwdXQgdGhpcyByZWNlaXB0CmluIGEgc3ByZWFkc2hlZXQKCjAwOjAwOjE4LjYxNyAtLT4gMDA6MDA6MTkuOTMzCmFuZCBzcGxpdCBpdCB0d2VsdmUgd2F5cy4KCjAwOjAwOjIwLjUzMyAtLT4gMDA6MDA6MjIuODUwCkhhbmcgb24uIENhbiB5b3Ugc2hvdyBtZQpob3cgeW91IGdvdCB0aGF0PwoKMDA6MDA6MjMuMzAwIC0tPiAwMDowMDoyNC40ODMKT2gsIGxvb2sgYXQgdGhhdCEKCjAwOjAwOjI0LjkxNyAtLT4gMDA6MDA6MjcuNzY3CiQ0LjUwIGVhY2guCldlIGNhbiBrZWVwIHRoZSBjb29raWVzIQoKMDA6MDA6MjguMDY3IC0tPiAwMDowMDoyOS44MTcKU28sIGFtIEkgZnJlZSBGcmlkYXkgYXQgc2l4PwoKMDA6MDA6MzAuMzY3IC0tPiAwMDowMDozMS4xODMKSSBhbSEKCjAwOjAwOjMxLjQxNyAtLT4gMDA6MDA6MzIuOTUwCk9rYXksIGRyYWZ0IHRoZSBpbnZpdGUsCgowMDowMDozMy4zMDAgLS0+IDAwOjAwOjM1LjAxNwpidXQgbWF5YmUgbGVhdmUgb3V0IHRoZSBmb3VyIG1vdmVzLgoKMDA6MDA6MzUuMzAwIC0tPiAwMDowMDozNy4yNjcKSSBydW4gQ2xvdWR5IG9mZmxpbmUgb24gbXkgTWFjLAoKMDA6MDA6MzcuNDgzIC0tPiAwMDowMDo0MC40NTAKYnV0IHlvdSBjYW4gdXNlIENvZGV4Cm9yIHlvdXIgb3duIEFQSSBrZXksIHRvby4KCjAwOjAwOjQwLjcxNyAtLT4gMDA6MDA6NDEuODgzCkl04oCZcyBmcmVlIG9uIEdpdEh1Yi4KCjAwOjAwOjQyLjQ4MyAtLT4gMDA6MDA6NDQuNjY3CltNdXNpYyBzd2VsbHNdCgowMDowMDo0NC43ODMgLS0+IDAwOjAwOjQ2LjQxNwpIZXksIENsb3VkeeKApiBvbmUgbW9yZSBnYW1lPwoKMDA6MDA6NDYuODE3IC0tPiAwMDowMDo0Ny44MTcKR28gZWFzeSBvbiBtZS4K';
   }
 
   document.querySelector('.footnote a[href="#cover"]').addEventListener('click', () => film.pause());
+})();
+
+// Every command is present as plain selectable text even without JavaScript.
+// Copying only writes the snippet from the chosen panel. It never runs it.
+(() => {
+  const snippets = document.querySelectorAll('.setup .snippet');
+  snippets.forEach(box => {
+    const code = box.querySelector('code');
+    const button = document.createElement('button');
+    button.type = 'button';
+    const label = box.closest('details').querySelector('summary').lastChild.textContent.trim();
+    button.setAttribute('aria-label', 'Copy commands for ' + label);
+    button.innerHTML = '<svg viewBox="0 0 20 20" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M4 13H2V2h11v2"/></svg><span>Copy</span>';
+    const notice = document.createElement('span');
+    notice.setAttribute('role', 'status');
+    notice.className = 'reader';
+    let timer = 0;
+    button.addEventListener('click', async () => {
+      clearTimeout(timer);
+      notice.textContent = '';
+      delete button.dataset.done;
+      const caption = button.querySelector('span');
+      try {
+        await navigator.clipboard.writeText(code.textContent);
+        notice.className = 'reader';
+        notice.textContent = 'Commands copied.';
+        button.dataset.done = 'true';
+        caption.textContent = 'Copied';
+      } catch {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        notice.className = 'copy-help';
+        notice.textContent = 'Text selected. Press ⌘C or use Copy on your device.';
+        caption.textContent = 'Selected';
+      }
+      timer = setTimeout(() => {
+        caption.textContent = 'Copy';
+        delete button.dataset.done;
+        notice.className = 'reader';
+        notice.textContent = '';
+      }, 4000);
+    });
+    box.append(button, notice);
+  });
 })();

@@ -16,6 +16,12 @@
 </p>
 
 <p align="center">
+  <a href="https://cloudy-for-mac.netlify.app/#four-moves"><img alt="Watch Four Moves, the 50-second animated demo" src="https://img.shields.io/badge/Watch_the_demo-50_seconds-ffd3a9?style=for-the-badge&amp;labelColor=25264f"></a>
+  <a href="https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.1"><img alt="Releases and Mac installer" src="https://img.shields.io/badge/Releases-Preview_1-bae8d4?style=for-the-badge&amp;labelColor=25264f"></a>
+  <a href="https://www.linkedin.com/in/sonu-k-99a860354/"><img alt="Sonu Kumar on LinkedIn" src="https://img.shields.io/badge/LinkedIn-Sonu_Kumar-bad9ff?style=for-the-badge&amp;labelColor=0a66c2"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg"><strong>Download Preview 1 for Mac (DMG)</strong></a> ·
   <a href="#install-cloudy">Install</a> ·
   <a href="CLOUDY.md">User guide</a> ·
@@ -25,7 +31,7 @@
 </p>
 
 <p align="center">
-  <a href="#how-it-works"><img src="Website/assets/cloudy-guide.webp" width="850" alt="Choose a model, say “Play chess while I work,” then keep editing a poster while Cloudy plays in Apple Chess."></a>
+  <a href="https://cloudy-for-mac.netlify.app/#four-moves"><img src="Website/assets/cloudy-guide.webp" width="850" alt="Choose a model, say “Play chess while I work,” then keep editing a poster while Cloudy plays in Apple Chess."></a>
 </p>
 
 ## Install Cloudy

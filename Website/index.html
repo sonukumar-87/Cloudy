@@ -4,8 +4,24 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fff5ec">
-  <meta name="description" content="Cloudy is a voice assistant for Mac. Give it a task, steer it mid-sentence, and let it work across up to four app windows.">
-  <title>Cloudy! · One voice. Four windows.</title>
+  <meta name="description" content="Download the Cloudy Mac preview (DMG) for Apple silicon and macOS 26 or later. Control your Mac by voice or text. Run offline after the optional local model download.">
+  <link rel="canonical" href="https://cloudy-for-mac.netlify.app/">
+  <meta property="og:site_name" content="Cloudy">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Cloudy! One voice. Four windows.">
+  <meta property="og:description" content="Ask Cloudy to help with a spreadsheet, explain a number or play a move while you work. An open-source voice assistant for Mac with a fully local mode.">
+  <meta property="og:url" content="https://cloudy-for-mac.netlify.app/">
+  <meta property="og:image" content="https://cloudy-for-mac.netlify.app/assets/cloudy-share.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta property="og:image:alt" content="Cloudy by Sonu Kumar. A comic shows a cloud working with a checklist and a calendar on a Mac.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Cloudy! One voice. Four windows.">
+  <meta name="twitter:description" content="An open-source Mac assistant. Watch the 50-second film and try the Apple silicon preview.">
+  <meta name="twitter:image" content="https://cloudy-for-mac.netlify.app/assets/cloudy-share.jpg">
+  <meta name="twitter:image:alt" content="Cloudy by Sonu Kumar. A comic shows a cloud working with a checklist and a calendar on a Mac.">
+  <title>Cloudy! · Mac preview · Download DMG</title>
   <link rel="icon" href="assets/mark.svg">
   <link rel="preload" href="assets/panels.webp" as="image">
   <link rel="stylesheet" href="cloudy.css">
@@ -15,8 +31,12 @@
   <main>
   <div class="cover" id="cover" tabindex="-1">
     <header>
-      <div class="brand"><img src="assets/mark.svg" width="48" height="38" alt="">Cloudy</div>
-      <nav aria-label="Project and creator">
+      <div class="brand"><img src="assets/mark.svg" width="48" height="38" alt=""><span>Cloudy</span></div>
+      <nav aria-label="Film, project and creator">
+        <a class="social film-link" href="#four-moves" aria-label="Watch film, Four Moves, 50 seconds">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 3q0-2 2-1l12 7q2 1 0 2L6 18q-2 1-2-1Z"/></svg>
+          Watch film<span>50s</span>
+        </a>
         <a class="social" href="https://www.linkedin.com/in/sonu-k-99a860354/" target="_blank" rel="noopener noreferrer" aria-label="Sonu on LinkedIn (opens in a new tab)">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M4 1h16a3 3 0 0 1 3 3v16a3 3 0 0 1-3 3H4a3 3 0 0 1-3-3V4a3 3 0 0 1 3-3Zm1.3 8.7h3V19h-3Zm1.5-4.9a1.75 1.75 0 1 0 0 3.5 1.75 1.75 0 1 0 0-3.5Zm3.5 4.9V19h3v-4.8c0-2.7 3.45-3.1 3.45 0V19h3v-5.6c0-4.6-4.6-4.95-6.55-2.55V9.7Z"/></svg>
           <span>LinkedIn</span>
@@ -31,7 +51,11 @@
       <h1><img src="assets/cloudy.webp" width="1774" height="887" alt="Cloudy!" fetchpriority="high"></h1>
       <p class="byline">by Sonu Kumar</p>
       <p class="tagline">One voice. Four windows.</p>
-      <a class="primary" href="https://github.com/sonukumar-87/Cloudy" target="_blank" rel="noopener noreferrer">View on GitHub</a>
+      <a class="primary" aria-describedby="mac-requirements preview-signing" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+        Download DMG
+      </a>
+      <a class="install-link" href="#get-cloudy">Unnotarized preview · <span>Install guide</span></a>
       <div class="story-links">
         <button type="button" id="play" aria-controls="comic" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10.5"/><path d="M10 8l6 4-6 4z" /></svg><span>Play comic</span>
@@ -117,7 +141,7 @@
             <path fill="#ffbfd3" d="M6 8Q1 9 2 19l3 20q1 8 9 7l8-1 10 10 1-11 19-2q6-1 5-8L54 9q-1-6-8-5Z"/>
             <path d="M13 27v3m8-11v17m8-23v25m8-19v13m8-10v4"/>
           </svg>
-          <p>Speak or type a request. Try <strong>“Put Chrome on the left half.”</strong></p>
+          <p>With Chrome in front, try <strong>“Put this window on the left half.”</strong></p>
         </li>
         <li>
           <svg viewBox="0 0 60 60" aria-hidden="true">
@@ -130,40 +154,218 @@
           <svg viewBox="0 0 60 60" aria-hidden="true">
             <g transform="rotate(7 30 30)"><circle cx="30" cy="30" r="24" fill="#ffe688"/><path d="M24 22v16m12-16v16" stroke-width="6"/></g>
           </svg>
-          <p>Say <strong>“Hold on”</strong> to pause, <strong>“Continue”</strong> to resume or <strong>“Stop”</strong> to cancel.</p>
+          <p>Say <strong>“Hold on”</strong> to pause or <strong>“Continue”</strong> to resume. <strong>“Stop everything”</strong> cancels all tasks.</p>
         </li>
       </ul>
     </div>
+    <section id="try-cloudy" class="snack" aria-labelledby="snack-title">
+      <div class="snack-copy">
+        <h2 id="snack-title">Who owes what?</h2>
+        <p>Friday night. Twelve chess players. One receipt. Pick a request to see the next move.</p>
+      </div>
+      <fieldset class="lines">
+        <legend class="reader">Try a sample voice request</legend>
+        <label>
+          <input type="radio" name="request" id="sheet" checked aria-controls="snack-result" aria-describedby="sheet-result">
+          <span>“Put this receipt in a sheet.”</span>
+        </label>
+        <label>
+          <input type="radio" name="request" id="split" aria-controls="snack-result" aria-describedby="split-result">
+          <span>“Split it twelve ways.”</span>
+        </label>
+        <label>
+          <input type="radio" name="request" id="show" aria-controls="snack-result" aria-describedby="show-result">
+          <span>“Show me how you got that.”</span>
+        </label>
+      </fieldset>
+      <figure id="snack-result">
+        <svg class="snack-art" viewBox="0 0 620 396" aria-hidden="true">
+          <defs>
+            <pattern id="snack-dots" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(20)">
+              <circle cx="2" cy="2" r="1.8" fill="#afa0ed"/>
+            </pattern>
+            <linearGradient id="snack-bg" x2=".92" y2="1">
+              <stop stop-color="#c6edff"/><stop offset="1" stop-color="#edd9ff"/>
+            </linearGradient>
+            <linearGradient id="tip" x1="0" y1=".15" x2=".4" y2=".9">
+              <stop stop-color="#f5ffff"/><stop offset=".3" stop-color="#8ceaff"/><stop offset="1" stop-color="#34b1f5"/>
+            </linearGradient>
+          </defs>
+          <rect x="10" y="9" width="609" height="385" rx="25" fill="#1b215c"/>
+          <rect x="2" y="2" width="609" height="385" rx="25" fill="url(#snack-bg)" stroke="currentColor" stroke-width="4"/>
+          <path fill="url(#snack-dots)" d="M3 247Q300 320 610 82V360Q610 386 588 386H27Q3 386 3 360Z"/>
+          <g class="slip" transform="rotate(-7 132 191)">
+            <path d="M51 62H217V319L204 310 192 319 180 310 168 319 156 310 144 319 132 310 120 319 108 310 96 319 84 310 73 319 62 310 51 319Z" fill="#30265b" opacity=".18" transform="translate(5 7)"/>
+            <path d="M51 62H217V319L204 310 192 319 180 310 168 319 156 310 144 319 132 310 120 319 108 310 96 319 84 310 73 319 62 310 51 319Z" fill="#fffcdf" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/>
+            <path d="M102 49h70v23H102z" transform="rotate(5 134 60)" fill="#ffca69" opacity=".9"/>
+            <text x="134" y="108" text-anchor="middle" font-family="Knewave, cursive" font-size="21">Corner Market</text>
+            <path d="M67 123H202M67 250H202" stroke="currentColor" stroke-dasharray="3 4" stroke-width="1.8"/>
+            <g font-size="17">
+              <text x="67" y="147">Pizza</text><text x="67" y="176">Lemonade</text>
+              <text x="67" y="205">Nachos</text><text x="67" y="234">Cookies</text>
+              <g text-anchor="end"><text x="201" y="147">24.00</text><text x="201" y="176">10.50</text><text x="201" y="205">12.00</text><text x="201" y="234">7.50</text></g>
+            </g>
+            <text x="134" y="285" text-anchor="middle" font-size="22" font-weight="600">Total  $54.00</text>
+          </g>
+          <g class="paper-grid">
+            <rect x="243" y="44" width="327" height="308" rx="17" fill="#20205d" opacity=".19" transform="translate(5 6)"/>
+            <rect x="243" y="44" width="327" height="308" rx="17" fill="#fffdfb" stroke="currentColor" stroke-width="3.3"/>
+            <g stroke="currentColor" stroke-width="1.6"><circle cx="263" cy="64" r="5" fill="#ff91ae"/><circle cx="279" cy="64" r="5" fill="#ffde77"/><circle cx="295" cy="64" r="5" fill="#95eac0"/></g>
+            <text x="423" y="71" text-anchor="middle" font-size="19" font-weight="600">Friday snacks</text>
+            <path fill="#323478" d="M244 83H568V117H244Z"/>
+            <g fill="#fff" font-size="20" font-weight="550"><text x="263" y="107">Item</text><text x="549" y="107" text-anchor="end">Cost</text></g>
+            <path class="sum-hi" fill="#b6f2da" d="M244.6 310h323.8v25q0 15.4-15.4 15.4H260q-15.4 0-15.4-15.4Z"/>
+            <path d="M244 150h325M244 182h325M244 214h325M244 246h325M244 278h325M244 310h325M435 117v233" fill="none" stroke="#d1cdeb" stroke-width="2"/>
+            <g font-size="21" font-weight="480">
+              <text x="263" y="141">Pizza</text><text x="263" y="174">Lemonade</text><text x="263" y="206">Nachos</text><text x="263" y="238">Cookies</text>
+              <g text-anchor="end"><text x="548" y="141">$24.00</text><text x="548" y="174">$10.50</text><text x="548" y="206">$12.00</text><text x="548" y="238">$7.50</text></g>
+              <g font-weight="620"><text x="263" y="270">Total</text><text x="548" y="270" text-anchor="end">$54.00</text></g>
+              <g class="sum-rows">
+                <text x="263" y="302">Players</text><text x="548" y="302" text-anchor="end">12</text>
+                <g font-weight="650"><text x="263" y="338">Each</text><text x="548" y="338" text-anchor="end">$4.50</text></g>
+              </g>
+            </g>
+          </g>
+          <g class="working-out" text-anchor="middle">
+            <text x="469" y="145" font-size="24" font-weight="600">12 players</text>
+            <text x="469" y="207" font-size="50" font-weight="600">$54 ÷ 12</text>
+            <text x="469" y="274" font-size="44" font-family="Knewave, cursive">$4.50</text>
+            <path class="pencil" d="M388 286Q450 277 555 288L433 293" pathLength="1" stroke="#eb3975" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="5"/>
+          </g>
+          <path class="pencil arc" d="M310 235C269 226 229 240 239 253S328 272 323 248Q321 237 297 234M325 240Q335 192 365 196L351 188M365 196L353 208" pathLength="1" stroke="#eb3975" stroke-width="4.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+          <g class="snack-pointer">
+            <path d="M-2-2C-2.6-1.3-2.85-.4-2.4.9L.75 11.3C1.6 14.2 5.1 14.25 5.9 11.45C7 8.62 7.31 7.8 8.62 6.94L11.45 5.9C14.32 4.97 14.18 1.65 11.3.75C.27-2.65-.27-3.5-2-2Z" transform="scale(2.4)" fill="url(#tip)" stroke="#222b63" stroke-width="1.15" stroke-linejoin="round"/>
+          </g>
+          <g class="spritz" stroke="#2c2468" stroke-width="2.7" stroke-linejoin="round" fill="#ffdf6b">
+            <path d="M559 112l-8-29 10-2zM568 115l14-29 10 9zM573 122l18-8 2 8z"/>
+          </g>
+        </svg>
+        <figcaption>
+          <span id="sheet-result">Four items from the receipt add up to <b>$54</b>.</span>
+          <span id="split-result">The new row shows <b>$4.50 each</b> for 12 players.</span>
+          <span id="show-result">Cloudy draws over the sheet. <b>The file stays as it was.</b></span>
+        </figcaption>
+      </figure>
+      <p class="snack-note">Interactive illustration · No microphone or account needed</p>
+    </section>
     <section class="in-three" aria-labelledby="steps-title">
       <h2 id="steps-title">Your first move</h2>
       <ol>
         <li><img src="assets/01-choose-a-model.webp" alt="1. Choose a model. Cloudy points to Fully local." width="1200" height="1080"><p>Use your ChatGPT plan or keep tasks on your Mac with <strong>Fully local</strong>.</p></li>
-        <li><img src="assets/02-speak-a-task.webp" alt="2. Speak a task. Cloudy listens for a chess request." width="1200" height="1080"><p>With Chess open, tap the mic and say <strong>“Play chess while I work.”</strong></p></li>
+        <li><img src="assets/02-speak-a-task.webp" alt="2. Speak a task. Cloudy listens for a chess request." width="1200" height="1080"><p>Start a computer game in Apple Chess with Stockfish installed. Say <strong>“Play chess while I work.”</strong></p></li>
         <li><img src="assets/03-keep-working.webp" alt="3. Keep working. A poster and a chess game sit side by side." width="1200" height="1080"><p>Keep editing your poster while Cloudy plays in <strong>another window</strong>.</p></li>
       </ol>
     </section>
-    <section id="knight-shift" class="film" aria-labelledby="film-title">
+    <section id="get-cloudy" class="setup" tabindex="-1" aria-labelledby="setup-title">
+      <div class="setup-art">
+        <div class="hello" aria-hidden="true">
+          <svg viewBox="0 0 300 200">
+            <path d="M10 147Q37 165 91 158M22 163Q47 175 80 170M228 32l17-19m-8 32 29-9m-22 23 15 2" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round"/>
+            <path d="m54 31 5 14 14 5-14 5-5 15-6-15-14-5 14-5Z" fill="#ffbc59" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/>
+            <path d="m258 126 4 12 11 4-11 4-4 12-4-12-11-4 11-4Z" fill="#ff92b9" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/>
+          </svg>
+          <img src="assets/mascot.png" width="1254" height="1254" loading="lazy" alt="">
+        </div>
+        <h2 id="setup-title">Get Cloudy</h2>
+        <p id="mac-requirements" class="requirements">Apple silicon · macOS 26 or later</p>
+        <a class="dmg" aria-describedby="mac-requirements preview-signing" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+          Download DMG
+        </a>
+        <p class="release-links">
+          <a class="release-notes" href="https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.1">Preview 1 release notes</a>
+          <a class="checksum" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg.sha256">SHA-256 checksum</a>
+        </p>
+        <p id="preview-signing" class="setup-note">This preview is ad hoc signed and unnotarized. Gatekeeper rejected the app in our macOS check. See <a href="https://support.apple.com/en-us/102445">Apple’s guidance</a> or build and sign Cloudy yourself using Developer notes.</p>
+      </div>
+      <div class="setup-steps">
+        <h3>Install on your Mac</h3>
+        <ol class="install-steps" role="list">
+          <li>Open the disk image and drag <b>Cloudy</b> into <b>Applications</b>.</li>
+          <li>Eject the disk image, then open <b>Cloudy</b> from <b>Applications</b>.</li>
+          <li>Keep Cloudy open for shortcuts to work in this preview.</li>
+        </ol>
+        <details>
+          <summary>How do I try Cloudy?</summary>
+          <div class="step-body">
+            <p>In Welcome, choose <b>Practice → Try an example</b> to explore without a microphone or model.</p>
+            <p>For a real request, choose a model and check <b>Welcome → Shortcuts</b>. Tap the shortcut to type or hold it to talk and release to send.</p>
+          </div>
+        </details>
+        <details>
+          <summary>What do I need to run offline?</summary>
+          <div class="step-body">
+            <p>While online, open <b>Welcome → Model → Fully local</b> and choose <b>Download Qwen and Stockfish · 1.05 GB</b>. This optional in-app download is separate from the DMG. Qwen plans tasks and Stockfish handles chess.</p>
+            <p>For offline use, keep the built-in Qwen model and on-device speech selected. Other options include a compatible server, <b>ChatGPT plan</b> through Codex or a provider API key. Hosted planners can receive requests and screen context.</p>
+          </div>
+        </details>
+        <details>
+          <summary>Which permissions do I need?</summary>
+          <div class="step-body">
+            <p>For foreground control, even when typing, open <b>Welcome → Permissions</b>. Allow <b>Screen recording</b>, <b>Accessibility</b>, <b>Control the pointer and keyboard</b> and <b>Input monitoring</b>. macOS groups pointer and keyboard control under Accessibility.</p>
+            <p>For live voice, also allow <b>Microphone</b> under <b>Welcome → Voice</b>. This preview uses Apple’s on-device speech by default.</p>
+          </div>
+        </details>
+        <details class="developer">
+          <summary>Developer notes</summary>
+          <div class="step-body">
+            <p>If macOS blocks the preview or you prefer a source build, follow the <a href="https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.1#build-on-your-mac">instructions on GitHub</a> to clone, build and sign Cloudy on your Mac.</p>
+          </div>
+        </details>
+      </div>
+    </section>
+    <span id="knight-shift" aria-hidden="true"></span>
+    <section class="film" aria-labelledby="film-title">
       <div class="film-copy">
         <p class="film-timing">Short film &nbsp; / &nbsp; 50 seconds</p>
-        <h2 id="film-title">Knight <br>Shift</h2>
-        <p>A poster to finish. A chess game to win. Watch Cloudy sacrifice a queen, then draw the winning move right on the board.</p>
-        <p class="film-note" id="production">A staged puzzle using Cloudy’s Mac interface, local chess engine and drawing tools. Animated in Blender with AI narration.</p>
+        <h2 id="film-title">Four <br>Moves</h2>
+        <p>I lost at chess in four moves. Now I’m hosting the rematch. Can Cloudy play while I work, split a grocery bill and get twelve people together on Friday?</p>
+        <p class="film-note" id="production">Cloudy’s Mac interface, sample tasks and edited timing. Animated in Blender with an AI voice. English captions available.</p>
       </div>
-      <div class="film-screen">
-        <video controls playsinline preload="none" width="1280" height="720" aria-label="Knight Shift, a Cloudy short film" aria-describedby="production" poster="assets/knight-shift.webp">
-          <source src="assets/knight-shift.mp4" type="video/mp4">
-          <track kind="captions" label="English" srclang="en" src="assets/knight-shift.en.vtt">
-          <a href="assets/knight-shift.mp4">Watch Knight Shift</a>
+      <div class="film-screen" id="four-moves" tabindex="-1" role="group" aria-labelledby="film-title">
+        <video controls playsinline preload="none" width="1920" height="1080" aria-label="Four Moves, a Cloudy short film" aria-describedby="production" poster="assets/four-moves.webp">
+          <source src="assets/four-moves.mp4" type="video/mp4">
+          <track kind="captions" label="English" srclang="en" src="assets/four-moves.en.vtt">
+          <a href="assets/four-moves.mp4">Watch Four Moves</a>
         </video>
-        <button type="button" class="watch-film" hidden aria-label="Watch Knight Shift, 50 seconds">
-          <img src="assets/knight-shift.webp" width="1280" height="720" alt="">
-          <span><svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M4 3q0-2 2-1l12 7q2 1 0 2L6 18q-2 1-2-1Z"/></svg>Watch Knight Shift</span>
+        <button type="button" class="watch-film" hidden aria-label="Watch Four Moves, 50 seconds">
+          <img src="assets/four-moves.webp" width="1920" height="1080" alt="">
+          <span><svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M4 3q0-2 2-1l12 7q2 1 0 2L6 18q-2 1-2-1Z"/></svg>Watch Four Moves</span>
         </button>
+      </div>
+    </section>
+    <section id="questions" class="answers" aria-labelledby="answers-title">
+      <h2 id="answers-title">Before you dive in</h2>
+      <div>
+        <details>
+          <summary>Do I need an API key?</summary>
+          <p>No. After setup, the built-in Qwen model can run on your Mac. If you already use the Codex CLI with ChatGPT, pick <b>ChatGPT plan</b> for planning. You can also bring your own provider key. Hosted speech has its own billing.</p>
+        </details>
+        <details>
+          <summary>What stays on my Mac?</summary>
+          <p>Pick <b>Fully local</b> with the built-in model, on-device dictation and a system voice to keep the AI work here. Codex and other hosted planners can receive requests and screen context. <b>Private</b> limits screen context to one chosen window. Speech has a separate setting.</p>
+        </details>
+        <details>
+          <summary>Can I keep using my mouse?</summary>
+          <p>Yes, for supported <b>Background</b> jobs. Keep the target window open on this desktop. Separate apps can run up to four jobs. Two tabs in the same browser process share one slot. In <b>Guide</b>, Cloudy points and you click.</p>
+        </details>
+        <details>
+          <summary>How do I stop it?</summary>
+          <p>Choose <b>Stop</b> from the Cloudy menu. With Input Monitoring enabled, press <kbd>Esc</kbd> twice within a second to stop all tasks.</p>
+        </details>
+        <details>
+          <summary>Can I connect another agent?</summary>
+          <p>Share one window with a trusted MCP client. That client can read its contents, act on its controls and send results to its own provider. Turn sharing off when you’re finished.</p>
+        </details>
+        <div class="learn">
+          <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/BENCHMARKS.md">Benchmarks</a>
+          <a href="https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.1/tools/WindowMCP">MCP setup</a>
+        </div>
       </div>
     </section>
     <footer class="footnote">
       <p><img src="assets/mark.svg" width="36" height="28" alt="">Apple silicon <span aria-hidden="true">·</span> macOS 26 or later</p>
-      <a href="https://github.com/sonukumar-87/Cloudy#build-on-your-mac" target="_blank" rel="noopener noreferrer">Mac setup guide
+      <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/CLOUDY.md" target="_blank" rel="noopener noreferrer">User guide
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 4M5 4h11v11"/></svg>
         <span class="reader"> (opens in a new tab)</span>
       </a>
