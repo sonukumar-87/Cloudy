@@ -69,6 +69,46 @@ struct WindowWorkspaceTests {
         await #expect(throws: CancellationError.self) { _ = try await pending.value }
     }
 
+    @MainActor @Test func menuOwnerProbesLeaveTheMainThreadForBothBudgets() async {
+        for recovering in [false, true] {
+            await #expect(throws: Failure.stale) {
+                _ = try await WindowWorkspaceAX.probeMenuRecipient(pid: 42, recovering: recovering) { pid, timeout, discovering in
+                    #expect(!Thread.isMainThread)
+                    #expect(pid == 42 && discovering == !recovering)
+                    #expect(timeout == (recovering ? 0.08 : 0.025))
+                    throw Failure.stale
+                }
+            }
+        }
+    }
+
+    @MainActor @Test func cancellationInsideAnyMenuOwnerProbeStopsDiscovery() async {
+        for stop in 1...4 {
+            await Task { @MainActor in
+                var probes = 0, scans = 0
+                @MainActor func owner() async -> Int? {
+                    probes += 1
+                    await Task.yield()
+                    if probes == stop { withUnsafeCurrentTask { $0?.cancel() } }
+                    return 42
+                }
+                let lookup = await WindowMenuSurface.MenuInventory<Int>(recipient: owner, read: {
+                    scans += 1
+                    return .init(items: [], complete: false, bindings: [], timedOut: true)
+                })
+                let menu = await lookup?.menu(for: 42, matches: { _ in false }, recipient: owner, read: {
+                    scans += 1
+                    let item = LiveMenu.Item(pid: 42, indices: [2, 1], path: ["View", "Panel"],
+                                             binding: nil, checked: false, identity: 14, enabled: true)
+                    return .init(items: [item], complete: true, bindings: [])
+                })
+                #expect(probes == stop && scans == stop / 2)
+                #expect((lookup == nil) == (stop <= 2))
+                #expect(menu?.isEmpty != false)
+            }.value
+        }
+    }
+
     @Test func aDelayedWindowGetsItsOwnReadBudgetAndRecoversAfterAFullScan() throws {
         var slow = WindowWorkspaceAX.ReadBudget()
         var other = WindowWorkspaceAX.ReadBudget()

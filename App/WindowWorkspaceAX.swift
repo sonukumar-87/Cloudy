@@ -96,8 +96,23 @@ actor WindowWorkspaceAX {
     // Only discovery may distinguish a busy process from a stale recipient.
     // Input delivery always fails shut, even on a transient timeout.
     struct MenuReadTimeout: Error {}
-    @MainActor static func menuRecipient(pid: pid_t, timeout: Float = 0.08,
-                                         discovering: Bool = false) throws -> Handle {
+
+    // Keep the final recipient checks synchronous with menu delivery.
+    @MainActor static func menuRecipient(pid: pid_t) throws -> Handle {
+        try readMenuRecipient(pid: pid, timeout: 0.08, discovering: false)
+    }
+
+    // A busy app must not stall other windows on the main actor. Only the
+    // new handle crosses back. No previously observed AX object is shared.
+    @concurrent nonisolated static func probeMenuRecipient(
+        pid: pid_t, recovering: Bool = false,
+        read: @Sendable (pid_t, Float, Bool) throws -> sending Handle = readMenuRecipient
+    ) async throws -> sending Handle {
+        try read(pid, recovering ? 0.08 : 0.025, !recovering)
+    }
+
+    private nonisolated static func readMenuRecipient(pid: pid_t, timeout: Float,
+                                                       discovering: Bool) throws -> sending Handle {
         try Task.checkCancellation()
         guard pid > 0 else { throw Failure.stale }
         guard AXIsProcessTrusted() else { throw Failure.permissions }

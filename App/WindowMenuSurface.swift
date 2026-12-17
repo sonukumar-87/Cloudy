@@ -89,33 +89,41 @@ import QuartzCore
         return try await driver.readWindow(.pressVerification)
     }
 
-    // Keep AX handles on the main actor while the menu scan overlaps the
+    // Compare handles on the main actor while the menu scan overlaps the
     // snapshot. Both ends of the scan must agree with the selected window.
     @MainActor final class MenuInventory<Recipient: Equatable> {
         private let owner: Recipient?
         private let catalog: LiveMenu.Catalog?
 
+        private static func checkedRecipient(_ read: @MainActor () async throws -> Recipient?) async throws -> Recipient? {
+            try Task.checkCancellation()
+            let recipient = try await read()
+            try Task.checkCancellation()
+            return recipient
+        }
+
         // A nil inventory means a definitive failure, including a document
         // switch. A nil catalog inside a valid inventory means a timed-out
         // owner check. Keep the first handle if one was already observed.
-        init?(recipient: @MainActor () throws -> Recipient?,
+        init?(recipient: @MainActor () async throws -> Recipient?,
               read: @MainActor () async -> LiveMenu.Catalog) async {
             var initial: Recipient?
             do {
-                guard !Task.isCancelled, let before = try recipient() else { return nil }
+                guard let before = try await Self.checkedRecipient(recipient) else { return nil }
                 initial = before
                 let result = await read()
-                guard !Task.isCancelled, let after = try recipient(), after == before else { return nil }
+                guard try await Self.checkedRecipient(recipient) == before else { return nil }
                 owner = before
                 catalog = result
             } catch is WindowWorkspaceAX.MenuReadTimeout {
+                guard !Task.isCancelled else { return nil }
                 owner = initial
                 catalog = nil
             } catch { return nil }
         }
 
         func menu(for observed: Recipient?, matches: ([LiveMenu.Item]) -> Bool,
-                  recipient: @MainActor () throws -> Recipient?,
+                  recipient: @MainActor () async throws -> Recipient?,
                   read: @MainActor () async -> LiveMenu.Catalog) async -> [LiveMenu.Item] {
             guard !Task.isCancelled, let observed, owner == nil || owner == observed else { return [] }
             if let catalog {
@@ -124,9 +132,9 @@ import QuartzCore
             // Discovery overlapped the native snapshot. Retry once after it
             // settles and bracket the entire replacement with the pinned
             // recipient. Never combine rows from two different observations.
-            guard !Task.isCancelled, (try? recipient()) == observed else { return [] }
+            guard (try? await Self.checkedRecipient(recipient)) == observed else { return [] }
             let fresh = await read()
-            guard !Task.isCancelled, (try? recipient()) == observed else { return [] }
+            guard (try? await Self.checkedRecipient(recipient)) == observed else { return [] }
             return fresh.items
         }
     }
@@ -134,7 +142,7 @@ import QuartzCore
     private func read(terms:String,native:Bool) async throws ->WindowSample {
         let pid=target.pid
         async let inventory = MenuInventory<WindowWorkspaceAX.Handle>(recipient: {
-            try WindowWorkspaceAX.menuRecipient(pid: pid, timeout: 0.025, discovering: true)
+            try await WindowWorkspaceAX.probeMenuRecipient(pid: pid)
         }, read: {
             await LiveMenu.scan(pid: pid, goal: terms)
         })
@@ -148,7 +156,7 @@ import QuartzCore
             if terms.isEmpty { return !items.isEmpty }
             return !LiveMenu.choices(items.filter(\.backgroundEligible), pid: pid, goal: terms).isEmpty
         }, recipient: {
-            try WindowWorkspaceAX.menuRecipient(pid: pid)
+            try await WindowWorkspaceAX.probeMenuRecipient(pid: pid, recovering: true)
         }, read: {
             await LiveMenu.scan(pid: pid, budget: .milliseconds(240), goal: terms)
         }) ?? []
