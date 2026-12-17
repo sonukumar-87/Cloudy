@@ -43,7 +43,7 @@ Hold <kbd>Control</kbd> + <kbd>Space</kbd> to speak. Release to submit, or tap t
 | Try saying | What happens |
 | --- | --- |
 | “Where do I change the font?” | In **Guide**, Cloudy points to the control. You do the clicking. |
-| “Open a new tab.” | Cloudy uses Chrome’s New Tab shortcut and checks the result when Chrome exposes tab information. |
+| “Open a new tab.” | With Chrome in front, Cloudy uses its New Tab menu item or shortcut and checks the tab strip when available. |
 | “Explain this number.” | Cloudy can mark up the screen while leaving the document untouched. |
 | “Play chess while I work.” | Start a standard game against the computer in Apple Chess with English labels and [Stockfish](docs/local-setup.md). Say “Go faster” to shorten the search or “After this, open Notes” to queue a follow-up. |
 
@@ -78,7 +78,7 @@ Choose **Automatic** or **Background**. In **Settings → Agents → MCP**, pick
 | **Fully local** | In **Welcome → Model**, download [Qwen3.5 0.8B and Stockfish](docs/local-setup.md) once (1.05 GB). Use on-device speech to work offline without an API key. |
 | **ChatGPT plan** | Sign in to the [Codex CLI](https://developers.openai.com/codex/cli/) with ChatGPT. Choose **Welcome → Model → Check again → ChatGPT plan**. Finish active tasks and stop listening to change **Settings → General → Codex model**. Choose **Account default** if a saved model is unavailable. |
 | **Local server** | Use an OpenAI-compatible server such as Ollama, LM Studio or llama.cpp. Choose **Fetch models** and check image support. |
-| **API key** | Open **Agents → Models → Other providers**. If **Local only** is on, choose **Allow hosted providers**. Select a provider. Streaming and vision support vary. Usage may cost extra. |
+| **API key** | In **Agents → Models**, choose **OpenAI API key → Use for main bar** or **Other providers → Add model…**. Allow hosted providers if prompted. Provider charges can apply. |
 
 <details>
 <summary><b>See the model picker and voice settings</b></summary>
@@ -134,7 +134,7 @@ In a separate test with live Mac windows, the development build found a named bu
 
 On one M4 Pro Mac, Cloudy took a median **104 ms** from a final text command to a verified Chrome tab change across [15 native operations](benchmarks/chrome-tab.csv). That shortcut skips model planning.
 
-Preview 1 also ran a two-step test on simulated windows. Both planners had to press Next and then Finish. The clock starts after transcription.
+In a simulated window, each Preview 1 planner received a written request to press Next and then Finish. Both planners were already warm. The timer excludes startup and speech recognition.
 
 | Planner | First accepted press | Verified finish |
 | --- | ---: | ---: |
