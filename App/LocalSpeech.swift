@@ -317,6 +317,9 @@ final class SpeechPipe:@unchecked Sendable {
         else if kind == .part {start=cut}
         process()
     }
+    private func isStale(_ item:Job)->Bool {
+        latestSignalEnd-item.range.upperBound>=rate
+    }
     private func process() {
         guard running,work==nil else {return}
         work=Task { [weak self] in
@@ -332,6 +335,11 @@ final class SpeechPipe:@unchecked Sendable {
                 }
                 while running,!Task.isCancelled,!requests.isEmpty {
                     let item=requests.removeFirst()
+                    // A packet batch can outrun this serial worker. Skip unusable
+                    // previews before they can block a final. A silent guess
+                    // is only useful while its cache entry still belongs to us.
+                    if item.kind == .preview && isStale(item) {continue}
+                    if item.kind == .early && item.preview !== preview {continue}
                     let began=DispatchTime.now().uptimeNanoseconds
                     // The serial queue also covers an in-flight preview.
                     // Empty guesses fall back to the full committed PCM.
@@ -354,7 +362,7 @@ final class SpeechPipe:@unchecked Sendable {
                     // stretch of fan noise can cross a split without
                     // producing any words. Keep learning its level.
                     if item.kind == .preview,!recognized,!prefix.contains(where:{$0.isLetter || $0.isNumber}),
-                       latestSignalEnd-item.range.upperBound<rate {
+                       !isStale(item) {
                         emptyPreview(item.range.upperBound)
                     }
                     if item.kind == .part && !recognized {missingPart=true}
@@ -373,7 +381,7 @@ final class SpeechPipe:@unchecked Sendable {
                     // Match LiveSpeechGate's one-second limit after the async
                     // decode. A stale prefix still belongs in the final, but
                     // must not update the display or hold a running task.
-                    if !final,latestSignalEnd-item.range.upperBound>=rate {continue}
+                    if !final,isStale(item) {continue}
                     if final || (item.id==id && start != nil) {
                         output(line,final,item.excerpt,item.range.upperBound)
                     }

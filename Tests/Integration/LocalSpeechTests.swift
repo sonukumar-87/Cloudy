@@ -950,6 +950,70 @@ import Testing
         #expect(cuts==[speech.count*3])
     }
 
+    @Test(arguments:[15_999,16_000])
+    func queuedPreviewChecksAgeBeforeUsingTheDecoder(_ lag:Int) async throws {
+        let calls=Mutex([Int]())
+        let decoder=LocalCaptionStream(decode:{pcm in
+            guard let pcm else {return ""}
+            calls.withLock{$0.append(pcm.count/2)}
+            return "caption"
+        })
+        let caption=VoiceCaption(engine:.parakeet,injected:decoder)
+        defer {caption.stop()}
+        var previews=[Int](),finals=[Int]()
+        caption.inSpeech={_,_ in true}
+        caption.update={_,final,_,end in
+            if final {finals.append(end ?? -1)} else {previews.append(end ?? -1)}
+        }
+        caption.start()
+        try await decoder.drain()
+        caption.beganSpeech(at:0)
+        // The pump can consume multiple packets on the main actor before
+        // the scheduled worker gets a turn. Let it run before key-up.
+        let first=8_000,end=first+lag
+        _=caption.feed(Data(count:first*2),rate:16_000)
+        caption.recoverFinal(signalEnd:first)
+        _=caption.feed(Data(count:lag*2),rate:16_000)
+        caption.recoverFinal(signalEnd:end)
+        try await decoder.drain()
+        let expected=lag<16_000 ? [first]:[]
+        #expect(calls.withLock{$0} == expected)
+        #expect(previews == expected && finals.isEmpty)
+        try await caption.releaseKey()
+        #expect(calls.withLock{$0} == expected+[end])
+        #expect(finals == [end])
+    }
+
+    @Test func resumedSpeechSkipsQueuedSilentGuess() async throws {
+        let calls=Mutex([Int]())
+        let decoder=LocalCaptionStream(decode:{pcm in
+            guard let pcm else {return ""}
+            calls.withLock{$0.append(pcm.count/2)}
+            return "caption"
+        })
+        defer {decoder.stop()}
+        var audio=CaptionAudio(),finals=[Int]()
+        decoder.output={_,final,_,end in
+            #expect(final)
+            finals.append(end)
+        }
+        decoder.prepare()
+        try await decoder.drain()
+        decoder.begin(0)
+        // 120 ms of detector activity and 220 ms of quiet queue an early
+        // guess. Activity resumes before it starts, still below 400 ms.
+        audio.append(Array(repeating:0,count:340*16))
+        decoder.advance(&audio,signalEnd:120*16)
+        audio.append(Array(repeating:0,count:10*16))
+        decoder.advance(&audio,signalEnd:audio.end)
+        try await decoder.drain()
+        #expect(calls.withLock{$0}.isEmpty)
+        decoder.advance(&audio,signalEnd:audio.end,final:true)
+        try await decoder.drain()
+        #expect(calls.withLock{$0} == [audio.end])
+        #expect(finals == [audio.end])
+    }
+
     @Test(arguments:["quiet","stale","resumed","noise","empty"])
     func keyReleaseReusesOnlyVerifiedEarlyWords(_ tail:String) async throws {
         // Drive the detector clock directly. At 340 ms the ordinary 400 ms
