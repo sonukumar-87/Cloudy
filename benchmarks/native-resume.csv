@@ -1,0 +1,15 @@
+windows,run,window,profile,first_ack_ms,second_ack_ms,both_verified_ms,model_requests,count_after_check,pointer_activity,app_switches
+2,1,Gold,local,213,478,585,0,4,True,False
+2,1,Blue,codex,227,468,590,0,4,True,False
+2,2,Gold,local,203,446,516,0,4,True,False
+2,2,Blue,codex,215,433,534,0,4,True,False
+2,3,Blue,codex,374,676,765,0,4,False,False
+2,3,Gold,local,330,647,770,0,4,False,False
+4,1,Blue,codex,309,615,740,0,4,False,False
+4,1,Rose,local,279,600,753,0,4,False,False
+4,1,Gold,local,305,607,762,0,4,False,False
+4,1,Mint,codex,292,593,773,0,4,False,False
+4,2,Blue,codex,306,601,727,0,4,False,False
+4,2,Rose,local,277,581,725,0,4,False,False
+4,2,Mint,codex,297,574,732,0,4,False,False
+4,2,Gold,local,267,584,739,0,4,False,False

@@ -1,0 +1,13 @@
+route,fixture,trial,correct,first_ms,all_ms,provider_attempts
+"Codex profile, planner disabled",wizard,1,true,14,56,0
+"Codex profile, planner disabled",wizard,2,true,4,49,0
+"Codex profile, planner disabled",wizard,3,true,4,63,0
+"Codex profile, planner disabled",wizard,4,true,5,47,0
+"Codex profile, planner disabled",wizard,5,true,4,46,0
+"Codex profile, planner disabled",wizard,6,true,4,47,0
+"Codex profile, planner disabled",wizard,7,true,5,50,0
+"Codex profile, planner disabled",wizard,8,true,5,49,0
+"Codex profile, planner disabled",wizard,9,true,4,49,0
+"Codex profile, planner disabled",wizard,10,true,4,49,0
+"Codex profile, planner disabled",wizard,11,true,4,49,0
+"Codex profile, planner disabled",wizard,12,true,4,48,0

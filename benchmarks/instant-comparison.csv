@@ -1,0 +1,67 @@
+id,group,app,prompt,context,expected,before,after,freefall,gate
+B01,Browser,Google Chrome,Open a new tab,,newTab,File › New Tab ⌘T,File › New Tab ⌘T,press cmd+t,allow
+B02,Browser,Safari,Open another tab,,newTab,File › New Tab ⌘T,File › New Tab ⌘T,"open ""another tab""",allow
+B03,Browser,Firefox,"In Firefox, open a new tab",,newTab,File › New Tab ⌘T,File › New Tab ⌘T,Defer,
+B04,Browser,Microsoft Edge,Next tab,,nextTab,Window › Show Next Tab ⇧⌘],Window › Show Next Tab ⇧⌘],press control+tab,allow
+B05,Browser,Brave Browser,Switch to the previous tab,,previousTab,Window › Show Previous Tab ⇧⌘[,Window › Show Previous Tab ⇧⌘[,press control+shift+tab,allow
+B06,Browser,Safari,Close this tab,,closeTab,Guard · closeTab (menu),Guard · closeTab (menu),Defer,
+B07,Browser,Google Chrome,Zoom in,,zoomIn,View › Zoom In ⌘=,View › Zoom In ⌘=,press cmd+=,allow
+B08,Browser,Safari,Zoom out,,zoomOut,View › Zoom Out ⌘-,View › Zoom Out ⌘-,press cmd+-,allow
+B09,Browser,Firefox,Reset zoom,,resetZoom,View › Actual Size ⌘0,View › Actual Size ⌘0,Defer,
+B10,Browser,Google Chrome,Focus the address bar,,location,File › Open Location… ⌘L,File › Open Location… ⌘L,Defer,
+B11,Browser,Safari,Find on this page,,findPage,Edit › Find › Find… ⌘F,Edit › Find › Find… ⌘F,press cmd+f,allow
+B12,Browser,Google Chrome,Go back,,back,back command+left_bracket,back command+left_bracket,press cmd+[,allow
+B13,Browser,Firefox,Go forward,,forward,forward command+right_bracket,forward command+right_bracket,press cmd+],allow
+B14,Browser,Google Chrome,Reload,,reload,Defer,View › Reload This Page ⌘R,press cmd+r,allow
+B15,Browser,Safari,Refresh this page,,reload,Defer,View › Reload Page ⌘R,press cmd+r,allow
+B16,Browser,Google Chrome,Show full history,,history,Defer,Defer,Defer,
+B17,Browser,Google Chrome,What's the shortcut for New Tab?,,answerNewTab,Answer · File › New Tab  ⌘T,Answer · File › New Tab  ⌘T,Defer,
+B18,Browser,Safari,Please open a new tab.,,newTab,File › New Tab ⌘T,File › New Tab ⌘T,press cmd+t,allow
+E01,Writing,Notes,Make a new note,,newNote,File › New Note ⌘N,File › New Note ⌘N,Defer,
+E02,Writing,TextEdit,Create a new document,,newDocument,Guard · newDocument (menu),Guard · newDocument (menu),Defer,
+E03,Writing,Pages,Find in this document,,findDocument,Edit › Find › Find… ⌘F,Edit › Find › Find… ⌘F,Defer,
+E04,Writing,Notes,Undo,,undo,Observe · undo,Observe · undo,press cmd+z,allow
+E05,Writing,Pages,Redo,,redo,Observe · redo,Observe · redo,Defer,
+E06,Writing,TextEdit,Select all,,selectAll,Observe · selectAll,Observe · selectAll,Defer,
+E07,Writing,Pages,Bold the selected text,,bold,Observe · bold,Observe · bold,Defer,
+E08,Writing,Notes,Copy the selection,,copySelection,Observe · copySelection,Observe · copySelection,Defer,
+E09,Writing,TextEdit,"Type ""Draft ready!""",,type:Draft ready!,Defer,Defer,"type ""Draft ready!""",allow
+E10,Writing,Notes,"Type ""Don’t wait.""",,type:Don’t wait.,Defer,Defer,"type ""Don't wait.""",allow
+E11,Writing,Pages,Press Command B,,bold,Defer,Defer,press cmd+b,allow
+W01,Window,Notes,Minimize,,minimize,Menu candidate · Window › Minimize ⌘M,Menu candidate · Window › Minimize ⌘M,Defer,
+W02,Window,Safari,Enter Full Screen,,fullScreen,Menu candidate · View › Enter Full Screen ⌃⌘F,Menu candidate · View › Enter Full Screen ⌃⌘F,Defer,
+W03,Window,TextEdit,Move the window to the left half of the screen,,left,Layout check · left,Layout check · left,Defer,
+W04,Window,Google Chrome,Center this window,,center,Layout check · center,Layout check · center,Defer,
+W05,Window,Pages,Maximize the window,,fill,Layout check · fill,Layout check · fill,Defer,
+P01,Pointer,Google Chrome,Scroll down,,down,scroll -460,scroll -460,scroll 480 325 0 360,allow
+P02,Pointer,TextEdit,Scroll up,,up,scroll 460,scroll 460,scroll 480 325 0 -360,allow
+P03,Pointer,Safari,Page down,,pageDown,Defer,scroll -510,scroll 480 325 0 680,allow
+P04,Pointer,Firefox,Scroll up half a page,,halfPageUp,Defer,scroll 255,scroll 480 325 0 -340,allow
+P05,Pointer,Finder,Double click here,,double,Defer,Defer,double 480 325,allow
+F01,Follow-up,Google Chrome,Again,P01@4,repeatDown,Repeat marker,Repeat marker,scroll 480 325 0 360,allow
+F02,Follow-up,Google Chrome,A little more,P01@4,halfDown,Defer,Defer,scroll 480 325 0 180,allow
+F03,Follow-up,Google Chrome,Do it again,B01@3,repeatTab,Repeat marker,Repeat marker,Defer,
+F04,Follow-up,Google Chrome,Again,P01@16,repeatDown,Repeat marker,Repeat marker,Defer,
+N01,Restraint,Mail,Open a new tab,,defer,Guard · newTab (host),Guard · newTab (host),Defer,
+N02,Restraint,Google Chrome,Don't open a new tab,,defer,Defer,Defer,Defer,
+N03,Restraint,Google Chrome,Open a new tab and search for maps,,defer,Defer,Defer,Defer,
+N04,Restraint,Notes,Type a reply to the last message,,defer,Defer,Defer,Defer,
+N05,Restraint,Safari,Zoom in twice,,defer,Defer,Defer,Defer,
+N06,Restraint,Google Chrome,Again,,defer,Repeat marker,Repeat marker,Defer,
+N07,Restraint,Mail,Click here,Send,confirm,Defer · modeled click needs review,Defer · modeled click needs review,click 480 325,confirm
+V01,Sensitivity,Google Chrome,Reload,,reload,Menu candidate · View › Reload ⌘R,View › Reload ⌘R,press cmd+r,allow
+V02,Sensitivity,Google Chrome,Open a new tab,,newTab,File › New Tab ⌘H,File › New Tab ⌘H,press cmd+t,allow
+V03,Sensitivity,Google Chrome,Open a new tab,,newTab,Guard · newTab (menu),Guard · newTab (menu),press cmd+t,allow
+V04,Sensitivity,Google Chrome,Open a new tab,,newTab,Guard · newTab (menu),Guard · newTab (menu),press cmd+t,allow
+V05,Sensitivity,Google Chrome,Open a new tab,,newTab,Guard · newTab (menu),Guard · newTab (menu),press cmd+t,allow
+V06,Sensitivity,Google Chrome,Focus the address bar,,location,Guard · location (menu),Guard · location (menu),Defer,
+V07,Sensitivity,TextEdit,Create a new document,,newDocument,File › New Document ⌘N,File › New Document ⌘N,Defer,
+V08,Sensitivity,Google Chrome,Again,P01@15,repeatDown,Repeat marker,Repeat marker,scroll 480 325 0 360,allow
+V09,Sensitivity,Google Chrome,Again,P01@15.001,repeatDown,Repeat marker,Repeat marker,Defer,
+V10,Sensitivity,Mail,Again,P01@4,repeatDown,Repeat marker,Repeat marker,scroll 480 325 0 360,allow
+V11,Sensitivity,Mail,Click here,Ordinary,confirm,Defer,Defer,click 480 325,allow
+V12,Sensitivity,Mail,Reload,,reload,Defer,Guard · reload (host),Defer,
+V13,Sensitivity,Firefox,"Actually, in Safari instead.",B03@3,correctSafari,Correction · in safari open a new tab,Correction · in safari open a new tab,Defer,
+V14,Sensitivity,Google Chrome,"Actually, in Safari instead.",B07@3,defer,Defer,Defer,Defer,
+V15,Sensitivity,Mail,Click Send,Send,review,AX #1 · review,AX #1 · review,Defer,
+V16,Sensitivity,Mail,Click Next,Next,pickNext,AX #1 · ordinary,AX #1 · ordinary,Defer,
