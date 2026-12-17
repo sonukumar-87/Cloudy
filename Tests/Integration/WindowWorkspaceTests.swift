@@ -11,18 +11,156 @@ struct WindowWorkspaceTests {
     @MainActor @Test func excludedMenusSkipDiscoveryButKeepTheWindowPicture() async throws {
         typealias Purpose = WindowWorkspace.ReadPurpose
         var reads = 0
-        for purpose in [Purpose.windowOnly, .pressVerification, .buttonLookup, .observation] {
+        for purpose in [Purpose.windowOnly, .pressVerification, .buttonLookup, .newTabLookup, .observation] {
             let before = reads
             let recipient = try await WindowWorkspace.discoverMenu(for: purpose, validate: {}, read: {
                 reads += 1
                 return 42
             })
-            let menus = purpose == .observation || purpose == .buttonLookup
+            let menus = purpose == .observation || purpose == .buttonLookup || purpose == .newTabLookup
             #expect(reads == before + (menus ? 1 : 0))
             #expect(recipient == (menus ? 42 : nil))
             #expect(purpose.needsPicture(appleChess: false) == (purpose == .observation || purpose == .windowOnly))
             #expect(purpose.needsPicture(appleChess: true) == (purpose != .pressVerification))
         }
+    }
+
+    private static let tab = LiveMenu.Item(pid: 42, indices: [2, 1], path: ["File", "New Tab"],
+                                         binding: .init("t", modifiers: 0), checked: false, identity: 14, enabled: true)
+
+    @MainActor private func tabSurface(bundle: String? = "com.google.Chrome") -> WindowMenuSurface {
+        WindowMenuSurface(.init(id: 12, pid: 42, name: "Google Chrome", bundle: bundle))
+    }
+
+    @MainActor private func tabSample(_ purpose: WindowWorkspace.ReadPurpose, complete: Bool = true) -> WindowSample {
+        let image = purpose.needsPicture(appleChess: false) ? Data([7]) : Data()
+        return WindowSample(image: image, text: "[#1] AXButton \"New Tab\" (press)", size: CGSize(width: 800, height: 600),
+                            readback: WindowReadback(complete: complete))
+    }
+
+    @MainActor @Test func firstNewTabReadUsesOnlyTheBoundMenuAndKeepsVisualRecovery() async throws {
+        for goal in ["New tab", "Open another tab in Chrome while I work"] {
+            let surface = tabSurface()
+            let batch = WindowBatch(surface: surface)
+            defer { batch.close() }
+            batch.rankMenus(for: goal)
+            var reads = [WindowWorkspace.ReadPurpose]()
+            let sample = try await surface.readWindow { terms, purpose in
+                #expect(terms == goal)
+                reads.append(purpose)
+                return (tabSample(purpose), [Self.tab])
+            }
+            #expect(reads == [.newTabLookup] && sample.image.isEmpty)
+            #expect(!batch.compactPictures && batch.needsFullPicture)
+            let plan = try #require(batch.menuPlan(for: goal))
+            let index = WindowMenuSurface.menuStart
+            #expect(try WindowPlan.parse(plan).actions == [.press(index)])
+            #expect(sample.readback.menus[index] == Self.tab.route)
+            #expect(!sample.readback.confirms([.press(index)], in: sample.readback))
+
+            // A visual retry must acquire its own picture and fresh menu.
+            let retry = try await surface.readWindow { _, purpose in
+                reads.append(purpose)
+                return (tabSample(purpose), [])
+            }
+            #expect(reads == [.newTabLookup, .observation] && !retry.image.isEmpty)
+            #expect(batch.menuPlan(for: goal) == nil && !surface.usedNativeLookup)
+        }
+    }
+
+    @MainActor @Test func missingOrAmbiguousTabMenuDiscardsTheEntireLookup() async throws {
+        let goal = "Open a new tab in Chrome"
+        let cases: [([LiveMenu.Item], Bool)] = [([], true), ([Self.tab, Self.tab], true), ([Self.tab], false)]
+        for (menu, complete) in cases {
+            let surface = tabSurface()
+            defer { surface.close() }
+            surface.focusSearch(goal)
+            var reads = [WindowWorkspace.ReadPurpose]()
+            let sample = try await surface.readWindow { _, purpose in
+                reads.append(purpose)
+                if purpose == .newTabLookup { return (tabSample(purpose, complete: complete), menu) }
+                return (tabSample(purpose), [])
+            }
+            #expect(reads == [.newTabLookup, .observation] && !sample.image.isEmpty)
+            #expect(sample.readback.menus.isEmpty && surface.menuPlan(for: goal) == nil)
+            #expect(!surface.usedNativeLookup)
+        }
+    }
+
+    @MainActor @Test func missingTabRecipientRequiresANewObservationBeforeUsingTheMenu() async throws {
+        let surface = tabSurface()
+        defer { surface.close() }
+        surface.focusSearch("New tab")
+        var reads = [WindowWorkspace.ReadPurpose]()
+        let sample = try await surface.readWindow { _, purpose in
+            reads.append(purpose)
+            let inventory = await WindowMenuSurface.MenuInventory<Int>(recipient: { 12 }, read: {
+                .init(items: [Self.tab], complete: true, bindings: [])
+            })
+            let observed: Int? = purpose == .newTabLookup ? nil : 12
+            let menu = await inventory?.menu(for: observed, matches: { _ in true }, recipient: { 12 }, read: {
+                Issue.record("A missing recipient cannot be repaired by another scan of the menu alone")
+                return .init(items: [], complete: true, bindings: [])
+            })
+            return (tabSample(purpose), menu ?? [])
+        }
+        #expect(reads == [.newTabLookup, .observation] && !sample.image.isEmpty)
+        #expect(surface.menuPlan(for: "New tab") != nil && !surface.usedNativeLookup)
+    }
+
+    @MainActor @Test func tabLookupCannotReturnAnEmptyVisualFallbackOrRetryAProtectedRead() async {
+        for failure in [Failure.capture, .blocked] {
+            let surface = tabSurface()
+            defer { surface.close() }
+            surface.focusSearch("New tab")
+            var reads = [WindowWorkspace.ReadPurpose]()
+            await #expect(throws: failure) {
+                _ = try await surface.readWindow { _, purpose in
+                    reads.append(purpose)
+                    if failure == .blocked { throw failure }
+                    return (tabSample(.newTabLookup), [])
+                }
+            }
+            #expect(reads == (failure == .blocked ? [.newTabLookup] : [.newTabLookup, .observation]))
+            #expect(surface.menuPlan(for: "New tab") == nil)
+        }
+    }
+
+    @MainActor @Test func tabLookupRequiresAnExactBrowserRequestAndApplicationMenus() async throws {
+        let chrome = "com.google.Chrome"
+        let cases: [(String, String?, Bool)] = [
+            ("Open a new tab in Safari", chrome, false), ("New tab", nil, false),
+            ("New tab", "com.apple.Notes", false), ("Close tab", chrome, false),
+            ("Open a new tab and search for maps", chrome, false), ("New tab", chrome, true)
+        ]
+        for (goal, bundle, windowOnly) in cases {
+            let surface = tabSurface(bundle: bundle)
+            defer { surface.close() }
+            if windowOnly { surface.excludeApplicationMenus() }
+            surface.focusSearch(goal)
+            var reads = [WindowWorkspace.ReadPurpose]()
+            let sample = try await surface.readWindow { _, purpose in
+                reads.append(purpose)
+                return (tabSample(purpose), [Self.tab])
+            }
+            #expect(reads == [windowOnly ? .windowOnly : .observation])
+            #expect(!sample.image.isEmpty && surface.menuPlan(for: goal) == nil)
+            if windowOnly { #expect(sample.readback.menus.isEmpty) }
+        }
+    }
+
+    @MainActor @Test func redirectedTabLookupRefreshesTheGoalBeforeFallingBack() async throws {
+        let surface = tabSurface()
+        defer { surface.close() }
+        surface.focusSearch("New tab")
+        var requests = [String]()
+        let sample = try await surface.readWindow { terms, purpose in
+            requests.append(terms)
+            if purpose == .newTabLookup { surface.focusSearch("Describe this page") }
+            return (tabSample(purpose), [Self.tab])
+        }
+        #expect(requests == ["New tab", "Describe this page"] && !sample.image.isEmpty)
+        #expect(surface.menuPlan(for: "New tab") == nil && !surface.usedNativeLookup)
     }
 
     @MainActor @Test func menuDiscoveryRevalidatesFailuresAndBoundsRetries() async throws {

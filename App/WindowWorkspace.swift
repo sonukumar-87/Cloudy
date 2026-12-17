@@ -254,11 +254,15 @@ import UniformTypeIdentifiers
     }
 
     enum ReadPurpose {
-        case observation, windowOnly, buttonLookup, pressVerification
+        case observation, windowOnly, buttonLookup, newTabLookup, pressVerification
 
-        var needsMenuRecipient: Bool { self == .observation || self == .buttonLookup }
+        var needsMenuRecipient: Bool { self == .observation || self == .buttonLookup || self == .newTabLookup }
         func needsPicture(appleChess: Bool) -> Bool {
-            self != .pressVerification && (self != .buttonLookup || appleChess)
+            switch self {
+            case .observation, .windowOnly: true
+            case .buttonLookup, .newTabLookup: appleChess
+            case .pressVerification: false
+            }
         }
     }
 

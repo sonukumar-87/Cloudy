@@ -57,29 +57,47 @@ import QuartzCore
         return Array(valid.filter{$0.binding != nil}.prefix(16))
     }
     func readWindow() async throws -> WindowSample {
+        try await readWindow(using: read(terms:purpose:))
+    }
+
+    // Each read pairs the window rows with menus from that same recipient.
+    func readWindow(using fetch: @MainActor (String, WindowWorkspace.ReadPurpose) async throws
+                    -> (WindowSample, [LiveMenu.Item])) async throws -> WindowSample {
+        @MainActor func observe(_ purpose:WindowWorkspace.ReadPurpose) async throws -> WindowSample {
+            let terms=goal
+            let (snapshot,menu)=try await fetch(terms,purpose)
+            try Task.checkCancellation()
+            if purpose == .observation && snapshot.image.isEmpty {throw WindowWorkspace.Failure.capture}
+            guard purpose.needsMenuRecipient else {return snapshot}
+            return attach(menu,to:snapshot,terms:terms)
+        }
         offered=[]
         preparedMenu=nil
         usedNativeLookup=false
         let title=nextButton
         nextButton=nil
-        if playing || windowOnly {return try await driver.readWindow(.windowOnly)}
+        if playing || windowOnly {return try await observe(.windowOnly)}
         let terms=goal
         let lookupGoal=title.map {"Press "+$0} ?? terms
-        let native = !target.appleChess && (title != nil ||
+        let newTab = firstRead && title == nil &&
+            WindowDispatch.shortcut(terms)?.plan(for:target.shortcutHost) == .newTab
+        let button = !target.appleChess && (title != nil ||
             (firstRead && driver.compactPicture && LocalWindowPlanner.canLookUpButton(terms)))
         firstRead=false
-        if native {
-            var lookup=try await read(terms:terms,native:true)
+        if newTab || button {
+            var lookup=try await observe(newTab ? .newTabLookup : .buttonLookup)
+            // A page button cannot substitute for the browser's New Tab menu.
+            // Keep the full-picture retry armed if the local plan is discarded.
             if terms==goal,lookup.squares.isEmpty,
                lookup.readback.complete,lookup.chessTurn==nil,
-               lookup.confirmButton(lookupGoal) {
+               (newTab ? menuPlan(for:terms) != nil : lookup.confirmButton(lookupGoal)) {
                 usedNativeLookup=true
                 return lookup
             }
             offered=[]
             preparedMenu=nil
         }
-        return try await read(terms:goal,native:false)
+        return try await observe(.observation)
     }
 
     func readPressEvidence() async throws -> WindowSample? {
@@ -139,14 +157,15 @@ import QuartzCore
         }
     }
 
-    private func read(terms:String,native:Bool) async throws ->WindowSample {
+    private func read(terms:String,purpose:WindowWorkspace.ReadPurpose) async throws -> (WindowSample,[LiveMenu.Item]) {
+        guard purpose.needsMenuRecipient else {return (try await driver.readWindow(purpose),[])}
         let pid=target.pid
         async let inventory = MenuInventory<WindowWorkspaceAX.Handle>(recipient: {
             try await WindowWorkspaceAX.probeMenuRecipient(pid: pid)
         }, read: {
             await LiveMenu.scan(pid: pid, goal: terms)
         })
-        let snapshot=try await driver.readWindow(native ? .buttonLookup : .observation)
+        let snapshot=try await driver.readWindow(purpose)
         let lookup = await inventory
         try Task.checkCancellation()
         let menu = await lookup?.menu(for: driver.menuRecipient, matches: { items in
@@ -160,7 +179,9 @@ import QuartzCore
         }, read: {
             await LiveMenu.scan(pid: pid, budget: .milliseconds(240), goal: terms)
         }) ?? []
-        try Task.checkCancellation()
+        return (snapshot,menu)
+    }
+    private func attach(_ menu:[LiveMenu.Item],to snapshot:WindowSample,terms:String)->WindowSample {
         guard !menu.isEmpty, terms == goal else {return snapshot}
         offered=Self.options(menu,pid:target.pid,goal:goal)
         guard !offered.isEmpty else {return snapshot}
