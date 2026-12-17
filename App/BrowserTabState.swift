@@ -40,15 +40,25 @@ struct BrowserTabState:Equatable,Sendable {
         }
     }
 
-    @concurrent static func read(pid:pid_t,budget:Duration = .milliseconds(55)) async -> Self? {
-        try? scan(pid:pid,budget:budget,mainWindow:nil)
+    // Opening and closing need the count alone. On large strips, looking
+    // for a selection can otherwise spend the entire read budget on AX calls.
+    static func selectionNeeded(for action:NativeShortcut)->Bool {
+        action == .nextTab || action == .previousTab
+    }
+    static func nativeStrip(pid:pid_t,window:Int,count:Int,action:NativeShortcut,
+                            selected:()->Int?) -> Self? {
+        Self(pid:pid,window:window,count:count,selected:selectionNeeded(for:action) ? selected():nil)
+    }
+    @concurrent static func read(pid:pid_t,for action:NativeShortcut,budget:Duration = .milliseconds(55)) async -> Self? {
+        try? scan(pid:pid,for:action,budget:budget,mainWindow:nil)
     }
 
     // Background reads run synchronously on the actor that owns the pinned
     // AX window. A known switch must stop verification even if it switches back.
-    static func scan(pid:pid_t,budget:Duration = .milliseconds(55),
+    static func scan(pid:pid_t,for action:NativeShortcut,budget:Duration = .milliseconds(55),
                      mainWindow:WindowWorkspaceAX.Handle?) throws -> Self? {
-        guard pid>0,AXIsProcessTrusted() else {return nil}
+        guard pid>0,relevant(action),AXIsProcessTrusted() else {return nil}
+        let selection=selectionNeeded(for:action)
         let until=ContinuousClock.now.advanced(by:budget)
         func values(_ element:AXUIElement,_ names:[String])->[Any]? {
             guard !Task.isCancelled,ContinuousClock.now<until,
@@ -74,37 +84,38 @@ struct BrowserTabState:Equatable,Sendable {
             guard let fields=values(item,[kAXRoleAttribute,kAXChildrenAttribute]),
                   let role=fields[0] as? String,role != "AXWebArea",role != "AXDocument" else {continue}
             if role=="AXTabGroup" {
-                let data=values(item,["AXTabs",kAXValueAttribute])
+                let data=values(item,selection ? ["AXTabs",kAXValueAttribute]:["AXTabs"])
                 let tabs=data?.first as? [AXUIElement] ?? []
                 if tabs.isEmpty {
                     // Chromium exposes AXTabButton radio children directly
                     // under AXTabGroup on macOS 26, with no AXTabs array.
                     // Never count unrelated radio controls or partial reads.
                     guard let children=fields[1] as? [AXUIElement],(1...128).contains(children.count) else {continue}
-                    var states:[Bool]=[]
+                    let names = selection ? [kAXRoleAttribute,kAXSubroleAttribute,kAXSelectedAttribute,kAXValueAttribute]
+                                          : [kAXRoleAttribute,kAXSubroleAttribute]
+                    var count=0, selected:Int?, ambiguous=false
                     for child in children {
-                        guard let row=values(child,[kAXRoleAttribute,kAXSubroleAttribute,kAXSelectedAttribute,kAXValueAttribute]) else {return nil}
+                        guard let row=values(child,names) else {return nil}
                         guard tabRole(row[0] as? String,subrole:row[1] as? String) else {continue}
-                        states.append(row[2] as? Bool==true || row[3] as? Bool==true)
+                        if selection && (row[2] as? Bool==true || row[3] as? Bool==true) {
+                            if selected != nil {ambiguous=true}
+                            selected=count
+                        }
+                        count+=1
                     }
-                    guard !states.isEmpty else {continue}
-                    let indices=states.indices.filter{states[$0]}
-                    return Self(pid:pid,window:id,count:states.count,selected:indices.count==1 ? indices[0] : nil)
+                    guard count>0 else {continue}
+                    return Self(pid:pid,window:id,count:count,selected:ambiguous ? nil:selected)
                 }
-                var selection:Int?
-                if let data,CFGetTypeID(data[1] as CFTypeRef)==AXUIElementGetTypeID() {
-                    selection=tabs.firstIndex(where:{ CFEqual($0,data[1] as CFTypeRef) })
-                }
-                if selection == nil && tabs.count<=36 {
+                return nativeStrip(pid:pid,window:id,count:tabs.count,action:action) {
+                    if let data,data.count>1,CFGetTypeID(data[1] as CFTypeRef)==AXUIElementGetTypeID(),
+                       let i=tabs.firstIndex(where:{CFEqual($0,data[1] as CFTypeRef)}) {return i}
+                    guard tabs.count<=36 else {return nil}
                     for (index,tab) in tabs.enumerated() {
                         if let status=values(tab,[kAXSelectedAttribute,kAXValueAttribute]),
-                           status[0] as? Bool == true || status[1] as? Bool == true {
-                            selection=index
-                            break
-                        }
+                           status[0] as? Bool == true || status[1] as? Bool == true {return index}
                     }
+                    return nil
                 }
-                return Self(pid:pid,window:id,count:tabs.count,selected:selection)
             }
             if let children=fields[1] as? [AXUIElement],queue.count<160 {
                 queue.append(contentsOf:children.prefix(min(60,160-queue.count)))
@@ -118,7 +129,7 @@ struct BrowserTabState:Equatable,Sendable {
     /// Retry read-only queries to tolerate a delayed tab strip. Never send a
     /// second keystroke. A possibly delivered command is not safe to replay.
     @MainActor func verify(_ action:NativeShortcut,
-                           read:(pid_t) async throws -> Self? = {await Self.read(pid:$0)},
+                           read:(pid_t) async throws -> Self?,
                            check:()throws->Void) async throws ->Bool {
         for delay in [0,30,55,100,150] {
             if delay>0 {try await Task.sleep(for:.milliseconds(delay))}

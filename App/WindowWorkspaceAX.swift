@@ -151,10 +151,10 @@ actor WindowWorkspaceAX {
         guard !IsSecureEventInputEnabled() else { throw Failure.blocked }
     }
 
-    func browserTabs(pid: pid_t) throws -> BrowserTabState? {
+    func browserTabs(pid: pid_t,for action:NativeShortcut) throws -> BrowserTabState? {
         try check()
         guard let pinned else { throw Failure.stale }
-        return try BrowserTabState.scan(pid: pid, mainWindow: pinned)
+        return try BrowserTabState.scan(pid: pid,for:action,mainWindow:pinned)
     }
 
     nonisolated func close() { closed.store(true, ordering: .releasing) }

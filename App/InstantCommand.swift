@@ -195,7 +195,7 @@ enum InstantCommand:Equatable {
         } else if case .shortcut(let shortcut,_) = self {
             let narrow = id=="com.google.Chrome" && !LiveMenu.tabBranches(for:shortcut).isEmpty
             async let matching=narrow ? LiveMenu.tabCommand(shortcut,pid:pid) : nil
-            async let before=BrowserTabState.relevant(shortcut) ? BrowserTabState.read(pid:pid,budget:.milliseconds(105)) : nil
+            async let before=BrowserTabState.relevant(shortcut) ? BrowserTabState.read(pid:pid,for:shortcut,budget:.milliseconds(105)) : nil
             let target = try await shortcut.target(pid:pid,bundleID:id)
             if let repeatingTarget, target != repeatingTarget {throw AgentFailure.stale}
             guard let rect = target.bounds else {throw Fallback.needsAgent}
@@ -212,7 +212,7 @@ enum InstantCommand:Equatable {
             var initial=await before
             if narrow && initial==nil {
                 try validateRecipient()
-                initial=await BrowserTabState.read(pid:pid,budget:.milliseconds(120))
+                initial=await BrowserTabState.read(pid:pid,for:shortcut,budget:.milliseconds(120))
             }
             if let tabs=initial {
                 guard tabs.pid==pid,tabs.window==target.window else {throw AgentFailure.stale}
@@ -257,7 +257,7 @@ enum InstantCommand:Equatable {
             for command in commands {try await device.execute(command)}
         }
         if let (action,tabs)=tabCheck {
-            let verified=try await tabs.verify(action) {
+            let verified=try await tabs.verify(action,read:{await BrowserTabState.read(pid:$0,for:action)}) {
                 guard !device.interrupted else {throw AgentFailure.interrupted}
                 try validateRecipient()
             }

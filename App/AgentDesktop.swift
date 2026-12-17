@@ -88,7 +88,7 @@ enum AgentPolicy {
         await LiveMenu.scan(pid:pid,goal:goal)
     }
     func browserTabs(in frame:AgentFrame) async -> BrowserTabState? {
-        await BrowserTabState.read(pid:frame.ax.lease.pid)
+        await BrowserTabState.read(pid:frame.ax.lease.pid,for:.newTab)
     }
     func rankMenus(for query:String) {capture.menuGoal=query}
     func cancelPreparation() { capture.cancelPreparation() }

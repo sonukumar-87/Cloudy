@@ -635,7 +635,7 @@ import UniformTypeIdentifiers
             _ = try validate(window)
             let tabs:BrowserTabState?
             if let shortcut,BrowserTabState.relevant(shortcut) {
-                tabs=try await ax.browserTabs(pid:window.pid)
+                tabs=try await ax.browserTabs(pid:window.pid,for:shortcut)
                 _ = try validate(window)
             } else {tabs=nil}
             // Revalidate the pinned AX window and its complete subtree without
@@ -657,7 +657,7 @@ import UniformTypeIdentifiers
                 var verified=false
                 if let shortcut,let tabs,tabs.canCheck(shortcut) {
                     guard try await tabs.verify(shortcut,read:{
-                        try await ax.browserTabs(pid:$0)
+                        try await ax.browserTabs(pid:$0,for:shortcut)
                     },check:{
                         _ = try self.validate(window)
                         guard try self.mainWindow(window)==expected else {throw Failure.uncertain}

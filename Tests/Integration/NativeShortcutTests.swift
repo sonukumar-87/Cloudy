@@ -5,6 +5,24 @@ import AssistantControl
 @testable import DesktopAssistant
 
 struct NativeShortcutTests {
+    @Test func countingTabsSkipsSelectionWhileAdjacentTabsRequireIt() throws {
+        for action in [NativeShortcut.newTab,.closeTab,.nextTab,.previousTab] {
+            var reads=0
+            let before=try #require(BrowserTabState.nativeStrip(pid:42,window:17,count:30,action:action) {
+                reads+=1
+                return 29
+            })
+            let delta=action == .newTab ? 1:action == .closeTab ? -1:0
+            let after=try #require(BrowserTabState.nativeStrip(pid:42,window:17,count:30+delta,action:action) {
+                reads+=1
+                return action == .nextTab ? 0:28
+            })
+            #expect(reads == (delta==0 ? 2:0))
+            #expect(before.confirms(action,after:after))
+            #expect(!before.confirms(action,after:before))
+        }
+    }
+
     @MainActor private final class Application:ShortcutApplication {
         let processIdentifier:pid_t
         let bundleIdentifier:String?
