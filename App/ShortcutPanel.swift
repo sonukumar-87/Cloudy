@@ -362,6 +362,12 @@ private struct ComposerSurface: View {
             session.hint(text)
         }
         .onChange(of: preferences.enabled("compactTask")) { _,_ in session.relayout() }
+        .onChange(of: preferences.enabled("addressVoice")) { _,required in
+            if !required {
+                session.clearNamePrompt()
+                session.followUpMic?.clearNamePrompt()
+            }
+        }
         .onChange(of: preferences.value("offset")) { _,_ in session.relayout() }
         .onChange(of: session.draft) { _, _ in session.showOptions(false) }
         .onChange(of: active) { _, showing in
@@ -735,7 +741,7 @@ private struct ActivityDetails: View {
                     }
                     Spacer()
                     Button("Stop listening") { dismiss(); session.stop() }
-                        .accessibilityHint("End voice and stop all requests")
+                        .accessibilityHint("Stop the foreground task and clear queued requests. Background tasks can continue.")
                 }
             }
         }

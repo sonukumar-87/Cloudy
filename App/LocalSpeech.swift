@@ -201,6 +201,7 @@ final class SpeechPipe:@unchecked Sendable {
     private var running=false,loaded=false
     private var start:Int?,onset=0,through=0,lastPreview=0,id=0
     private var latestSignalEnd=0
+    private var retiredID=0
     private var preview:Preview?
     private var prefix=""
     private var missingPart=false
@@ -236,6 +237,17 @@ final class SpeechPipe:@unchecked Sendable {
         through=end
         preview=nil
         requests.removeAll{$0.id==id && $0.kind.provisional}
+    }
+    // Manual Stop also owns sealed jobs and any split already being decoded.
+    // Let the worker finish its current exchange so the pipe stays in sync.
+    func retireSpeech(through sample:Int) {
+        retiredID=id
+        through=max(through,sample)
+        requests.removeAll()
+        start=nil
+        preview=nil
+        prefix=""
+        missingPart=false
     }
     // Include 210 ms past the last voiced frame for soft consonants. The
     // adaptive gate can miss a quieter word, so also inspect every 10 ms
@@ -327,6 +339,7 @@ final class SpeechPipe:@unchecked Sendable {
                     if let cached=item.preview?.words {words=cached}
                     else {words=try await decode(item.pcm)}
                     guard running,!Task.isCancelled else {return}
+                    guard item.id>retiredID else {continue}
                     let elapsed=Int((DispatchTime.now().uptimeNanoseconds-began)/1_000_000)
                     if item.kind.provisional {
                         if words.contains(where:{$0.isLetter || $0.isNumber}) {item.preview?.words=words}

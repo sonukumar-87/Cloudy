@@ -8,6 +8,67 @@ import UniformTypeIdentifiers
 
 /// No live app, window server, AX calls or permissions are needed.
 struct WindowWorkspaceTests {
+    @MainActor @Test func excludedMenusSkipDiscoveryButKeepTheWindowPicture() async throws {
+        typealias Purpose = WindowWorkspace.ReadPurpose
+        var reads = 0
+        for purpose in [Purpose.windowOnly, .pressVerification, .buttonLookup, .observation] {
+            let before = reads
+            let recipient = try await WindowWorkspace.discoverMenu(for: purpose, validate: {}, read: {
+                reads += 1
+                return 42
+            })
+            let menus = purpose == .observation || purpose == .buttonLookup
+            #expect(reads == before + (menus ? 1 : 0))
+            #expect(recipient == (menus ? 42 : nil))
+            #expect(purpose.needsPicture(appleChess: false) == (purpose == .observation || purpose == .windowOnly))
+            #expect(purpose.needsPicture(appleChess: true) == (purpose != .pressVerification))
+        }
+    }
+
+    @MainActor @Test func menuDiscoveryRevalidatesFailuresAndBoundsRetries() async throws {
+        for failure in [Failure.stale, .foreground, .closed] {
+            var reads = 0
+            await #expect(throws: failure) {
+                _ = try await WindowWorkspace.discoverMenu(for: .observation, validate: {throw failure}, read: { () async throws -> Int in
+                    reads += 1
+                    if failure == .stale {throw WindowWorkspaceAX.MenuReadTimeout()}
+                    if failure == .closed {throw Failure.unsupported}
+                    return 17
+                })
+            }
+            #expect(reads == 1)
+        }
+        for retry in [false, true] {
+            var reads = 0, checks = 0
+            let recipient = try await WindowWorkspace.discoverMenu(for: .observation, validate: {checks += 1}, read: { () async throws -> Int in
+                reads += 1
+                if retry {throw WindowWorkspaceAX.MenuReadTimeout()}
+                throw Failure.unsupported
+            })
+            #expect(recipient == nil && reads == (retry ? 2 : 1) && checks == reads)
+        }
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func pendingMenuDiscoveryDoesNotHoldAnotherWindowAndCancellationWins() async throws {
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let (hold, gate) = AsyncStream<Void>.makeStream()
+        defer {signal.finish();gate.finish()}
+        let pending = Task { @MainActor in
+            try await WindowWorkspace.discoverMenu(for: .observation, validate: {}, read: {
+                signal.finish()
+                for await _ in hold {}
+                return 1
+            })
+        }
+        for await _ in started {}
+        let other = try await WindowWorkspace.discoverMenu(for: .observation, validate: {}, read: {2})
+        #expect(other == 2)
+        pending.cancel()
+        gate.finish()
+        await #expect(throws: CancellationError.self) { _ = try await pending.value }
+    }
+
     @Test func aDelayedWindowGetsItsOwnReadBudgetAndRecoversAfterAFullScan() throws {
         var slow = WindowWorkspaceAX.ReadBudget()
         var other = WindowWorkspaceAX.ReadBudget()

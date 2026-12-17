@@ -62,7 +62,7 @@ import QuartzCore
         usedNativeLookup=false
         let title=nextButton
         nextButton=nil
-        if playing || windowOnly {return try await driver.readWindow()}
+        if playing || windowOnly {return try await driver.readWindow(.windowOnly)}
         let terms=goal
         let lookupGoal=title.map {"Press "+$0} ?? terms
         let native = !target.appleChess && (title != nil ||

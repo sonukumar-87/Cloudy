@@ -3,11 +3,18 @@ import Speech
 import AVFAudio
 import CoreMedia
 
-/// The recognizer may revise a provisional range repeatedly. Only a final
-/// advances this boundary. Store time, never a copy of the previous words.
+/// Only a final or a manual Stop advances this boundary.
 struct CaptionBoundary {
     private var through:CMTime?
+    private var manualCut:CMTime?
     private(set) var retainedStart:Int?
+
+    mutating func retireSpeech(through sample:Int) {
+        let cut=CMTime(value:Int64(sample),timescale:16000)
+        manualCut=cut
+        through=cut
+        retainedStart=nil
+    }
 
     // A decoder range may include padding beyond the pause that owns it.
     // Keep the next turn's timed runs available even if they arrive shorter.
@@ -20,6 +27,27 @@ struct CaptionBoundary {
         retainedStart=nil
         let valid = range.start.isNumeric && range.duration.isNumeric && range.duration > .zero
         var start = text.startIndex
+        // The same analyzer can replay a cumulative result after Stop. Only
+        // a timed suffix can cross that boundary. Reject ambiguous callbacks
+        // before they can advance the cursor past a shorter fresh final.
+        if let manualCut {
+            guard valid,range.end>manualCut else {return nil}
+            if range.start<manualCut {
+                for run in text.runs {
+                    guard let time=run.audioTimeRange,time.start.isNumeric,
+                          time.duration.isNumeric,time.duration > .zero else {
+                        if text[run.range].characters.contains(where:{$0.isLetter || $0.isNumber}) {return nil}
+                        continue
+                    }
+                    if time.end<=manualCut {continue}
+                    guard time.start>=manualCut,time.end<=range.end else {return nil}
+                    start=run.range.lowerBound
+                    retainedStart=CaptionAudio.sampleRange(time)?.lowerBound
+                    break
+                }
+                guard retainedStart != nil else {return nil}
+            }
+        }
         if valid,let through {
             guard range.end > through else {
                 if final { MicTrace.shared.event("caption_already_final") }
@@ -42,7 +70,7 @@ struct CaptionBoundary {
                     oldEnd=run.range.upperBound
                 }
                 if let oldEnd {
-                    start=oldEnd
+                    start=max(start,oldEnd)
                     if final { MicTrace.shared.event("caption_overlap_trimmed") }
                 }
             }
@@ -172,6 +200,11 @@ struct CaptionAudio {
     private var leading:(start:Int,values:[Int16])?
     private(set) var end=0
     private(set) var through=0
+    mutating func retireSpeech(through sample:Int) {
+        through=max(through,sample)
+        speech=CaptionSpeech()
+        leading=nil
+    }
     mutating func append(_ input:[Int16]) {
         for value in input {
             samples[end % capacity]=value
@@ -298,6 +331,8 @@ struct DictationTurn {
     private(set) var through=0
     private var overrun:Range<Int>?
     private var waitingSince:ContinuousClock.Instant?
+
+    init(through sample:Int = 0) {through=sample}
 
     private subscript(previewAt start:Int) -> Segment? {
         get {
@@ -546,6 +581,17 @@ struct DictationTurn {
         audio.speech.close(signalEnd:0,through:end)
         local?.discard(through:end)
         cloud?.discard(through:end)
+    }
+    // Unlike a noise decision, Stop retires every uncommitted fragment.
+    // Keep the decoder and its absolute sample clock running.
+    func retireSpeech(through sample:Int) {
+        resampler=VoiceResampler()
+        audio.retireSpeech(through:sample)
+        if let local {local.retireSpeech(through:sample);return}
+        if let cloud {cloud.retireSpeech(through:sample);return}
+        deferredPause=nil
+        turn=DictationTurn(through:sample)
+        boundary.retireSpeech(through:sample)
     }
     private func receiveRecognized(_ text:String,_ final:Bool,_ excerpt:VoiceExcerpt?,_ end:Int) {
         guard state == .ready,attached else {return}

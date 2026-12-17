@@ -1197,6 +1197,30 @@ import AssistantControl
         #expect(batch.reduce(into:Data()){$0.append($1.0)}==expected)
         #expect(packets.take()?.isEmpty==true)
     }
+    @Test func manualStopCutsBothPrefetchAndUnreadDeviceAudio() throws {
+        let sample=VoiceSample(rate:16000)
+        let packets=VoicePacketBuffer(sample)
+        let decoder=VoiceCaption(engine:.parakeet,injected:LocalCaptionStream(decode:{ _ in "" }))
+        let session=VoiceSession()
+        session.start(sample:sample,prepared:decoder,buffered:packets,permitted:{true})
+        defer {session.stop()}
+        let format=try #require(AVAudioFormat(standardFormatWithSampleRate:16000,channels:1))
+        let frame=try #require(AVAudioPCMBuffer(pcmFormat:format,frameCapacity:800))
+        frame.frameLength=800
+        let channel=try #require(frame.floatChannelData?[0])
+        channel.update(repeating:0.125,count:800)
+        sample.append(frame)
+        packets.prefetch()
+        sample.append(frame)
+        // No pump tick yet. Even a zero decoder clock needs a clean cut.
+        session.retirePendingSpeech()
+        channel.update(repeating:0.5,count:800)
+        sample.append(frame)
+        let batch=try #require(packets.take())
+        #expect(batch.map { $0.0 } == [level(800,16383)])
+        #expect(!sample.lostAudio)
+    }
+
     @Test func packetBacklogCannotDispatchTruncatedAudioOrCrossAnInputChange() throws {
         let format=try #require(AVAudioFormat(standardFormatWithSampleRate:16000,channels:1))
         let frame=try #require(AVAudioPCMBuffer(pcmFormat:format,frameCapacity:4000))

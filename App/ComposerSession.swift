@@ -653,7 +653,16 @@ import Observation
             self?.expireControlHint()
         }
     }
+    // Only dismiss the address reminder. A status banner or an unrelated
+    // voice miss can still be useful after the requirement is switched off.
+    func clearNamePrompt() {
+        let prompt="Say “Cloudy” before your request"
+        if deferredMiss == prompt {deferredMiss=nil}
+        if hintKind == .miss,controlHint == prompt {clearVoiceMiss()}
+    }
     func expireControlHint() {
+        // A settings change can precede the panel's next update.
+        if deferredMiss != nil,liveInput?.store.enabled("addressVoice") == false {clearNamePrompt()}
         if let deferredMiss {showVoiceMiss(deferredMiss)}
         else {signalControl(nil)}
     }
@@ -760,13 +769,35 @@ import Observation
         }
         switch intent {
         case .end:stop()
-        case .cancel:cancelCurrent(store,clear:false)
+        case .cancel:cancelSpokenTask(SpokenInstruction(text),store:store)
         case .clear:cancelCurrent(store,clear:true)
         case .ignore:VoiceTimeline.mark(.rejected,turn)
         case .task(let words):ingest(words,turn:turn,store:store)
         }
     }
     private var hasOngoingTask:Bool {agentActive || mode == .acting || pausedRequest != nil || handoff != nil || hub?.controlledTask != nil}
+
+    private func cancelSpokenTask(_ instruction:SpokenInstruction,store:SettingsStore) {
+        guard let name=instruction.cancellationApp else {cancelCurrent(store,clear:false);return}
+        // Match the whole application name, never a document title or
+        // the contents of a job. A pin cannot grant control of a sibling.
+        let matches=hub?.tasks.filter { job in
+            guard job.active,!name.isEmpty else {return false}
+            let app=job.target.name.components(separatedBy:" · ").first ?? ""
+            return SpeechPhrase.terms(app).joined(separator:" ")==name ||
+                job.target.shortcutHost?.names.contains(name)==true
+        } ?? []
+        guard let hub,hub.owner==store.profile,matches.count==1,let job=matches.first,
+              !job.external,hub.permits(job.target),
+              (hub.pinned==nil ? job.automatic : hub.pinnedTask === job) else {
+            reportWindowIssue("Name one active app or stop its task in Settings → Agents.")
+            return
+        }
+        // Its completion callback revokes only work deferred to this job.
+        let hint=windowHint("Stopped",for:job)
+        job.stop()
+        signalControl(hint)
+    }
 
     /// A lifecycle command is never a new desktop request. A manual task in
     /// Settings must be pinned before the main bar can speak for its owner.
@@ -858,7 +889,7 @@ import Observation
         switch plan {
         case .end:stop();return
         case .clear:cancelCurrent(store,clear:true);return
-        case .cancel:cancelCurrent(store,clear:false);return
+        case .cancel:cancelSpokenTask(instruction,store:store);return
         case .pause:
             if findingWindow==generation {windowPaused=true;signalControl("Paused");return}
             if !agentActive,pausedRequest==nil,let job=hub?.controlledTask {job.setPaused(true);signalControl("Paused");return}
@@ -908,6 +939,17 @@ import Observation
             enqueue(SpokenTurn(text:task,number:turn,isDeferred:true),store:store)
             return
         case .replace:
+            if !agentActive,pausedRequest==nil,let hub,hub.pinned==nil,
+               findingWindow==generation || windowTurn != nil || hub.controlledTask != nil,
+               instruction.independentlyAddressed {
+                guard WindowDispatch(combined,automatic:store.value("workMode")=="Background") != nil ||
+                      WindowDispatch.shortcut(combined)?.app != nil else {
+                    reportWindowIssue("Name an open app and say “in the background”.")
+                    return
+                }
+                receiveSpokenTurn(combined,store:store,turn:turn)
+                return
+            }
             if !agentActive,pausedRequest==nil,let hub,hub.pinned==nil,let turnContext=windowTurn,
                instruction.followsWindow || WindowDispatch.correctedTab(combined,previous:turnContext.goal) != nil {
                 receiveSpokenTurn(combined,store:store,turn:turn)
@@ -1602,10 +1644,19 @@ import Observation
             if clear {stopAll()} else {hub?.controlledTask?.stop();stop()}
             return
         }
+        var stopHint="Stopped"
         if clear {
             escapeDelay?.cancel()
             escapeDelay=nil
-        } else if !redirecting && !agentActive && mode != .acting && pausedRequest==nil {hub?.controlledTask?.stop()}
+        } else if !redirecting && !agentActive && mode != .acting && pausedRequest==nil {
+            if let job=hub?.controlledTask {
+                stopHint=windowHint("Stopped",for:job)
+                job.stop()
+            } else if let hub,hub.pinned==nil,handoff==nil,mode == .draft || mode == .recording,
+                      hub.tasks.contains(where:{$0.active && !$0.automatic && !$0.external}) {
+                stopHint="Stop in Agents"
+            }
+        }
         let keepDraft = !busy && pausedRequest==nil && (continuingFailedDraft || failedTypedDraft != nil)
         if clear || keepDraft {cancelFollowUp()}
         clearPhrase()
@@ -1627,7 +1678,7 @@ import Observation
             redirectOrigin = nil
             upcoming.removeAll { clear || $0.interruption != nil }
             nextToClarify = nil
-            signalControl("Stopped")
+            signalControl(stopHint)
             MicTrace.shared.event("task_cancelled",clear ? 1 : 0)
         }
         stopVoiceReply()
@@ -2352,10 +2403,16 @@ import Observation
             if voiceTask {speakVoiceReply(answer,store:store)}
             relayout()
         } else if job.complete {
-            signalControl("Done",kind:.status)
+            signalControl(windowHint("Done",for:job),kind:.status)
         } else {
             reportWindowIssue(job.status)
         }
+    }
+    private func windowHint(_ status:String,for job:WindowAgent)->String {
+        // A completion has already left the active count. Never name its successor or the document.
+        guard hub?.tasks.contains(where:{$0.active && $0 !== job}) == true,
+              let app=job.target.name.components(separatedBy:" · ").first,!app.isEmpty else {return status}
+        return status+" · "+app
     }
     private func reportWindowIssue(_ message:String) {
         guard !agentActive else {return}

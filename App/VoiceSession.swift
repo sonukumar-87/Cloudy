@@ -688,11 +688,13 @@ struct SpeechLevels {
     private var retiredThrough:Int?
     func retirePendingSpeech() {
         guard !done,!explicitlyAddressed else {return}
+        packets?.discardPending()
+        inputResampler=VoiceResampler()
         invalidateResults()
         let cut=activity.submitted
         if cut>0 {
             retiredThrough=cut
-            caption?.discardNoise(through:cut)
+            caption?.retireSpeech(through:cut)
             _=activity.final(endingAt:cut)
         }
         pauses.removeAll()

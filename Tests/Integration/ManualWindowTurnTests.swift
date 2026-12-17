@@ -72,6 +72,45 @@ import AssistantCore
         #expect(f.shortcuts.isEmpty && f.desktop.frames==0)
     }
 
+    @Test func cancelWithOnlyAnUnpinnedManualJobPointsToAgents() throws {
+        let f=Fixture()
+        defer {f.hub.shutdown()}
+        let job=try f.start(pinned:false)
+        f.session.mode = .recording
+        f.session.acceptLocalFinal("Cancel",turn:1,store:f.hub.store,accepted:.cancel)
+        #expect(job.active && job.request==f.goal && f.session.controlHint=="Stop in Agents")
+        f.session.acceptLocalFinal("Stop everything",turn:2,store:f.hub.store,accepted:.clear)
+        #expect(!job.active && f.session.controlHint=="Stopped")
+    }
+
+    @Test(arguments:[true,false])
+    func cancelHintNamesOnlyTheStoppedAppWhenAnotherJobRemains(_ multiple:Bool) throws {
+        let f=Fixture()
+        defer {f.hub.shutdown()}
+        let older=multiple ? try f.hub.submitAutomatic(f.goal,to:f.window) : nil
+        let notes=WindowWorkspace.Choice(id:12,pid:22,name:"Notes · Sample document")
+        let job=try f.hub.submitAutomatic("Read the note",to:notes)
+        f.session.acceptLocalFinal("Cancel",turn:1,store:f.hub.store,accepted:.cancel)
+        #expect(!job.active && f.hub.controlledTask === older)
+        #expect(f.session.controlHint==(multiple ? "Stopped · Notes":"Stopped"))
+    }
+
+    @Test(arguments:[true,false])
+    func completionHintNamesOnlyTheFinishedAppWhenAnotherJobRemains(_ multiple:Bool) async throws {
+        let f=Fixture()
+        defer {f.session.onTaskEnd={_,_,_ in};f.hub.shutdown()}
+        if multiple {_=try f.start(pinned:false)}
+        let notes=WindowWorkspace.Choice(id:12,pid:22,name:"Notes · Sample document")
+        f.hub.pinned=notes
+        let job=try f.hub.submit("Read the note",to:notes,using:f.hub.profiles.selectedID)
+        await withCheckedContinuation { (ended:CheckedContinuation<Void,Never>) in
+            f.session.onTaskEnd={_,_,_ in ended.resume()}
+            job.finish(true,"Done")
+        }
+        #expect(f.session.controlHint==(multiple ? "Done · Notes":"Done"))
+        #expect(f.hub.running==(multiple ? 1:0))
+    }
+
     @Test func independentShortcutStillRunsBesideAnUnpinnedJob() async throws {
         let f=Fixture()
         defer {f.hub.shutdown()}

@@ -2,6 +2,7 @@
 import Foundation
 import AVFoundation
 import CoreMedia
+import Speech
 import Synchronization
 import Testing
 @testable import DesktopAssistant
@@ -310,6 +311,34 @@ import Testing
         #expect(ends==[cut] && misses==1 && finals.isEmpty)
     }
 
+    @Test(arguments:[false,true])
+    func appleStopRetiresPendingPrefixAndLateTiming(cumulative:Bool) {
+        let caption=VoiceCaption(engine:.apple)
+        defer {caption.stop()}
+        func range(_ start:Int64,_ end:Int64)->CMTimeRange {
+            .init(start:.init(value:start,timescale:16000),duration:.init(value:end-start,timescale:16000))
+        }
+        var finals=[String]()
+        caption.update={words,final,_,_ in if final {finals.append(words)}}
+        caption.inSpeech={_,_ in true}
+        _=caption.feed(Data(count:16000),rate:16000)
+        caption.beganSpeech(at:0)
+        var old=AttributedString("Open Mail ")
+        old.audioTimeRange=range(0,6000)
+        caption.emit(old,range:range(0,6000),final:true)
+        caption.retireSpeech(through:8000)
+        _=caption.feed(Data(count:16000),rate:16000)
+        caption.beganSpeech(at:8000)
+        caption.inSpeech={_,_ in false}
+        caption.emit(AttributedString("Stop"),range:.invalid,final:true)
+        caption.emit(AttributedString("Open Mail"),range:range(0,8000),final:true)
+        caption.emit(AttributedString("Open Mail"),range:range(0,16000),final:true)
+        var fresh=AttributedString("Open Notes")
+        fresh.audioTimeRange=range(8000,14000)
+        caption.emit(cumulative ? old+fresh : fresh,range:range(cumulative ? 0:8000,14000),final:true)
+        #expect(finals==["Open Notes"])
+    }
+
     @Test func appleOverlappingTailCanStillCompleteAfterAPauseDrain() {
         let input=AppleResults()
         input.send("Open Notes instead",0..<16000,final:false)
@@ -474,6 +503,42 @@ import Testing
         #expect(finals==["same same same"])
         stream.stop()
     }
+    @Test(arguments:[false,true],[false,true])
+    func parakeetStopRetiresSplitBeforeNextRequest(inFlight:Bool,missing:Bool) async throws {
+        let entered=AsyncStream<Void>.makeStream()
+        let release=AsyncStream<Void>.makeStream()
+        let decoder=LocalCaptionStream(decode:{pcm in
+            guard let pcm else {return ""}
+            if pcm.count==16000 {return "Open Notes"}
+            entered.continuation.finish()
+            for await _ in release.stream {}
+            return missing ? "" : "Open Mail"
+        })
+        let caption=VoiceCaption(engine:.parakeet,injected:decoder)
+        defer {release.continuation.finish();caption.stop()}
+        var finals=[String](),misses=[Int]()
+        caption.update={words,final,_,_ in if final {finals.append(words)}}
+        caption.empty={misses.append($0)}
+        caption.start()
+        try await decoder.drain()
+        caption.beganSpeech(at:0)
+        let cut=16000*21/2
+        _=caption.feed(Data(count:cut*2),rate:16000)
+        caption.recoverFinal(signalEnd:cut)
+        for await _ in entered.stream {}
+        if !inFlight {
+            release.continuation.finish()
+            try await decoder.drain()
+        }
+        caption.retireSpeech(through:cut)
+        caption.beganSpeech(at:cut)
+        _=caption.feed(Data(count:16000),rate:16000)
+        caption.recordPause(signalEnd:cut+8000)
+        release.continuation.finish()
+        try await decoder.drain()
+        #expect(finals==["Open Notes"] && misses.isEmpty)
+    }
+
     @Test func noiseDiscardAndStopPreventLateWords() async throws {
         var audio=CaptionAudio(),calls=0
         let stream=LocalCaptionStream(decode:{_ in "wrong"})

@@ -374,6 +374,31 @@ import AVFoundation
         #expect(!noise.sent.contains { $0.contains("input_audio_buffer.commit") })
     }
 
+    @Test func stopCurrentReleasesCommittedAndOpenTurnsBeforeNextRequest() async throws {
+        let old = makePeer(), partial = makePeer(), next = makePeer()
+        let cloud = make([old, partial, next])
+        defer { cloud.stop() }
+        var results = [String]()
+        cloud.output = { words, final, _, _ in if final { results.append(words) } }
+        cloud.failure = { _ in Issue.record("A retired request failed the new turn") }
+        var audio = await Self.bufferedSilence(3_200)
+        cloud.begin(0)
+        cloud.advance(&audio, signalEnd: audio.end, final: true)
+        cloud.begin(audio.end)
+        audio.append([Int16](repeating: 0, count: 3_200))
+        cloud.advance(&audio, signalEnd: audio.end)
+        try await wait { old.sent.count == 3 && partial.sent.count == 2 }
+        cloud.retireSpeech(through: audio.end)
+        cloud.begin(audio.end)
+        audio.append([Int16](repeating: 0, count: 3_200))
+        cloud.advance(&audio, signalEnd: audio.end, final: true)
+        try await wait { old.closed && partial.closed && next.sent.count == 3 }
+        complete(old, "Discarded")
+        complete(next, "New request")
+        try await cloud.drain()
+        #expect(results == ["New request"])
+    }
+
     @Test func revocationWhileAwaitingFinalRetiresEveryTurn() async throws {
         let peer = makePeer(), permit = Permit()
         let cloud = make([peer], permit)

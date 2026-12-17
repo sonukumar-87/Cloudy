@@ -253,7 +253,14 @@ import UniformTypeIdentifiers
         return turn?.waiting == true
     }
 
-    enum ReadPurpose { case observation, buttonLookup, pressVerification }
+    enum ReadPurpose {
+        case observation, windowOnly, buttonLookup, pressVerification
+
+        var needsMenuRecipient: Bool { self == .observation || self == .buttonLookup }
+        func needsPicture(appleChess: Bool) -> Bool {
+            self != .pressVerification && (self != .buttonLookup || appleChess)
+        }
+    }
 
     func snapshot(_ purpose:ReadPurpose = .observation) async throws -> Observation {
         let ax = try begin()
@@ -362,11 +369,15 @@ import UniformTypeIdentifiers
         #endif
         // The two AX scans bracket this optional main-window identity. Both
         // require a unique AXWindows match and the same pinned AX object.
-        // A verification-only read cannot offer a menu. It still requires
-        // the same source, background owner and pinned window on both scans.
-        let main = purpose == .pressVerification ? nil : try? mainWindow(window, discovering: true)
+        // A window-only read still requires the complete picture and both
+        // privacy scans, but cannot offer or subsequently dispatch a menu.
+        let main = try await Self.discoverMenu(for: purpose, validate: {
+            _ = try self.validate(window)
+        }, read: {
+            try await Self.probeMainWindow(window)
+        })
         let encode: PictureEncoder?
-        if purpose == .pressVerification || (purpose == .buttonLookup && !choice.appleChess) {
+        if !purpose.needsPicture(appleChess: choice.appleChess) {
             encode=nil
         } else {
             let pixels = try await Self.capture(source,compact:compactPicture || localMatch)
@@ -487,7 +498,7 @@ import UniformTypeIdentifiers
     }
 
     // App menus can act on a different document from the window that owns
-    // a control. Keep this additional identity entirely on the main actor.
+    // a control. Only a fresh discovery result transfers to the main actor.
     private struct MainWindow: Equatable {
         let recipient: WindowWorkspaceAX.Handle
         let bounds: CGRect
@@ -495,37 +506,61 @@ import UniformTypeIdentifiers
 
     private enum MenuRead { case strict, discovery, confirmation }
 
+    // A menu is optional. A changed or closed target is not. Revalidate after
+    // every suspension, including an unsuccessful read, before taking pixels.
+    static func discoverMenu<Recipient>(for purpose: ReadPurpose,
+                                        validate: @MainActor () throws -> Void,
+                                        read: @MainActor () async throws -> Recipient) async throws -> Recipient? {
+        try Task.checkCancellation()
+        guard purpose.needsMenuRecipient else {return nil}
+        for attempt in 0...1 {
+            let candidate: Recipient?
+            do { candidate = try await read() }
+            catch is CancellationError {throw CancellationError()}
+            catch is WindowWorkspaceAX.MenuReadTimeout where attempt == 0 {
+                try Task.checkCancellation()
+                try validate()
+                continue
+            }
+            catch { candidate = nil }
+            try Task.checkCancellation()
+            try validate()
+            return candidate
+        }
+        return nil
+    }
+
+    // No shared AX handles or app objects enter the concurrent read. The
+    // returned handle has a single owner. Dispatch remains synchronous.
+    @concurrent private nonisolated static func probeMainWindow(_ window: Policy.Window) async throws -> sending MainWindow {
+        try Task.checkCancellation()
+        return try readMainWindow(window, mode: .discovery)
+    }
+
     // Keep each AX query and its output storage in one synchronous call.
-    // Only discovery retries in place. A busy post-press recipient needs
-    // a new identity check after yielding the main actor.
-    private func menuAttributes(_ element: AXUIElement, _ keys: [String],
-                                window: Policy.Window, mode: inout MenuRead) throws -> [Any] {
+    private nonisolated static func menuAttributes(_ element: AXUIElement, _ keys: [String],
+                                                  mode: MenuRead) throws -> [Any] {
         var raw: CFArray?
         guard AXUIElementSetMessagingTimeout(element, 0.08) == .success else { throw Failure.unsupported }
-        var status = AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &raw)
-        if mode == .confirmation, status == .cannotComplete { throw WindowWorkspaceAX.MenuReadTimeout() }
-        if mode == .discovery, status == .cannotComplete {
-            mode = .strict
-            _ = try validate(window)
-#if DEBUG
-            if let side = WindowWorkspaceAX.fixtureSide { print("Workspace fixture AX menu discovery retry", side) }
-#endif
-            raw = nil
-            status = AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &raw)
-            _ = try validate(window)
-        }
+        let status = AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &raw)
+        if mode != .strict, status == .cannotComplete { throw WindowWorkspaceAX.MenuReadTimeout() }
         guard status == .success, let values = raw as? [Any], values.count == keys.count else {
             throw Failure.unsupported
         }
         return values
     }
 
-    private func mainWindow(_ window: Policy.Window, confirming expected: MainWindow? = nil,
-                            discovering: Bool = false) throws -> MainWindow {
+    private func mainWindow(_ window: Policy.Window, confirming expected: MainWindow? = nil) throws -> MainWindow {
         guard ax != nil else { throw Failure.closed }
-        var mode: MenuRead = expected != nil ? .confirmation : (discovering ? .discovery : .strict)
+        let result = try Self.readMainWindow(window, mode: expected == nil ? .strict : .confirmation, confirming: expected)
+        guard owner?.isActive == false else { throw Failure.foreground }
+        return result
+    }
+
+    private nonisolated static func readMainWindow(_ window: Policy.Window, mode: MenuRead,
+                                                   confirming expected: MainWindow? = nil) throws -> MainWindow {
         let app = AXUIElementCreateApplication(window.pid)
-        let info = try menuAttributes(app, [kAXFrontmostAttribute,kAXMainWindowAttribute,kAXWindowsAttribute], window: window, mode: &mode)
+        let info = try menuAttributes(app, [kAXFrontmostAttribute,kAXMainWindowAttribute,kAXWindowsAttribute], mode: mode)
         guard info[0] as? Bool == false else { throw Failure.foreground }
         guard CFGetTypeID(info[1] as CFTypeRef) == AXUIElementGetTypeID(),
               let list = info[2] as? [Any], (1...64).contains(list.count) else { throw Failure.unsupported }
@@ -536,8 +571,11 @@ import UniformTypeIdentifiers
         guard AXUIElementGetPid(main, &pid) == .success, pid == window.pid,
               list.filter({ CFGetTypeID($0 as CFTypeRef) == AXUIElementGetTypeID() &&
                   CFEqual($0 as CFTypeRef, main) }).count == 1 else { throw Failure.unsupported }
+        // After seeing a recipient, a discovery timeout must never restart
+        // against a different document. Drop just the optional menu instead.
+        let remaining: MenuRead = mode == .discovery ? .strict : mode
         let fields = try menuAttributes(main, [kAXRoleAttribute,kAXSubroleAttribute,kAXModalAttribute,
-                                     kAXMinimizedAttribute,kAXPositionAttribute,kAXSizeAttribute], window: window, mode: &mode)
+                                     kAXMinimizedAttribute,kAXPositionAttribute,kAXSizeAttribute], mode: remaining)
         guard fields[0] as? String == kAXWindowRole, fields[1] as? String == kAXStandardWindowSubrole,
               fields[2] as? Bool == false, fields[3] as? Bool == false,
               CFGetTypeID(fields[4] as CFTypeRef) == AXValueGetTypeID(),
@@ -551,8 +589,8 @@ import UniformTypeIdentifiers
         if let expected, bounds != expected.bounds { throw Failure.uncertain }
         // A document can become main while the window attributes are in
         // flight. Recheck both the recipient and foreground state together.
-        let latest = try menuAttributes(app, [kAXFrontmostAttribute,kAXMainWindowAttribute], window: window, mode: &mode)
-        guard latest[0] as? Bool == false, owner?.isActive == false else { throw Failure.foreground }
+        let latest = try menuAttributes(app, [kAXFrontmostAttribute,kAXMainWindowAttribute], mode: remaining)
+        guard latest[0] as? Bool == false else { throw Failure.foreground }
         guard CFGetTypeID(latest[1] as CFTypeRef) == AXUIElementGetTypeID(),
               CFEqual(latest[1] as CFTypeRef, main) else { throw Failure.stale }
         return MainWindow(recipient: recipient, bounds: bounds)

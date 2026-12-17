@@ -154,6 +154,16 @@ import Foundation
         turn.cancel()
     }
 
+    // Stop current retires both committed requests still awaiting replies
+    // and the open turn. Leave the session usable for the next onset.
+    func retireSpeech(through end: Int) {
+        guard !stopped else { return }
+        through = max(through, end)
+        let retired = turns.prefix { $0.start < end && $0.copied <= end }
+        turns.removeFirst(retired.count)
+        for turn in retired { turn.cancel() }
+    }
+
     private func complete(_ turn: Turn, text: String) {
         guard !stopped, turn.sealed, turn.result == nil,
               turns.contains(where: { $0 === turn }), permitted() else { return }

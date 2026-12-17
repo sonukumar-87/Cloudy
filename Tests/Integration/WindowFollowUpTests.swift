@@ -99,6 +99,79 @@ import AssistantShortcutKit
         func close() {hub.shutdown();session.unbindLiveVoice()}
     }
 
+    @Test(arguments:["Cancel the Ledger Pro task","Stop the job in Ledger Pro","Cloudy, stop Ledger Pro"])
+    func namedStopCancelsOnlyTheMatchingJob(_ words:String) async throws {
+        let f=Fixture()
+        defer {f.close()}
+        let ledger=WindowWorkspace.Choice(id:31,pid:41,name:"Ledger Pro · March")
+        let first=try f.hub.submitAutomatic("Read the totals",to:ledger)
+        await f.say("After this open a new tab")
+        await f.say(f.original)
+        let latest=try #require(f.hub.active(for:f.preview))
+        await f.say("After this go to the previous tab")
+        await f.say(words)
+        #expect(!first.active && first.status=="Stopped")
+        #expect(f.session.controlHint=="Stopped · Ledger Pro")
+        try #require(latest.active && !latest.paused && latest.request==f.original)
+        #expect(f.session.queuedSpeech==["go to the previous tab"] && f.shortcuts.isEmpty)
+        await f.finish(latest)
+        #expect(f.shortcuts == [.previousTab] && f.desktop.frames==0)
+    }
+
+    @Test(arguments:["Cancel the Ledger task","Stop the March job","Cancel the Ledger Plus task",
+                     "Cancel the “Preview” task","Cancel the Ledger and Preview tasks"])
+    func uncertainNamedStopNeverCancelsTheLatestJob(_ words:String) async throws {
+        let f=Fixture()
+        defer {f.close()}
+        let one=try f.hub.submitAutomatic("Read",to:.init(id:31,pid:41,name:"Ledger · March"))
+        let two=try f.hub.submitAutomatic("Read",to:.init(id:32,pid:42,name:"Ledger · April"))
+        await f.say(f.original)
+        let latest=try #require(f.hub.active(for:f.preview))
+        await f.say(words)
+        #expect(one.active && two.active && latest.active && !f.session.notice.isEmpty)
+        await f.say("Stop")
+        #expect(one.active && two.active && !latest.active && f.hub.running==2)
+        #expect(f.shortcuts.isEmpty && f.desktop.frames==0)
+    }
+
+    @Test func namedStopRespectsPinAndBrowserAlias() async throws {
+        let f=Fixture()
+        defer {f.close()}
+        let (older,tab)=try await f.pair()
+        f.hub.pinned=tab.target
+        await f.say("Cancel the Preview task")
+        #expect(older.active && tab.active && f.hub.pinnedTask === tab)
+        await f.say("Cancel the Chrome task")
+        #expect(older.active && !tab.active && f.hub.pinned==tab.target)
+    }
+
+    @Test(arguments:["success","browser","missing","ambiguous","sameProcess"])
+    func independentlyAddressedClosePreservesRunningWindow(_ outcome:String) async throws {
+        let f=Fixture()
+        defer {f.close()}
+        await f.say(f.original)
+        let first=try #require(f.hub.active(for:f.preview))
+        let target=outcome=="browser" ? f.safari : WindowWorkspace.Choice(
+            id:31,pid:outcome=="sameProcess" ? f.preview.pid:41,name:"Ledger")
+        let other=WindowWorkspace.Choice(id:32,pid:42,name:"Ledger")
+        let choices:[WindowWorkspace.Choice]=outcome=="missing" ? [] : outcome=="ambiguous" ? [target,other]:[target]
+        var lookups=0
+        f.hub.findTarget={ request in
+            lookups+=1
+            return try request.choose(choices)
+        }
+        let goal=outcome=="browser" ? "Close the tab in Safari in the background" :
+            "Close the sidebar in Ledger in the background"
+        await f.say(goal)
+        #expect(lookups==1 && first.active && !first.paused && first.request==f.original)
+        #expect(f.desktop.frames==0 && f.shortcuts.isEmpty)
+        if outcome=="success" || outcome=="browser" {
+            #expect(f.hub.running==2 && f.hub.active(for:target)?.request==goal)
+        } else {
+            #expect(f.hub.running==1 && !f.session.notice.isEmpty)
+        }
+    }
+
     @Test(arguments:["And also open the new tab","Now open a tab"])
     func independentSpeechDuringFirstWindowLookup(_ words:String) async throws {
         let f=Fixture()
@@ -195,6 +268,43 @@ import AssistantShortcutKit
         await f.finish(job,success:outcome != "cancel")
         #expect(f.shortcuts==(outcome=="complete" ? [.newTab] : []))
         #expect(f.session.queuedSpeech.isEmpty && f.desktop.frames==0)
+    }
+
+    @Test(.timeLimit(.minutes(1)),arguments:[false,true])
+    func deferredNamePromptRespectsCurrentSetting(disable:Bool) async throws {
+        let f=Fixture()
+        defer {f.close()}
+        await f.say(f.original)
+        let job=try #require(f.hub.active(for:f.preview))
+        try #require(f.store.set("addressVoice","1"))
+        f.voice.receiveCaption("Page down",final:true)
+        try #require(f.session.activity.entries.first?.state == .nameRequired)
+        try #require(f.session.controlHint == "Background · Preview")
+        // The timer can fire before the panel observes the settings change.
+        if disable {try #require(f.store.set("addressVoice","0"))}
+        f.session.expireControlHint()
+        #expect(f.session.controlHint == (disable ? nil : "Say “Cloudy” before your request"))
+        #expect(f.accepted == 1 && f.shortcuts.isEmpty && job.active && !job.paused)
+    }
+
+    @Test func disablingNameClearsOnlyTheReminder() throws {
+        let f=Fixture()
+        defer {f.close()}
+        try #require(f.store.set("addressVoice","1"))
+        f.voice.receiveCaption("Page down",final:true)
+        try #require(f.session.controlHint == "Say “Cloudy” before your request")
+        try #require(f.store.set("addressVoice","0"))
+        f.session.clearNamePrompt()
+        #expect(f.session.controlHint == nil)
+        let receipt=try #require(f.session.activity.entries.first)
+        #expect(receipt.state == .nameRequired)
+        #expect(receipt.state.rawValue.contains("was required"))
+        #expect(receipt.state.tip?.contains("Cloudy") != true)
+        #expect(f.voice.reception?("Page down",false).accept == true)
+        f.voice.onEmptyResult()
+        f.session.clearNamePrompt()
+        #expect(f.session.controlHint == "Didn’t catch that")
+        #expect(f.accepted == 0 && f.shortcuts.isEmpty)
     }
 
     @Test(.timeLimit(.minutes(1)),arguments:["automatic","pinned","completed","retry"])

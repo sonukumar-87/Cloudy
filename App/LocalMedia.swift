@@ -116,6 +116,17 @@ final class VoiceSample: @unchecked Sendable {
     private var overrun = false
     func useRollingBuffer() { lock.withLock { rolling = true } }
     var lostAudio:Bool { lock.withLock { overrun } }
+    // A manual stop cuts the rolling stream under the same lock as append.
+    // A later microphone callback belongs entirely to the next request.
+    func discardRollingInput() {
+        lock.withLock {
+            guard rolling, !ended else { return }
+            pcm.removeAll(keepingCapacity: true)
+            sent = 0
+            overrun = false
+            volume = 0
+        }
+    }
     private let updates = AsyncStream<Void>.makeStream(bufferingPolicy:.bufferingNewest(1))
     var available:AsyncStream<Void> { updates.stream }
     private var ended = false

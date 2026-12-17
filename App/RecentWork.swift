@@ -41,7 +41,7 @@ import Observation
         case overlap = "Voice match uncertain"
         case unclear = "Unclear voice"
         case address = "Not sure it was for me"
-        case nameRequired = "“Cloudy” required"
+        case nameRequired = "“Cloudy” was required for this request"
         case noWindow = "Window unavailable"
 
         var needsAttention: Bool { self != .running && self != .finished && self != .stopped }
@@ -52,7 +52,7 @@ import Observation
             case .overlap: "The voice match varied during this request. Try again closer to the microphone."
             case .unclear: "Move closer to the microphone or hold your talk shortcut."
             case .address: "Try a direct request or hold your talk shortcut."
-            case .nameRequired: "Start with “Cloudy” or hold your talk shortcut."
+            case .nameRequired: "You can hold your talk shortcut to speak without using the name."
             case .noWindow: "Check the app’s open windows in Agents & MCP."
             case .unverified: "Check the result in the app before repeating the action."
             default: nil

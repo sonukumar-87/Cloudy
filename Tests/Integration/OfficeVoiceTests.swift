@@ -18,6 +18,12 @@ import AssistantControl
         let v=unit(person)
         return VoiceFeatures(whole:v,leading:v,trailing:unit(end ?? person),seconds:seconds)
     }
+    @Test func firstEnrollmentReadingDoesNotPromptForTheWakeName() {
+        let phrase=VoiceEnrollment().phrase
+        #expect(!phrase.isEmpty)
+        #expect(!SpokenInstruction(phrase).addressed)
+    }
+
     @Test func independentOwnerMatchesRecoverAChangingToneButNotANewVoice() throws {
         let saved=VoiceReference(center:unit(0),enrolled:true)
         func half(_ n:Int) throws -> VoiceVector {

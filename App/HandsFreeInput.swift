@@ -45,6 +45,16 @@ final class VoicePacketBuffer: @unchecked Sendable {
             return overflow || sample.lostAudio ? nil : pending
         }
     }
+    func discardPending() {
+        lock.withLock {
+            guard !stopped else {return}
+            // Keep collect() out while both halves of the queue are retired.
+            sample.discardRollingInput()
+            pending.removeAll(keepingCapacity:true)
+            frames=0
+            overflow=false
+        }
+    }
     func stop() {
         timer.cancel()
         lock.withLock {

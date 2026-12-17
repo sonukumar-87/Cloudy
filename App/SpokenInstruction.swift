@@ -51,6 +51,25 @@ struct SpokenInstruction {
         ranges = pieces[i..<end].map { $0.startIndex..<$0.endIndex }
     }
     private var phrase:String {body.joined(separator:" ")}
+    /// Only for a stop/cancel turn. Keep an explicit destination even if
+    /// it is unknown, so it can never fall back to the most recent job.
+    var cancellationApp:String? {
+        var words=body.drop(while:{["no","and","but"].contains($0)})
+        guard let verb=words.first,verb=="cancel" || verb=="stop" else {return nil}
+        words=words.dropFirst()
+        if words.last=="now" {words=words.dropLast()}
+        if words.first=="the" {words=words.dropFirst()}
+        let tasks=["task","job","agent"]
+        if let first=words.first,tasks.contains(first) {words=words.dropFirst()}
+        else if let last=words.last,tasks.contains(last) {words=words.dropLast()}
+        guard !words.isEmpty else {return nil}
+        if words.count==1,let first=words.first,
+           ["it","that","this","current","playing","working","talking","speaking"].contains(first) {return nil}
+        if let first=words.first,["in","on","for"].contains(first) {words=words.dropFirst()}
+        // Quoted content is not evidence of an app address.
+        guard SpeechPhrase.quotedRanges(raw).isEmpty else {return ""}
+        return words.joined(separator:" ")
+    }
     /// A cancellation rationale can be the second half of a redirection.
     /// Only consider the named, abandoned activity. A bare Stop always wins.
     var declinedActivity:String? {
@@ -177,6 +196,21 @@ struct SpokenInstruction {
             quotes.contains($0.startIndex) ? "" : $0.lowercased().trimmingCharacters(in:punctuation)
         }
     }
+    /// A standalone action such as closing a tab in a named app can
+    /// start another window job. Keep corrections and compound redirects
+    /// on the current task's path. The resolver still has to bind the app.
+    var independentlyAddressed:Bool {
+        guard !reported,!correction,body.first != "no",declinedActivity==nil else {return false}
+        let words=locationWords
+        guard !words.contains(where:{["instead","then","it","that","there","same"].contains($0)}),
+              !words.dropFirst().contains("and") else {return false}
+        return words.indices.contains { i in
+            guard ["in","inside","on"].contains(words[i]) else {return false}
+            let tail=words.dropFirst(i+1)
+            guard let first=tail.first,!first.isEmpty else {return false}
+            return first != "background" && !tail.starts(with:["the","background"])
+        }
+    }
     var followsWindow:Bool {
         // “Now” changes scheduling. Explicit stops and replacements still win.
         let intent=plan(immediate:false)
@@ -259,6 +293,12 @@ struct SpokenInstruction {
             || action.starts(with:["shut","it"]) || action.starts(with:["shut","this"]) || action.starts(with:["shut","the","app"])
         if abandoning || quitting {
             if abandoning || ["cancel","stop","abandon","forget"].contains(action.first ?? "") {
+                // A list of names without a second command still needs
+                // an exact match. It cannot replace the newest window.
+                if ["cancel","stop"].contains(action.first ?? ""),
+                   let join=action.firstIndex(of:"and"),join>action.startIndex+1,
+                   !action[(join+1)...].contains(where:Self.imperatives.contains),
+                   !action.contains("then"),!action.contains("instead") {return .cancel}
                 let second = action.dropFirst().contains(where:{["close","quit","exit","open","launch","switch","instead","and","then"].contains($0)})
                 if !second {return .cancel}
             }

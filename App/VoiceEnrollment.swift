@@ -64,7 +64,7 @@ actor VoiceReferenceStore {
     private(set) var error:String?
     private(set) var index=0
     private let prompts=[
-        "Cloudy, open a new tab and show me the weather.",
+        "Open a new tab and show me the weather for today.",
         "Please bring up my notes and start a shopping list.",
         "After this, go back to the previous window."
     ]
@@ -142,7 +142,7 @@ actor VoiceReferenceStore {
                 let sample=try await VoiceEncoder.shared.extract(audio)
                 guard generation==token,!Task.isCancelled else {return}
                 guard VoiceReference.consistent(sample,with:readings) else {
-                    error="The voices didn’t match clearly. Try this line again in a quiet spot."
+                    error="I couldn’t get a consistent voice match. Try this line again in a quiet spot."
                     return
                 }
                 readings.append(sample.whole)
