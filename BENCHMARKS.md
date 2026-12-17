@@ -2,7 +2,21 @@
 
 17 December 2026 · Apple M4 Pro · 48 GiB unified memory · macOS 26.6 (25G72)
 
-**How long until the first click?** In a simulated two-step task, local Qwen took a median **75 ms** to press Next across five fresh launches. In the last separate Codex check, GPT-6.1 Terra took **2,054 ms** in one run. Both reached Finish. These timings start with the task in hand. They exclude speaking and transcription.
+**How long until the first click?** In a simulated two-step task, local Qwen took a median **75 ms** to press Next across five fresh launches. In an earlier separate Codex check, GPT-6.1 Terra took **2,054 ms** in one run. Both reached Finish. These timings start with the task in hand. They exclude speaking and transcription.
+
+## From a request to an action
+
+There are two different waits in these numbers. The **2,054 ms** above came from a single earlier Codex run with three calls. In the development build, a request such as “press Next, then press Finish” can use the buttons that macOS exposes. Cloudy checks each result before pressing the next button. A picture puzzle still needs a model.
+
+| Task | Median to first result | What we counted |
+| --- | ---: | --- |
+| Named buttons in a simulated window | 4 ms | First accepted press in 12 runs, no model calls |
+| Two inactive Mac windows | 221 ms | First acknowledged press in 6 jobs |
+| Four inactive Mac windows | 294.5 ms | First acknowledged press in 8 jobs |
+| Picture puzzle with Cloudy and Codex | 2,662.5 ms | First parsable click command in 6 trials |
+| Same pictures with Freefall and Codex | 3,698 ms | First parsable click command in 6 trials |
+
+The window jobs used disposable test apps and required the correct final count. The picture tests used the same warmed Codex model in both apps. Both adapters found the right target six times. No clicks were sent to the Mac in those picture tests. The small sample cannot tell us which app is faster in general. **None of these timers include dictation.** The [full comparison and raw runs](docs/codex-and-native.md) explain the setup, misses and limits. The published Preview 1 DMG predates the new named-button path.
 
 ## Local recheck on December 17
 
