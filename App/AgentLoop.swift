@@ -639,7 +639,7 @@ extension AgentJournal:AgentHistory {}
                 let snapshot = needsContext ? frame.text : ""
                 let memory = needsContext ? try history?.context() ?? "" : ""
                 let ink = followUp && needsContext ? world.inkGeometry(in:frame.space)?.prompt : nil
-                let localPrompt:LocalDesktopPrompt?
+                let qwenPrompt:LocalDesktopPrompt?
                 if needsContext,route?.custom?.managedQwen == true {
                     let context="""
                     App \(String(reflecting:frame.app)). Image \(Int(space.size.width))×\(Int(space.size.height)). \(frame.motionNote)
@@ -652,10 +652,10 @@ extension AgentJournal:AgentHistory {}
                     Current controls
                     \(snapshot)
                     """
-                    localPrompt=LocalDesktopPrompt(goal:goal,frame:frame,context:context,
-                                                   first:steps==1 && !isRetry && !checkpoint.hasProgress && version==0,
-                                                   snapshot:snapshot)
-                } else {localPrompt=nil}
+                    qwenPrompt=LocalDesktopPrompt(goal:goal,frame:frame,context:context,
+                                                  first:steps==1 && !isRetry && !checkpoint.hasProgress && version==0,
+                                                  snapshot:snapshot)
+                } else {qwenPrompt=nil}
                 let requestedEffort = retryWithLow ? "low" : retrying ? "high" : effort
                 compatibilityRetry = false
                 try world.validate(frame)
@@ -663,33 +663,37 @@ extension AgentJournal:AgentHistory {}
                 let proposal:String?
                 var inferredMenu:Int?
                 var verificationGoal=goal
-                // Keep the normal parser, policy, live AX recheck and next-frame verification.
-                // A direct press replaces only the model's choice, never the outcome.
-                let button:String? = {
+                // Resolve the current AX rows once for either a direct press or a letter choice.
+                let buttonPrompt:LocalDesktopPrompt? = {
                     guard needsContext,calls==0,revision==version,observingRevision==version,unresolved==nil,
                           checkpoint.additions.isEmpty,checkpoint.interruptedContext==nil,
                           !checkpoint.acted,!checkpoint.needsReadback,!checkpoint.partialGoal,
                           frame.recent.isEmpty
                     else {return nil}
-                    let row:Int
-                    if let exact=localPrompt?.exactButtonRow {row=exact}
-                    else {
-                        // Reuse the same literal button resolver for Codex. Its
-                        // local choice prompt and "missing" result never replace
-                        // the full visual request for an ambiguous target.
-                        guard route?.custom == .codex,steps==1,!isRetry,version==0,
-                              !checkpoint.hasProgress,!checkpoint.drew,
-                              let words=NativeShortcut.words(goal),
-                              LocalWindowPlanner.canLookUpButton(words.joined(separator:" ")),
-                              let exact=LocalDesktopPrompt(goal:goal,frame:frame,context:"",
-                                  first:true,snapshot:snapshot).exactButtonRow else {return nil}
-                        row=exact
-                    }
+                    if let qwenPrompt {return qwenPrompt}
+                    guard route?.custom == .codex,steps==1,!isRetry,version==0,
+                          !checkpoint.hasProgress,!checkpoint.drew,LocalWindowPlanner.literalPunctuation(goal),
+                          let verb=NativeShortcut.words(goal)?.first,
+                          ["press","click","tap","select","choose"].contains(verb) else {return nil}
+                    return LocalDesktopPrompt(goal:goal,frame:frame,context:"",first:true,snapshot:snapshot)
+                }()
+                // A direct press replaces only the model's choice, never the outcome.
+                let button:String? = {
+                    guard let row=buttonPrompt?.exactButtonRow else {return nil}
                     let line="press #\(row)\n"
                     guard let batch=try? CommandParser.parse(line,size:space.size,pointer:frame.pointer),
                           AgentPolicy.decision(batch,frame:frame) == .ordinary else {return nil}
                     return line
                 }()
+                // Never turn a rejected direct press into a second authorization path.
+                // Codex keeps its visual prompt unless a literal choice is fully grounded.
+                let localPrompt:LocalDesktopPrompt?
+                if route?.custom == .codex,let choice=buttonPrompt,choice.exactButtonRow==nil,
+                   choice.kind == .choose,choice.labelsOnly,checkpoint.repeatingTarget==nil,
+                   checkpoint.evidence==nil,AgentPolicy.decision([],frame:frame) == .ordinary,
+                   AgentPolicy.sensitive.isDisjoint(with:SpokenInstruction(goal).body) {
+                    localPrompt=choice
+                } else {localPrompt=qwenPrompt}
                 // Native shortcuts win. Try the helper at most once on a fresh
                 // goal, never on a recovery, a continuation or a motion query.
                 if let layoutPlan {

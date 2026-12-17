@@ -288,6 +288,110 @@ final class PlannerMemoryDefaults: UserDefaults {
         }
     }
 
+    @Test func codexUsesOnlyLabelsForTheChoiceThenVerifiesVisually() async throws {
+        try await usingStore {store in
+            let route=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:.codex)
+            for spoken in [false,true] {
+                let world=SimulatedDesktop()
+                world.snapshotNodes=[button("Caption",role:"AXStaticText",state:"",path:"1.1"),
+                                     button("Show Grid"),button("Show Details",path:"1.3")]
+                world.afterCommand={_,desktop in desktop.snapshotNodes=nil}
+                let loop=AgentLoop(world:world,store:store,limit:3,route:route) {_,input,emit in
+                    if world.frames==1 {
+                        #expect(world.performed.isEmpty)
+                        #expect(input.image==nil && input.earlierImages.isEmpty)
+                        #expect(input.text.contains("A \"Show Grid\"\nB \"Show Details\""))
+                        #expect(!input.text.contains("Caption"))
+                        #expect(input.agentInstructions?.contains("Only text labels") == true)
+                        emit("B",0)
+                    } else {
+                        #expect(input.image != nil && input.agentInstructions==AgentLoop.instructions)
+                        emit("finish [done] Details opened\n",1)
+                    }
+                    return nil
+                }
+                let goal=spoken ? "Cloudy, please click the Show Details button." : "Click Show Details"
+                let result=try await loop.run(goal,spoken:spoken)
+                #expect(result.completed && result.calls==2 && world.frames==2)
+                #expect(world.performed.map{$0.options["element"]} == ["3"])
+                #expect(world.performed.first?.options["operation"] == "press")
+            }
+        }
+    }
+
+    @Test func codexLabelChoiceRejectsWrongOrExtendedReplies() async throws {
+        try await usingStore {store in
+            let route=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:.codex)
+            for parts in [["A"],["NONE"],["B","\npress #1\n"]] {
+                let world=SimulatedDesktop()
+                world.snapshotNodes=[button("Show Grid"),button("Show Details",path:"1.3")]
+                let loop=AgentLoop(world:world,store:store,limit:2,route:route) {_,input,emit in
+                    #expect(input.orderedImages.isEmpty)
+                    for part in parts {emit(part,0)}
+                    return nil
+                }
+                let result=try await loop.run("Choose Show Details",spoken:false)
+                #expect(result.outcome == .ask && result.calls==1)
+                #expect(world.performed.isEmpty && world.reviewed==0)
+            }
+        }
+    }
+
+    @Test func codexLabelChoicePreservesMotionAndUnresolvedContext() async throws {
+        try await usingStore {store in
+            let route=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:.codex)
+            let earlier=Data([255,216,7,255,217])
+            for motion in [false,true] {
+                let world=SimulatedDesktop()
+                world.snapshotNodes=[button("Show Grid"),button("Show Details",path:"1.3")]
+                if motion {world.moments=[.init(jpeg:earlier,stamp:0.75,signature:[])]}
+                let loop=AgentLoop(world:world,store:store,limit:2,route:route) {_,input,emit in
+                    #expect(input.image != nil && input.agentInstructions==AgentLoop.instructions)
+                    if motion {#expect(input.earlierImages == [earlier])}
+                    else {#expect(input.text.contains("Inspect the options"))}
+                    emit("finish [ask] Which control?\n",0)
+                    return nil
+                }
+                let result=try await loop.run("Click Show Details",spoken:false,
+                                              unresolved:motion ? nil:"Inspect the options")
+                #expect(result.outcome == .ask && result.calls==1 && world.performed.isEmpty)
+            }
+        }
+    }
+
+    @Test func codexLabelChoiceKeepsVisualFallbackAndProviderScope() async throws {
+        try await usingStore {store in
+            let profiles=AgentProfiles(owner:store.profile)
+            let other=AgentProfile(name:"Other",baseURL:"http://127.0.0.1:9876/v1",model:"fixture")
+            let goal="Click the Show Details button"
+            let rows=[button("Show Grid"),button("Show Details",path:"1.3")]
+            let cases:[(AgentProfile?,String,[WindowText.Node],String?)]=[
+                (nil,goal,rows,nil),(other,goal,rows,nil),
+                (.codex,goal,rows,"org.blenderfoundation.blender"),
+                (.codex,goal,rows+[button("Show Details",path:"1.4")],nil),
+                (.codex,goal,[button("Blue")],nil),
+                (.codex,"Click the button that shows details",rows,nil),
+                (.codex,goal+"?",rows,nil),(.codex,goal+" then wait",rows,nil),
+                (.codex,"Click the Delete button",[button("Delete")],nil),
+                (.codex,"Click Delete",[button("Delete")],nil)
+            ]
+            for (profile,request,nodes,bundle) in cases {
+                let world=SimulatedDesktop()
+                world.snapshotNodes=nodes
+                world.bundleID=bundle
+                let route=AgentRoute(store:store,profiles:profiles,custom:profile)
+                let loop=AgentLoop(world:world,store:store,limit:2,route:route) {_,input,emit in
+                    #expect(input.image != nil && input.agentInstructions==AgentLoop.instructions)
+                    #expect(input.text.contains(request))
+                    emit("finish [ask] Which control?\n",0)
+                    return nil
+                }
+                let result=try await loop.run(request,spoken:false)
+                #expect(result.outcome == .ask && result.calls==1 && world.performed.isEmpty)
+            }
+        }
+    }
+
     @Test func exactButtonRequiresACompleteUniqueVisibleLiteral() async throws {
         let base=try await SimulatedDesktop().observe()
         func row(_ nodes:[WindowText.Node],goal:String="Click Indigo",partial:Bool=false,first:Bool=true)->Int? {
