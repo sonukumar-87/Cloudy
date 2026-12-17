@@ -4,6 +4,29 @@
 
 **How long until the first click?** In a simulated two-step task, local Qwen took a median **75 ms** to press Next. We launched the app five times and warmed the planner before timing each task. In an earlier separate Codex check, GPT-6.1 Terra took **2,054 ms** in one run. Both reached Finish. These timings start with the task in hand. They exclude speaking and transcription.
 
+## Which local model heard quiet and fast speech better?
+
+We sent identical human recordings to [NVIDIA Parakeet v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) and [OpenAI Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo). Fewer word edits means fewer insertions, deletions and substitutions. Times are per-clip medians after warm-up.
+
+| Speech | Clips | Words | Parakeet edits | Parakeet time | Whisper edits | Whisper time |
+|---|---:|---:|---:|---:|---:|---:|
+| Whispered English | 12 | 75 | 3 | 70 ms | 2 | 486 ms |
+| Indian English | 12 | 128 | 14 | 85 ms | 14 | 490 ms |
+| Faster Indian English subset | 6 | 75 | 9 | 89 ms | 7 | 491 ms |
+| Combined | 24 | 203 | 17 | 79 ms | 16 | 488 ms |
+
+[Aggregate results](benchmarks/quiet-speech.csv) · [Voice setup](CLOUDY.md#in-a-shared-office)
+
+The set includes 12 English whispers from four speakers in [Expresso](https://huggingface.co/datasets/shangeth/expresso) and 12 [MonsoonASR Indian English](https://huggingface.co/datasets/VoiceArena/MonsoonASR-Open-ASR-leaderboard-en-IN) clips. Six of the latter were picked for high word density, with a median of 213 words per minute. They count once in the combined total. The two groups cover different speakers and material. This small comparison cannot predict how well the models handle any one person’s accent or their whispers.
+
+We replayed whole clips at 16 kHz mono. Cloudy’s Parakeet ONNX int8 worker ran through its local pipe. [Whisper MLX 8-bit](https://huggingface.co/mlx-community/whisper-large-v3-turbo-8bit) ran in Python with English selected, temperature zero and independent clips. Each runtime processed one warm-up clip before timing. We ignored punctuation and case. Timings exclude mic input, silence detection, speaker checks and desktop actions.
+
+### Why did the meter move without a reply?
+
+Speaker matching is separate from reading the words. We used three regular recordings and three separate whisper readings per speaker. On 16 fresh whispered clips from those same four speakers, ordinary references accepted 0 of 16. With the optional whisper reference they accepted 15 of 16, with 0 matches in 48 comparisons to other speakers. When we replayed these 16 through Cloudy’s local speech pipeline in four consecutive groups, 15 produced a final transcript that passed the speaker check. One failed the match.
+
+We used a different set of 16 utterances to tune the cutoff. Both sets use the same four speakers. This measures a specific regression on public recordings. A match is an estimate and can be wrong. No personal microphone recordings, profiles or transcripts are published here.
+
 ## How fast is Codex with just the button labels?
 
 Cloudy asked each model to pick one of three controls by letter. Each got the same three targets, Properties, Guides and Comments. We rotated both the correct letter and the model order. All nine choices were right.

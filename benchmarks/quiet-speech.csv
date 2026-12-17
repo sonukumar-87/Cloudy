@@ -1,0 +1,9 @@
+selection,clips,model,words,word_edits,median_warm_ms,empty_outputs
+whisper,12,Parakeet v3 ONNX int8,75,3,70.0,0
+whisper,12,Whisper large-v3-turbo MLX 8-bit,75,2,485.7,0
+india,12,Parakeet v3 ONNX int8,128,14,84.7,0
+india,12,Whisper large-v3-turbo MLX 8-bit,128,14,489.7,0
+fast_subset,6,Parakeet v3 ONNX int8,75,9,89.2,0
+fast_subset,6,Whisper large-v3-turbo MLX 8-bit,75,7,491.1,0
+all,24,Parakeet v3 ONNX int8,203,17,79.4,0
+all,24,Whisper large-v3-turbo MLX 8-bit,203,16,488.0,0
