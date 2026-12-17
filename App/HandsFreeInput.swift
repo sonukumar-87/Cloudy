@@ -203,17 +203,23 @@ enum VoiceFlowIssue:LocalizedError {
             let (stream,continuation) = AsyncStream<Data>.makeStream(bufferingPolicy:.bufferingOldest(240))
             audio = continuation
             jobs[id] = Task { [weak self,transcribe] in
+                let words: String
                 do {
-                    let words = try await transcribe(stream,rate)
-                    try Task.checkCancellation()
-                    guard let self,!stopped else { return }
-                    jobs.removeValue(forKey:id)
-                    results[id] = words
-                    while !stopped,let text = results.removeValue(forKey:deliverID) {
-                        deliverID += 1
-                        heard(text)
-                    }
-                } catch { if !Task.isCancelled { self?.abort(error) } }
+                    words = try await transcribe(stream,rate)
+                } catch ComposerFailure.noSpeech {
+                    // A blank commit still owns its place between two requests.
+                    words = ""
+                } catch {
+                    if !Task.isCancelled { self?.abort(error) }
+                    return
+                }
+                guard !Task.isCancelled, let self, !stopped else { return }
+                jobs.removeValue(forKey:id)
+                results[id] = words
+                while !stopped, let text = results.removeValue(forKey:deliverID) {
+                    deliverID += 1
+                    heard(text)
+                }
             }
         case let .pcm(data):
             guard let audio, case .enqueued = audio.yield(data) else { throw VoiceFlowIssue.full }

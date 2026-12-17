@@ -72,7 +72,7 @@ struct WindowReadback: Sendable {
     func alreadySet(_ action:WindowOperation) -> Bool {
         guard case .set(let row,let value)=action,let field=controls[row],
               field.role=="AXTextField" || field.role=="AXTextArea" else {return false}
-        return field.value==value
+        return field.value?.utf8.elementsEqual(value.utf8)==true
     }
 
     // Only an independently verified shortcut can dispense with a fresh
@@ -102,15 +102,16 @@ struct WindowReadback: Sendable {
             case .set(_,let value):
                 // An editor can reuse the same AX object for a different
                 // property. Row numbers may change, the property must not.
-                guard let after,after.label==before.label else {return false}
+                guard let after,after.label.utf8.elementsEqual(before.label.utf8) else {return false}
                 if let literalField {
                     let original=literalField.candidates(in:self)
-                    guard complete,next.complete,before.value=="",value==literalField.value,
+                    guard complete,next.complete,before.value=="",value.utf8.elementsEqual(literalField.value.utf8),
                           original.count==1,original[index] != nil,
                           literalField.candidates(in:next).count==1 else {return false}
                 }
                 return (before.role=="AXTextField" || before.role=="AXTextArea") &&
-                    before.value != nil && before.value != value && after.value==value
+                    before.value?.utf8.elementsEqual(value.utf8)==false &&
+                    after.value?.utf8.elementsEqual(value.utf8)==true
             case .scroll(_,let down):
                 guard before.role=="AXScrollBar",let old=before.number,let new=after?.number else {return false}
                 return down ? new>old : new<old
@@ -414,6 +415,14 @@ struct WindowPlan: Sendable, Equatable {
         }
     }
 
+    // Swift String equality folds canonical equivalents. Only the requested
+    // bytes may be sent, even if a planner supplies a normalized spelling.
+    static func isSingleWrite(_ actions:[WindowOperation],row:Int,value:String) -> Bool {
+        let changes=actions.filter { $0.controlIndex != nil }
+        guard changes.count==1,case .set(let target,let text)=changes[0] else {return false}
+        return target==row && text.utf8.elementsEqual(value.utf8)
+    }
+
     static func check(_ actions:[WindowOperation]) throws {
         try checkWireShape(actions)
         // One observation can prove only one mutation per control. Validate
@@ -666,7 +675,7 @@ struct WindowActionReceipt:Encodable,Sendable {
         let mutations=actions.filter {if case .wait=$0 {return false};return true}
         if let literalField {
             guard let row=literalField.writableRow(in:prior.sample,exposed:prior.sample.text),
-                  mutations == [.set(row,literalField.value)] else {throw WindowPlanError.expired}
+                  WindowPlan.isSingleWrite(mutations,row:row,value:literalField.value) else {throw WindowPlanError.expired}
         }
         let wasPending=needsEvidence
         if let pending,!mutations.isEmpty {
@@ -734,7 +743,8 @@ struct WindowActionReceipt:Encodable,Sendable {
                 try currentRevision()
                 guard literalField.writableRow(in:fresh,exposed:fresh.text)==row,
                       let old=prior.sample.readback.controls[row],let new=fresh.readback.controls[row],
-                      old.id==new.id,old.role==new.role,old.label==new.label else {throw WindowPlanError.expired}
+                      old.id==new.id,old.role==new.role,
+                      old.label.utf8.elementsEqual(new.label.utf8) else {throw WindowPlanError.expired}
             }
             guard prior.date.duration(to:.now) < .seconds(45) else {throw WindowPlanError.expired}
             completed+=1

@@ -658,6 +658,9 @@ struct DictationTurn {
     var ready:()->Void = {}
     var failed:()->Void = {}
     var empty:(Int)->Void = {_ in}
+    // Apple can lose a later segment of a pause that already produced words.
+    // A listener that only needs a generic miss can still use empty.
+    var appleMissing:((Int)->Void)?
     var update:(String,Bool,VoiceExcerpt?,Int?)->Void = {_,_,_,_ in}
     private static let format = AVAudioFormat(commonFormat:.pcmFormatInt16,sampleRate:16000,channels:1,interleaved:false)
     private enum State {case cold, preparing, ready, failed, stopped}
@@ -791,7 +794,7 @@ struct DictationTurn {
             guard state != .stopped,!Task.isCancelled else {return}
             switch event {
             case .final(let segment):publish(segment,final:true)
-            case .missing(let end):empty(end)
+            case .missing(let end):(appleMissing ?? empty)(end)
             }
         }
         if let preview=result.preview,state != .stopped,!Task.isCancelled {
@@ -905,6 +908,7 @@ struct DictationTurn {
         turn=DictationTurn()
         inSpeech={_,_ in false}
         emptyPreview={_ in}
+        appleMissing=nil
         ready = {};failed = {};empty = {_ in};update = {_,_,_,_ in}
         stream.continuation.finish()
         worker?.cancel()

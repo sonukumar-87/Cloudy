@@ -174,6 +174,85 @@ import Testing
         }
     }
 
+    @Test func namedEditIsCheckedBeforeAnyPlannerWrite() async {
+        let wrongRow = #"{"actions":[{"type":"set","index":2,"value":"Porto"}]}"#
+        let wrongValue = #"{"actions":[{"type":"set","index":1,"value":"Porto tomorrow"}]}"#
+        let extra = #"{"actions":[{"type":"set","index":1,"value":"Porto"},{"type":"set","index":2,"value":"Porto"}]}"#
+        let thenPress = #"{"actions":[{"type":"set","index":1,"value":"Porto"},{"type":"press","index":3}]}"#
+        for proposal in [wrongRow,wrongValue,extra,thenPress,press] {
+            let form=Form()
+            let job=await run(form,#"Set Destination to "Porto""#,[proposal,done])
+            #expect(!job.complete && form.attempts.isEmpty)
+            #expect(job.status==WindowPlanError.unconfirmedEdit.errorDescription)
+        }
+        let repeated=Form("Porto")
+        let job=await run(repeated,"Set Destination to Porto",[extra,done])
+        #expect(!job.complete && repeated.attempts.isEmpty)
+    }
+
+    @Test func missingNamedFieldCannotAuthorizeAnotherControlOrCompletion() async {
+        for request in [#"Type "Porto" into City"#,"Put Porto in the City field",
+                        #"Set the City text field to "Porto""#,"Type Porto into City"] {
+            for proposal in [write,press,done,answer] {
+                let form=Form()
+                let job=await run(form,request,[proposal,done])
+                #expect(!job.complete && form.attempts.isEmpty)
+                #expect(job.status==WindowPlanError.unconfirmedEdit.errorDescription)
+            }
+        }
+    }
+
+    @Test func settingsAndCompoundRequestsRemainPlannerActions() async {
+        for request in ["Set zoom to 125%","Change the display to compact",
+                        #"Type "Porto" into City then press Preview"#] {
+            let form=Form()
+            let job=await run(form,request,[press,done])
+            #expect(job.complete && form.attempts == [.press(3)])
+        }
+    }
+
+    @Test func normalizationOnlyWriteCanBeVerifiedExactlyOnce() async {
+        let form=Form("Cafe\u{301}")
+        let proposal = #"{"actions":[{"type":"set","index":1,"value":"Café"}]}"#
+        let job=await run(form,#"Set Destination to "Café""#,[proposal,done])
+        #expect(job.complete && form.attempts.count==1)
+        #expect(form.entries[0].control.value?.utf8.elementsEqual("Café".utf8)==true)
+    }
+
+    @Test func literalPreflightRequiresExactLabelAndPayloadBytes() async throws {
+        let form=Form()
+        form.entries[0].control.title="Café"
+        let batch=WindowBatch(surface:form)
+        defer {batch.close()}
+        let literal=try #require(LocalWindowPlanner.LiteralField(#"Type "Café" into Café"#))
+        let first=try await batch.observe()
+        await #expect(throws:WindowPlanError.expired) {
+            try await batch.apply([.set(1,"Cafe\u{301}")],snapshot:first.id,literalField:literal)
+        }
+        let next=try await batch.observe()
+        form.entries[0].control.title="Cafe\u{301}"
+        await #expect(throws:WindowPlanError.expired) {
+            try await batch.apply([.set(1,"Café")],snapshot:next.id,literalField:literal)
+        }
+        #expect(form.attempts.isEmpty && batch.completed==0)
+    }
+
+    @Test func aLiteralMustSurviveTheRoundTripByteForByte() async {
+        let decomposed="Cafe\u{301}"
+        let goal="Type \"\(decomposed)\" into Destination"
+        let proposal = #"{"actions":[{"type":"set","index":1,"value":"\#(decomposed)"}]}"#
+        let normalized=Form()
+        normalized.afterWrite={$0.entries[0].control.value="Café"}
+        let job=await run(normalized,goal,[proposal,done])
+        #expect(!job.complete && normalized.attempts.count==1)
+        let mismatch=Form()
+        let other=await run(mismatch,goal,[proposal.precomposedStringWithCanonicalMapping,done])
+        #expect(!other.complete && mismatch.attempts.isEmpty)
+        let exact=Form()
+        let correct=await run(exact,goal,[proposal,done])
+        #expect(correct.complete && exact.attempts.count==1)
+    }
+
     @Test func ordinaryWriteCannotUseAReassignedPropertyAsProof() async {
         let form=Form()
         form.afterWrite={ $0.entries[0].control.title="Origin city" }

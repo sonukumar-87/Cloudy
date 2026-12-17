@@ -21,10 +21,12 @@ public struct WindowText:Sendable {
     /// A trait is known only when every run in the selection agrees.
     public struct Styles:Equatable,Sendable {
         public let bold,italic,underline:Bool?
-        public init(bold:Bool?,italic:Bool?,underline:Bool?) {
+        public let pointSize:Double?
+        public init(bold:Bool?,italic:Bool?,underline:Bool?,pointSize:Double? = nil) {
             self.bold = bold
             self.italic = italic
             self.underline = underline
+            self.pointSize = pointSize.flatMap { $0.isFinite && $0 > 0 ? $0:nil }
         }
     }
     /// Exact, transient readback. Never use the shortened display label for edits.
@@ -141,11 +143,9 @@ extension WindowText.Styles {
 
     // Core Text can match a family or display name when the requested face is
     // missing. Accept only an exact PostScript match with explicit traits.
-    private static func fontTraits(_ attribute:Any?) -> CTFontSymbolicTraits? {
-        guard let font = attribute as? NSDictionary,
-              let name = font[nameKey] as? String,!name.isEmpty,!name.hasPrefix("."),
-              let size = font[sizeKey] as? NSNumber,CFGetTypeID(size) == CFNumberGetTypeID(),
-              size.doubleValue.isFinite,size.doubleValue > 0 else {return nil}
+    private static func fontTraits(_ font:NSDictionary?,size:Double?) -> CTFontSymbolicTraits? {
+        guard let name = font?[nameKey] as? String,!name.isEmpty,!name.hasPrefix("."),
+              let size,size.isFinite,size > 0 else {return nil}
         let request = CTFontDescriptorCreateWithAttributes([
             kCTFontNameAttribute as String:name,kCTFontSizeAttribute as String:size,
             kCTFontDownloadableAttribute as String:false
@@ -159,11 +159,13 @@ extension WindowText.Styles {
     }
     private static func underlineStyle(_ attribute:Any?) -> Bool? {
         guard let number = attribute as? NSNumber,CFGetTypeID(number) == CFNumberGetTypeID(),
-              let raw = UInt32(exactly:number),let style = AXUnderlineStyle(rawValue:raw) else {return nil}
-        switch style {
-        case .none:return false
-        case .single,.thick,.double:return true
-        @unknown default:return nil
+              let raw = UInt32(exactly:number) else {return nil}
+        // Imported C enums can also represent unknown raw values. Compare
+        // the numeric constants explicitly before claiming a style.
+        switch raw {
+        case AXUnderlineStyle.none.rawValue:return false
+        case AXUnderlineStyle.single.rawValue,AXUnderlineStyle.thick.rawValue,AXUnderlineStyle.double.rawValue:return true
+        default:return nil
         }
     }
     static func proof(for editor:WindowText.Editor,role:String,read:(NSRange)->NSAttributedString?) -> Self? {
@@ -173,15 +175,21 @@ extension WindowText.Styles {
               text.string.utf8.elementsEqual(editor.value[range].utf8) else {return nil}
         var result:Self?
         text.enumerateAttributes(in:NSRange(location:0,length:text.length)) { attributes,_,stop in
-            let traits = fontTraits(attributes[fontKey])
+            // AX can report a size even for a private or unresolved font face.
+            let font = attributes[fontKey] as? NSDictionary
+            let size = (font?[sizeKey] as? NSNumber).flatMap {
+                CFGetTypeID($0) == CFNumberGetTypeID() ? $0.doubleValue:nil
+            }
+            let traits = fontTraits(font,size:size)
             let run = Self(bold:traits?.contains(.traitBold),italic:traits?.contains(.traitItalic),
-                           underline:underlineStyle(attributes[underlineKey]))
+                           underline:underlineStyle(attributes[underlineKey]),pointSize:size)
             if let prior = result {
                 result = Self(bold:prior.bold == run.bold ? prior.bold:nil,
                               italic:prior.italic == run.italic ? prior.italic:nil,
-                              underline:prior.underline == run.underline ? prior.underline:nil)
+                              underline:prior.underline == run.underline ? prior.underline:nil,
+                              pointSize:prior.pointSize == run.pointSize ? prior.pointSize:nil)
             } else {result = run}
-            if result?.bold == nil,result?.italic == nil,result?.underline == nil {
+            if result?.bold == nil,result?.italic == nil,result?.underline == nil,result?.pointSize == nil {
                 result = nil
                 stop.pointee = true
             }

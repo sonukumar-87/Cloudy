@@ -29,25 +29,27 @@ private struct WindowGoal {
         let anotherAction=outside.firstMatch(of:
             #/(?i)(?:\b(?:and|then|also|afterwards)\b|[?;,\n])\s*(?:then\s+)?(?:please\s+)?(?:(?:can|could|will|would)\s+you\s+)?(?:press|click|tap|select|choose|scroll|enter|type|write|put|fill|set|change|open|switch|turn|go)\b/#) != nil
         readOnly=question && !anotherAction
-        edit=question || anotherAction || AgentEvidence.hasMoreSteps(outside) ? nil :
+        edit=question || anotherAction || AgentEvidence.hasMoreSteps(outside) ||
+            outside.firstMatch(of:#/[.!;]\s+\S/#) != nil ? nil :
             Edit(request,verb:words.first ?? "",in:view)
     }
 
     /// A single named field can prove an already satisfied request. Bind
     /// its identity at the start of the goal, independently of planner steps.
     struct Edit {
-        let id:Int?
-        let role:String
-        let label:String
+        private let target:(id:Int,role:String,label:String)?
+        var id:Int? {target?.id}
         let value:String
 
         init?(_ request:String,verb:String,in view:WindowReadback) {
             guard ["set","fill","type","put","enter","write","change"].contains(verb) else {return nil}
             let name:String
             let content:String
+            let explicitField:Bool
             if let literal=LocalWindowPlanner.LiteralField(request) {
                 name=literal.name
                 content=literal.value
+                explicitField=true
             } else {
                 let text=request.trimmingCharacters(in:.whitespacesAndNewlines)
                     .replacingOccurrences(of:#"(?i)(?:\s+(?:please|instead|once))?[.?!]?$"#,
@@ -61,7 +63,9 @@ private struct WindowGoal {
                     destination=m.1
                     payload=m.2
                 } else {return nil}
-                name=destination.lowercased()
+                let destinationName=destination.lowercased().trimmingCharacters(in:.whitespaces)
+                explicitField=verb=="type" || destinationName.hasSuffix(" field")
+                name=destinationName
                     .replacingOccurrences(of:#"^the\s+(?:(?:empty|blank)\s+)?|^(?:empty|blank)\s+|\s+(?:text\s+)?field$"#,
                                           with:"",options:.regularExpression)
                     .trimmingCharacters(in:CharacterSet(charactersIn:" \"“”"))
@@ -70,11 +74,16 @@ private struct WindowGoal {
             }
             guard !name.isEmpty,!content.isEmpty else {return nil}
             let fields=Self.fields(named:name,in:view)
-            guard let field=fields.first else {return nil}
-            // A later disappearance cannot disambiguate the original request.
-            id=view.complete && fields.count==1 ? field.id:nil
-            role=field.role
-            label=field.label
+            // Bare settings such as "set zoom to 125%" need no text field.
+            // An explicit named edit still constrains the planner when the
+            // recipient is absent. A later read cannot supply its identity.
+            if fields.isEmpty {
+                guard explicitField,!["it","this","that","here","there","field","text field"].contains(name)
+                else {return nil}
+            }
+            if view.complete,fields.count==1,let field=fields.first {
+                target=(field.id,field.role,field.label)
+            } else {target=nil}
             value=content
         }
 
@@ -84,10 +93,28 @@ private struct WindowGoal {
             }
         }
 
+        private func matches(_ field:WindowReadback.Control,in view:WindowReadback)->Bool {
+            guard let target,view.complete,field.id==target.id,field.role==target.role,
+                  field.label.utf8.elementsEqual(target.label.utf8) else {return false}
+            return Self.fields(named:target.label.lowercased(),in:view).count==1
+        }
+
         func satisfied(in view:WindowReadback) -> Bool {
-            let fields=Self.fields(named:label.lowercased(),in:view)
-            guard let id,view.complete,fields.count==1,let field=fields.first else {return false}
-            return field.id==id && field.role==role && field.label==label && field.value==value
+            guard let id,let field=view.controls.values.first(where:{$0.id==id}),
+                  matches(field,in:view),let actual=field.value else {return false}
+            return actual.utf8.elementsEqual(value.utf8)
+        }
+
+        /// A single field request can wait for an observation but cannot
+        /// authorize another write, even when a planner resumes after a pause.
+        /// Inspect the entire proposal before removing no-ops or pacing it.
+        func allows(_ actions:[WindowOperation],in view:WindowReadback)->Bool {
+            let changes=actions.filter{$0.controlIndex != nil}
+            if changes.isEmpty {return true}
+            guard changes.count==1,case .set(let row,let proposed)=changes[0],
+                  proposed.utf8.elementsEqual(value.utf8),
+                  let recipient=view.controls[row],matches(recipient,in:view) else {return false}
+            return true
         }
     }
 }
@@ -142,6 +169,9 @@ private struct WindowGoal {
     }
     @ObservationIgnored private var initialTitles:[String]?
     @ObservationIgnored private let batch:WindowBatch
+    // A running batch owns dispatch and cannot be re-entered via observe().
+    // Its preflight can still read the same pinned surface between presses.
+    @ObservationIgnored private let readBetweenPresses:@MainActor () async throws -> WindowSample
     @ObservationIgnored private let vision:Bool
     @ObservationIgnored private let limit:Int
     @ObservationIgnored private let deadline:Duration
@@ -177,6 +207,7 @@ private struct WindowGoal {
         self.limit=min(100,max(1,limit))
         self.deadline=deadline
         batch=WindowBatch(surface:surface,limit:limit,duration:deadline)
+        readBetweenPresses={try await surface.readWindow()}
         status=external ? "Waiting for a client" : "Checking this window"
         timeout=Task { [weak self] in
             do {try await Task.sleep(for:deadline)} catch {return}
@@ -514,7 +545,12 @@ private struct WindowGoal {
             } else {bound=nil}
             let field=initialBinding && menu==nil && bound==nil
                 ? literal?.directPlan(in:state.sample,exposed:dataRows):nil
-            let resolved=menu ?? bound?.response ?? field
+            // A pure read on a complete snapshot can use exact integer maths.
+            // Keep follow-ups, mixed requests and planner retries on their route.
+            let quantity:String? = managed && initialBinding && intent.readOnly && remainingTitle==nil &&
+                menu==nil && bound==nil && field==nil && progress.isEmpty && feedback.isEmpty
+                ? WindowQuantity.answerPlan(goal:goal,sample:state.sample,exposed:dataRows) : nil
+            let resolved=menu ?? bound?.response ?? field ?? quantity
             // A rejected AX lookup must get fresh evidence before the
             // planner's literal row shortcut can consider the same label.
             if localGame==nil && resolved==nil && vision && nativeLookup {
@@ -594,6 +630,9 @@ private struct WindowGoal {
             if intent.readOnly,plan.actions.contains(where:{$0.controlIndex != nil}) {
                 throw WindowPlanError.readOnly
             }
+            if let edit=intent.edit,!edit.allows(plan.actions,in:evidence) {
+                throw WindowPlanError.unconfirmedEdit
+            }
             // A planner can repeat a confirmed write in a new batch. Preserve
             // independent work and trailing waits, but never count the skipped
             // write as a delivery or use it to clear pending evidence.
@@ -615,12 +654,18 @@ private struct WindowGoal {
                 // A menu or OCR row may have kept the edit on the planner path.
                 // Its proposed write must still be the sole requested mutation.
                 guard let row=literalWrite.writableRow(in:state.sample,exposed:dataRows),
-                      plan.actions.filter({$0.controlIndex != nil}) == [.set(row,literalWrite.value)] else {
+                      WindowPlan.isSingleWrite(plan.actions,row:row,value:literalWrite.value) else {
                     conclusion = .ask
                     finish(false,"I couldn’t identify one empty field for that edit. Which one should I use?")
                     return
                 }
             }
+            let sequence:WindowSequence?
+            // A pause before dispatch only invalidates the observation.
+            // Redirects discard initialTitles. Never restart a spent sequence.
+            if firstChoice,batch.completed==0,let initialTitles,let bound,!bound.isLast,response==bound.response {
+                sequence=try WindowSequence(titles:initialTitles,sample:state.sample,exposed:dataRows)
+            } else {sequence=nil}
             status=move ? "Playing a move":"Working in "+target.name
             reportGame("Playing")
             let next:WindowBatch.View
@@ -629,16 +674,19 @@ private struct WindowGoal {
             // Only the last press may use an evidence-only read. Intermediate
             // steps need the full actionable snapshot for the next binding.
             let directPress=field==nil && bound?.isLast != false && direct.flatMap({try? WindowPlan.parse($0)})==plan
-            pendingFinalPress=lastPress || directPress || literalWrite != nil
+            pendingFinalPress=lastPress || directPress || literalWrite != nil || sequence != nil
             // Keep a trailing wait with its mutation, even at slow pace.
             let split=pace == .slower && !move && needed.filter({$0.controlIndex != nil}).count>1
             let actions=split ? Array(needed.prefix(1)) : needed
-            if let bound,!bound.isLast {
+            if sequence==nil,let bound,!bound.isLast {
                 handoff=(bound,batch.verifiedPressCount+1,steps+1)
             }
             do {
                 let snapshot=state.id
                 let delivery=Task { @MainActor in
+                    if let sequence {
+                        return try await self.deliver(sequence,snapshot:snapshot,version:atStart)
+                    }
                     if let title=bound?.nextTitle {self.batch.lookForButton(title)}
                     return try await self.batch.apply(actions,snapshot:snapshot,directPress:directPress,earlyRead:bound != nil,
                                                literalField:literalWrite,
@@ -659,6 +707,7 @@ private struct WindowGoal {
                 feedback="The old position expired before any press. Choose a move on the fresh board."
                 continue
             } catch {
+                if sequence != nil {steps+=batch.completed-operationsBefore}
                 if batch.completed==operationsBefore {
                     pendingFinalPress=false
                     handoff=nil
@@ -668,6 +717,14 @@ private struct WindowGoal {
             }
             try batch.check()
             guard atStart==revision else {continue}
+            if let sequence {
+                // Only the closed keypad trace can prove this composite
+                // effect. Never release the generic latch for further work.
+                steps+=sequence.actions.count
+                conclusion = .done
+                finish(true,"Done.")
+                return
+            }
             steps+=1
             staleRefreshes=0
             if move,!batch.needsEvidence,let played=WindowSample.Transfer(plan.actions,in:state.sample) {
@@ -706,6 +763,49 @@ private struct WindowGoal {
             if pace == .slower {try await Task.sleep(for:.milliseconds(300))}
         }
         throw WindowPlanError.limit
+    }
+
+    /// Every press still goes through the normal batch budget, cancellation
+    /// and AX recipient checks. Rebind each row on the live keypad and stop
+    /// at the first broken transition. No intermediate planner handoff.
+    private func deliver(_ sequence:WindowSequence,snapshot:UUID,version:Int) async throws -> WindowBatch.View {
+        func valid() -> Bool {active && !paused && revision==version}
+        func ready(_ sample:WindowSample,after count:Int) throws -> Bool {
+            try batch.check()
+            guard valid() else {throw WindowPlanError.revised}
+            return try sequence.ready(after:count,in:sample,exposed:Self.exposed(sample.text,plannerLimit:5000).text)
+        }
+        let start=batch.completed
+        var result=try await batch.apply(sequence.actions,snapshot:snapshot,beforeAction:{
+            try await self.waitForCaption()
+            guard valid() else {throw WindowPlanError.revised}
+            // Use the attempt count only to locate the next boundary.
+            // The observed display, never this count, proves the effect.
+            let count=self.batch.completed-start
+            // A speech hold can outlive the starting display. Recheck the
+            // untouched keypad immediately before the first press as well.
+            let firstDelay=count==0 ? 0:(self.pace == .slower ? 300:16)
+            for delay in [firstDelay,60,100,200] {
+                if delay>0 {try await Task.sleep(for:.milliseconds(delay))}
+                try await self.waitForCaption()
+                guard valid() else {throw WindowPlanError.revised}
+                self.batch.lookForButton(sequence.titles[count])
+                let sample=try await self.readBetweenPresses()
+                if self.speechHeld {continue}
+                if try ready(sample,after:count) {return}
+            }
+            throw WindowPlanError.noChange
+        },valid:valid)
+        let count=sequence.actions.count
+        for delay in [100,200] {
+            if try ready(result.sample,after:count) {return result}
+            try await Task.sleep(for:.milliseconds(delay))
+            try await waitForCaption()
+            guard valid() else {throw WindowPlanError.revised}
+            result=try await batch.observe()
+        }
+        guard try ready(result.sample,after:count) else {throw WindowPlanError.noChange}
+        return result
     }
 
     static func reason(_ error:Error)->String {

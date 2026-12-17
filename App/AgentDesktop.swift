@@ -175,6 +175,13 @@ enum AgentPolicy {
         input = nil
         if takenOver { marker.hide() }
     }
+    func executeMenu(_ command:DesktopCommand,on frame:AgentFrame,selection:WindowText.Editor? = nil) async throws -> String {
+        guard let input,!interrupted else {throw AgentFailure.interrupted}
+        guard command.kind == .hotkey,let raw=command.options["menu"] else {throw AgentFailure.invalid}
+        let item=try LiveMenu.select(raw,in:frame.offeredMenus,pid:frame.ax.lease.pid)
+        return try await LiveMenu.perform(item,in:frame.menuItems,lease:frame.ax.lease,input:input,
+                                          selection:selection,validate:{try self.validate(frame)})
+    }
     func execute(_ command:DesktopCommand,on frame:AgentFrame) async throws -> String {
         guard let input,!interrupted else { throw AgentFailure.interrupted }
         if command.drawing {
@@ -192,11 +199,8 @@ enum AgentPolicy {
             MicTrace.shared.event("window_placement")
             return result
         }
-        if let raw=command.options["menu"] {
-            guard command.kind == .hotkey else {throw AgentFailure.invalid}
-            let item=try LiveMenu.select(raw,in:frame.offeredMenus,pid:frame.ax.lease.pid)
-            return try await LiveMenu.perform(item,in:frame.menuItems,lease:frame.ax.lease,input:input,
-                                              validate:{try self.validate(frame)})
+        if command.options["menu"] != nil {
+            return try await executeMenu(command,on:frame)
         }
         if let name = command.options["openApp"] {
             guard command.kind == .hotkey else {throw AgentFailure.invalid}

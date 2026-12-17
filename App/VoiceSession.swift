@@ -709,6 +709,9 @@ struct SpeechLevels {
     // belong to audio submitted before that stop. Sample clocks restart
     // when the input itself changes.
     private var retiredThrough:Int?
+    // Resolve in sample order at enqueue time, before speaker verification.
+    // Apple can report missing words after a final within the same pause.
+    private var resolvedCut:(end:Int,missed:Bool)?
     func retirePendingSpeech() {
         guard !done,!explicitlyAddressed else {return}
         packets?.discardPending()
@@ -843,6 +846,7 @@ struct SpeechLevels {
     }
     private func detachDecoder() {
         retiredThrough=nil
+        resolvedCut=nil
         invalidateResults()
         continuity.reset()
         activity=LiveSpeechGate(after:max(sequence,activity.nextID))
@@ -911,6 +915,10 @@ struct SpeechLevels {
         decoder.empty = { [weak self,weak decoder] end in
             guard let self,let decoder,!done,caption === decoder else {return}
             emptyCaption(endingAt:end)
+        }
+        decoder.appleMissing = { [weak self,weak decoder] end in
+            guard let self,let decoder,!done,caption === decoder else {return}
+            emptyCaption(endingAt:end,appleMissing:true)
         }
         decoder.emptyPreview = { [weak self,weak decoder] end in
             guard let self,let decoder,!done,caption === decoder else {return}
@@ -1095,10 +1103,15 @@ struct SpeechLevels {
         if holding {MicTrace.shared.event("speech_hold_abandoned")}
         setHeldTurn(nil)
     }
-    private func emptyCaption(endingAt end:Int) {
+    private func emptyCaption(endingAt end:Int,appleMissing:Bool=false) {
         if let retiredThrough,end<=retiredThrough {return}
+        if let resolvedCut,end<=resolvedCut.end {
+            // Only an explicit missing segment may follow words at this cut.
+            guard appleMissing,end==resolvedCut.end,!resolvedCut.missed else {return}
+        }
         let active=activity.ownsLatest(endingAt:end) ? activity.speaking : nil
         guard let turn=pauses.last(where:{$0.end==end})?.id ?? active else {return}
+        resolvedCut=(end,true)
         MicTrace.shared.event("local_empty_final",turn)
         // Retire the acoustic cut now, while it still owns these samples.
         // A newer preview may already be holding an interrupted action.
@@ -1139,6 +1152,9 @@ struct SpeechLevels {
             if !final {previewTurn=turn}
         }
         if final {
+            if let cut=pause?.end ?? end,cut>(resolvedCut?.end ?? 0) {
+                resolvedCut=(cut,false)
+            }
             sequence=turn
             beginFinal(words,endingAt:end)
         }

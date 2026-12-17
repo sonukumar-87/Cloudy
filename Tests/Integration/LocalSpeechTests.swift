@@ -287,8 +287,8 @@ import Testing
         try #require(bound)
         var misses=0,ends=[Int](),finals=[String]()
         session.onEmptyResult={misses+=1}
-        let empty=caption.empty
-        caption.empty={end in ends.append(end);empty(end)}
+        let missing=try #require(caption.appleMissing)
+        caption.appleMissing={end in ends.append(end);missing(end)}
         caption.update={words,final,_,_ in if final {finals.append(words)}}
 
         // Only advance the sample clock. The onset and Apple hypotheses

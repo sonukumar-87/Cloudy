@@ -733,10 +733,11 @@ extension LiveMenu {
     /// Re-read the observed path, enabled state, mark, identity and binding.
     /// If a chord may have been sent, never also press the menu as a retry.
     @MainActor static func perform(_ item:Item,in catalog:[Item],lease:FocusLease,
-                   input:DesktopInput,directMenu:Bool=false,validate:()throws->Void) async throws -> String {
+                   input:DesktopInput,directMenu:Bool=false,selection:WindowText.Editor?=nil,
+                   validate:()throws->Void) async throws -> String {
         guard item.pid==lease.pid,catalog.contains(item) else {throw AgentFailure.invalid}
         try validate()
-        let mayType = !directMenu && unambiguous(item,in:catalog,complete:true) ? await currentKeyIsUnique(item):false
+        let mayType = selection==nil && !directMenu && unambiguous(item,in:catalog,complete:true) ? await currentKeyIsUnique(item):false
         try Task.checkCancellation()
         try validate()
         let target=try Reader(pid:lease.pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(110))).resolve(item)
@@ -750,6 +751,11 @@ extension LiveMenu {
             for command in commands {try await input.execute(command)}
             MicTrace.shared.event("menu_keyboard")
             return "Invoked \(item.label) by its current shortcut. Verify effect before continuing."
+        }
+        // Resolving the live menu can take time. Focus alone doesn't prove
+        // the range. Keep the final editor check and AX press synchronous.
+        if let selection {
+            guard try WindowReader.matchesEditor(selection,lease:lease) else {throw AgentFailure.stale}
         }
         guard !input.interrupted else {throw AgentFailure.interrupted}
         AXUIElementSetMessagingTimeout(target,0.18)

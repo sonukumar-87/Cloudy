@@ -462,6 +462,7 @@ extension AgentJournal:AgentHistory {}
                 CodexPlanner.prewarm()
             }
             status("Reading display")
+            var styleMenu:Int?
             do {
                 // A retry must not reinterpret "other" or shrink a new window.
                 var frame:AgentFrame
@@ -508,6 +509,13 @@ extension AgentJournal:AgentHistory {}
                         try world.validate(frame)
                         switch submittedStyle.result(in:frame) {
                         case .finished:
+                            // The selection can move inside the same focused
+                            // editor while the post-action frame is in flight.
+                            if world is AgentDesktop {
+                                guard let after=LocalTextEdit.focused(frame),
+                                      try WindowReader.matchesEditor(after,lease:submittedStyle.lease)
+                                else {throw AgentFailure.stale}
+                            }
                             try history?.finish(true)
                             succeeded=true
                             return Result(answer:"Selection formatted.",steps:steps,calls:calls,drew:drew,operations:operations,verification:nil)
@@ -580,8 +588,14 @@ extension AgentJournal:AgentHistory {}
                 }
                 if menuSearch != nil && search==nil {feedback="Menu search expired because the goal or focused window changed."}
                 menuSearch=nil
+                let canFormat=preferLocal && version==0 && observingRevision==version && !isRetry && calls==0 &&
+                    unresolved==nil && checkpoint.repeatingTarget==nil && checkpoint.interruptedContext==nil &&
+                    checkpoint.additions.isEmpty &&
+                    (continueStyle || (steps==1 && !checkpoint.hasProgress && !checkpoint.acted && !checkpoint.drew)) &&
+                    AgentPolicy.decision([],frame:frame) == .ordinary
+                let style=canFormat ? SelectionFormat(goal:goal,frame:frame):nil
                 world.rankMenus(for:goal)
-                frame.offeredMenus=LiveMenu.choices(frame.menuItems,pid:frame.ax.lease.pid,goal:search ?? remaining ?? goal,
+                frame.offeredMenus=LiveMenu.choices(frame.menuItems,pid:frame.ax.lease.pid,goal:search ?? remaining ?? style?.sizeMenuTitle ?? goal,
                                                     includeBindings:search==nil && preferBindings)
                 if steps==1,version==observingRevision,!checkpoint.hasProgress,frame.menuComplete,
                    let answer=LiveMenu.shortcutAnswer(goal,catalog:frame.menuItems,pid:frame.ax.lease.pid,app:frame.app) {
@@ -674,16 +688,14 @@ extension AgentJournal:AgentHistory {}
                     }
                     return LiveMenu.direct(goal,catalog:frame.menuItems,offered:frame.offeredMenus,pid:pid,app:frame.app)
                 }()
-                let style:SelectionFormat? = {
-                    guard preferLocal,version==0,observingRevision==version,!isRetry,calls==0,unresolved==nil,
-                          checkpoint.repeatingTarget==nil,checkpoint.interruptedContext==nil,checkpoint.additions.isEmpty,
-                          continueStyle || (steps==1 && !checkpoint.hasProgress && !checkpoint.acted && !checkpoint.drew),
-                          AgentPolicy.decision([],frame:frame) == .ordinary else {return nil}
-                    return SelectionFormat(goal:goal,frame:frame)
-                }()
-                let styleMenu=style?.menu(in:frame)
-                if continueStyle,styleMenu==nil {throw AgentFailure.stale}
-                if let style,style.pending==nil {
+                styleMenu=style?.menu(in:frame)
+                // A rejected font command must not resolve to a similarly named
+                // View command, a model-selected shortcut or another selection.
+                if version==revision,styleMenu==nil,continueStyle || (canFormat && SelectionSize.recognizes(goal,in:frame)) {
+                    return Result(answer:"I couldn’t verify the selection and its formatting command.",
+                                  steps:steps,calls:calls,drew:drew,operations:operations,verification:nil,outcome:.blocked)
+                }
+                if let style,style.alreadyApplied {
                     try world.validate(frame)
                     try history?.finish(true)
                     succeeded=true
@@ -788,6 +800,24 @@ extension AgentJournal:AgentHistory {}
                           ["press","click","tap","select","choose"].contains(verb) else {return nil}
                     return LocalDesktopPrompt(goal:goal,frame:frame,context:"",first:true,snapshot:snapshot)
                 }()
+                // Only the initial unambiguous instruction can skip extraction.
+                // Still deliver through the parser and check the text and caret
+                // in a new observation before declaring this turn finished.
+                let literalEdit:(LocalTextEdit,String)? = {
+                    guard preferLocal || route?.custom?.managedQwen==true,
+                          needsContext,steps==1,calls==0,version==0,observingRevision==version,
+                          !isRetry,!followUp,unresolved==nil,!checkpoint.hasProgress,
+                          !checkpoint.acted,!checkpoint.drew,!checkpoint.needsReadback,!checkpoint.partialGoal,
+                          checkpoint.evidence==nil,checkpoint.repeatingTarget==nil,checkpoint.interruptedContext==nil,
+                          checkpoint.additions.isEmpty,frame.recent.isEmpty,!frame.ax.partial,
+                          let target=activeEdit ?? LocalTextEdit(goal:goal,frame:frame),
+                          let value=target.explicitLiteral,
+                          let batch=try? CommandParser.parse("text "+value+"\n",size:space.size,pointer:frame.pointer),
+                          batch.count==1,let command=batch.first,command.kind == .text,
+                          command.text.utf8.elementsEqual(value.utf8),
+                          AgentPolicy.decision(batch,frame:frame) == .ordinary else {return nil}
+                    return (target,value)
+                }()
                 // A direct press replaces only the model's choice, never the outcome.
                 let button:String? = {
                     guard let row=helperPrompt?.exactButtonRow else {return nil}
@@ -819,6 +849,9 @@ extension AgentJournal:AgentHistory {}
                     // Approve only the launch. Keep the original goal intact so
                     // launch evidence alone cannot finish the user's request.
                     proposal=Self.checkedProposal("openApp "+name,goal:"open "+name,frame:frame)
+                } else if let (target,literal)=literalEdit {
+                    activeEdit=target
+                    proposal="text "+literal+"\n"
                 } else if let button {
                     proposal=button
                 } else if let route,route.smartHelper != nil,let choice=helperPrompt,
@@ -1229,13 +1262,15 @@ extension AgentJournal:AgentHistory {}
                                 }
                                 pendingAttempt=attempt
                                 if let attempt {checkpoint.uncertain.insert(attempt)}
-                                if let style,styleMenu != nil,world is AgentDesktop {
-                                    guard try WindowReader.matchesEditor(style.editor,lease:style.lease) else {throw AgentFailure.stale}
+                                if let style,let styleMenu,let desktop=world as? AgentDesktop {
+                                    guard command.options["menu"]==String(styleMenu),frame.ax.lease==style.lease else {throw AgentFailure.stale}
+                                    detail = try await desktop.executeMenu(command,on:frame,selection:style.editor)
+                                } else {
+                                    if let target=activeEdit,command.kind == .text,world is AgentDesktop {
+                                        guard try WindowReader.matchesEditor(target.before,lease:target.lease) else {throw AgentFailure.stale}
+                                    }
+                                    detail = try await world.execute(command,on:frame)
                                 }
-                                if let target=activeEdit,command.kind == .text,world is AgentDesktop {
-                                    guard try WindowReader.matchesEditor(target.before,lease:target.lease) else {throw AgentFailure.stale}
-                                }
-                                detail = try await world.execute(command,on:frame)
                                 let unconfirmed=detail.contains("unconfirmed")
                                 if let attempt,!unconfirmed {
                                     checkpoint.uncertain.remove(attempt)
@@ -1437,7 +1472,7 @@ extension AgentJournal:AgentHistory {}
                     if let kind = pending?.kind,error is WindowReader.Failure || error is AgentFailure {
                         MicTrace.shared.incompleteAction(kind)
                     }
-                    if explicitPlacement != nil {throw error}
+                    if explicitPlacement != nil || styleMenu != nil {throw error}
                     if let failure = error as? AgentFailure,![.invalid,.stale].contains(failure) {throw failure}
                     if let failure = error as? WindowReader.Failure,case .sensitive = failure {throw failure}
                     // A fresh frame cannot fix a rejected request or provider.
@@ -1487,6 +1522,12 @@ extension AgentJournal:AgentHistory {}
             } catch WindowReader.Failure.stale, AgentFailure.stale {
                 try check()
                 try world.settle()
+                // Once bound, a failed dispatch can never be retried against
+                // another range. Verification-only retries below are safe.
+                if styleMenu != nil {
+                    return Result(answer:"The editor or selection changed. I stopped before trying again.",
+                                  steps:steps,calls:calls,drew:drew,operations:operations,verification:nil,outcome:.blocked)
+                }
                 if retrying || explicitPlacement != nil { throw AgentFailure.stale }
                 // A stale read is not permission to dispatch the edit again.
                 if let verify,verify==revision,verifyRevision==nil {

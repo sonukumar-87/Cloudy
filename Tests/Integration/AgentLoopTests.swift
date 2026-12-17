@@ -277,13 +277,13 @@ final class PlannerMemoryDefaults: UserDefaults {
         #expect(!frame.text.contains("transient editor value"))
     }
 
-    @Test(arguments:["typed","voice","unchanged","different","wrongWindow","wrongCaret","lostFocus","slow","staleRead","staleValidation","exactProof"])
+    @Test(arguments:["typed","voice","model","unchanged","different","wrongWindow","wrongCaret","lostFocus","slow","staleRead","staleValidation","exactProof"])
     func oneLocalEditChecksTheExactFieldOnce(_ variant:String) async throws {
         try await usingStore { store in
             let world=SimulatedDesktop()
             world.bundleID=NativeShortcut.Host.notes.rawValue
             let prefix="☁️ tomorrow at "
-            let goal="Type exactly: Café  10"
+            let goal=variant=="model" ? "Type Café  10":"Type exactly: Café  10"
             let after=prefix+"Café  10."
             let initial=Self.document(prefix+".",NSRange(location:prefix.utf16.count,length:0))
             let final=Self.document(after,NSRange(location:after.utf16.count-1,length:0))
@@ -312,10 +312,33 @@ final class PlannerMemoryDefaults: UserDefaults {
                 return nil
             }
             let result=try await loop.run(goal,spoken:variant=="voice")
-            #expect(calls==1 && world.performed.map(\.text)==["Café  10"])
-            #expect(result.completed == ["typed","voice","slow","staleRead","staleValidation","exactProof"].contains(variant))
+            #expect(calls == (variant=="model" ? 1:0))
+            #expect(world.performed.map(\.text)==["Café  10"])
+            #expect(result.completed == ["typed","voice","model","slow","staleRead","staleValidation","exactProof"].contains(variant))
             if variant=="exactProof" {#expect(world.frames==2)}
             if variant.hasPrefix("stale") {#expect(world.frames==3)}
+        }
+    }
+
+    @Test func directLiteralHasASingleUnambiguousBoundary() async throws {
+        let world=SimulatedDesktop()
+        world.bundleID=NativeShortcut.Host.notes.rawValue
+        world.snapshotNodes=[Self.document("",.init(location:0,length:0))]
+        let frame=try await world.observe()
+        for (goal,expected) in [
+            ("Type the words Bring my charger","Bring my charger"),
+            ("Type exactly: Cafe\u{301}   11","Cafe\u{301}   11"),
+            ("Enter this exactly as written: Gate  09 / Bay #3","Gate  09 / Bay #3"),
+            ("Insert “कल 10 बजे”","कल 10 बजे"),
+            ("Type \"check the bill\"","check the bill")
+        ] {
+            let value=try #require(LocalTextEdit(goal:goal,frame:frame)?.explicitLiteral)
+            #expect(value.utf8.elementsEqual(expected.utf8))
+        }
+        for goal in ["Type something","Type a red apple emoji","Type “unfinished","Type “a” or “b”",
+                     "Type exactly: abc\npress return","Type \"a\" then open Mail","Type \" two \"",
+                     "Type exactly: 123456","Do not type the words hello","Type exactly:"] {
+            #expect(LocalTextEdit(goal:goal,frame:frame)?.explicitLiteral==nil,Comment(rawValue:goal))
         }
     }
 
@@ -405,6 +428,81 @@ final class PlannerMemoryDefaults: UserDefaults {
             case "mixed":#expect(sent.isEmpty && !result.completed)
             default:#expect(sent==["Bold"] && !result.completed)
             }
+        }
+    }
+
+    @Test(arguments:["larger","smaller","unchanged","reversed","newSelection","otherWindow","differentBytes",
+                     "staleReadback","staleDispatch","staleReceipt"])
+    func oneSizeChangeRequiresReadbackInTheOriginalSelection(_ scenario:String) async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            world.host = .textEdit
+            world.bundleID=NativeShortcut.Host.textEdit.rawValue
+            let smaller=scenario=="smaller"
+            world.staleAfterDelivery=scenario=="staleReceipt"
+            world.beforeObservation={desktop in
+                let acted = !desktop.dispatchedMenus.isEmpty
+                desktop.stale=(scenario=="staleDispatch" && desktop.frames==1) ||
+                    (scenario=="staleReadback" && desktop.frames==2)
+                desktop.catalog=["Bigger","Smaller"].enumerated().map { i,name in
+                    LiveMenu.Item(pid:89,indices:[3,4,i+1],path:["Format","Font",name],
+                                  binding:.init(i==0 ? "k":"j",modifiers:3),checked:false,identity:51+i,enabled:true)
+                }
+                if acted && scenario=="otherWindow" {desktop.windowID=8}
+                let selection=NSRange(location:acted && scenario=="newSelection" ? 4:0,length:3)
+                let size:Double = !acted || scenario=="unchanged" ? 12:(smaller || scenario=="reversed" ? 11:13)
+                let attr=WindowText.Styles(bold:false,italic:nil,underline:nil,pointSize:size)
+                let value=acted && scenario=="differentBytes" ? "cat cat \u{212B}":"cat cat Å"
+                desktop.snapshotNodes=[WindowText.Node(path:"focus",role:"AXTextArea",label:"Editor",state:"focused",
+                    bounds:.init(x:-940,y:14,width:500,height:200),editor:.init(value:value,selection:selection,styles:attr))]
+            }
+            var calls=0
+            let route=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:.onDevice)
+            let loop=AgentLoop(world:world,store:store,limit:4,preferLocal:true,route:route) {_,_,emit in
+                calls+=1
+                emit("finish [ask] Which part?",0)
+                return nil
+            }
+            let result=try await loop.run("Make the selected text \(smaller ? "smaller":"larger").",spoken:true)
+            #expect(calls==0)
+            let expected:[String]=scenario=="staleDispatch" ? []:[smaller ? "Smaller":"Bigger"]
+            #expect(world.dispatchedMenus.map(\.label)==expected)
+            #expect(result.completed == (scenario=="larger" || smaller || scenario=="staleReadback"))
+            if scenario=="staleReadback" {#expect(world.frames==3)}
+        }
+    }
+
+    @Test(arguments:["missing","wrongBranch","duplicate","incomplete","checked","conflict","mixedSize"])
+    func unverifiedSelectionSizeNeverFallsThroughToAnotherCommand(_ scenario:String) async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            world.host = .textEdit
+            world.bundleID=NativeShortcut.Host.textEdit.rawValue
+            let font=LiveMenu.Item(pid:89,indices:[3,4,1],path:["Format","Font","Bigger"],
+                                  binding:.init("k",modifiers:3),checked:scenario=="checked",identity:51,enabled:true)
+            let view=LiveMenu.Item(pid:89,indices:[2,1],path:["View","Bigger"],
+                                  binding:.init("k",modifiers:3),checked:false,identity:52,enabled:true)
+            switch scenario {
+            case "missing":world.catalog=[]
+            case "wrongBranch":world.catalog=[view]
+            case "duplicate":world.catalog=[font,font]
+            case "conflict":world.catalog=[font,view]
+            default:world.catalog=[font]
+            }
+            world.completeMenu=scenario != "incomplete"
+            let styles=WindowText.Styles(bold:false,italic:nil,underline:nil,pointSize:scenario=="mixedSize" ? nil:12)
+            world.snapshotNodes=[WindowText.Node(path:"focus",role:"AXTextArea",label:"Editor",state:"focused",
+                bounds:.init(x:-940,y:14,width:500,height:200),
+                editor:.init(value:"cat",selection:.init(location:0,length:3),styles:styles))]
+            let loop=AgentLoop(world:world,store:store,limit:2,preferLocal:true) {_,_,emit in
+                Issue.record("A failed size check reached the planner.")
+                emit("finish [ask] Which part?",0)
+                return nil
+            }
+            let result=try await loop.run("Make the selected text larger.",spoken:true)
+            #expect(result.outcome == .blocked)
+            #expect(world.performed.isEmpty)
+            #expect(loop.callCount==0)
         }
     }
 
@@ -1187,7 +1285,7 @@ final class PlannerMemoryDefaults: UserDefaults {
     @Test func defaultTypedAndVoiceNonLocalRequestsAlwaysObserve() async {
         await usingStore { store in
             #expect(!store.enabled("localFast"))
-            for source in ["open webcam and label the view","draw a star next to the selected text","open Chrome and switch to my River profile",
+            for source in ["open webcam and label the view","draw a star next to the selected text","open Chrome and switch to my Sonu profile",
                            "Open Chrome and search NASA satellite photos then explain the first photo","Read the next page"] {
                 for voice in [false,true] {
                     let world = SimulatedDesktop()
@@ -1616,7 +1714,7 @@ final class PlannerMemoryDefaults: UserDefaults {
                     #expect(!parsed.isEmpty)
                 }
             }
-            #expect(InstantCommand.parse("Open Chrome and use my River profile") == nil)
+            #expect(InstantCommand.parse("Open Chrome and use my Sonu profile") == nil)
             #expect(InstantCommand.parse("open Terminal") == nil)
             #expect(InstantCommand.nearest("Mails",in:["Maids","Nails","Mail"]) == nil)
         }

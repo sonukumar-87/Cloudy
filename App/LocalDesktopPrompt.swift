@@ -241,10 +241,11 @@ struct LocalTextEdit {
     private let request:String
     private let icon:Bool
     private let literal:String
+    private let delimited:Bool
 
     // Find the boundary in the original request before consulting the model.
     // Repeated colons and "with" inside the value are part of that value.
-    private static func content(_ raw:String,lead:String,editor:WindowText.Editor)->String? {
+    private static func content(_ raw:String,lead:String,editor:WindowText.Editor)->(text:String,delimited:Bool)? {
         let parts=raw.split{!$0.isLetter && !$0.isNumber}
         guard let verb=parts.first(where:{$0.lowercased()==lead}) else {return nil}
         var remaining=raw[verb.endIndex...].trimmingCharacters(in:.whitespaces)
@@ -266,17 +267,24 @@ struct LocalTextEdit {
             remaining=remaining[delimiter.upperBound...].trimmingCharacters(in:.whitespaces)
         } else {
             for marker in ["this exactly as written","the following text","the following","the words","the text","exactly"] {
-                guard let prefix=remaining.range(of:marker,options:[.anchored,.caseInsensitive]),
-                      let next=remaining[prefix.upperBound...].first,next==" " || next==":" else {continue}
-                remaining=remaining[prefix.upperBound...].trimmingCharacters(in:.whitespaces)
-                break
+                guard let prefix=remaining.range(of:marker,options:[.anchored,.caseInsensitive]) else {continue}
+                var rest=remaining[prefix.upperBound...]
+                guard let next=rest.first else {return nil}
+                if next.isLetter || next.isNumber {continue}
+                // Dictation can add a comma after a marker. Consume it once.
+                // A second delimiter belongs to the value, including a colon.
+                guard next==" " || next==":" || next=="," else {return nil}
+                rest=rest.drop(while:{$0==" "})
+                if rest.first==":" || rest.first=="," {rest=rest.dropFirst()}
+                remaining=rest.trimmingCharacters(in:.whitespaces)
+                return remaining.isEmpty ? nil:(remaining,marker != "the text")
             }
             if remaining.first==":" {remaining=remaining.dropFirst().trimmingCharacters(in:.whitespaces)}
         }
-        return remaining.isEmpty ? nil:remaining
+        return remaining.isEmpty ? nil:(remaining,false)
     }
 
-    fileprivate static func focused(_ frame:AgentFrame)->WindowText.Editor? {
+    static func focused(_ frame:AgentFrame)->WindowText.Editor? {
         guard let host=frame.bundleID.flatMap(NativeShortcut.Host.init(rawValue:)),!host.browser,
               frame.ax.lease.window != 0,frame.ax.lease.focus != 0 else {return nil}
         let focused=frame.ax.nodes.filter{$0.state.split(separator:",").contains("focused")}
@@ -305,11 +313,34 @@ struct LocalTextEdit {
                   words.contains("with") else {return nil}
         } else if editor.selection.length != 0 {return nil}
         guard let literal=Self.content(goal,lead:lead,editor:editor) else {return nil}
-        self.literal=literal
+        self.literal=literal.text
+        delimited=literal.delimited
         self.before=editor
         lease=frame.ax.lease
         request=goal
         icon=lead != "replace" && words.contains("emoji")
+    }
+
+    /// A complete, delimited dictation request already contains its answer.
+    /// Preserve the original bytes. A paraphrase, selection replacement, or
+    /// ambiguous boundary still goes through the ordinary planning path.
+    var explicitLiteral:String? {
+        guard before.selection.length==0,!icon else {return nil}
+        let quoted=(literal.first=="“" && literal.last=="”") ||
+                   (literal.first=="\"" && literal.last=="\"")
+        let value:String
+        if quoted {
+            guard literal.count>2 else {return nil}
+            let inner=literal.dropFirst().dropLast()
+            guard !inner.contains(where:{ "\"“”".contains($0) }) else {return nil}
+            value=String(inner)
+        } else {
+            guard delimited,!literal.contains(where:{ "\"“”".contains($0) }) else {return nil}
+            value=literal
+        }
+        guard value.trimmingCharacters(in:.whitespaces)==value,let bytes=payload(value),
+              bytes.utf8.elementsEqual(value.utf8) else {return nil}
+        return bytes
     }
 
     /// Rebind copied words to the original bytes, including repeated spaces.
@@ -377,6 +408,9 @@ struct SelectionFormat {
     let editor:WindowText.Editor
     private let goals:[NativeShortcut]
     let pending:NativeShortcut?
+    private let size:SelectionSize?
+    var alreadyApplied:Bool {pending==nil && size==nil}
+    var sizeMenuTitle:String? {size?.menuTitle}
 
     private static func flag(_ action:NativeShortcut,in styles:WindowText.Styles)->Bool? {
         switch action {
@@ -420,6 +454,15 @@ struct SelectionFormat {
     }
 
     init?(goal:String,frame:AgentFrame) {
+        if let size=SelectionSize(goal:goal,frame:frame) {
+            self.size=size
+            self.lease=size.lease
+            self.editor=size.editor
+            self.goals=[]
+            self.pending=nil
+            return
+        }
+        self.size=nil
         guard let goals=Self.attributes(goal),let editor=LocalTextEdit.focused(frame),
               editor.selection.length>0,let styles=editor.styles,frame.menuComplete,
               goals.allSatisfy({Self.flag($0,in:styles) != nil}) else {return nil}
@@ -430,6 +473,7 @@ struct SelectionFormat {
     }
 
     func menu(in frame:AgentFrame)->Int? {
+        if let size {return size.menu(in:frame)}
         guard let pending,frame.ax.lease==lease,frame.menuComplete,
               let i=LiveMenu.index(of:pending,in:frame.menuItems,pid:lease.pid,scoped:true),
               !frame.menuItems[i].checked,
@@ -440,9 +484,11 @@ struct SelectionFormat {
 
     enum Result {case finished, next, unverified}
     func result(in frame:AgentFrame)->Result {
+        if let size {return size.confirmed(in:frame) ? .finished:.unverified}
         guard let pending,frame.ax.lease==lease,let current=LocalTextEdit.focused(frame),
               current.value.utf8.elementsEqual(editor.value.utf8),current.selection==editor.selection,
-              let now=current.styles,let old=editor.styles,Self.flag(pending,in:now)==true else {return .unverified}
+              let now=current.styles,let old=editor.styles,
+              (old.pointSize==nil || now.pointSize==old.pointSize),Self.flag(pending,in:now)==true else {return .unverified}
         for style in [NativeShortcut.bold,.italic,.underline] where style != pending {
             if let prior=Self.flag(style,in:old),Self.flag(style,in:now) != prior {return .unverified}
         }
