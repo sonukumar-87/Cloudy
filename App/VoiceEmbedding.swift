@@ -153,6 +153,7 @@ actor VoiceEncoder {
 struct VoiceReference:Sendable {
     let center:VoiceVector
     let enrolled:Bool
+    private static let enrollmentFloor:Float = 0.35
     enum Verdict:String,Sendable,Equatable {
         case accepted, different, mixed, unclear
     }
@@ -160,12 +161,13 @@ struct VoiceReference:Sendable {
     func compare(_ clip:VoiceFeatures?) -> Verdict {
         guard let clip,clip.seconds>=0.24 else {return .unclear}
         if let stability=clip.consistency,stability<0.32 {
-            // Phonetically different halves of one utterance can correlate
-            // poorly with one another. Require three independent matches to
-            // the enrolled reference before overruling that disagreement.
+            // The two views can disagree on tone even for a single speaker.
+            // Keep the whole-turn and average owner score requirements.
+            // Neither end may fall below the agreement required at enrollment.
             guard enrolled,let a=clip.leading,let b=clip.trailing,
-                  min(a.similarity(center),b.similarity(center))>=0.40,
                   clip.whole.similarity(center)>=0.44 else {return .mixed}
+            let first=a.similarity(center),last=b.similarity(center)
+            guard min(first,last)>=Self.enrollmentFloor,(first+last)/2>=0.40 else {return .mixed}
             return .accepted
         }
         if let a=clip.leading,let b=clip.trailing,
@@ -180,12 +182,12 @@ struct VoiceReference:Sendable {
     }
     static func consistent(_ sample:VoiceFeatures,with readings:[VoiceVector]) -> Bool {
         sample.seconds>=1.25 && (sample.consistency ?? 0)>=0.32 &&
-            readings.allSatisfy{$0.similarity(sample.whole)>=0.35}
+            readings.allSatisfy{$0.similarity(sample.whole)>=enrollmentFloor}
     }
     static func enrolled(_ readings:[VoiceVector]) -> Self? {
         guard readings.count==3,let center=VoiceVector.center(readings) else {return nil}
         for i in readings.indices {
-            guard readings.dropFirst(i+1).allSatisfy({$0.similarity(readings[i])>=0.35}) else {return nil}
+            guard readings.dropFirst(i+1).allSatisfy({$0.similarity(readings[i])>=enrollmentFloor}) else {return nil}
         }
         return Self(center:center,enrolled:true)
     }

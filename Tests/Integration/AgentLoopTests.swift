@@ -1007,6 +1007,45 @@ final class PlannerMemoryDefaults: UserDefaults {
             #expect(world.frames == 3 && session.answer == "Complete" && session.pausedRequest == nil)
         }
     }
+    @Test func voiceCorrectionRetiresStalledPlanBeforeTheNextToken() async throws {
+        try await usingStore {store in
+            // A stalled decoder may not observe cancellation. Don't use a
+            // timer to decide whether the new plan can start.
+            for prefix in ["", "cl", "inspect\n"] {
+                let world = SimulatedDesktop()
+                let (gate,resume)=AsyncStream<Void>.makeStream()
+                var firstStarted=false,continued=false,abandoned=false
+                let loop=AgentLoop(world:world,store:store,limit:2) {_,input,emit in
+                    if !firstStarted {
+                        firstStarted=true
+                        emit(prefix,0)
+                        for await _ in gate {break}
+                        abandoned=Task.isCancelled
+                        emit("click\nfinish Too late",0)
+                    } else {
+                        continued=true
+                        #expect(input.text.contains("Revise the draft"))
+                        #expect(input.text.contains("keep the title"))
+                        emit("finish [answer] Revised instructions",0)
+                    }
+                    return nil
+                }
+                let work=Task {try await loop.run("Revise the draft",spoken:true)}
+                for _ in 0..<100 where !firstStarted {await Task.yield()}
+                #expect(firstStarted)
+                loop.clarify("keep the title")
+                for _ in 0..<200 where !continued {await Task.yield()}
+                #expect(continued)
+                resume.finish()
+                let result=try await work.value
+                for _ in 0..<100 where !abandoned {await Task.yield()}
+                #expect(abandoned)
+                #expect(world.frames==2 && world.performed.isEmpty)
+                #expect(result.answer=="Revised instructions")
+            }
+        }
+    }
+
     @Test func spokenClarificationKeepsProgressAndSupersedesUnexecutedLines() async {
         await usingStore {store in
             let world = SimulatedDesktop()

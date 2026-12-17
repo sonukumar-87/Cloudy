@@ -38,9 +38,10 @@ import Observation
         case unverified = "Couldn’t verify"
         case missed = "No clear words"
         case mismatch = "Voice didn’t match"
-        case overlap = "Voices overlapped"
+        case overlap = "Voice match uncertain"
         case unclear = "Unclear voice"
         case address = "Not sure it was for me"
+        case nameRequired = "“Cloudy” required"
         case noWindow = "Window unavailable"
 
         var needsAttention: Bool { self != .running && self != .finished && self != .stopped }
@@ -48,9 +49,10 @@ import Observation
             switch self {
             case .missed: "Check the level bars and selected microphone in Voice."
             case .mismatch: "For another speaker, use guest mode or review your voice profile."
-            case .overlap: "Try again when one person is speaking."
+            case .overlap: "The voice match varied during this request. Try again closer to the microphone."
             case .unclear: "Move closer to the microphone or hold your talk shortcut."
-            case .address: "Start with “Cloudy” or hold your talk shortcut."
+            case .address: "Try a direct request or hold your talk shortcut."
+            case .nameRequired: "Start with “Cloudy” or hold your talk shortcut."
             case .noWindow: "Check the app’s open windows in Agents & MCP."
             case .unverified: "Check the result in the app before repeating the action."
             default: nil
@@ -88,7 +90,7 @@ import Observation
     }
 
     func voiceMiss(_ state: State) {
-        guard [.missed, .mismatch, .overlap, .unclear, .address].contains(state) else { return }
+        guard [.missed, .mismatch, .overlap, .unclear, .address, .nameRequired].contains(state) else { return }
         insert(Entry(id: UUID(), path: .voice, start: now(), date: Date(), state: state))
     }
 

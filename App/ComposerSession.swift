@@ -1787,7 +1787,7 @@ import Observation
                 reportVoiceMiss("Voice didn’t match")
             case .multipleSpeakers:
                 activity.voiceMiss(.overlap)
-                reportVoiceMiss("Voices overlapped")
+                reportVoiceMiss("Voice match uncertain. Try again.")
             case .unclearSpeaker:
                 activity.voiceMiss(.unclear)
                 reportVoiceMiss("Couldn’t hear clearly")
@@ -1796,7 +1796,11 @@ import Observation
         }
         input.onMiss = { [weak self] in
             self?.activity.voiceMiss(.address)
-            self?.reportVoiceMiss("For me? Say “Cloudy”")
+            self?.reportVoiceMiss("Try a direct request")
+        }
+        input.onNameRequired = { [weak self] in
+            self?.activity.voiceMiss(.nameRequired)
+            self?.reportVoiceMiss("Say “Cloudy” before your request")
         }
         input.reception = { [weak self,weak input] text,background in
             guard let self else {return .init(accept:false,hold:false)}

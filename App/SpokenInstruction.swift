@@ -112,7 +112,7 @@ struct SpokenInstruction {
         "open","launch","start","wait","close","quit","exit","stop","cancel","go","switch","new","next","previous",
         "back","scroll","move","click","press","focus","search","find","show","check","read","add","create","make",
         "draw","label","write","type","dictate","transcribe","compose","draft","put","copy","paste","cut","save","undo","redo","again","do","run","continue",
-        "resume","play","pause","explain","tell","help","compare","summarize","summarise","translate","describe","set",
+        "resume","play","pause","explain","tell","help","compare","summarize","summarise","review","edit","translate","describe","set",
         "turn","take","look","use","bring","select","highlight","clear","erase","send","delete","remove","change",
         "fill","drag","give","repeat","navigate","list","expand","minimize","minimise","maximize","maximise","resize",
         "show","hide","finish","choose","pick","try","keep","switch","retry","draw","organize","organise","plan",
@@ -238,6 +238,17 @@ struct SpokenInstruction {
         default:break
         }
         if let pace {return .pace(pace)}
+        // A leading pause cue can introduce a constraint on work already
+        // in progress. Keep the full caption. A bare pause was handled above,
+        // and instructions to wait for something are still ordinary requests.
+        let preface = head == "wait" ? 1 : body.starts(with:["hold","on"]) ? 2 : 0
+        if preface > 0 {
+            let rest = body.dropFirst(preface).drop(while:{["please","just","no","actually"].contains($0)})
+            if let first=rest.first,
+               ["keep","only","without","never","except","don"].contains(first) ||
+               rest.starts(with:["do","not"]) || rest.starts(with:["i","mean"]) ||
+               rest.starts(with:["make","sure"]) {return .clarify}
+        }
         var action = body[...]
         while let h = action.first,["no","and","but","please","just","now","actually"].contains(h) {action = action.dropFirst()}
         if action.starts(with:["don","t"]) || action.starts(with:["do","not"]) || action.starts(with:["never"]) {return .clarify}
@@ -281,6 +292,10 @@ struct SpokenInstruction {
             if body.starts(with:["i","want"]) || body.starts(with:["i","need"]) ||
                 body.starts(with:["let","s"]) || body.starts(with:["let","us"]) {return true}
             if ["can","could","would","will"].contains(head) {return body.count == 1 || body.dropFirst().first == "you"}
+            // A complete native command can start with a noun ("Page down").
+            // Reuse the exact parser without resolving or activating an app.
+            if let request=NativeShortcut.request(raw),
+               request.app.map({request.action.supports($0)}) ?? true {return true}
             return raw.unicodeScalars.contains { $0.value > 0x02ff && CharacterSet.letters.contains($0) }
         case .clarify: return body.count>1
         default: return true

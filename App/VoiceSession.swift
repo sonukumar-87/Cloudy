@@ -615,6 +615,7 @@ struct SpeechLevels {
     private(set) var requestInContext=false
     private(set) var acceptedDirective:VoiceIntent.Directive?
     var onMiss:()->Void = {}
+    var onNameRequired:()->Void = {}
     var onFocusMiss:(VoiceFocus.Result)->Void = {_ in}
     private let continuity = SpeechContinuity()
     private(set) var activity=LiveSpeechGate()
@@ -1248,6 +1249,10 @@ struct SpeechLevels {
             // matched speaker to address us. It never authorizes a task.
             let ambiguous=result == .conversation && contextual && !SpokenInstruction(words).reported
             if policy.rejection == .indirect || ambiguous,focus.reference != nil,features != nil {onMiss()}
+            if policy.rejection == .name,!background {
+                let instruction=SpokenInstruction(words)
+                if !instruction.reported && (instruction.direct || contextual) {onNameRequired()}
+            }
             // The owner of a held recording also needs to invalidate a
             // rejected middle phrase. Pass only the reason, never its text.
             if result != .pass {onFocusMiss(result)}

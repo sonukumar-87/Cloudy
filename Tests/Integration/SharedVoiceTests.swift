@@ -225,5 +225,101 @@ import Testing
         #expect(voice.reception?("Open a tab", false).rejection == .name)
         #expect(voice.reception?("Cloudy open a tab", false).accept == true)
     }
+
+    @Test func changingToneStillNeedsAnEnrolledMatchAtBothEndsAndAcrossTheTurn() {
+        // Independent unit vectors with known similarities to the saved voice.
+        func view(_ score:Float, _ axis:Int) -> VoiceVector {
+            var values = [Float](repeating: 0, count: 256)
+            values[0] = score
+            values[axis] = sqrt(1 - score * score)
+            return VoiceVector(values)!
+        }
+        func turn(_ a:Float, _ b:Float, _ whole:Float) -> VoiceFeatures {
+            .init(whole:view(whole,3),leading:view(a,1),trailing:view(b,2),seconds:2)
+        }
+        let same = turn(0.37,0.52,0.58)
+        #expect((same.consistency ?? 1) < 0.32)
+        #expect(owner.compare(same) == .accepted)
+        #expect(owner.compare(turn(0.52,0.37,0.58)) == .accepted)
+        #expect(owner.compare(turn(0.34,0.90,0.80)) == .mixed)
+        #expect(owner.compare(turn(0.38,0.38,0.80)) == .mixed)
+        #expect(owner.compare(turn(0.37,0.52,0.43)) == .mixed)
+        #expect(VoiceReference(center:vector(0),enrolled:false).compare(same) == .mixed)
+        let store = SettingsStore(defaults: Defaults())
+        let session = ComposerSession()
+        let voice = listen(session,store)
+        defer { session.unbindLiveVoice() }
+        var delivered = [String](), holds = [Bool]()
+        voice.onWords = { _,words in delivered.append(words) }
+        voice.holdChanged = { holds.append($0) }
+        voice.receiveCaption("Close this tab",final:false,features:features(0))
+        voice.receiveCaption("Close this tab",final:true,features:features(0,end:1))
+        #expect(holds == [true,false] && delivered.isEmpty)
+        #expect(session.controlHint == "Voice match uncertain. Try again.")
+        voice.receiveCaption("Open a new tab",final:true,features:same)
+        #expect(delivered == ["Open a new tab"])
+        #expect(session.voiceSharing == .owner(store.profile))
+    }
+
+    @Test func ordinaryShortcutsReachTheComposerWithoutRequiringAnAddress() {
+        let store = SettingsStore(defaults: Defaults())
+        let session = ComposerSession()
+        let voice = listen(session,store)
+        defer { session.unbindLiveVoice() }
+        var delivered = [String]()
+        voice.onWords = { _,words in delivered.append(words) }
+        let requests = ["Page down", "Reset the zoom", "Jump to the address bar"]
+        #expect(!store.enabled("addressVoice"))
+        for request in requests {
+            #expect(NativeShortcut.request(request) != nil)
+            #expect(voice.reception?(request,true).rejection == .background)
+            voice.receiveCaption(request,final:true,features:features(0))
+        }
+        #expect(delivered == requests)
+        #expect(session.controlHint == nil)
+        voice.receiveCaption("I saw a film yesterday",final:true,features:features(0))
+        #expect(session.controlHint == "Try a direct request")
+        #expect(session.activity.entries.first?.state.tip?.contains("Cloudy") == false)
+        voice.receiveCaption("She said page down",final:true,features:features(0))
+        voice.receiveCaption("Page down",final:true,features:features(1))
+        voice.receiveCaption("Jump to the address bar",final:true,features:features(0),personal:true)
+        #expect(delivered == requests)
+        #expect(store.set("addressVoice","1"))
+        voice.receiveCaption("Page down",final:true,features:features(0))
+        #expect(session.controlHint == "Say “Cloudy” before your request")
+        #expect(delivered == requests)
+        voice.receiveCaption("Cloudy, page down",final:true,features:features(0))
+        #expect(delivered == requests + ["Cloudy, page down"])
+    }
+
+    @Test func onlyTheMatchedFinalReachesTheShortcutHandler() async {
+        let store = SettingsStore(defaults: Defaults())
+        _ = store.set("effectSound","0")
+        _ = store.set("spokenStatus","0")
+        let session = ComposerSession(respond:{ _,_,_ in
+            Issue.record("A supported shortcut should not need a planner")
+            return nil
+        })
+        let world = SimulatedDesktop()
+        session.injectedWorld = world
+        session.canRecord = { true }
+        var actions = [InstantCommand]()
+        session.runInstant = { action in actions.append(action); return .init("Done") }
+        let voice = listen(session,store)
+        defer { session.unbindLiveVoice() }
+        voice.onWords = { [weak voice] turn,text in
+            session.acceptLocalFinal(text,turn:turn,store:store,accepted:voice?.acceptedDirective)
+        }
+        let words = "Reset the zoom"
+        voice.receiveCaption(words,final:false,features:features(0))
+        voice.receiveCaption(words,final:true,features:features(0,end:1))
+        await session.waitForTask()
+        #expect(actions.isEmpty && !session.speaking)
+        voice.receiveCaption(words,final:true,features:features(0))
+        await session.waitForTask()
+        #expect(actions == [.shortcut(.resetZoom)])
+        #expect(world.frames == 0 && world.performed.isEmpty)
+        #expect(session.mode == .recording && session.queuedSpeech.isEmpty)
+    }
 }
 #endif

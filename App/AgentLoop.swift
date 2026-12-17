@@ -109,6 +109,9 @@ extension AgentJournal:AgentHistory {}
     // screenshot or perform a preflight AX read just to support "again".
     private(set) var firstRecipient: FocusLease?
     private var revision = 0
+    // A committed correction owns the next observation. Retire the old
+    // reader as well as the producer, even if transport ignores cancellation.
+    private var retirePlan:(()->Void)?
     func setPace(_ value:TaskPace) {
         checkpoint.pace = value
         world.setPace(value)
@@ -126,6 +129,7 @@ extension AgentJournal:AgentHistory {}
         world.discardMotion()
         checkpoint.append(words)
         revision += 1
+        retirePlan?()
         speechEnded()
     }
     private let world:any AgentWorld
@@ -203,6 +207,7 @@ extension AgentJournal:AgentHistory {}
 
     func stop() {
         stopped = true
+        retirePlan?()
         world.release()
         world.endInteraction(completed:false)
     }
@@ -693,7 +698,14 @@ extension AgentJournal:AgentHistory {}
                         pipe.finish()
                     } catch {pipe.finish(throwing:error)}
                 }
-                defer { producer.cancel() }
+                retirePlan = {
+                    pipe.finish()
+                    producer.cancel()
+                }
+                defer {
+                    retirePlan=nil
+                    producer.cancel()
+                }
                 var parser = CommandStream(repairFormatting:true)
                 var chord=LiveMenu.Chord()
                 var pendingGesture = [DesktopCommand]()
@@ -718,9 +730,14 @@ extension AgentJournal:AgentHistory {}
                 }
                 var iterator = chunks.makeAsyncIterator()
                 do {
-                    while !streamEnded && !inspecting {
+                    while !streamEnded && !inspecting && version == revision {
                         let commands:[DesktopCommand]
-                        if let fragment = try await iterator.next() {
+                        let chunk = try await iterator.next()
+                        try check()
+                        // An invalidated stream may contain half a command or
+                        // still have buffered lines. Neither is a parser error.
+                        guard version == revision else {break}
+                        if let fragment = chunk {
                             record(fragment)
                             if first && !fragment.isEmpty {
                                 first = false
@@ -956,15 +973,23 @@ extension AgentJournal:AgentHistory {}
                         }
                     }
                     if inspecting && !held.isEmpty {try world.settle()}
-                    if inspecting && !streamEnded {
+                    if inspecting && !streamEnded && version == revision {
                         // Do not cancel a shared websocket on a deliberate
                         // batch boundary. Ignore later lines, keep the stream
                         // synchronized and overlap the next fresh capture.
                         if !prepared && !pausedForVoice && version == revision {world.prepareNext()}
-                        while let part = try await iterator.next() {try check();record(part)}
+                        while version == revision,let part = try await iterator.next() {try check();record(part)}
                     }
                     try await awaitSilence()
                     if version != revision {
+                        // Keep the effects of dispatched commands, but do not
+                        // charge an abandoned, empty plan as a completed step.
+                        if sent.isEmpty && !changed {
+                            try world.settle()
+                            retrying=true
+                            feedback="User corrected the goal before any input. Use the current screen."
+                            continue
+                        }
                         results.append("The user clarified the ongoing goal. Use the next image to continue.")
                     } else if changed,sent.count==1,let evidence=checkpoint.evidence,let command=lastEffect,
                               command.options["window"] != nil || command.options["menu"] != nil || command.options["openApp"] != nil {

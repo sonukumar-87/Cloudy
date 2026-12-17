@@ -102,6 +102,38 @@ import AssistantControl
             #expect(world.performed.isEmpty && session.queuedSpeech.isEmpty)
         }
     }
+    @Test func spokenWaitWithAConstraintUpdatesTheCurrentGoalDuringPlanning() async {
+        await setup {store,world in
+            let voice=VoiceSession()
+            var goals=[String]()
+            let session=ComposerSession(respond:{_,input,emit in
+                goals.append(input.text)
+                if goals.count==1 {
+                    voice.receiveCaption("Wait",final:false)
+                    emit("click\n",0)
+                    for _ in 0..<10 {await Task.yield()}
+                    #expect(world.performed.isEmpty)
+                    voice.receiveCaption("Wait, keep the title. Change only the second paragraph.",final:true)
+                    emit("finish Old reply",0)
+                } else {
+                    emit("finish [answer] Revision noted",0)
+                }
+                return nil
+            })
+            connect(session,store,world,voice)
+            voice.receiveCaption("Review my draft",final:true)
+            await session.waitForTask()
+            #expect(goals.count==2)
+            #expect(goals.last?.hasPrefix("Current user request \"Review my draft Wait, keep the title.") == true)
+            #expect(goals.last?.contains("Change only the second paragraph.") == true)
+            #expect(world.performed.isEmpty && session.queuedSpeech.isEmpty)
+            #expect(session.answer=="Revision noted")
+            #expect(SpokenInstruction("Wait").plan == .pause)
+            #expect(SpokenInstruction("Wait for the page to load").plan == .ordinary)
+            #expect(SpokenInstruction("Wait, close it instead").plan == .replace)
+        }
+    }
+
     @Test func partialHoldSurvivesRevisionsAndExpiresOnlyOnAbandonment() {
         let voice=VoiceSession()
         var holds=[Bool]()
