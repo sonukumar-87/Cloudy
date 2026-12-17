@@ -111,10 +111,12 @@ struct SetupProviderView: View {
             } else {
                 if loginStatus==nil {ProgressView().controlSize(.small)}
                 Text(loginStatus ?? "Checking Codex…").foregroundStyle(colors.footnote)
+                    .fixedSize(horizontal:false,vertical:true)
             }
             Spacer(minLength:0)
             Button("Check again") {if let hub {Task {await hub.codexAccess.check()}}}
                 .buttonStyle(.plain).fontWeight(.semibold).foregroundStyle(colors.accent)
+                .fixedSize()
                 .disabled(loginStatus==nil).accessibilityIdentifier("setup.codex.retry")
         }.font(.callout).padding(.vertical,4)
     }
@@ -124,19 +126,15 @@ struct SetupProviderView: View {
                 CodexModelPicker(hub: hub, session: session)
                 Divider()
             }
-            Grid(alignment:.leading,horizontalSpacing:10,verticalSpacing:10) {
-                GridRow {
-                    option(.codex,"ChatGPT plan","bubble.left.and.text.bubble.right.fill",0x8874d4,
-                           "Use Codex without an API key.","Sent to OpenAI")
-                    option(.openAI,"OpenAI API key","key.fill",0xd88b3e,
-                           "Use a key saved in Keychain.","Billed by OpenAI")
-                }
-                GridRow {
-                    option(.other,"Other providers","square.grid.2x2.fill",0x518bd0,
-                           "Connect a compatible model.","Your chosen provider")
-                    option(.local,"Fully local","laptopcomputer",0x329d90,
-                           "Use Qwen, Ollama or LM Studio.","Block hosted providers")
-                }
+            ProviderGrid {
+                option(.codex,"ChatGPT plan","bubble.left.and.text.bubble.right.fill",0x8874d4,
+                       "Use Codex without an API key.","Sent to OpenAI")
+                option(.openAI,"OpenAI API key","key.fill",0xd88b3e,
+                       "Use a key saved in Keychain.","Billed by OpenAI")
+                option(.other,"Other providers","square.grid.2x2.fill",0x518bd0,
+                       "Connect a compatible model.","Your chosen provider")
+                option(.local,"Fully local","laptopcomputer",0x329d90,
+                       "Use Qwen, Ollama or LM Studio.","Block hosted providers")
             }
             if let profiles {
                 VStack(alignment: .leading, spacing: 3) {
@@ -233,9 +231,11 @@ struct SetupProviderView: View {
                 }
                 Text(detail).foregroundStyle(colors.footnote).font(.callout).fixedSize(horizontal:false,vertical:true)
                 Text(destination).font(.callout.weight(.medium))
+                    .fixedSize(horizontal:false,vertical:true)
             }
+            .fixedSize(horizontal:false,vertical:true)
             .padding(.horizontal,13).padding(.vertical,10)
-            .frame(maxWidth:.infinity,minHeight:96,alignment:.topLeading)
+            .frame(maxWidth:.infinity,minHeight:96,maxHeight:.infinity,alignment:.topLeading)
             .background((selected ? colors.accent:Color.primary).opacity(selected ? 0.11:(over ? 0.064:0.025)),in:shape)
             .overlay(shape.strokeBorder(selected ? colors.accent:colors.rule,lineWidth:selected ? 1.65:1))
             .scaleEffect(over && !reduced ? 1.009:1)
@@ -375,5 +375,45 @@ struct SetupProviderView: View {
     private func hint(_ text: String) -> some View {
         Text(text).font(.callout).foregroundStyle(colors.footnote)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Measure each option at the width it will actually receive. A two-line title
+/// or a longer billing label must grow the entire row, including its hit area.
+struct ProviderGrid: Layout {
+    static let spacing: CGFloat = 10
+    static func columns(for width: CGFloat) -> Int {
+        width >= 2 * 166 + spacing ? 2 : 1
+    }
+
+    private func frames(_ width: CGFloat, _ cards: Subviews) -> [CGRect] {
+        let columns = Self.columns(for: width)
+        let cardWidth = max(0, (width - CGFloat(columns - 1) * Self.spacing) / CGFloat(columns))
+        var result = [CGRect]()
+        var y: CGFloat = 0
+        for first in stride(from: 0, to: cards.count, by: columns) {
+            let indices = first..<min(first + columns, cards.count)
+            let height = indices.map {
+                cards[$0].sizeThatFits(.init(width: cardWidth, height: nil)).height
+            }.max() ?? 0
+            for i in indices {
+                let x = CGFloat(i - first) * (cardWidth + Self.spacing)
+                result.append(CGRect(x: x, y: y, width: cardWidth, height: height))
+            }
+            y += height + Self.spacing
+        }
+        return result
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 490
+        return CGSize(width: width, height: frames(width, subviews).last?.maxY ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (card, frame) in zip(subviews, frames(bounds.width, subviews)) {
+            card.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                       anchor: .topLeading, proposal: ProposedViewSize(frame.size))
+        }
     }
 }

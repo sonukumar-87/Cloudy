@@ -100,12 +100,22 @@ public struct AccessTour: Equatable, Sendable {
     public var current: Capability? { pending.first }
     public var index: Int { total - pending.count + 1 }
 
+    // Accessibility and event posting share a pane, but either preflight can fail independently.
+    private static func target(for capability: Capability, states: [Capability:AccessState]) -> Capability? {
+        func needsSetup(_ c: Capability) -> Bool {
+            states[c] != .authorized && states[c] != .restricted
+        }
+        if needsSetup(capability) { return capability }
+        return Capability.allCases.first {
+            $0.paneID == capability.paneID && states[$0] != nil && needsSetup($0)
+        }
+    }
+
     public init(start: Capability, states: [Capability:AccessState]) {
         var panes = Set<String>()
         let route = [start, .accessibility, .screen, .monitoring]
-        pending = route.filter {
-            $0.showsAppForDragging && states[$0] != .authorized && states[$0] != .restricted &&
-            panes.insert($0.paneID).inserted
+        pending = route.compactMap { Self.target(for: $0, states: states) }.filter {
+            $0.showsAppForDragging && panes.insert($0.paneID).inserted
         }
         total = pending.count
     }
@@ -113,7 +123,7 @@ public struct AccessTour: Equatable, Sendable {
     @discardableResult public mutating func advance(states: [Capability:AccessState], skip: Bool = false) -> Bool {
         guard let current, skip || states[current] == .authorized else { return false }
         pending.removeFirst()
-        pending.removeAll { states[$0] == .authorized || states[$0] == .restricted }
+        pending = pending.compactMap { Self.target(for: $0, states: states) }
         return true
     }
 

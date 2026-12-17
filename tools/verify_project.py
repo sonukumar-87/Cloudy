@@ -68,7 +68,7 @@ def check_project():
         for dep in deps:
             require(dep['productName'] == 'Assistant' + Path(refs[dep['package']]).name, 'Product mismatch.')
         expected = {APP: MODULES, HELPER: {'ShortcutKit'}, 'LaunchTests': set(),
-                    'ServiceTests': {'ShortcutKit', 'System', 'Core', 'Permissions', 'Control', 'ScreenText'}}[name]
+                    'ServiceTests': {'ShortcutKit', 'System', 'Core', 'Permissions', 'Control', 'ScreenText', 'Capture'}}[name]
         require({x['productName'] for x in deps} == {'Assistant' + k for k in expected}, name + ' linkage')
         phases = [objects[k] for k in target['buildPhases']]
         linked = {objects[f]['productRef'] for p in phases if p['isa'] == 'PBXFrameworksBuildPhase' for f in p['files']}

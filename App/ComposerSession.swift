@@ -640,12 +640,12 @@ import Observation
         lastMissHint=conversationNow()
         signalControl(hint,for:duration,kind:.miss)
     }
-    private func reportVoiceMiss(_ hint:String) {
+    private func reportVoiceMiss(_ hint:String, invalidatesPhrase:Bool = true) {
         if heldKey == generation {held.reject(hint)}
         // Joining around an inaudible section changes the user's words.
         // Invalidate just this open clause, not the active task, a prior
         // clarification or the rest of the conversation.
-        if let unfinished {
+        if invalidatesPhrase,let unfinished {
             // A split can happen immediately after an address or a polite
             // request. Those have no action word, but still own what follows.
             let lead=SpokenInstruction(unfinished).body.first
@@ -731,6 +731,20 @@ import Observation
         !agentActive && pausedRequest == nil && (pendingQuestion || answer.last == "?") &&
             (lastVoiceTime.map{$0.duration(to:clock) < Self.followUpPeriod} ?? false)
     }
+    /// Use the same boundary when deciding whether a name is needed and when
+    /// assembling the final request. A partial or rejected turn cannot consume
+    /// the pending object, even if it sounds like a separate command.
+    private func startsNewPhrase(_ incoming:SpokenInstruction, at clock:ContinuousClock.Instant) -> Bool {
+        guard unfinished != nil, !incoming.body.isEmpty else { return false }
+        if incoming.addressed { return true }
+        guard let lastFragment, lastFragment.duration(to:clock) > .seconds(12) else { return false }
+        switch incoming.plan {
+        case .ordinary: return incoming.direct && !SpeechPhrase.shortAnswer(incoming.raw)
+        case .replace, .later, .pause, .resume, .pace: return true
+        case .cancel, .end, .clear, .clarify: return false
+        }
+    }
+
     private func directive(_ text:String,store:SettingsStore,background:Bool = false,
                            requestInContext:Bool = false,
                            rejected:(VoiceIntent.Rejection)->Void = {_ in})->VoiceIntent.Directive {
@@ -747,7 +761,7 @@ import Observation
             }
         }
         if let lastFragment,lastFragment.duration(to:clock) > Self.followUpPeriod {clearPhrase()}
-        let continuing = unfinished != nil
+        let continuing = unfinished != nil && !startsNewPhrase(SpokenInstruction(text), at:clock)
         let fresh=lastFragment.map{$0.duration(to:clock) <= .seconds(12)} ?? false
         let awaitingAnswer=awaitingVoiceAnswer(at:clock)
         let fragment=(continuing && SpeechPhrase.shortAnswer(text)) ||
@@ -871,16 +885,7 @@ import Observation
     private func ingest(_ words:String,turn:Int,store:SettingsStore) {
         guard canRecord() else {return}
         let incoming = SpokenInstruction(words)
-        // Explicitly addressing a new request marks a boundary even when
-        // the last clause is recent. Unaddressed dictation stays literal.
-        if unfinished != nil,incoming.addressed,!incoming.body.isEmpty {
-            clearPhrase()
-        }
-        // Only a final may displace a dangling clause after a long silence.
-        if let lastFragment,lastFragment.duration(to:conversationNow()) > .seconds(12),
-           incoming.plan == .ordinary,incoming.direct,!SpeechPhrase.shortAnswer(words) {
-            clearPhrase()
-        }
+        if startsNewPhrase(incoming, at:conversationNow()) { clearPhrase() }
         // Never swallow an interruption into an unrelated dangling clause.
         // A deliberate scheduling preface may itself span a breath.
         if let unfinished,hasOngoingTask,incoming.holdDuringSpeech {
@@ -1912,7 +1917,9 @@ import Observation
         }
         input.onNameRequired = { [weak self] in
             self?.activity.voiceMiss(.nameRequired)
-            self?.reportVoiceMiss("Say “Cloudy” before your request")
+            // This is a complete, separate request without its required
+            // address. It did not drop any words from the open clause.
+            self?.reportVoiceMiss("Say “Cloudy” before your request", invalidatesPhrase:false)
         }
         input.reception = { [weak self,weak input] text,background in
             guard let self else {return .init(accept:false,hold:false)}

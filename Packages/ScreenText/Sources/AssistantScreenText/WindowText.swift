@@ -85,6 +85,7 @@ public struct WindowText:Sendable {
     public func render(bounds:CGRect,pixels:CGSize,limit:Int = 12000,compact:Bool = false) -> String {
         guard !bounds.isEmpty, pixels.width > 0, pixels.height > 0 else { return "" }
         var result = partial ? "Partial AX tree\n" : ""
+        guard result.utf8.count <= limit else { return "" }
         var order = Array(nodes.indices)
         if compact {
             // Keep original indices for AX dispatch, even when prioritizing

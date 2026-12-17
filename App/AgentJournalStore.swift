@@ -265,7 +265,12 @@ extension AgentJournalStore {
         func pages(_ kind: Page) throws -> [Int: SavedSnapshot.Box] {
             var statement: OpaquePointer?
             defer { sqlite3_finalize(statement) }
-            let sql = "SELECT task,revision,touched,sealed FROM pages WHERE kind=\(kind.rawValue) ORDER BY task DESC LIMIT 20"
+            // Resuming keeps the original task ID. Use the expiry index to take
+            // the most recently updated pages before applying eligibility checks.
+            let sql = """
+                SELECT task,revision,touched,sealed FROM pages WHERE kind=\(kind.rawValue)
+                ORDER BY touched DESC, task DESC LIMIT 20
+                """
             guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw JournalError.unavailable }
             var result: [Int: SavedSnapshot.Box] = [:]
             while true {

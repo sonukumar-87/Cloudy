@@ -19,6 +19,7 @@ public final class SettingsStore {
     public var page: SettingsPage {
         get { pages.first { $0.rawValue == snapshot.page } ?? .general }
         set {
+            reload()
             guard pages.contains(newValue), page != newValue else { return }
             snapshot.page = newValue.rawValue
             persist()
@@ -142,6 +143,7 @@ public final class SettingsStore {
         guard url.isFileURL, (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
               FileManager.default.isWritableFile(atPath: url.path),
               LogRedactor.clean(url.path) == url.path else { return false }
+        reload()
         snapshot.directory = url.standardizedFileURL
         persist()
         return true
