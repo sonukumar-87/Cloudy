@@ -401,6 +401,38 @@ import Testing
         #expect(LocalSpeechEngine.resolved("automatic",locale:english,installed:false) == .apple)
         #expect(LocalSpeechEngine.resolved("apple",locale:english,installed:true) == .apple)
     }
+
+    @Test(arguments:[0,50],[false,true])
+    func softFollowUpAfterTheRoomQuietsDuringAPause(extraQuietMS:Int,roomReturns:Bool) {
+        var gate=LiveSpeechGate(),levels=SpeechLevels(),cursor=0
+        var edges=[LiveSpeechGate.Edge]()
+        func observe(_ rms:Double,forMS ms:Int) {
+            let limit=cursor+ms*VoiceExcerpt.rate/1000
+            while cursor<limit {
+                let end=min(limit,cursor+gate.windowSamples)
+                let level=levels.observe(rms,samples:end-cursor,activity:gate)
+                if let edge=gate.hear(level.signal,samples:cursor..<end) {edges.append(edge)}
+                cursor=end
+            }
+        }
+        observe(0.003,forMS:200) // Establish the initial room level.
+        observe(0.020,forMS:500)
+        gate.noteCaption("Open Notes",endingAt:cursor)
+        // A brief return to the old room level must not restart the pause.
+        observe(0.0005,forMS:100)
+        observe(roomReturns ? 0.003:0.0005,forMS:100)
+        observe(0.0005,forMS:95)
+        #expect(edges == [.began(1),.quiet(1,finalize:true)])
+
+        // The pause itself contained more than 50 ms of near-silence.
+        observe(0.0005,forMS:extraQuietMS)
+        let onset=cursor
+        observe(0.004,forMS:400)
+        #expect(gate.latestStart==onset && gate.speaking==2)
+        observe(0.0005,forMS:295)
+        #expect(edges == [.began(1),.quiet(1,finalize:true),.began(2),.quiet(2,finalize:true)])
+    }
+
     @Test func delayedHalfSecondPreviewCannotCutOffThreeSecondsOfSpeech() async {
         var gate=LiveSpeechGate()
         _=gate.hear(true,samples:0..<8_000)

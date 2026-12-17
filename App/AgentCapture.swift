@@ -25,6 +25,40 @@ enum AgentFailure:LocalizedError,Equatable {
     }
 }
 
+/// Some creative editors draw controls inside a canvas that macOS only
+/// exposes as a group. Use process identity, never the document title.
+enum CreativeWorkspace:Equatable {
+    case blender,illustrator,premiere,photoshop
+    init?(_ bundle:String?) {
+        switch bundle {
+        case "org.blenderfoundation.blender":self = .blender
+        case "com.adobe.illustrator":self = .illustrator
+        case "com.adobe.PremierePro","com.adobe.PremierePro.27":self = .premiere
+        case "com.adobe.Photoshop":self = .photoshop
+        default:return nil
+        }
+    }
+    static func imageLimit(bundle:String?,goal:String)->Int {
+        guard Self(bundle) != nil,NativeShortcut.request(goal)==nil,
+              LiveMenu.shortcutTitle(goal)==nil else {return 1024}
+        return 1280
+    }
+    var guidance:String {
+        let context:String
+        switch self {
+        case .blender:
+            context="Blender: verify the editor under the pointer, mode, active object and pivot. In the default keymap F3 searches operators. For patterns prefer an editable Array or numeric transforms. Shift+D duplicates, Shift+R repeats the last operation. Verify count and spacing in the viewport or Outliner."
+        case .illustrator:
+            context="Illustrator: check the active artboard, layer locks and selection. V selects objects, A selects points. Use View for zoom. For guidance mark the tool on screen without editing the artwork."
+        case .premiere:
+            context="Premiere: distinguish the timeline, Project bin and Program Monitor. Verify the active sequence, targeted tracks, locks and playhead. Default Shift+3 focuses the timeline. Add Edit and Add Edit to All Tracks have different scopes. Recheck the cut and selection before further edits."
+        case .photoshop:
+            context="Photoshop: distinguish canvas, tools and Layers. Check the current document, selected layer, mask and locks before editing. Verify the result in the document and Layers."
+        }
+        return context+" Prefer live bindings. Never send canvas keys into a field or dialog."
+    }
+}
+
 struct AgentFrame:Sendable {
     let space:PictureSpace
     let time:Double
@@ -84,7 +118,6 @@ struct AgentFrame:Sendable {
 
 @MainActor final class AgentCapture {
     let settings:SettingsStore
-    var longest = 1024
     var menuGoal=""
     let windowAccessibility = WindowAccessibilitySession()
     private var lastDisplay:CGDirectDisplayID?
@@ -237,7 +270,8 @@ struct AgentFrame:Sendable {
         async let text = WindowReader.snapshot(pid:pid)
         let query=menuGoal
         async let commands = LiveMenu.scan(pid:pid,goal:query)
-        let shot = try await ScreenAttachment.frame(on:screen,longest:longest,
+        let limit=CreativeWorkspace.imageLimit(bundle:application.bundleIdentifier,goal:query)
+        let shot = try await ScreenAttachment.frame(on:screen,longest:limit,
                          quality:0.64,cursor:false)
         let snapshot = try await text
         guard snapshot.lease == start else { throw AgentFailure.stale }

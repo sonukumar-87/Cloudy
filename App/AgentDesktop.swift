@@ -76,7 +76,6 @@ enum AgentPolicy {
         self.onTakeover = onTakeover
     }
     func startObservation(_ request:String) {
-        capture.longest = 1024
         capture.menuGoal=request
         // A shortcut question may finish from the menu alone. A miss still
         // obtains a full, fresh observation through capture.next().
@@ -87,6 +86,9 @@ enum AgentPolicy {
     }
     func shortcutCatalog(pid:pid_t,goal:String) async -> LiveMenu.Catalog {
         await LiveMenu.scan(pid:pid,goal:goal)
+    }
+    func browserTabs(in frame:AgentFrame) async -> BrowserTabState? {
+        await BrowserTabState.read(pid:frame.ax.lease.pid)
     }
     func rankMenus(for query:String) {capture.menuGoal=query}
     func cancelPreparation() { capture.cancelPreparation() }

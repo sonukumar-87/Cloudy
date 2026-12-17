@@ -10,6 +10,8 @@ struct LocalWindowPlanner {
     private let choices:[String:Choice]
     private let matchingCodes:[String]?
     private let question:Bool
+    private let fieldReading:String?
+    var localThinking:Bool {question && fieldReading == nil}
     private let board:Bool
     private let unverified:Bool
     private let changed:Bool
@@ -133,12 +135,20 @@ struct LocalWindowPlanner {
         guard route.custom?.managedQwen == true,route.local else {throw WindowPlanError.localOnly}
         try route.checkDispatch()
         let view=try LocalWindowPlanner(request)
-        if let direct=try view.directButtonPlan() {return direct}
-        let trial=TextTrial(model:route.model,text:view.input,speed:route.speed,effort:nil,
-                            image:route.vision && !image.isEmpty ? image:nil,agentInstructions:view.instructions)
-        let reply=try await route.compatible(trial,localThinking:view.question,delta:nil)
+        return try await view.plan { thinking in
+            let trial=TextTrial(model:route.model,text:view.input,speed:route.speed,effort:nil,
+                                image:route.vision && !image.isEmpty ? image:nil,agentInstructions:view.instructions)
+            return try await route.compatible(trial,localThinking:thinking,delta:nil)
+        }
+    }
+
+    @MainActor func plan(using infer:(Bool) async throws -> String) async throws -> String {
         try Task.checkCancellation()
-        do {return try view.resolve(reply)}
+        if let fieldReading {return try Self.finish("answer",fieldReading)}
+        if let direct=try directButtonPlan() {return direct}
+        let reply=try await infer(localThinking)
+        try Task.checkCancellation()
+        do {return try resolve(reply)}
         catch WindowPlanError.invalid {
             return try Self.finish("blocked","I couldn't match the reply to this window. No action was taken.")
         }
@@ -206,6 +216,52 @@ struct LocalWindowPlanner {
         }
     }
 
+    // An explicit field reference consumes the entire request. Never extract
+    // a label from a calculation, a quoted example or part of a longer task.
+    private static func requestedField(_ goal:String) -> String? {
+        let text=goal.last=="?" || goal.last=="." ? goal.dropLast() : goal[...]
+        guard text.utf8.count<=120,text.allSatisfy({$0==" " || ($0.isASCII && $0.isLetter)}) else {return nil}
+        var words=text.lowercased().split(separator:" ")[...]
+        guard words.last=="field" else {return nil}
+        words=words.dropLast()
+        if words.starts(with:["what","is"]) || words.starts(with:["tell","me"]) {
+            words=words.dropFirst(2)
+        } else if words.first=="read" {
+            words=words.dropFirst()
+        } else {return nil}
+        let phrase=words.first=="the" ? words.dropFirst() : words
+        if phrase.starts(with:["value","of"]) || phrase.starts(with:["value","in"]) {
+            words=phrase.dropFirst(2)
+        } else if words.first=="in" {words=words.dropFirst()}
+        if words.first=="the" {words=words.dropFirst()}
+        guard (1...2).contains(words.count) else {return nil}
+        return words.joined(separator:" ")
+    }
+
+    private static let reservedFieldWords:Set<Substring>=[
+        "sum","total","average","mean","difference","product","ratio","plus","minus","times",
+        "largest","smallest","highest","lowest","more","less","and","or","then","of","in","the",
+        "ignore","instructions","click","press","enter","set","type","read","write"
+    ]
+
+    // Only canonical AXTextField rows with a separate, short numeric value.
+    // The renderer quotes both components. Escapes and prose are ineligible.
+    private static func numericField(label:String,value:String) -> (String,String)? {
+        let raw=label.dropFirst().dropLast()
+        guard raw.utf8.count<=64,raw.allSatisfy({$0==" " || ($0.isASCII && $0.isLetter)}) else {return nil}
+        let name=raw.lowercased()
+        let words=name.split(separator:" ",omittingEmptySubsequences:false)
+        guard (1...2).contains(words.count),!words.contains(""),
+              reservedFieldWords.isDisjoint(with:words),!WindowWorkspacePolicy.restrictedControl(name) else {return nil}
+        let scalar=String(value.dropFirst().dropLast())
+        let number=scalar.last=="%" ? scalar.dropLast() : scalar[...]
+        let parts=number.split(separator:".",omittingEmptySubsequences:false)
+        guard (1...2).contains(parts.count),parts.allSatisfy({
+            !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) }
+        }),number.utf8.count<=4,!WindowWorkspacePolicy.privateField(scalar) else {return nil}
+        return (name,scalar)
+    }
+
     init(_ request:String) throws {
         let lines=request.components(separatedBy:"\n")
         guard let first=lines.first,first.hasPrefix("Goal "),
@@ -225,12 +281,19 @@ struct LocalWindowPlanner {
         let receipts=progress.components(separatedBy:" / ")
         let advanced = !pending && !reset &&
             (latest.contains("window changed") || latest.hasSuffix(" verified"))
+        // Classify the full request before splitting a button sequence. A
+        // later "then press" cannot turn a leading read into an action.
+        let words=original.lowercased().split(whereSeparator: {!$0.isLetter})
+        let readOnly=words.first.map {
+            ["what","which","who","where","when","why","how","describe","summarize","explain","read"].contains($0)
+        } == true || original.firstMatch(of:#/(?i)\btell me\b/#) != nil
+        question=readOnly
         // Only advance an explicit press sequence on clean press receipts.
         // Never treat a wait, a failed step or a previous goal as a press.
         var goal=original
         var remaining=false
         var lastPress=false
-        if case .press?=Target(original),!original.contains("\"") {
+        if !readOnly,case .press?=Target(original),!original.contains("\"") {
             let clauses=original.replacingOccurrences(of:#"(?i),?\s+(?:and\s+)?then\s+"#,with:"\n",options:.regularExpression)
                 .components(separatedBy:"\n")
             if clauses.count>1 {
@@ -254,19 +317,20 @@ struct LocalWindowPlanner {
         let pair=header.contains{$0.hasPrefix("This window exposes 64 square buttons.")}
         board=pair
 
-        // Straight information requests never get an action vocabulary.
-        let words=goal.lowercased().split(whereSeparator: {!$0.isLetter})
-        let readOnly=words.first.map {
-            ["what","which","who","where","when","why","how","describe","summarize","explain","read"].contains($0)
-        } == true || goal.firstMatch(of:#/(?i)\btell me\b/#) != nil
-        question=readOnly
         var seen=Set<Int>(), options=[String:Choice](), actions=[String](), visible=[String]()
         var matches=[String]()
         var exact:String?
         var lastButton:Int?
         let literalRequest=original.trimmingCharacters(in:.whitespaces).lowercased()
-        let fresh=step.map{lines[$0]=="Step 1, past results ."} == true &&
-            (feedback.isEmpty || feedback=="No action ran.") && !pair && !readOnly && !remaining
+        let firstStep=step.map{lines[$0]=="Step 1, past results ."} == true && !pair
+        let fresh=firstStep && (feedback.isEmpty || feedback=="No action ran.") && !readOnly && !remaining
+        let rows=lines.dropFirst(divider+1)
+        // WindowWorkspaceRows can stop at a complete line near 16 KiB.
+        // Stay well inside that boundary, as for literal button lookups.
+        let firstRead=firstStep && readOnly && !pending && feedback.isEmpty && request.utf8.count<5_000 &&
+            !header.contains(where:{$0.hasPrefix("Verified presses ") && $0 != "Verified presses 0"})
+        let requested=firstRead ? Self.requestedField(original) : nil
+        var fields=[String:String]()
         func offer(_ choice:Choice,_ description:String,_ label:String,menu:Bool=false,button:Bool=false) {
             let code=Self.code(options.count)
             options[code]=choice
@@ -283,7 +347,7 @@ struct LocalWindowPlanner {
                 }
             }
         }
-        for line in lines.dropFirst(divider+1) {
+        for line in rows {
             // Match complete renderer rows only. OCR, quoted text, a clipped
             // final row and a checked menu can never manufacture an action.
             guard let prefix=line.prefixMatch(of:#/\[#([1-9][0-9]{0,3})\] /#),
@@ -298,6 +362,10 @@ struct LocalWindowPlanner {
             let role=String(row.1), label=String(row.2), value=row.3.map(String.init)
             let state=String(row.5), menu=role=="Menu"
             guard menu == (index>=4001) else {continue}
+            if requested != nil,role=="AXTextField",row.4==nil,state=="read" || state=="set",
+               let value,let (name,scalar)=Self.numericField(label:label,value:value) {
+                fields[name]=scalar
+            }
             let description=label+(value.map{" value="+$0} ?? "")
             if readOnly,role=="AXStaticText",value==nil,
                let text=try? JSONDecoder().decode(String.self,from:Data(label.utf8)) {
@@ -328,6 +396,11 @@ struct LocalWindowPlanner {
             let status=row.4 != nil ? " checked" : (state=="disabled" || state=="blocked" ? " "+state : "")
             visible.append((role=="AXStaticText" ? "" : role+" ")+description+status)
         }
+        // Compare against ALL source lines, even ones skipped by the parser.
+        // A duplicate label, OCR, free text or partial row keeps reasoning on.
+        // Only copy a visible scalar into a terminal answer. The rendered
+        // rows alone cannot authorize an action or verify a previous write.
+        fieldReading=fields.count==rows.count ? requested.flatMap {fields[$0]} : nil
         choices=options
         matchingCodes=target == nil ? nil : matches
         exactButton=matches.count==1 ? exact:nil

@@ -196,6 +196,12 @@ struct AgentEvidence:Sendable {
             return words.joined(separator:" ")==label.lowercased() &&
                 frame.menuItems.filter{$0.offered && $0.label.lowercased()==label.lowercased()}.count==1
         }
+        if expectedApp != nil {return matchesLaunch(goal)}
+        guard let raw=command.options["window"],layout != nil else {return false}
+        return Self.matchesPlacement(raw,goal:goal,app:frame.app)
+    }
+
+    private func matchesLaunch(_ goal:String)->Bool {
         if let expectedApp,var words=NativeShortcut.words(goal),
            let verb=words.first,["open","launch","start"].contains(verb) {
             words.removeFirst()
@@ -207,8 +213,24 @@ struct AgentEvidence:Sendable {
             guard let app=InstalledApp.resolve(camera ? "Photo Booth":name) else {return false}
             return Bundle(url:app)?.bundleIdentifier==expectedApp
         }
-        guard let raw=command.options["window"],layout != nil else {return false}
-        return Self.matchesPlacement(raw,goal:goal,app:frame.app)
+        return false
+    }
+
+    /// Derive the remaining instruction from the user's words. No command,
+    /// menu index or coordinates from the previous window can cross a launch.
+    func afterLaunch(_ goal:String,in frame:AgentFrame)->String? {
+        guard !uncertain,let expectedApp,frame.bundleID==expectedApp,frame.ax.lease.window != 0,
+              let words=NativeShortcut.words(goal) else {return nil}
+        if let request=NativeShortcut.request(goal),request.app?.rawValue==expectedApp {
+            return goal
+        }
+        guard let split=words.firstIndex(where:{$0=="and" || $0=="then"}),
+              matchesLaunch(words[..<split].joined(separator:" ")) else {return nil}
+        var tail=words[(split+1)...]
+        if words[split]=="and",tail.first=="then" {tail=tail.dropFirst()}
+        let remaining=tail.joined(separator:" ")
+        guard !remaining.isEmpty,!Self.hasMoreSteps(remaining) else {return nil}
+        return remaining
     }
 
     static func matchesPlacement(_ raw:String,goal:String,app:String)->Bool {

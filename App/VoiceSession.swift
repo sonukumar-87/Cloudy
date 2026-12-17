@@ -537,7 +537,7 @@ struct SpeechLevels {
     /// Rebase after consecutive quiet windows, including a fall to near
     /// silence. Clearing the multiplier alone would *raise* the threshold
     /// as the room got quieter and hide the next, softer request.
-    private mutating func trackIdle(_ rms:Double,samples:Int) {
+    private mutating func trackQuiet(_ rms:Double,samples:Int,canRebase:Bool) {
         let value=max(rms,0.0004)
         if quietCount==0 || max(quietHigh,value)>min(quietLow,value)*1.3 {
             quietLow=value;quietHigh=value;quietCount=0
@@ -549,7 +549,7 @@ struct SpeechLevels {
         // wait through a full 100 ms tick cycle before replacing the band.
         let nearSilence=verifiedRoom>0 && quietHigh<verifiedRoom*0.24
         let required=VoiceExcerpt.rate*(nearSilence ? 50 : fall ? 120 : 180)/1000
-        guard quietCount>=required else {return}
+        guard canRebase,quietCount>=required else {return}
         let typical=(quietHigh+quietLow)*0.5
         if verifiedRoom==0 || fall {
             floor=typical
@@ -587,7 +587,6 @@ struct SpeechLevels {
         }
         // An elevated room requires two separate thresholds. The old
         // 2.65× floor could suppress the next request at twice room level.
-        if !activity.idle {quietCount=0}
         // Retain the verified level when the running average dips between
         // intermittent room ticks. Otherwise each tick opens a fresh onset.
         let baseline=verifiedRoom>0 ? max(verifiedRoom,floor) : floor
@@ -607,7 +606,11 @@ struct SpeechLevels {
             // Scale the original 20 ms floor adjustment to each window.
             let retain=rms < floor ? 0.82 : 0.955
             floor += (rms-floor)*(1-pow(retain,ticks))
-            if activity.idle {trackIdle(rms,samples:samples)}
+            // Count stable quiet toward a lower room level during the pause.
+            // Wait for its last window so a brief dip cannot change this turn.
+            if activity.idle || (activity.confirmed && verifiedRoom>0) {
+                trackQuiet(rms,samples:samples,canRebase:activity.idle || samples==activity.untilPause)
+            }
         }
         return (signal,cutoff)
     }

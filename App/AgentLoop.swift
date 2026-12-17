@@ -20,6 +20,7 @@ import AssistantScreenText
     func observe() async throws -> AgentFrame
     func inkGeometry(in space: PictureSpace) -> AgentInkGeometry?
     func shortcutHost(for frame:AgentFrame) -> NativeShortcut.Host?
+    func browserTabs(in frame:AgentFrame) async -> BrowserTabState?
     func validate(_ frame:AgentFrame) throws
     func execute(_ command:DesktopCommand,on frame:AgentFrame) async throws -> String
     func review(_ commands:[DesktopCommand],on frame:AgentFrame) async throws
@@ -36,6 +37,7 @@ import AssistantScreenText
 extension AgentWorld {
     func inkGeometry(in space: PictureSpace) -> AgentInkGeometry? { nil }
     func shortcutHost(for frame:AgentFrame) -> NativeShortcut.Host? { nil }
+    func browserTabs(in frame:AgentFrame) async -> BrowserTabState? { nil }
     func prepareNext() {}
     func cancelPreparation() {}
     func rankMenus(for query:String) {}
@@ -385,6 +387,8 @@ extension AgentJournal:AgentHistory {}
         var retrying = false, compatibilityRetry = false
         var operations:[String] = []
         var verifyRevision:Int?
+        var tabBefore:BrowserTabState?
+        var launched=false
         var menuSearch:(query:String,lease:FocusLease,revision:Int)?
         while steps < limit || retrying || compatibilityRetry || verifyRevision != nil {
             try await awaitSilence()
@@ -392,7 +396,10 @@ extension AgentJournal:AgentHistory {}
             let observingRevision=revision
             let isRetry = retrying || compatibilityRetry
             let verify=verifyRevision
+            let before=tabBefore,afterLaunch=launched
             verifyRevision=nil
+            tabBefore=nil
+            launched=false
             if isRetry {MicTrace.shared.event("retry_step",steps)}
             else if verify == nil {steps += 1}
             // Only a new read-only question may finish without a frame.
@@ -432,10 +439,18 @@ extension AgentJournal:AgentHistory {}
                 var frame = try await world.observeSettledWindow(check:check)
                 try check()
                 var finding=checkpoint.evidence?.observe(frame)
-                let waitingForMark = verify == revision && checkpoint.evidence?.awaitingMark(in:frame) == true
-                if finding == .unchanged || finding == .placementMissed || waitingForMark {
-                    // Give a slow UI one local observation. Never post the
-                    // action again or send another request for this check.
+                // Keep the same read-only retry for a delayed tab strip.
+                // Never resend the shortcut while waiting for the tab count.
+                var tabVerified=false
+                for pass in 0...1 {
+                    if verify==revision,let before,before.pid==frame.ax.lease.pid,
+                       before.window==frame.ax.lease.window,
+                       let now=await world.browserTabs(in:frame),before.confirms(.newTab,after:now) {
+                        tabVerified=true
+                        break
+                    }
+                    let waitingForMark = verify == revision && checkpoint.evidence?.awaitingMark(in:frame) == true
+                    guard pass==0,finding == .unchanged || finding == .placementMissed || waitingForMark else {break}
                     try await Task.sleep(for:.milliseconds(85))
                     try check()
                     frame=try await world.observeSettledWindow(check:check)
@@ -452,7 +467,9 @@ extension AgentJournal:AgentHistory {}
                 else { throw AgentFailure.noImage }
                 if let verify {
                     try await awaitSilence()
-                    if verify==revision,let confirmed=checkpoint.evidence?.confirmedResult(in:frame) {
+                    let outcome = before == nil ? checkpoint.evidence?.confirmedResult(in:frame)
+                        : (tabVerified ? "New tab opened" : nil)
+                    if verify==revision,let confirmed=outcome {
                         try world.validate(frame)
                         try history?.finish(true)
                         succeeded=true
@@ -469,13 +486,15 @@ extension AgentJournal:AgentHistory {}
                 let space = frame.space
                 let version = revision
                 let goal = checkpoint.goal(request)
+                let remaining=afterLaunch && version==0 && !isRetry && frame.menuComplete
+                    ? checkpoint.evidence?.afterLaunch(goal,in:frame) : nil
                 let search=menuSearch.flatMap {
                     $0.revision==version && frame.ax.lease.sameWindow(as:$0.lease) ? $0.query:nil
                 }
                 if menuSearch != nil && search==nil {feedback="Menu search expired because the goal or focused window changed."}
                 menuSearch=nil
                 world.rankMenus(for:goal)
-                frame.offeredMenus=LiveMenu.choices(frame.menuItems,pid:frame.ax.lease.pid,goal:search ?? goal,
+                frame.offeredMenus=LiveMenu.choices(frame.menuItems,pid:frame.ax.lease.pid,goal:search ?? remaining ?? goal,
                                                     includeBindings:search==nil && preferBindings)
                 if steps==1,version==observingRevision,!checkpoint.hasProgress,frame.menuComplete,
                    let answer=LiveMenu.shortcutAnswer(goal,catalog:frame.menuItems,pid:frame.ax.lease.pid,app:frame.app) {
@@ -491,10 +510,12 @@ extension AgentJournal:AgentHistory {}
                     ? "No matching command in this observation. Inspect the current UI."
                     : LiveMenu.render(frame.offeredMenus)
                 let host = world.shortcutHost(for:frame)
-                let intent = NativeShortcut.request(goal)
+                let intent = NativeShortcut.request(remaining ?? goal)
                 let shortcut = intent?.plan(for:host)
                 let keyboard:String?
-                if let shortcut {
+                if let workspace=CreativeWorkspace(frame.bundleID) {
+                    keyboard=workspace.guidance
+                } else if let shortcut {
                     keyboard = shortcut.guidance(in:frame,attempted:checkpoint.attemptedShortcut == shortcut)
                 } else if let intent {
                     keyboard = intent.app != nil && intent.app != host
@@ -516,8 +537,28 @@ extension AgentJournal:AgentHistory {}
                 let canUseMenu=intent==nil || (intent?.app==nil && intent?.action.needsObservation==false && host==nil)
                 let localCandidate:Int? = {
                     guard frame.menuComplete,preferLocal || preferBindings,!isRetry,revision==version,checkpoint.interruptedContext==nil,
-                          steps==1,!checkpoint.hasProgress,checkpoint.additions.isEmpty,canUseMenu else {return nil}
+                          checkpoint.additions.isEmpty else {return nil}
                     let pid=frame.ax.lease.pid
+                    if let remaining {
+                        // Resolve one independent action in the destination's
+                        // own menu. A miss leaves the full goal with the planner.
+                        let number:Int
+                        if intent != nil {
+                            guard let host,host.rawValue==frame.bundleID,let shortcut,
+                                  [.newTab,.newDocument,.newNote,.find,.findPage,.findDocument,.location].contains(shortcut),
+                                  let i=LiveMenu.index(of:shortcut,in:frame.menuItems,pid:pid,scoped:true),
+                                  let n=frame.offeredMenus.firstIndex(of:frame.menuItems[i]) else {return nil}
+                            number=n+1
+                        } else {
+                            guard let n=LiveMenu.direct(remaining,catalog:frame.menuItems,offered:frame.offeredMenus,
+                                                      pid:pid,app:frame.app) else {return nil}
+                            number=n
+                        }
+                        let item=frame.offeredMenus[number-1]
+                        guard !item.checked,LiveMenu.unambiguous(item,in:frame.menuItems,complete:true) else {return nil}
+                        return number
+                    }
+                    guard steps==1,!checkpoint.hasProgress,canUseMenu else {return nil}
                     if let intent,let i=LiveMenu.index(of:intent.action,in:frame.menuItems,pid:pid),
                        !frame.menuItems[i].checked,let n=frame.offeredMenus.firstIndex(of:frame.menuItems[i]) {
                         return n+1
@@ -648,6 +689,14 @@ extension AgentJournal:AgentHistory {}
                     }
                 } else {proposal=nil}
                 let directMenu=exactMenu ?? inferredMenu
+                var initialTabs:BrowserTabState?
+                if let exactMenu,shortcut == .newTab,host?.rawValue==frame.bundleID,
+                   LiveMenu.directTab(.newTab,items:frame.menuItems,pid:frame.ax.lease.pid)==frame.offeredMenus[exactMenu-1] {
+                    initialTabs=await world.browserTabs(in:frame)
+                    try await awaitSilence()
+                    guard version==revision else {try world.settle();retrying=true;continue}
+                    try world.validate(frame)
+                }
                 // Only build the format that will be dispatched. An isolated
                 // Codex thread always gets its own full, current AX snapshot.
                 func desktopPrompt() -> String {
@@ -1025,8 +1074,15 @@ extension AgentJournal:AgentHistory {}
                     } else if changed,sent.count==1,let evidence=checkpoint.evidence,let command=lastEffect,
                               command.options["window"] != nil || command.options["menu"] != nil || command.options["openApp"] != nil {
                         let requested = Self.requestsReadback(prefixForCheck,in:frame)
+                        launched = command.options["openApp"] != nil && (preferLocal || preferBindings) &&
+                            steps==1 && !isRetry && !previouslyActed && version==0 && unresolved==nil &&
+                            checkpoint.completed==0 && checkpoint.uncertain.isEmpty && checkpoint.repeatingTarget==nil &&
+                            checkpoint.interruptedContext==nil && !checkpoint.needsReadback && !checkpoint.drew
                         if requested && evidence.coversGoal(verificationGoal,command:command,frame:frame,localMenu:directMenu) {
                             verifyRevision=version
+                            if let initialTabs,initialTabs.pid==frame.ax.lease.pid,initialTabs.window==frame.ax.lease.window {
+                                tabBefore=initialTabs
+                            }
                             // A locally routed command such as New Tab need
                             // not be a toggle. Keep visual fallback available.
                             if directMenu==nil {checkpoint.needsReadback=true}

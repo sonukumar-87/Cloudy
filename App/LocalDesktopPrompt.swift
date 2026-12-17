@@ -27,6 +27,7 @@ struct LocalDesktopPrompt {
             input=context+"\nQuestion: "+String(reflecting:goal)
             return
         }
+        let workspace=CreativeWorkspace(frame.bundleID)
         if immediate,["press","click","select","choose","tap"].contains(lead),
            !words.contains("double"),!words.contains("right"),!words.contains("twice") {
             let terms=Set(words.dropFirst()).subtracting(["a","an","the","on","button","please","control","option"])
@@ -37,16 +38,18 @@ struct LocalDesktopPrompt {
                 if terms.isDisjoint(with:Self.words(label)) {continue}
                 candidates.append((i+1,label))
             }
-            if candidates.count > 26 || (candidates.isEmpty && !terms.isEmpty && frame.ax.nodes.contains(where:{
+            let unmatched=candidates.isEmpty && !terms.isEmpty && frame.ax.nodes.contains {
                 $0.state.contains("AXPress") && !$0.label.isEmpty
-            })) {
+            }
+            // A custom canvas can have AX toolbar buttons yet draw the actual
+            // controls only in pixels. Keep the image path for those targets.
+            if workspace == nil && (candidates.count > 26 || unmatched) {
                 kind = .missing
                 input=""
                 instructions=""
                 return
             }
             if (1...26).contains(candidates.count) {
-                kind = .choose
                 // Keep original row numbers. A model letter cannot supply missing
                 // evidence or authorize a prefix of a longer control name.
                 if !frame.ax.partial,frame.ax.lease.window != 0,let window=frame.ax.lease.bounds,
@@ -71,10 +74,13 @@ struct LocalDesktopPrompt {
                         }
                     }
                 }
-                instructions=Self.principles+" Choose the single matching control. Reply with only its letter. If there is no match reply NONE."
-                let rows=candidates.enumerated().map{String(UnicodeScalar(65+$0.offset)!)+" "+String(reflecting:$0.element.label)}
-                input="Available actions:\n"+rows.joined(separator:"\n")+"\nRequest: "+String(reflecting:goal)
-                return
+                if workspace == nil || allowedRow != nil {
+                    kind = .choose
+                    instructions=Self.principles+" Choose the single matching control. Reply with only its letter. If there is no match reply NONE."
+                    let rows=candidates.enumerated().map{String(UnicodeScalar(65+$0.offset)!)+" "+String(reflecting:$0.element.label)}
+                    input="Available actions:\n"+rows.joined(separator:"\n")+"\nRequest: "+String(reflecting:goal)
+                    return
+                }
             }
         }
         kind = .commands
@@ -82,7 +88,8 @@ struct LocalDesktopPrompt {
 
         You control a Mac. Output only the next command, using the visible state and the last result. Launch with openApp followed by the full app name. The camera app is Photo Booth. Arrange the window with window followed by left, right, center or fill. Use menu # followed by its number for an enabled menu, or press # followed by its number for a button. Otherwise move to a visible center with move X,Y then click on its own line. Use text followed by literal content only in a focused editor. Use scroll followed by a signed distance. For drawings use line X1,Y1,X2,Y2 #RRGGBB or circle X,Y,R #RRGGBB. Use inspect to refresh. Do not repeat previous actions. Keep the entire goal. Verify what changed. Only after success say finish [done] followed by the result. If already satisfied say finish [already] and describe it. For information say finish [answer] and answer. If unable say finish [blocked] and explain.
         """
-        input=context+"\nUser goal: "+String(reflecting:goal)
+        let keys=workspace == nil ? "" : "\nUse press KEY for a single key. A chord is hold MODIFIER, press KEY, release on separate lines. Inspect after each shortcut."
+        input=context+keys+"\nUser goal: "+String(reflecting:goal)
     }
 
     private static func words(_ s:String)->Set<String> {

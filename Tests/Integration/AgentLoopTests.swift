@@ -43,6 +43,13 @@ final class PlannerMemoryDefaults: UserDefaults {
     var state = "enabled"
     var host:NativeShortcut.Host?
     var catalog:[LiveMenu.Item]=[]
+    var dispatchedMenus:[LiveMenu.Item]=[]
+    var tabs:Int?
+    var bundleID:String?
+    var completeMenu=true
+    func browserTabs(in frame:AgentFrame) async -> BrowserTabState? {
+        tabs.flatMap {BrowserTabState(pid:frame.ax.lease.pid,window:windowID,count:$0,selected:nil)}
+    }
     var moments:[ScreenMoment]=[]
     func discardMotion(){moments=[]}
     var workArea:CGRect?
@@ -67,7 +74,7 @@ final class PlannerMemoryDefaults: UserDefaults {
         let pixels=tickingClock ? frames:revision
         return AgentFrame(space:PictureSpace(displayID:42,bounds:r,size:r.size),time:Double(frames),
                           image:missing ? Data() : Data([255,216,UInt8(truncatingIfNeeded:pixels),255,217]),
-                          ax:ax,app:app,pointer:.init(x:15,y:40),menuItems:catalog,workArea:workArea,recent:moments)
+                          ax:ax,app:app,pointer:.init(x:15,y:40),menuItems:catalog,menuComplete:completeMenu,workArea:workArea,bundleID:bundleID,recent:moments)
     }
     func validate(_ frame:AgentFrame) throws {
         if stale { throw AgentFailure.stale }
@@ -76,6 +83,9 @@ final class PlannerMemoryDefaults: UserDefaults {
     func execute(_ command:DesktopCommand,on frame:AgentFrame) async throws -> String {
         if let inputFault {throw inputFault}
         if command.line == failLine { throw ComposerFailure.invalid }
+        if let n=command.options["menu"] {
+            dispatchedMenus.append(try LiveMenu.select(n,in:frame.offeredMenus,pid:frame.ax.lease.pid))
+        }
         performed.append(command)
         afterCommand?(command,self)
         if staleAfterDelivery {
@@ -749,6 +759,185 @@ final class PlannerMemoryDefaults: UserDefaults {
             }
         }
     }
+
+    @Test func installedSafariIsReachableThroughTheSystemLink() throws {
+        let app=try #require(InstalledApp.resolve("Safari"))
+        #expect(Bundle(url:app)?.bundleIdentifier=="com.apple.Safari")
+        #expect(InstalledApp.resolve("../Safari")==nil)
+        #expect(InstalledApp.resolve("Safari.app")==nil)
+    }
+
+    private func tabMenu(_ key:String="t",id:Int=12)->LiveMenu.Item {
+        .init(pid:89,indices:[2,id],path:["File","New Tab"],binding:.init(key,modifiers:0),
+              checked:false,identity:id,enabled:true)
+    }
+    @Test(arguments:[true,false],[true,false])
+    func launchThenMenuUsesFreshBindingAndVerifiesTheNewTab(spoken:Bool,delayed:Bool) async throws {
+        try await usingStore { store in
+            let world=SimulatedDesktop()
+            world.catalog=[tabMenu()]
+            let fresh=tabMenu("j",id:19)
+            world.beforeObservation={if delayed && $0.frames==4 {$0.tabs=5}}
+            world.afterCommand={c,w in
+                if c.options["openApp"] != nil {
+                    w.host = .safari
+                    w.app="Safari"
+                    w.bundleID=NativeShortcut.Host.safari.rawValue
+                    w.catalog=[fresh]
+                    w.tabs=4
+                } else if c.options["menu"] != nil && !delayed {w.tabs=5}
+            }
+            let loop=AgentLoop(world:world,store:store,limit:4,preferLocal:true) {_,input,emit in
+                #expect(input.image != nil)
+                switch world.frames {
+                case 1:emit("openApp Saf",0);emit("ari\n",0)
+                case 2:emit("menu #1\nfinish [verify]\n",0)
+                default:emit("finish [done] Tab opened\n",0)
+                }
+                return nil
+            }
+            let result=try await loop.run("Open Safari and then make a new tab",spoken:spoken)
+            #expect(result.calls==1)
+            #expect(result.completed)
+            #expect(world.frames==(delayed ? 4:3))
+            #expect(world.performed.count==2)
+            #expect(world.dispatchedMenus==[fresh])
+            #expect(world.tabs==5)
+        }
+    }
+
+    @Test func launchAndChooseExactMenuInAnUnrelatedApp() async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            let live=LiveMenu.Item(pid:89,indices:[4,2],path:["View","Show Sidebar"],
+                binding:.init("s",modifiers:3),checked:false,identity:13,enabled:true)
+            world.afterCommand={c,w in
+                if c.options["openApp"] != nil {
+                    w.app="Preview"; w.bundleID="com.apple.Preview";w.catalog=[live]
+                } else if c.options["menu"] != nil {
+                    w.catalog=[.init(pid:89,indices:live.indices,path:live.path,binding:live.binding,
+                                     checked:true,identity:live.identity,enabled:true)]
+                }
+            }
+            let loop=AgentLoop(world:world,store:store,limit:3,preferLocal:true) {_,_,emit in
+                emit(world.frames==1 ? "openApp Preview\ninspect\n":"menu #1\nfinish [verify]\n",0)
+                return nil
+            }
+            let result=try await loop.run("Launch Preview then choose Show Sidebar",spoken:true)
+            #expect(result.calls==1)
+            #expect(result.completed && result.answer=="Turned on")
+            #expect(world.dispatchedMenus==[live])
+        }
+    }
+
+
+    @Test(arguments:["changedHost","ambiguous","partial","extraClause","profile","correction","staleBinding","wrongScope","unfocused"])
+    func launchMustNotGuessTheRest(_ fault:String) async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            let request=switch fault {
+            case "profile":"Open Safari and select my River profile"
+            case "extraClause":"Open Safari and make a new tab then search for maps"
+            case "wrongScope":"Open Notes and make a new tab"
+            default:"Open Safari and make a new tab"
+            }
+            let loop=AgentLoop(world:world,store:store,limit:4,preferLocal:true) {_,input,emit in
+                if world.frames==1 {emit("openApp Safari\n",0)}
+                else {
+                    #expect(input.text.contains(request))
+                    #expect(input.image != nil)
+                    emit("finish [ask] Which control?\n",0)
+                }
+                return nil
+            }
+            world.afterCommand={ [weak loop] _,w in
+                w.host = fault=="changedHost" ? .chrome:.safari
+                w.app = fault=="changedHost" ? "Google Chrome":"Safari"
+                w.bundleID=w.host?.rawValue
+                if fault=="unfocused" {w.windowID=0}
+                w.completeMenu=fault != "partial"
+                w.catalog=[tabMenu()]
+                if fault=="ambiguous" {w.catalog.append(tabMenu("j",id:19))}
+                if fault=="staleBinding" {
+                    w.catalog.append(.init(pid:89,indices:[5,8],path:["View","Rulers"],
+                                           binding:.init("t",modifiers:0),checked:false,identity:30,enabled:true))
+                }
+                if fault=="correction" {loop?.clarify("Actually, just show the menu")}
+            }
+            let result=try await loop.run(request,spoken:true)
+            #expect(!result.completed && result.calls==2)
+            #expect(world.performed.count==1 && world.dispatchedMenus.isEmpty)
+        }
+    }
+
+    @Test(arguments:["missing","wrongWindow","unchanged","twoAdded"])
+    func tabProofRequiresExactlyOneNewTabInTheSameWindow(_ fault:String) async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            world.afterCommand={c,w in
+                if c.options["openApp"] != nil {
+                    w.host = .safari;w.bundleID=w.host?.rawValue;w.app="Safari"
+                    w.catalog=[tabMenu()];w.tabs=3
+                } else {
+                    w.tabs=fault=="missing" ? nil:fault=="unchanged" ? 3:fault=="twoAdded" ? 5:4
+                    if fault=="wrongWindow" {w.windowID=27}
+                }
+            }
+            let loop=AgentLoop(world:world,store:store,limit:4,preferLocal:true) {_,_,emit in
+                emit(world.frames==1 ? "openApp Safari\n":"finish [blocked] Could not verify\n",0)
+                return nil
+            }
+            let result=try await loop.run("Open a new tab in Safari",spoken:false)
+            #expect(result.calls==2 && !result.completed)
+            #expect(world.dispatchedMenus.count==1)
+        }
+    }
+
+    @Test func canvasControlsCanUsePixelsWhenAccessibilityExposesOnlyTheToolbar() async throws {
+        let world=SimulatedDesktop()
+        world.fixedLabel="Reset view"
+        world.state="AXPress"
+        let plain=try await world.observe()
+        let goal="Click Bevel"
+        #expect(LocalDesktopPrompt(goal:goal,frame:plain,context:"",first:true).kind == .missing)
+        for id in ["org.blenderfoundation.blender","com.adobe.illustrator","com.adobe.PremierePro.27","com.adobe.Photoshop"] {
+            var canvas=plain
+            canvas.bundleID=id
+            #expect(CreativeWorkspace.imageLimit(bundle:id,goal:goal)==1280)
+            #expect(CreativeWorkspace.imageLimit(bundle:id,goal:"Shortcut for Bevel")==1024)
+            #expect(LocalDesktopPrompt(goal:goal,frame:canvas,context:"",first:true).kind == .commands)
+            #expect(LocalDesktopPrompt(goal:"Click Reset view",frame:canvas,context:"",first:true).kind == .choose)
+        }
+        #expect(CreativeWorkspace.imageLimit(bundle:"com.example.Blender",goal:goal)==1024)
+        #expect(CreativeWorkspace.imageLimit(bundle:"com.google.Chrome",goal:goal)==1024)
+    }
+
+    @Test func workspaceGuidanceFollowsBundleEvenWhenAWindowClaimsAnotherName() async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            world.app="Blender"
+            world.bundleID="com.example.Editor"
+            let loop=AgentLoop(world:world,store:store,limit:3) {_,input,emit in
+                switch world.frames {
+                case 1:
+                    #expect(!input.text.contains("F3 searches"))
+                    world.bundleID="org.blenderfoundation.blender"
+                    emit("inspect\n",0)
+                case 2:
+                    #expect(input.text.contains("F3 searches"))
+                    world.bundleID="com.adobe.PremierePro"
+                    emit("inspect\n",0)
+                default:
+                    #expect(!input.text.contains("F3 searches") && input.text.contains("playhead"))
+                    emit("finish [answer] Ready\n",0)
+                }
+                return nil
+            }
+            let answer=try await loop.run("Which editor am I in?",spoken:true)
+            #expect(answer.completed && answer.calls==3 && world.frames==3 && world.performed.isEmpty)
+        }
+    }
+
     @Test func namedBrowserUsesTheObservedHostAndChecksTheNextFrame() async throws {
         try await usingStore {store in
             let world = SimulatedDesktop()
