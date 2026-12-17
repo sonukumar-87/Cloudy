@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 /// A short-lived acoustic hint for one input stream. Neither identifies a
@@ -111,6 +112,9 @@ import Foundation
 
         // Normalized autocorrelation over ~73–400 Hz. Prefer the earliest
         // comparable local peak to limit octave slips. Weak peaks abstain.
+        // Both inputs point into the same 40 ms window. vDSP reads the
+        // overlapping ranges in place and writes to a separate scalar.
+        guard let base = x.baseAddress else { return nil }
         var norm = 2 * energy, before = 0.0, last = 0.0, best = 0.0
         var period = 0
         for lag in 1...111 {
@@ -118,7 +122,7 @@ import Foundation
             norm -= a * a + b * b
             guard lag >= 19 else { continue }
             var dot = 0.0
-            for i in 0..<(x.count - lag) { dot += x[i] * x[i + lag] }
+            vDSP_dotprD(base, 1, base.advanced(by: lag), 1, &dot, vDSP_Length(x.count - lag))
             let score = 2 * dot / norm
             if lag >= 21, last > before, last >= score, last > best + 0.05 {
                 best = last

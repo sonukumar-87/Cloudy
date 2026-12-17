@@ -101,6 +101,7 @@ struct SpeechKeyUse:Equatable {
         VStack(alignment:.leading,spacing:10) {
             Picker(selection:Binding(get:{recognition},set:{ option in
                 guard idle else {return}
+                SpeechStandby.shared.discard()
                 if option=="GPT Live" || option=="OpenAI" {
                     if hosted {requested=option}
                 } else if store.set("speechInput","On this Mac") {

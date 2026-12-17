@@ -5,6 +5,7 @@ import AssistantScreenText
 /// The local path and the screenshot agent use the same vocabulary and key recipes.
 enum NativeShortcut: Equatable {
     case newTab, closeTab, nextTab, previousTab, back, forward
+    case reload, pageScroll(PageScroll)
     case zoomIn, zoomOut, resetZoom, location, find, findPage, findDocument
     case newDocument, newNote, selectAll, copySelection, bold, italic, underline, undo, redo
 
@@ -24,7 +25,7 @@ enum NativeShortcut: Equatable {
         /// or interpreting quoted text as a subtask.
         var capabilities:String {
             if browser {
-                return "Focused browser shortcuts, only for explicitly requested steps. Use Command-T for a new tab instead of clicking +, Command-L for the address bar, Command-F for Find and Command-equal/minus/0 for page zoom."
+                return "Focused browser shortcuts, only for explicitly requested steps. Use Command-T for a new tab instead of clicking +, Command-L for the address bar, Command-F for Find and Command-equal/minus/0 for page zoom. Use the observed Reload menu for refresh. Scroll over the intended page."
             }
             return "Focused editor shortcuts, only for explicitly requested steps. Command-N creates a \(self == .notes ? "note" : "document"). Command-F opens Find. Verify the selected text before Command-B/I/U for formatting."
         }
@@ -61,8 +62,59 @@ enum NativeShortcut: Equatable {
         return words
     }
 
+    struct PageScroll:Equatable {
+        enum Direction:String {case up,down}
+        enum Distance {case full,half}
+        let direction:Direction
+        let distance:Distance
+
+        init?(_ words:[String]) {
+            guard words.count>=2 else {return nil}
+            var amount=words.dropFirst()
+            if words.first=="page",amount.count==1,let value=Direction(rawValue:words[1]) {
+                direction=value
+                distance = .full
+                return
+            }
+            guard words.first=="scroll" else {return nil}
+            if let value=Direction(rawValue:words[1]) {
+                direction=value
+                amount=amount.dropFirst()
+            } else if let value=Direction(rawValue:words.last ?? "") {
+                direction=value
+                amount=amount.dropLast()
+            } else {return nil}
+            if amount.first=="by" {amount=amount.dropFirst()}
+            guard amount.last=="page" else {return nil}
+            switch amount.dropLast().joined(separator:" ") {
+            case "a","one","1","a full","one full": distance = .full
+            case "half","a half","half a","half of a": distance = .half
+            default:return nil
+            }
+        }
+
+        /// Keep a little overlap. Measure only the part of the recipient
+        /// window visible on the display containing the pointer.
+        func lines(window:CGRect,display:CGRect,pointer:CGPoint) -> String? {
+            guard !window.isInfinite,!display.isInfinite,!window.isEmpty,!display.isEmpty else {return nil}
+            let visible=window.intersection(display)
+            let delta=visible.height * 0.85 / (distance == .half ? 2 : 1)
+            guard visible.contains(pointer),let pixels=Int32(exactly:delta.rounded()),pixels>0 else {return nil}
+            return "scroll \(direction == .down ? -pixels:pixels)"
+        }
+    }
+
     static func parse(_ words:[String]) -> Self? {
         guard let first = words.first else {return nil}
+        if first=="reload" || first=="refresh" {
+            if words.count==1 {return .reload}
+            guard words.last=="page" || words.last=="tab" else {return nil}
+            switch words.dropFirst().dropLast().joined(separator:" ") {
+            case "","this","the","current","the current":return .reload
+            default:return nil
+            }
+        }
+        if first=="page" || first=="scroll" {return PageScroll(words).map(Self.pageScroll)}
         let create = ["open","create","make","add"].contains(first)
         var object = words.dropFirst()
         if first == "open",object.first == "up" {object = object.dropFirst()}
@@ -173,6 +225,12 @@ enum NativeShortcut: Equatable {
             // The instant path could not prove Command-W means Close Tab.
             return "Verify the intended active tab. Use its own close control only. Never guess a window shortcut. If uncertain, ask."
         }
+        if case .pageScroll(let page)=self {
+            guard let bounds=frame.ax.lease.bounds,
+                  let lines=page.lines(window:bounds,display:frame.space.bounds,pointer:frame.space.global(frame.pointer))
+            else {return "Locate the intended page and its scroll area before scrolling."}
+            return "Verify the pointer is over the requested page. If needed, use \(lines) once and inspect the result."
+        }
         let condition:String
         if needsObservation {
             guard frame.ax.nodes.contains(where: {
@@ -184,14 +242,20 @@ enum NativeShortcut: Equatable {
             condition = "Verify the intended window is active with no sheet or dialog."
         }
         let catalog=frame.menuItems.isEmpty ? frame.offeredMenus:frame.menuItems
-        let candidates=LiveMenu.indices(of:self,in:catalog,pid:frame.ax.lease.pid)
+        let candidates=LiveMenu.indices(of:self,in:catalog,pid:frame.ax.lease.pid,scoped:true)
         guard frame.menuComplete,candidates.count<=1 else {
             return "Menu discovery was incomplete or ambiguous. Confirm the exact visible target. Never guess a default shortcut."
         }
-        if let index=LiveMenu.index(of:self,in:frame.offeredMenus,pid:frame.ax.lease.pid) {
+        if self == .reload {
+            guard let match=candidates.first,!catalog[match].checked,
+                  LiveMenu.unambiguous(catalog[match],in:catalog,complete:frame.menuComplete) else {
+                return "Verify the active page and its reload control. Never guess a shortcut."
+            }
+        }
+        if let index=LiveMenu.index(of:self,in:frame.offeredMenus,pid:frame.ax.lease.pid,scoped:true) {
             return "\(condition) Use menu #\(index+1) once if needed. Its current binding takes precedence over default keys. Inspect the result."
         }
-        guard candidates.isEmpty else {return "Use the observed menu path. Do not guess the default shortcut."}
+        guard candidates.isEmpty,let lines else {return "Use the observed menu path. Do not guess the default shortcut."}
         return """
         Keyboard plan for this request. \(condition) If still needed, send the following batch once and inspect a fresh picture. Skip pointer and AX actions.
         \(lines)
@@ -206,8 +270,11 @@ enum NativeShortcut: Equatable {
         }
     }
 
-    var key:String {
+    /// Reload requires a published menu command. A wheel gesture needs
+    /// geometry. Neither has an unconditional keyboard fallback.
+    var key:String? {
         switch self {
+        case .reload,.pageScroll:nil
         case .newTab:"t"
         case .closeTab:"w"
         case .nextTab:"right_bracket"
@@ -237,7 +304,7 @@ enum NativeShortcut: Equatable {
         switch self {
         case .newTab,.closeTab,.newDocument,.newNote:"File"
         case .nextTab,.previousTab:"Tab Window"
-        case .zoomIn,.zoomOut,.resetZoom,.location:"View"
+        case .zoomIn,.zoomOut,.resetZoom,.location,.reload:"View"
         case .find,.findPage,.findDocument:"Edit Find"
         default:""
         }
@@ -253,7 +320,7 @@ enum NativeShortcut: Equatable {
         // Only this verified browser path may interpret File > Open Location
         // as the address bar. Keep it out of the general menu and speech grammar.
         func candidates(_ scan:LiveMenu.Catalog) throws -> [Int] {
-            var matches=LiveMenu.indices(of:self,in:scan.items,pid:pid)
+            var matches=LiveMenu.indices(of:self,in:scan.items,pid:pid,scoped:true)
             if self == .location {
                 for (i,item) in scan.items.enumerated() where item.pid==pid && item.offered {
                     if ["open location","open location…","open location..."].contains(item.label.lowercased()) {
@@ -280,7 +347,7 @@ enum NativeShortcut: Equatable {
         if let index=matches.first {
             let item=scan.items[index]
             guard !item.checked else {throw InstantCommand.Fallback.needsAgent}
-            if self == .location {
+            if self == .location || self == .reload {
                 // The scan counts every enabled binding, including those whose
                 // titles are private. A second owner rules out this shortcut.
                 guard let key=item.binding,scan.bindings.filter(key.conflicts)==[key],
@@ -293,7 +360,8 @@ enum NativeShortcut: Equatable {
         return (scan.items,nil)
     }
 
-    var lines:String {
+    var lines:String? {
+        guard let key else {return nil}
         // A tab without a focused child still owns its window's Command
         // shortcuts. Control-Tab needs an active responder on some pages.
         let shift = usesShift ? "hold shift\n" : ""
@@ -302,7 +370,7 @@ enum NativeShortcut: Equatable {
 
     /// Fail closed before constructing any key events. A web view, AX label or
     /// window title is never evidence that the foreground app is a browser.
-    @concurrent func target(pid:pid_t,bundleID:String) async throws -> FocusLease {
+    @concurrent func target(pid:pid_t,bundleID:String,pointer:CGPoint?=nil) async throws -> FocusLease {
         guard let host = Host(rawValue:bundleID),supports(host),!needsObservation else {
             throw InstantCommand.Fallback.needsAgent
         }
@@ -329,6 +397,16 @@ enum NativeShortcut: Equatable {
               read(window,kAXModalAttribute) as? Bool != true,
               (read(window,"AXSheets") as? [AXUIElement])?.isEmpty != false,!unavailable else {
             throw InstantCommand.Fallback.needsAgent
+        }
+        // Two windows of one browser can overlap. Bounds alone do not
+        // prove that the wheel event will reach the focused one.
+        if case .pageScroll=self {
+            var hit:AXUIElement?
+            guard let pointer,bounds.contains(pointer),ContinuousClock.now < deadline,
+                  AXUIElementCopyElementAtPosition(app,Float(pointer.x),Float(pointer.y),&hit) == .success,
+                  let hit,let owner=read(hit,kAXWindowAttribute),CFEqual(owner,window) else {
+                throw InstantCommand.Fallback.needsAgent
+            }
         }
         // Command-W can also mean Close Window. Require the app's own enabled
         // File > Close Tab equivalent. A localized or remapped menu needs inspection.

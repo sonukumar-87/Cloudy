@@ -28,8 +28,8 @@ enum LocalSpeechEngine:String {
     }
 }
 
-/// One worker per mic session. Only mono PCM crosses stdin. Neither words
-/// nor audio are put in arguments, environment, diagnostics or temp files.
+/// Exclusive to one decoder at a time. Mono PCM crosses stdin. Words and
+/// audio stay out of arguments, environment, diagnostics and temp files.
 final class SpeechPipe:@unchecked Sendable {
     enum Failure:Error {case closed,protocolError}
     private let queue=DispatchQueue(label:"Cloudy.local-recognition",qos:.userInitiated)
@@ -38,6 +38,8 @@ final class SpeechPipe:@unchecked Sendable {
     private let input=Pipe(),output=Pipe()
     private let lock=NSLock()
     private var ended=false
+    private var launched=false // accessed only on the serial exchange queue
+    var available:Bool {lock.withLock {!ended && process.isRunning}}
     init(directory:URL=LocalSpeechEngine.directory) {launcher=directory.appendingPathComponent("start")}
     func stop() {
         lock.withLock {
@@ -56,7 +58,7 @@ final class SpeechPipe:@unchecked Sendable {
     private func exchange(_ pcm:Data?)throws->String {
         guard !lock.withLock({ended}) else {throw Failure.closed}
         if !process.isRunning {
-            guard pcm == nil, !LocalSpeechEngine.setupPending(in: launcher.deletingLastPathComponent()) else {
+            guard pcm == nil, !launched, !LocalSpeechEngine.setupPending(in: launcher.deletingLastPathComponent()) else {
                 throw Failure.closed
             }
             process.executableURL=launcher
@@ -66,6 +68,7 @@ final class SpeechPipe:@unchecked Sendable {
             process.standardOutput=output
             process.standardError=FileHandle.nullDevice
             try process.run()
+            launched=true
             if lock.withLock({ended}) {stop();throw Failure.closed}
             guard try read(4)==Data("PAR3".utf8) else {throw Failure.protocolError}
             return ""
@@ -94,6 +97,67 @@ final class SpeechPipe:@unchecked Sendable {
         } onCancel: {self.stop()}
     }
     deinit {stop()}
+}
+
+/// Reuse only a drained Parakeet process across nearby push-to-talk requests.
+/// A worker has no audio device or network access. Each checkout creates
+/// an entirely new stream, with independent jobs, buffers and callbacks.
+@MainActor final class SpeechStandby {
+    static let shared=SpeechStandby(directory:LocalSpeechEngine.directory)
+    private let directory:URL
+    private let lifetime:Duration
+    private var idle:SpeechPipe?
+    private var expiry:Task<Void,Never>?
+    private var generation=UUID()
+    private var until=ContinuousClock.Instant.now
+    private(set) var launches=0
+    var hasIdleWorker:Bool { idle?.available==true && .now<until }
+
+    init(directory:URL,lifetime:Duration = .seconds(60)) {
+        self.directory=directory
+        self.lifetime=lifetime
+    }
+
+    func discard() {
+        generation=UUID()
+        clear()
+    }
+
+    private func clear() {
+        expiry?.cancel()
+        expiry=nil
+        idle?.stop()
+        idle=nil
+    }
+
+    func open() -> LocalCaptionStream {
+        let pipe:SpeechPipe
+        if let current=idle,hasIdleWorker,LocalSpeechEngine.installed(in:directory) {
+            idle=nil
+            expiry?.cancel()
+            expiry=nil
+            pipe=current
+        } else {
+            clear()
+            launches+=1
+            pipe=SpeechPipe(directory:directory)
+        }
+        let epoch=generation
+        return LocalCaptionStream(decode:{try await pipe.request($0)},shutdown:{pipe.stop()},
+                                  park:{ [weak self] in
+            guard let self,self.generation==epoch,pipe.available,
+                  LocalSpeechEngine.installed(in:self.directory) else {pipe.stop();return}
+            self.clear()
+            self.idle=pipe
+            let end=ContinuousClock.now.advanced(by:self.lifetime)
+            self.until=end
+            self.expiry=Task { @MainActor [weak self,weak pipe] in
+                do {try await Task.sleep(until:end,clock:.continuous)} catch {return}
+                guard let self,let pipe,self.idle===pipe else {return}
+                self.clear()
+            }
+        })
+    }
 }
 
 /// Snapshot the audio for each irrevocable cut. Coalesce previews while
@@ -129,6 +193,8 @@ final class SpeechPipe:@unchecked Sendable {
     var output:(String,Bool,VoiceExcerpt?,Int)->Void = {_,_,_,_ in}
     private let decode:Decode
     private let shutdown:()->Void
+    private let park:(()->Void)?
+    private var retired=false
     private var work:Task<Void,Never>?
     private var failureTask:Task<Void,Never>?
     private var requests:[Job]=[]
@@ -140,15 +206,15 @@ final class SpeechPipe:@unchecked Sendable {
     private var missingPart=false
     private let rate=VoiceExcerpt.rate
 
-    init(decode:@escaping Decode,shutdown:@escaping ()->Void={}) {
-        self.decode=decode;self.shutdown=shutdown
+    init(decode:@escaping Decode,shutdown:@escaping ()->Void={},park:(()->Void)?=nil) {
+        self.decode=decode;self.shutdown=shutdown;self.park=park
     }
     convenience init(directory:URL=LocalSpeechEngine.directory) {
         let pipe=SpeechPipe(directory:directory)
         self.init(decode:{try await pipe.request($0)},shutdown:{pipe.stop()})
     }
     func prepare() {
-        guard !running else {return}
+        guard !running,!retired else {return}
         failureTask?.cancel()
         failureTask=nil
         running=true
@@ -185,12 +251,11 @@ final class SpeechPipe:@unchecked Sendable {
         return true
     }
     private func matchingPreview(_ range:Range<Int>,signalEnd:Int,audio:CaptionAudio)->Preview? {
-        guard let preview,preview.range.lowerBound==range.lowerBound else {return nil}
-        // Key release reports the entire submitted buffer as voiced.
+        guard let preview,preview.range.lowerBound==range.lowerBound,
+              preview.signalEnd==signalEnd else {return nil}
         if preview.range==range {return preview}
-        // For a pause the speech interval must be unchanged, and only
-        // verified quiet may follow the padded preview.
-        guard preview.signalEnd==signalEnd,preview.range.upperBound<range.upperBound,
+        // Only verified quiet may follow the padded preview.
+        guard preview.range.upperBound<range.upperBound,
               preview.range.upperBound-signalEnd>=padding,quietTail(audio,signalEnd:signalEnd) else {return nil}
         return preview
     }
@@ -319,15 +384,21 @@ final class SpeechPipe:@unchecked Sendable {
             callback()
         }
     }
-    func stop() {
+    func finishHeld() {
+        guard park != nil,running,loaded,work==nil,requests.isEmpty,failureTask==nil,!Task.isCancelled else {return}
+        close(reuse:true)
+    }
+    func stop() {close(reuse:false)}
+    private func close(reuse:Bool) {
         failureTask?.cancel()
         failureTask=nil
         guard running else {return}
         running=false
+        retired=true
         work?.cancel()
         requests.removeAll()
         start=nil;prefix="";preview=nil;missingPart=false
         ready={};failure={};empty={_ in};emptyPreview={_ in};output={_,_,_,_ in}
-        shutdown()
+        if reuse,let park {park()} else {shutdown()}
     }
 }

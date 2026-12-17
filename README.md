@@ -128,7 +128,7 @@ Cloudy can read a menu shortcut without calling a model. Interpreting a picture 
 
 In a separate test with live Mac windows, the development build found a named button, pressed it twice and verified both changes in all 14 jobs. The median first acknowledgement was **221 ms** for two simultaneous windows and **295 ms** for four. This path used Accessibility with no model calls or voice input. These changes are newer than the Preview 1 download.
 
-[Read the comparison and its limits](docs/codex-and-native.md) · [Paired requests](benchmarks/codex-matched.csv) · [Native windows](benchmarks/native-resume.csv)
+[Read the comparison and its limits](docs/codex-and-native.md) · [Repeat voice requests](BENCHMARKS.md#does-a-second-voice-request-reload-parakeet) · [Paired requests](benchmarks/codex-matched.csv) · [Native windows](benchmarks/native-resume.csv)
 
 ### Preview 1
 

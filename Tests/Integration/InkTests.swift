@@ -118,6 +118,38 @@ import AssistantCore
         let all = ComposerSession.paginate(words,size:CGSize(width:1024,height:768))
         #expect(all.count > 1)
         #expect(all.joined() == words)
+        #expect(ComposerSession.paginate(words,size:CGSize(width:1024,height:768),firstOnly:true) == Array(all.prefix(1)))
+    }
+
+    @Test func paginationKeepsGraphemesWhitespaceAndPageBounds() {
+        let size = CGSize(width:360,height:360)
+        let lines = "  e\u{301}\tक्षि 👩🏽‍🚀 🇮🇳\r\n\tFirst\tcolumn\t2\t\t\n\nمرحبا 世界\u{2028}"
+        for text in ["", " \t\r\n ", String(repeating:lines,count:5),
+                     String(repeating:"👨‍👩‍👧‍👦e\u{301}🇯🇵",count:36), String(repeating:"\r\n",count:17)] {
+            let pages = ComposerSession.paginate(text,size:size)
+            #expect(ComposerSession.paginate(text,size:size,firstOnly:true) == Array(pages.prefix(1)))
+            #expect(pages.joined().utf8.elementsEqual(text.utf8))
+            #expect(pages.flatMap { Array($0) } == Array(text))
+            for page in pages {
+                #expect(!page.isEmpty && page.count <= 1450)
+                let bounds = (page as NSString).boundingRect(with:.init(width:size.width*0.59,height:100000),
+                    options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:NSFont.systemFont(ofSize:22,weight:.semibold)])
+                #expect(bounds.height*1.24 <= size.height-180)
+            }
+        }
+    }
+
+    @Test func previewHonorsTheSameWordBoundaryAndCharacterCapAsCompletion() {
+        let size = CGSize(width:1440,height:4000)
+        let accent = "e\u{301}"
+        let prefix = String(repeating:accent,count:1445)+" "
+        let suffix = "👩🏽‍🚀launch now"
+        let text = prefix+suffix
+        #expect(ComposerSession.paginate(text,size:size,firstOnly:true) == [prefix])
+        #expect(ComposerSession.paginate(text,size:size) == [prefix,suffix])
+        let full = String(repeating:accent,count:1450)
+        #expect(ComposerSession.paginate(full,size:size) == [full])
+        #expect(ComposerSession.paginate(full+accent,size:size) == [full,accent])
     }
 
 }

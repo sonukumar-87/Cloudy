@@ -95,7 +95,10 @@ enum WindowWorkspacePolicy {
     static func privateText(_ raw: String) -> Bool {
         if raw.isEmpty { return false }
         guard raw.utf8.count <= 4096 else { return true }
-        let compact = key(raw)
+        return privateText(raw, compact: key(raw))
+    }
+
+    private static func privateText(_ raw: String, compact: String) -> Bool {
         return credentials.contains(where: compact.contains) ||
             !Set(raw.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init))
                 .isDisjoint(with: ["pin","otp","totp","mfa","cvc","ssn","token","secret","authorization"]) ||
@@ -128,8 +131,12 @@ enum WindowWorkspacePolicy {
     static func restrictedControl(_ text: String) -> Bool {
         // Check identifiers as well as visible titles, including camelCase and
         // split or decorated button names. Never truncate before this check.
+        // Most controls have a title and four empty metadata fields. Fold
+        // each nonempty field once for both checks, within this read only.
+        if text.isEmpty { return false }
+        guard text.utf8.count <= 4096 else { return true }
         let compact = key(text)
-        return privateText(text) || restricted.contains(where: compact.contains)
+        return privateText(text, compact: compact) || restricted.contains(where: compact.contains)
     }
 
     static func checkValue(_ text: String,spreadsheetCell:Bool=false) throws {
@@ -390,7 +397,8 @@ struct WindowWorkspaceRows<Identity: Hashable> {
                 return index
             }
             nextReadback.controls[index] = .init(id:old?.id ?? index,role:c.role,label:c.label,
-                                                  enabled:c.enabled,value:c.value,group:group)
+                                                  enabled:c.enabled,value:c.value,group:group,bounds:c.bounds,
+                                                  buttonHash:c.role==kAXButtonRole ? entry.identity.hashValue:nil)
         }
         readback=nextReadback
         rows = refs

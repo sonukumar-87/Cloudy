@@ -60,11 +60,11 @@ struct LocalDesktopPrompt {
                        node.label==pick.label,!name.contains("[redacted]"),
                        !pick.label.hasSuffix("…"),!pick.label.hasSuffix("..."),
                        !frame.ax.nodes.enumerated().contains(where:{
-                           $0.offset != pick.row-1 && Self.name($0.element.label)==name
+                           $0.offset != pick.row-1 && LocalWindowPlanner.buttonName($0.element.label)==name
                        }),
                        (snapshot ?? frame.text).split(separator:"\n").contains(where:{$0.hasPrefix("#\(pick.row) ")}) {
                         allowedRow=pick.row
-                        if candidates.count==1,node.role=="AXButton",
+                        if candidates.count==1,node.role=="AXButton",LocalWindowPlanner.literalPunctuation(goal),
                            request.dropFirst().joined(separator:" ")==pick.label.lowercased(),
                            LocalWindowPlanner.canLookUpButton(request.joined(separator:" ")) {
                             exactButtonRow=pick.row

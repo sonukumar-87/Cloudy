@@ -46,10 +46,15 @@ extension WindowWorkspace:WindowSurface {
     private(set) var paused=false
     private(set) var request=""
     let automatic:Bool
+    private var canBindButtons:Bool {
+        guard !external,let profileID else {return false}
+        return profileID==AgentProfile.codex.id || AgentProfile.qwenIDs.contains(profileID)
+    }
     private var plannerGoal:String {
-        guard automatic,let profileID,AgentProfile.qwenIDs.contains(profileID) else {return request}
+        guard automatic,let profileID,profileID==AgentProfile.codex.id || AgentProfile.qwenIDs.contains(profileID) else {return request}
         return WindowDispatch.scopedGoal(request,for:target)
     }
+    @ObservationIgnored private var initialTitles:[String]?
     @ObservationIgnored private let batch:WindowBatch
     @ObservationIgnored private let vision:Bool
     @ObservationIgnored private let limit:Int
@@ -135,6 +140,10 @@ extension WindowWorkspace:WindowSurface {
             reportGame("Starting")
         }
         batch.rankMenus(for:plannerGoal)
+        if canBindButtons,localGame==nil {
+            initialTitles=LocalWindowPlanner.pressTitles(plannerGoal)
+            batch.lookForButton(initialTitles?.first)
+        }
         work=Task { [weak self] in
             guard let self else {return}
             do {try await drive(planner:planner)}
@@ -150,6 +159,7 @@ extension WindowWorkspace:WindowSurface {
         executing?.cancel()
         request=goal
         redirected=true
+        initialTitles=nil
         pendingFinalPress=false
         progress=[]
         batch.rankMenus(for:plannerGoal)
@@ -215,6 +225,13 @@ extension WindowWorkspace:WindowSurface {
             }
         }
         var parseRetried=false
+        // A missing destination can reappear after a wait, scroll, or pause
+        // in the fallback planner. Keep the original veto through those reads.
+        var previousPress:LocalWindowPlanner.BoundPress?
+        var remainingTitle:String? {previousPress?.nextTitle}
+        // A pause invalidates a delivery task, not the user's sequence. Only
+        // a matching verified receipt can release the next bound press.
+        var handoff:(press:LocalWindowPlanner.BoundPress,ordinal:Int,step:Int)?
         var feedback=""
         var waitingFrom:WindowSample?
         var staleRefreshes=0
@@ -231,15 +248,66 @@ extension WindowWorkspace:WindowSurface {
                 if pendingFinalPress {throw WindowWorkspace.Failure.uncertain}
                 if redirected {
                     try batch.beginNewGoal()
+                    previousPress=nil
+                    handoff=nil
                     redirected=false
                 }
                 priorVersion=revision
                 waitingFrom=nil
                 staleRefreshes=0
+                batch.lookForButton(handoff?.press.nextTitle ?? remainingTitle ?? (steps==0 ? initialTitles?.first:nil))
                 state=try await batch.observe()
                 feedback="User updated or resumed the task. Inspect the new state before continuing. Do not replay prior actions. "+batch.receipt
                 parseRetried=false
                 continue
+            }
+            if let pending=handoff,let title=pending.press.nextTitle {
+                let atStart=revision
+                let bound=pending.press
+                // A pause can arrive inside AXPress or the following read.
+                // Let a late paint prove the original delivery. Never infer
+                // success from the dispatch-attempt counter.
+                if batch.needsEvidence {
+                    for delay in [100,200] {
+                        try await Task.sleep(for:.milliseconds(delay))
+                        try await waitForCaption()
+                        guard active,atStart==revision else {break}
+                        batch.lookForButton(title)
+                        state=try await batch.observe()
+                        if !batch.needsEvidence {break}
+                    }
+                    guard active,atStart==revision else {continue}
+                }
+                guard !batch.needsEvidence else {throw WindowPlanError.noChange}
+                guard batch.verifiedPressCount==pending.ordinal else {throw WindowWorkspace.Failure.uncertain}
+                steps=max(steps,pending.step)
+                guard steps<limit else {throw WindowPlanError.limit}
+                previousPress=bound
+                // Wait only if the old destination survived a partial repaint
+                // or the next control has not loaded. Never replay the press.
+                for delay in [65,145,275] {
+                    let oldPage=bound.mayStillBeOldPage(after:state.sample.readback)
+                    let appears=state.sample.readback.controls.values.contains {
+                        $0.role=="AXButton" && $0.enabled && LocalWindowPlanner.buttonName($0.label)==title
+                    }
+                    if !oldPage && appears {break}
+                    try await Task.sleep(for:.milliseconds(delay))
+                    try await waitForCaption()
+                    guard active,atStart==revision else {break}
+                    batch.lookForButton(title)
+                    state=try await batch.observe()
+                }
+                guard active,atStart==revision else {continue}
+                feedback="Confirmed the first \(pending.ordinal) requested button presses. Only look for the next requested button. Wait, scroll, or ask. Do not repeat."
+                progress.append(feedback)
+                progress=Array(progress.suffix(5))
+                handoff=nil
+            }
+            if let prior=previousPress,let title=prior.nextTitle,
+               prior.mayStillBeOldPage(after:state.sample.readback) {
+                conclusion = .ask
+                finish(false,"The previous page still shows “"+title+"”. Has the new page loaded?")
+                return
             }
             if let turn=state.sample.chessTurn,let result=turn.result,localGame != nil || verifiedMoves>0 {
                 if verifiedMoves==0 {
@@ -284,9 +352,22 @@ extension WindowWorkspace:WindowSurface {
             status="Thinking"
             reportGame("Thinking locally")
             let menu=steps==0 && !parseRetried ? batch.menuPlan(for:goal) : nil
-            let localView=managed && menu==nil ? try? LocalWindowPlanner(input):nil
-            let direct=menu ?? (try? localView?.directButtonPlan())
-            if localGame==nil && direct==nil && vision && state.sample.image.isEmpty && batch.compactPictures {
+            // Only an unbroken chain of confirmed, locally bound presses can
+            // advance without a model turn. A changed goal or an unverified
+            // delivery must go through the usual recovery path.
+            let bound:LocalWindowPlanner.BoundPress?
+            let firstChoice=calls==0 && steps==0 && !parseRetried
+            if let initialTitles,menu==nil,!batch.needsEvidence,
+               firstChoice || remainingTitle != nil,
+               !managed || steps>0 || initialTitles.count>=2 {
+                // A request for observation can add steps. Only confirmed
+                // presses consume a title. An explicit redirect resets both.
+                bound=LocalWindowPlanner.bindPress(titles:initialTitles,to:state.sample,exposed:dataRows,verified:batch.verifiedPressCount)
+            } else {bound=nil}
+            let resolved=menu ?? bound?.response
+            let localView=managed && resolved==nil && remainingTitle==nil ? try? LocalWindowPlanner(input):nil
+            let direct=resolved ?? (try? localView?.directButtonPlan())
+            if localGame==nil && direct==nil && vision && state.sample.image.isEmpty && batch.needsFullPicture {
                 state=try await batch.observe()
                 guard !state.sample.image.isEmpty else {throw WindowWorkspace.Failure.capture}
                 continue
@@ -295,21 +376,24 @@ extension WindowWorkspace:WindowSurface {
             let turnBoard=state.sample
             let solver=localGame
             let picture=vision ? state.sample.image:Data()
-            let nextPlan=Task { @MainActor in
-                try Task.checkCancellation()
-                if let solver {return try await solver.plan(turnBoard,pace:self.pace)}
-                if let menu {return menu}
-                return try await planner(input,Self.instructions,picture)
-            }
-            planning=nextPlan
             let response:String
-            do {response=try await nextPlan.value}
-            catch {
-                planning=nil
-                if active,atStart != revision {continue}
-                throw error
+            if solver==nil,let resolved {
+                try Task.checkCancellation()
+                response=resolved
+            } else {
+                let nextPlan=Task { @MainActor in
+                    try Task.checkCancellation()
+                    if let solver {return try await solver.plan(turnBoard,pace:self.pace)}
+                    return try await planner(input,Self.instructions,picture)
+                }
+                planning=nextPlan
+                defer {planning=nil}
+                do {response=try await nextPlan.value}
+                catch {
+                    if active,atStart != revision {continue}
+                    throw error
+                }
             }
-            planning=nil
             try await waitForCaption()
             guard atStart==revision else {continue}
             let plan:WindowPlan
@@ -329,6 +413,21 @@ extension WindowWorkspace:WindowSurface {
                 state=try await batch.observe()
                 continue
             }
+            if let remainingTitle,bound==nil {
+                // A fallback may reveal an off-screen control or ask for help.
+                // It cannot replay the first action or declare the rest done.
+                let observe=plan.actions.allSatisfy { operation in
+                    switch operation {
+                    case .wait,.scroll:true
+                    default:false
+                    }
+                }
+                if !observe || plan.finish == .done || plan.finish == .answer {
+                    conclusion = .ask
+                    finish(false,"I couldn’t identify one “"+remainingTitle+"” button. Where should I look?")
+                    return
+                }
+            }
             if let outcome=plan.finish {
                 if batch.needsEvidence,outcome == .done || outcome == .answer {
                     throw WindowPlanError.noChange
@@ -344,16 +443,22 @@ extension WindowWorkspace:WindowSurface {
             reportGame("Playing")
             let next:WindowBatch.View
             let operationsBefore=batch.completed
-            let lastPress=localView?.finalSequenceButton.map {plan.actions == [.press($0)]} == true
-            let directPress=direct.flatMap({try? WindowPlan.parse($0)})==plan
+            let lastPress=bound==nil && remainingTitle==nil && localView?.finalSequenceButton.map {plan.actions == [.press($0)]} == true
+            // Only the last press may use an evidence-only read. Intermediate
+            // steps need the full actionable snapshot for the next binding.
+            let directPress=bound?.isLast != false && direct.flatMap({try? WindowPlan.parse($0)})==plan
             pendingFinalPress=lastPress || directPress
             // Keep a trailing wait with its mutation, even at slow pace.
             let split=pace == .slower && !move && plan.actions.filter({$0.controlIndex != nil}).count>1
             let actions=split ? Array(plan.actions.prefix(1)) : plan.actions
+            if let bound,!bound.isLast {
+                handoff=(bound,batch.verifiedPressCount+1,steps+1)
+            }
             do {
                 let snapshot=state.id
                 let delivery=Task { @MainActor in
-                    try await self.batch.apply(actions,snapshot:snapshot,directPress:directPress,
+                    if let title=bound?.nextTitle {self.batch.lookForButton(title)}
+                    return try await self.batch.apply(actions,snapshot:snapshot,directPress:directPress,earlyRead:bound != nil,
                                                beforeAction:{try await self.waitForCaption()},valid:{
                         self.active && !self.paused && self.revision==atStart
                     })
@@ -371,7 +476,10 @@ extension WindowWorkspace:WindowSurface {
                 feedback="The old position expired before any press. Choose a move on the fresh board."
                 continue
             } catch {
-                if batch.completed==operationsBefore {pendingFinalPress=false}
+                if batch.completed==operationsBefore {
+                    pendingFinalPress=false
+                    handoff=nil
+                }
                 if active,atStart != revision {continue}
                 throw error
             }
@@ -390,8 +498,8 @@ extension WindowWorkspace:WindowSurface {
             state=next
             // A terminal press has no subsequent plan to request a wait.
             // Give it one extra read without dispatching or planning again.
-            if !move,batch.needsEvidence,actions.contains(where:{$0.controlIndex != nil}) {
-                for delay in pendingFinalPress ? [100,200] : [100] {
+            if handoff==nil,!move,batch.needsEvidence,actions.contains(where:{$0.controlIndex != nil}) {
+                for delay in (pendingFinalPress || bound != nil) ? [100,200] : [100] {
                     try await Task.sleep(for:.milliseconds(delay))
                     try await waitForCaption()
                     guard active,atStart==revision else {break}
@@ -406,9 +514,11 @@ extension WindowWorkspace:WindowSurface {
                 finish(true,"Done.")
                 return
             }
-            feedback=batch.receipt
-            progress.append(feedback)
-            progress=Array(progress.suffix(5))
+            if handoff==nil {
+                feedback=batch.receipt
+                progress.append(feedback)
+                progress=Array(progress.suffix(5))
+            }
             parseRetried=false
             if pace == .slower {try await Task.sleep(for:.milliseconds(300))}
         }

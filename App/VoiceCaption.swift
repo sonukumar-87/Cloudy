@@ -106,8 +106,10 @@ struct CaptionSpeech {
     }
     // Key release flushes the entire decoder buffer. Only use a detector
     // reading that covers that same buffer, never one from before the drain.
-    mutating func release(through end:Int) {
-        if let measured,measured.end==end {close(signalEnd:measured.signal,through:end)}
+    @discardableResult mutating func release(through end:Int) -> Int? {
+        guard onset != nil,let measured,measured.end==end else {return nil}
+        close(signalEnd:measured.signal,through:end)
+        return measured.signal
     }
     mutating func close(signalEnd:Int,through cut:Int) {
         guard let start=onset else {return}
@@ -513,14 +515,14 @@ struct DictationTurn {
         let profile:UUID
         let allowed:@MainActor ()->Bool
     }
-    private let local:LocalCaptionStream?
+    private var local:LocalCaptionStream?
     private let cloud:CloudLiveCaption?
     let hosted:Hosted?
     let engine:LocalSpeechEngine
     private(set) var selectedRecognition:Recognition?
     var recognitionTitle:String {
         if hosted != nil {return "GPT Live"}
-        if local != nil {return "Parakeet v3"}
+        if local != nil || engine == .parakeet {return "Parakeet v3"}
         return selectedRecognition?.title ?? "Apple recognition"
     }
     private(set) var failureReason="Apple recognition stopped. Check the language in Settings › Voice."
@@ -533,10 +535,7 @@ struct DictationTurn {
             if let injectedLive {return CloudLiveCaption(allowed:host.allowed,make:injectedLive)}
             return CloudLiveCaption(profile:host.profile,allowed:host.allowed)
         }
-        if hosted != nil {local=nil}
-        else if let injected {local=injected}
-        else if self.engine == .parakeet {local=LocalCaptionStream()}
-        else {local=nil}
+        local = hosted == nil ? injected:nil
     }
     func beganSpeech(at sample:Int) {
         audio.speech.begin(sample)
@@ -637,6 +636,7 @@ struct DictationTurn {
     func prepare() {
         guard state == .cold else {return}
         state = .preparing
+        if hosted==nil,engine == .parakeet,local==nil {local=SpeechStandby.shared.open()}
         if let local {
             failureReason="Local recognition stopped. Check the model in Settings › Voice or choose Apple Speech."
             local.ready={ [weak self] in self?.becameReady() }
@@ -784,9 +784,11 @@ struct DictationTurn {
         // release can close the measured interval itself. Snapshot ownership
         // first so an already sealed or discarded turn is only drained.
         let openStart=audio.speech.onset
-        audio.speech.release(through:audio.end)
+        let signalEnd=audio.speech.release(through:audio.end) ?? audio.end
         if local != nil || cloud != nil {
-            if openStart != nil {finalizePause(signalEnd:audio.end)}
+            // Parakeet can reuse a padded result for the same voiced interval.
+            // The committed range still ends at the last drained sample.
+            if openStart != nil {finalizePause(signalEnd:local != nil ? signalEnd:audio.end)}
             try await local?.drain()
             try await cloud?.drain()
             return
@@ -800,6 +802,10 @@ struct DictationTurn {
         await worker?.value
         guard state == .ready,!Task.isCancelled else {throw CancellationError()}
         retireApple(through:end,openStart:openStart)
+    }
+    func finishHeldWorker() {
+        guard state == .ready else {return}
+        local?.finishHeld()
     }
     func retireApple(through end:Int,openStart:Int?=nil) {
         publishApple(turn.finishHeld(through:end,openStart:openStart ?? audio.speech.onset))

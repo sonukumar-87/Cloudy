@@ -109,8 +109,13 @@ import AssistantCore
         #expect(throws: CodexFailure.failed) {
             _ = try wrongID.receive(["id": 42, "error": ["code": -1]])
         }
+        var rejected = discovery
+        _ = try rejected.receive(["id": 4, "error": ["code": "model_not_found"]])
+        #expect(rejected.request == nil && rejected.models.defaultRejected)
+        #expect(rejected.models.choices == ["suggested"] && rejected.models.defaultModel == nil)
         let outbound = try discovery.receive(["id": 4, "error": ["code": -1]])
         #expect(outbound == nil && discovery.request == nil)
+        #expect(!discovery.models.defaultRejected)
         #expect(discovery.models.choices == ["suggested"])
         #expect(discovery.models.recommended == "suggested")
         #expect(discovery.models.defaultModel == nil)
@@ -188,13 +193,15 @@ import AssistantCore
             try next.receive(reply(2,["account":["type":"apiKey"]]))
         }
     }
-    private func active(commands:Bool = false) throws -> CodexExchange {
+    private func active(commands:Bool = false, model:String? = nil) throws -> CodexExchange {
         let input = TextTrial(model:"codex-default",text:"Fixture",speed:"Standard",effort:"low",
                               agentInstructions:AgentLoop.instructions)
-        var wire = try CodexExchange(commands ? input : trial())
+        var wire = try CodexExchange(commands ? input : trial(), model:model)
         _ = try wire.receive(reply(1, [:]))
         _ = try wire.receive(reply(2, ["account": ["type": "chatgpt"]]))
-        _ = try wire.receive(reply(3, started))
+        var thread = started
+        thread["model"] = model
+        _ = try wire.receive(reply(3, thread))
         _ = try wire.receive(reply(4, ["turn": ["id": "turn"]]))
         return wire
     }
@@ -210,6 +217,89 @@ import AssistantCore
     }
     private var completed:JSON {
         event("turn/completed",["turn":["id":"turn","status":"completed"]])
+    }
+
+    @Test func planRejectionStopsOnlyTheMatchingTurnAndNeverReleasesQueuedCommands() throws {
+        let body = #"{"type":"error","status":400,"error":{"code":"model_not_found","message":"private detail","subreason":"chatgpt_account_model_not_supported"}}"#
+        let denied:JSON = ["message":body]
+        var wire = try active(commands:true,model:"chosen")
+        _ = try wire.receive(event("error",["turnId":"other","error":denied]))
+        _ = try wire.receive(item())
+        _ = try wire.receive(chunk("press #1\n"))
+        #expect(wire.takeOutput() == "press #1\n")
+        _ = try wire.receive(chunk("press #2\n"))
+        var terminal = wire
+        #expect(throws:CodexFailure.model) {
+            _ = try wire.receive(event("error",["willRetry":false,"error":denied]))
+        }
+        #expect(throws:CodexFailure.model) {
+            _ = try terminal.receive(event("turn/completed",["turn":["id":"turn","status":"failed","error":denied] as JSON]))
+        }
+        #expect(wire.takeOutput() == nil && terminal.takeOutput() == nil)
+        #expect(throws:CodexFailure.incompatible) { _ = try wire.receive(completed) }
+        #expect(wire.interrupt != nil && !terminal.done)
+        #expect(CodexFailure.model.localizedDescription.contains("Account default"))
+    }
+
+    @Test func startErrorsDistinguishAuthenticationFromModelAndUnrelatedFailures() throws {
+        var wire = try CodexExchange(trial(),model:"chosen")
+        _ = wire.beginOnWarmServer()
+        _ = try wire.receive(reply(2,["account":["type":"chatgpt"]]))
+        var stale = wire, unrelated = wire, expired = wire
+        let error:JSON = ["code":-32602,"data":["code":"model_not_found"]]
+        #expect(throws:CodexFailure.failed) { _ = try stale.receive(["id":8,"error":error]) }
+        #expect(throws:CodexFailure.failed) {
+            _ = try unrelated.receive(["id":3,"error":["code":"rate_limit_exceeded","message":"private model_not_found"]])
+        }
+        #expect(throws:CodexFailure.login(.signedOut)) {
+            _ = try expired.receive(["id":3,"error":["codexErrorInfo":"unauthorized"]])
+        }
+        #expect(throws:CodexFailure.model) { _ = try wire.receive(["id":3,"error":error]) }
+        #expect(CodexLogin.signedOut.rawValue.contains("codex login"))
+    }
+
+    @Test func rejectedDefaultNeverSuggestsSwitchingBackToItself() throws {
+        let denied:JSON = ["message":#"HTTP 400: {"error":{"subreason":"chatgpt_account_model_not_supported","message":"private detail"}} (request metadata)"#]
+        var wire = try active()
+        #expect(throws:CodexFailure.accountDefault) {
+            _ = try wire.receive(event("error",["error":denied]))
+        }
+        let advice = CodexFailure.accountDefault.localizedDescription
+        #expect(advice.contains("account default") && !advice.contains("choose Account default"))
+        #expect(!advice.contains("private detail"))
+        var pending = try CodexExchange(trial())
+        _ = pending.beginOnWarmServer()
+        _ = try pending.receive(reply(2,["account":["type":"chatgpt"]]))
+        _ = try pending.receive(reply(3,started))
+        #expect(throws:CodexFailure.accountDefault) {
+            _ = try pending.receive(["id":4,"error":["code":"unsupported_model"]])
+        }
+    }
+
+    @Test func discoveryMustNotTreatExpiredLoginAsAnUnknownDefault() throws {
+        var discovery = CodexModelDiscovery()
+        _ = try discovery.receive(reply(2,["account":["type":"chatgpt"]]))
+        _ = try discovery.receive(reply(3,["data":[["model":"choice"]]]))
+        let denied:JSON = ["codexErrorInfo":["httpConnectionFailed":["httpStatusCode":401]]]
+        #expect(throws:CodexFailure.login(.signedOut)) {
+            _ = try discovery.receive(["id":4,"error":denied])
+        }
+        var wire = try active()
+        #expect(throws:CodexFailure.login(.signedOut)) {
+            _ = try wire.receive(event("error",["error":["code":"token_expired"]]))
+        }
+    }
+
+    @Test func authRejectionRequiresAnOutstandingRequestOrMatchingTurn() throws {
+        var wire = try CodexExchange(trial(),model:"chosen",workerTurn:1)
+        _ = wire.beginOnWarmServer()
+        let denied:JSON = ["codexErrorInfo":"unauthorized"]
+        var late = wire
+        #expect(throws:CodexFailure.failed) { _ = try late.receive(["id":2,"error":denied]) }
+        #expect(throws:CodexFailure.login(.signedOut)) { _ = try wire.receive(["id":7,"error":denied]) }
+        var running = try active(model:"chosen")
+        _ = try running.receive(event("error",["threadId":"other","error":denied]))
+        #expect(throws:CodexFailure.failed) { _ = try running.receive(["id":5,"error":denied]) }
     }
 
     @Test func commandOutputUsesOnlyVerifiedTurnAndCompleteBoundaries() throws {
@@ -381,11 +471,11 @@ import AssistantCore
         private(set) var starts = 0
         private(set) var models:[String?] = []
         private(set) var streaming:[Bool] = []
-        private let fail:Bool
+        private let failure:CodexFailure?
         private let wait:AsyncStream<Void>?
         private let entered:AsyncStream<Void>.Continuation?
-        init(fail:Bool = false,wait:AsyncStream<Void>? = nil,entered:AsyncStream<Void>.Continuation? = nil) {
-            self.fail=fail
+        init(failure:CodexFailure? = nil,wait:AsyncStream<Void>? = nil,entered:AsyncStream<Void>.Continuation? = nil) {
+            self.failure=failure
             self.wait=wait
             self.entered=entered
         }
@@ -395,7 +485,7 @@ import AssistantCore
             models.append(model)
             streaming.append(delta != nil)
             entered?.yield(())
-            if fail {throw CodexFailure.interrupted}
+            if let failure {throw failure}
             if let wait { for await _ in wait {break} }
             try Task.checkCancellation()
             await delta?("reply",0)
@@ -510,9 +600,51 @@ import AssistantCore
         #expect(await workers[1].models == [nil])
     }
 
+    @Test func loginFailureRetiresReadyCatalogAndAnOlderProbeCannotRestoreIt() async throws {
+        let rejected=FixtureWorker(failure:.login(.signedOut)), fresh=FixtureWorker()
+        var made=0
+        let pool=CodexWorkerPool { made+=1; return made==1 ? rejected:fresh }
+        defer {pool.discardIdle()}
+        let access=CodexAvailability(pool:pool)
+        await access.check { .known(.ready) }
+        let original=try #require(access.catalogID)
+        pool.prewarm()
+        await access.check {
+            await #expect(throws:CodexFailure.login(.signedOut)) {
+                try await pool.run(self.trial(),model:"chosen",delta:nil)
+            }
+            return .known(.ready)
+        }
+        #expect(access.result == .known(.signedOut) && access.catalogID == nil)
+        #expect(!access.allows(AgentProfile.codex.id))
+        #expect(made == 1)
+        #expect(await rejected.models == ["chosen"])
+        await access.check { .known(.ready) }
+        #expect(access.ready && access.catalogID != original && made == 1)
+        _ = try await pool.run(trial(),model:"chosen",delta:nil)
+        #expect(made == 2)
+        #expect(await fresh.models == ["chosen"])
+    }
+
+    @Test func unavailableModelDoesNotClearLoginOrRunTheDefault() async throws {
+        let rejected=FixtureWorker(failure:.model), fresh=FixtureWorker()
+        var made=0
+        let pool=CodexWorkerPool { made+=1; return made==1 ? rejected:fresh }
+        defer {pool.discardIdle()}
+        let access=CodexAvailability(pool:pool)
+        await access.check { .known(.ready) }
+        await #expect(throws:CodexFailure.model) {
+            try await pool.run(trial(),model:"chosen",delta:nil)
+        }
+        #expect(access.ready && made == 1)
+        #expect(await rejected.models == ["chosen"])
+        _ = try await pool.run(trial(),model:nil,delta:nil) // A new, explicit request.
+        #expect(await fresh.models == [nil])
+    }
+
     @Test func failedExchangeIsNeverRetriedAndInvalidatedWorkersCannotRepark() async throws {
         var made = 0
-        let first = FixtureWorker(fail:true)
+        let first = FixtureWorker(failure:.interrupted)
         let pool = CodexWorkerPool {
             made += 1
             return made == 1 ? first : FixtureWorker()
@@ -530,7 +662,7 @@ import AssistantCore
         #expect(made == 3)
     }
 
-    @Test func nonblockingPipeCarriesFragmentedLinesAndBackpressureWithoutNetwork() async throws {
+    @Test @concurrent nonisolated func nonblockingPipeCarriesFragmentedLinesAndBackpressureWithoutNetwork() async throws {
         let pipe = Pipe()
         defer { try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close() }
         let reader = pipe.fileHandleForReading.fileDescriptor, writer = pipe.fileHandleForWriting.fileDescriptor

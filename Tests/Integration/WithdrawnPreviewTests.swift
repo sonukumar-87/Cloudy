@@ -3,6 +3,8 @@ import Foundation
 import Testing
 @testable import DesktopAssistant
 
+// Each scenario owns a short-lived main-actor hold and its release timer.
+@Suite(.serialized)
 @MainActor struct WithdrawnPreviewTests {
     // Use the real intent classifier and the same rejection signal as the
     // composer. Only final text can leave the session.

@@ -5,6 +5,9 @@ import Testing
 @testable import DesktopAssistant
 @testable import AssistantCore
 
+// These jobs share the main run loop and use short real-time deadlines. Keep
+// parallel windows within each scenario, without racing 60 unrelated jobs.
+@Suite(.serialized)
 @MainActor struct BackgroundDriveTests {
     @Test func metalBoardYUsesBoardViewIncludingTheTitleInset() {
         let view=CGRect(x:16,y:759,width:971,height:681)
@@ -319,6 +322,327 @@ import Testing
         }
         await job.waitUntilDone()
         #expect(!job.complete && surface.actions.isEmpty)
+    }
+
+    @Test func codexBindsLiveControlsWithoutInferringARequestTwice() async {
+        let s=Surface()
+        let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,external:false)
+        job.run("Cloudy, please click Increment.") { _,_,_ in
+            Issue.record("The matched press and readback should not need a model call")
+            throw WindowPlanError.invalid
+        }
+        await job.waitUntilDone()
+        #expect(s.actions==["press"] && s.count==1 && s.watched>=2)
+        #expect(job.complete && job.calls==0 && job.steps==1)
+    }
+
+    @Test func codexDoesNotRepeatAnUnconfirmedFirstPress() async {
+        let s=Surface()
+        s.ignore=true
+        let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,external:false)
+        job.run("Press Increment then press Increment") { _,_,_ in
+            Issue.record("Do not replan an uncertain delivery")
+            throw WindowPlanError.invalid
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.calls==0 && s.actions==["press"] && s.count==0)
+        #expect(job.status==WindowPlanError.noChange.errorDescription)
+    }
+
+    @Test func latePaintAdvancesOnlyOnTheConfirmedPage() async {
+        for profile in [AgentProfile.codex.id,AgentProfile.onDevice.id] {
+            let s=Surface()
+            s.ignore=true
+            s.onFrame={ [weak s] in
+                guard let s else {return}
+                if s.watched==4 {s.count=1;s.ignore=false}
+            }
+            let job=WindowAgent(target:target,surface:s,provider:"Test",profileID:profile,external:false,
+                                automatic:true,vision:false)
+            job.run("In Scratch, press Increment and then tap Increment") { _,_,_ in
+                Issue.record("Both actions were explicit and acquired from separate fresh reads")
+                throw WindowPlanError.invalid
+            }
+            await job.waitUntilDone()
+            #expect(job.complete && job.calls==0 && s.actions==["press","press"] && s.count==2)
+            #expect(s.watched==5)
+        }
+    }
+
+    @Test func missingNextButtonHandsConfirmedProgressToTheModel() async {
+        let s=Surface()
+        let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,external:false)
+        job.run("Click Increment then click Details") { text,_,image in
+            #expect(text.contains("Confirmed the first 1 requested") && text.contains("Do not repeat"))
+            #expect(text.contains("Score 1") && !image.isEmpty)
+            #expect(!text.contains("Score 0"))
+            return #"{"finish":"ask","message":"I pressed Increment. Where is Details?"}"#
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.calls==1 && job.conclusion == .ask)
+        #expect(s.actions==["press"] && s.count==1)
+    }
+
+    @Test(arguments:[false,true])
+    func secondStepCannotBeSkippedOrReplacedWithTheFirst(_ pauseDuringReadback:Bool) async {
+        for reply in [finish,increase,#"{"finish":"answer","message":"All set."}"#] {
+            let s=Surface()
+            let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,external:false,limit:3)
+            s.onFrame={ [weak s,weak job] in
+                guard pauseDuringReadback,s?.watched==2,let job else {return}
+                job.setPaused(true)
+                Task { @MainActor in job.setPaused(false) }
+            }
+            job.run("Press Increment then press Details") {_,_,_ in reply}
+            await job.waitUntilDone()
+            #expect(job.conclusion == .ask && !job.complete && job.calls==1)
+            #expect(s.actions==["press"] && s.count==1)
+        }
+    }
+
+    @Test(arguments:[true,false])
+    func resumeKeepsBothRequestedPresses(_ beforeFirst:Bool) async {
+        for profile in [AgentProfile.codex.id,AgentProfile.onDevice.id] {
+            let s=Surface()
+            let job=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:profile,external:false,limit:3)
+            var interrupted=false
+            let pauseOnce:()->Void={ [weak job] in
+                guard !interrupted,let job else {return}
+                interrupted=true
+                job.setPaused(true)
+                Task { @MainActor in job.setPaused(false) }
+            }
+            if beforeFirst {s.onFrame=pauseOnce} else {s.onPress=pauseOnce}
+            job.run("Press Increment then press Increment") {_,_,_ in finish}
+            await job.waitUntilDone()
+            #expect(interrupted && job.complete && job.steps==2 && job.calls==0)
+            #expect(s.actions==["press","press"] && s.count==2)
+        }
+    }
+
+    @Test func redirectWhilePausedDiscardsTheRemainingPress() async {
+        for profile in [AgentProfile.codex.id,AgentProfile.onDevice.id] {
+            let s=Surface()
+            let job=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:profile,external:false,limit:3)
+            s.onPress={ [weak job] in
+                job?.setPaused(true)
+                #expect(job?.redirect("Read the score")==true)
+            }
+            job.run("Press Increment then press Increment") {input,_,_ in
+                #expect(input.contains("Read the score") && input.contains("Score 1"))
+                return #"{"finish":"answer","message":"One"}"#
+            }
+            await job.waitUntilDone()
+            #expect(job.complete && job.conclusion == .answer && job.calls==1)
+            #expect(s.actions==["press"] && s.count==1)
+        }
+    }
+
+    private final class PendingPage:WindowSurface {
+        var actions=[Int]()
+        var secondReads=0
+        let rename:Bool
+        var loadOn=2
+        var onRecheck:(()->Void)?
+        init(rename:Bool) {self.rename=rename}
+        func readWindow() async throws -> WindowSample {
+            if actions.count==1 {secondReads+=1}
+            let loaded=secondReads>=loadOn
+            let repaint=secondReads>0 && !loaded
+            let first=loaded ? "Back" : repaint && rename ? "Loading" : "Next"
+            let details=loaded ? 45:4
+            let label=actions.count>1 ? "Hide details":"Details"
+            var controls:[Int:WindowReadback.Control]=[
+                1:.init(id:1,role:"AXButton",label:first,enabled:!repaint || rename)]
+            if secondReads==2,let onRecheck {
+                // Details disappears for this observation, then the old ID returns on resume.
+                onRecheck()
+            } else {
+                controls[details] = .init(id:details,role:"AXButton",label:label)
+            }
+            let rows=controls.sorted{$0.key<$1.key}.map { i,c in
+                "[#\(i)] AXButton \"\(c.label)\" ("+(c.enabled ? "press":"disabled")+")"
+            }
+            return WindowSample(image:Data(),text:rows.joined(separator:"\n"),
+                                size:.init(width:480,height:320),readback:.init(controls:controls,complete:true))
+        }
+        func press(_ index:Int) async throws {actions.append(index)}
+        func set(_ index:Int,value:String) async throws {throw WindowPlanError.invalid}
+        func scroll(_ index:Int,down:Bool) async throws {throw WindowPlanError.invalid}
+        func close() {}
+    }
+
+    @Test func transientNavigationDoesNotActivateDetailsOnThePreviousPage() async {
+        for rename in [false,true] {
+            let s=PendingPage(rename:rename)
+            let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,external:false)
+            job.run("Press Next then press Details") {_,_,_ in throw WindowPlanError.invalid}
+            await job.waitUntilDone()
+            #expect(job.complete && s.actions==[1,45] && s.secondReads==2 && job.calls==0)
+        }
+    }
+
+    @Test(arguments:[true,false])
+    func resumeRechecksThePreviousPageBeforePressingDetails(_ loads:Bool) async {
+        for profile in [AgentProfile.codex.id,AgentProfile.onDevice.id] {
+            let s=PendingPage(rename:loads)
+            s.loadOn=loads ? 4 : .max
+            let job=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:profile,external:false,limit:3)
+            s.onRecheck={ [weak job] in
+                guard let job else {return}
+                job.setPaused(true)
+                Task { @MainActor in job.setPaused(false) }
+            }
+            job.run("Press Next then press Details") {_,_,_ in throw WindowPlanError.invalid}
+            await job.waitUntilDone()
+            #expect(job.calls==0 && s.secondReads>=3)
+            if loads {
+                #expect(job.complete && s.actions==[1,45])
+            } else {
+                #expect(!job.complete && job.conclusion == .ask && s.actions==[1])
+            }
+        }
+    }
+
+    enum Repaint:CaseIterable,Sendable {
+        case hiddenOnce,replaced,rollback,counterAdvanced,hiddenUntilFallback
+    }
+
+    @Test(arguments:Repaint.allCases)
+    func returningControlWithoutItsOldRowIsNotANewDestination(_ scenario:Repaint) async {
+        // Real row publication retires the old row when Details disappears.
+        // Its return in the same panel must not make that control look new.
+        final class Surface:WindowSurface {
+            typealias Rows=WindowWorkspaceRows<Int>
+            var rows=Rows()
+            var events=[Int]()
+            var frames=0
+            var latest=[Rows.Entry]()
+            var pause:(()->Void)?
+            let scenario:Repaint
+            init(_ scenario:Repaint) {self.scenario=scenario}
+            func readWindow() async throws -> WindowSample {
+                frames+=1
+                let fresh=scenario == .replaced && frames>=6
+                let restored=(scenario == .rollback || scenario == .counterAdvanced) && frames>=4
+                let second=fresh || (restored && scenario == .counterAdvanced)
+                func button(_ id:Int,_ title:String)->Rows.Entry {
+                    .init(identity:id,control:.init(role:"AXButton",title:title,
+                           bounds:.init(x:id*85,y:10,width:75,height:32),actions:["AXPress"]),parent:100)
+                }
+                let source=button(fresh ? 3:1,fresh ? "Back":events.isEmpty || restored ? "Next":"Loading")
+                let details=button(fresh ? 4:2,events.count>=2 ? "Hide details":"Details")
+                let hidden=scenario == .hiddenUntilFallback ? (3...5).contains(frames):frames==3
+                latest=hidden ? [source]:[source,details]
+                latest.append(.init(identity:5,control:.init(role:"AXStaticText",
+                    title:second ? "Page 2 of 2":"Page 1 of 2",
+                    bounds:.init(x:5,y:64,width:140,height:20),actions:[]),parent:100))
+                let text=try rows.publish(latest)
+                if frames==3 && scenario != .hiddenUntilFallback {pause?()}
+                return .init(image:Data(),text:text,size:.init(width:480,height:320),readback:rows.readback)
+            }
+            func press(_ index:Int) async throws {
+                let current=try rows.verify(index,.press,fresh:latest)
+                events.append(current.identity)
+                rows.completed(index,.press)
+            }
+            func set(_ index:Int,value:String) async throws {throw WindowPlanError.invalid}
+            func scroll(_ index:Int,down:Bool) async throws {throw WindowPlanError.invalid}
+            func close() {}
+        }
+        for profile in [AgentProfile.codex.id,AgentProfile.onDevice.id] {
+            let surface=Surface(scenario)
+            let job=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:profile,
+                                external:false,vision:false,limit:3)
+            surface.pause={ [weak job] in
+                job?.setPaused(true)
+                Task { @MainActor in job?.setPaused(false) }
+            }
+            job.run("Press Next then press Details") {_,_,_ in
+                if scenario == .hiddenUntilFallback && job.calls==1 {surface.pause?()}
+                return #"{"finish":"ask","message":"Wait for page?"}"#
+            }
+            await job.waitUntilDone()
+            #expect(job.calls==(scenario == .hiddenUntilFallback ? 1:0) && surface.frames>=4)
+            switch scenario {
+            case .replaced: #expect(job.complete && surface.events==[1,4])
+            case .counterAdvanced: #expect(job.complete && surface.events==[1,2])
+            default: #expect(!job.complete && job.conclusion == .ask && surface.events==[1])
+            }
+        }
+    }
+
+    @Test func codexNavigationBindsEachFreshPageAndRequiresEvidence() async {
+        final class Pages:WindowSurface {
+            var indices=[Int]()
+            var reads=0
+            func readWindow() async throws -> WindowSample {
+                reads+=1
+                let p=indices.count
+                let entries:[Int:WindowReadback.Control]=switch p {
+                case 0:[4:.init(id:20,role:"AXButton",label:"Browse"),5:.init(id:21,role:"AXButton",label:"Preview")]
+                case 1:[4:.init(id:22,role:"AXButton",label:"Back"),89:.init(id:23,role:"AXButton",label:"Details")]
+                default:[9:.init(id:91,role:"AXStaticText",label:"Detail page")]
+                }
+                let rows=entries.sorted{$0.key<$1.key}.map { i,c in
+                    "[#\(i)] \(c.role) \"\(c.label)\" ("+(c.role=="AXButton" ? "press":"read")+")"
+                }
+                return WindowSample(image:Data(),text:rows.joined(separator:"\n"),size:.init(width:480,height:320),
+                                    readback:.init(controls:entries,complete:true))
+            }
+            func press(_ index:Int) async throws {indices.append(index)}
+            func set(_ index:Int,value:String) async throws {throw WindowPlanError.invalid}
+            func scroll(_ index:Int,down:Bool) async throws {throw WindowPlanError.invalid}
+            func close(){}
+        }
+        let s=Pages()
+        let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,
+                            external:false,vision:false)
+        job.run("Please press Browse then click Details") {_,_,_ in
+            Issue.record("Both titles are fully specified and verified")
+            throw WindowPlanError.invalid
+        }
+        await job.waitUntilDone()
+        #expect(job.complete && job.steps==2 && job.calls==0)
+        #expect(s.indices==[4,89] && s.reads==3)
+    }
+
+    @Test func codexDirectResolutionNeedsMatchingTypedAndExposedEvidence() {
+        let row=#"[#4] AXButton "Browse" (press)"#
+        var s=WindowSample(image:Data(),text:row,size:.init(width:480,height:320),
+                           readback:.init(controls:[4:.init(id:1,role:"AXButton",label:"Browse")],complete:true))
+        func match(_ goal:String="Click Browse",_ rows:String?=nil,verified:Int=0)->Bool {
+            LocalWindowPlanner.bindPress(goal,to:s,exposed:rows ?? row,verified:verified) != nil
+        }
+        #expect(match())
+        #expect(!match("Press Browse..."))
+        #expect(!match("Press Browse…"))
+        #expect(!match("Click Browse?"))
+        s.readback.controls[4]?.bounds=CGRect(x:479,y:15,width:70,height:24)
+        #expect(!match())
+        s.readback.windowBounds=CGRect(x:400,y:0,width:480,height:320)
+        #expect(match())
+        s.readback.controls[9] = .init(id:91,role:"AXButton",label:"Browse...")
+        #expect(!match())
+        s.readback.controls.removeValue(forKey:9)
+        #expect(!match("Click Browse",String(row.dropLast())))
+        #expect(!match("Click Browse",verified:1))
+        for goal in ["Don't press Browse","What if I click Browse?","Click Browse then buy a book",
+                     "Click Browse and wait","Please click Browse if it’s on the right",
+                     "Press Browse then press Delete","Click Browse then","Click Browse twice"] {
+            #expect(!match(goal))
+        }
+        s.readback.complete=false
+        #expect(!match())
+        s.readback.complete=true
+        s.readback.controls[4]?.enabled=false
+        #expect(!match())
+        s.readback.controls[4]?.enabled=true
+        s.readback.controls[9] = .init(id:91,role:"AXButton",label:"BROWSE")
+        #expect(!match())
+        s.readback.controls.removeValue(forKey:9)
+        s.readback.controls[4] = .init(id:1,role:"AXButton",label:"Back")
+        #expect(!match())
     }
 
     @Test func plannerRowsRejectHiddenAndClippedControlsBeforeSplitting() async {

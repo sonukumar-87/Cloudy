@@ -1,0 +1,7 @@
+trial,first,frames,fresh_setup_ms,fresh_final_ms,retained_setup_ms,retained_final_ms,identical
+1,fresh,33360,691.021,72.481,625.019,70.899,true
+2,reuse,144640,654.443,221.418,0.273,207.679,true
+3,fresh,92960,632.738,149.03,0.25,143.999,true
+4,reuse,117040,651.47,186.471,0.25,172.367,true
+5,fresh,34880,639.347,71.854,0.2,64.673,true
+6,reuse,33360,631.46,72.823,0.225,65.204,true

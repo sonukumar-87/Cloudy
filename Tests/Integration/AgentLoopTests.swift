@@ -202,7 +202,7 @@ final class PlannerMemoryDefaults: UserDefaults {
     @Test func managedExactButtonSkipsChoiceButStillObservesAndVerifies() async throws {
         try await usingStore {store in
             let profiles=AgentProfiles(owner:store.profile)
-            for (profile,spoken) in [(AgentProfile.onDevice,false),(AgentProfile.community,true)] {
+            for (profile,spoken) in [(AgentProfile.onDevice,false),(AgentProfile.community,true),(AgentProfile.codex,false),(AgentProfile.codex,true)] {
                 let world=SimulatedDesktop()
                 world.snapshotNodes=[button("Caption",role:"AXStaticText",state:"",path:"1.1"),button()]
                 world.afterCommand={_,desktop in desktop.snapshotNodes=nil}
@@ -292,7 +292,11 @@ final class PlannerMemoryDefaults: UserDefaults {
             let padding=(0..<45).map{button(String(repeating:"x",count:90),role:"AXStaticText",state:"focused",path:"2.\($0)")}
             let cases:[(AgentProfile?,String,[WindowText.Node])]=[
                 (nil,"Indigo",[button()]),(custom,"Indigo",[button()]),
-                (.onDevice,"Delete",[button("Delete")]),(.onDevice,"Indigo",padding+[button()])
+                (.onDevice,"Delete",[button("Delete")]),(.onDevice,"Indigo",padding+[button()]),
+                (.codex,"Delete",[button("Delete")]),(.codex,"Indigo",padding+[button()]),
+                (.codex,"Indigo?",[button()]),(.codex,"Indigo...",[button()]),
+                (.codex,"Indigo",[button(),button("Indigo...",path:"1.3")]),
+                (.codex,"Indigo",[button(),button("Indigo",path:"1.3")]),(.codex,"Indigo",[button("Blue")])
             ]
             for (profile,label,nodes) in cases {
                 let world=SimulatedDesktop()

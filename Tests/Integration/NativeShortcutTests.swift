@@ -263,7 +263,7 @@ struct NativeShortcutTests {
             #expect(InstantCommand.parse(goal) == nil)
             let plan = try #require(NativeShortcut.request(goal)?.plan(for:.textEdit))
             #expect(plan.needsObservation)
-            #expect(plan.lines.hasSuffix("press \(key)\nrelease"))
+            #expect(plan.lines?.hasSuffix("press \(key)\nrelease") == true)
         }
         #expect(NativeShortcut.redo.lines == "hold command\nhold shift\npress z\nrelease")
         #expect(NativeShortcut.previousTab.lines == "hold command\nhold shift\npress left_bracket\nrelease")

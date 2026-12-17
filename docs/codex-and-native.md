@@ -83,6 +83,8 @@ We repeated the same five runs after removing redundant command parsing and two 
 
 We also interrupted synthetic two-button tasks before dispatch, during delivery, during readback and while the page changed. The earlier code failed nine of 24 checks by losing progress or using an old destination. All 24 checks passed after the fix. A separate set of 10 checks caught four more failures when loading rolled back or a button returned late. After Cloudy started checking the page counter and keeping track of the old button during pauses, all 10 passed. These interruption checks are separate from the timed window jobs.
 
+In two additional signed checks after the last fixes, the two-window jobs acknowledged the first press in 222 and 235 ms and verified both in 559 and 566 ms. Pointer movement during this run did not stop either job. Four simultaneous jobs under build and test load took 371, 409, 426 and 472 ms to the first acknowledgement and 1,051–1,086 ms through verification. All six jobs finished with the foreground application unchanged. The four-window check missed a 300 ms first-action goal. We kept these checks separate from the five-run series.
+
 ## What this doesn’t test
 
 This does not measure either product from the last syllable to the first click. Speaker identification, microphone input, transcription, live navigation and long task success need separate tests. We did not run an identical test against OpenAI Skydive or the paid API. [OpenAI describes Skydive’s own voice and screen experience](https://openai.com/index/meet-skydive/). These results do not establish what internal model or transport it uses.

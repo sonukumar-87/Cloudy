@@ -2,12 +2,36 @@
 import Foundation
 import Testing
 import AssistantControl
+import AssistantPermissions
 @testable import AssistantCore
 @testable import DesktopAssistant
 
 /// These are typed fixtures at the local caption boundary, with no speech,
 /// microphone access, user enrollment or network transport.
 @MainActor struct LongRequestTests {
+    @Test func cancellingMicStartupImmediatelyStopsOnlyThePreparingDecoder() {
+        let session=ComposerSession()
+        var closed=[Int]()
+        func caption(_ n:Int)->VoiceCaption {
+            let local=LocalCaptionStream(decode:{_ in ""},shutdown:{closed.append(n)})
+            return VoiceCaption(engine:.parakeet,injected:local)
+        }
+        let first=caption(1),next=caption(2)
+        session.prepareOpeningCaption(first)
+        session.stop()
+        #expect(closed == [1])
+        session.prepareOpeningCaption(next)
+        // A delayed driver completion from the cancelled request must
+        // leave its replacement alone, including after attachment.
+        session.releaseOpeningCaption(first)
+        session.releaseOpeningCaption(next,attached:true)
+        session.releaseOpeningCaption(next)
+        session.stop()
+        #expect(closed == [1])
+        next.stop()
+        #expect(closed == [1,2])
+    }
+
     private func identity(_ index:Int)->VoiceVector {
         var vector=[Float](repeating:0,count:256)
         vector[index]=1
@@ -473,6 +497,391 @@ import AssistantControl
         }
     }
 
+    /// At key-up the input stops immediately, but its transcript can arrive
+    /// late or even ignore cancellation. No audio source or recognizer runs.
+    @MainActor private final class Holds {
+        var presses=[UUID](),releases=[UUID](),decodes=[UUID](),deadlines=[UUID]()
+        var pending=[UUID:CheckedContinuation<ComposerSession.HeldUtterance,Error>]()
+        var timers=[UUID:AsyncStream<Bool>.Continuation]()
+        var prompts=[String]()
+        let world=SimulatedDesktop()
+        let store=SettingsStore(defaults:PlannerMemoryDefaults())
+        lazy var session=makeSession()
+        private func makeSession() -> ComposerSession {
+            let s=ComposerSession(respond:{ [weak self] _,request,emit in
+                self?.prompts.append(request.text)
+                emit("finish [answer] Clear",0)
+                return nil
+            })
+            s.canRecord={true}
+            s.injectedWorld=world
+            s.heldInput = .init(begin:{ [weak self] in self?.presses.append($0) },
+                freeze:{ [weak self] in self?.releases.append($0) },
+                finish:{ [weak self] id in
+                    guard let self else {throw CancellationError()}
+                    decodes.append(id)
+                    return try await withCheckedThrowingContinuation {pending[id]=$0}
+                },timeout:{ [weak self] id in
+                    guard let self else {return false}
+                    deadlines.append(id)
+                    let timer=AsyncStream<Bool>.makeStream()
+                    timers[id]=timer.continuation
+                    var iterator=timer.stream.makeAsyncIterator()
+                    return await iterator.next() == true
+                })
+            return s
+        }
+        init() {
+            for key in ["spokenStatus","effectSound","localFast"] {_=store.set(key,"0")}
+        }
+        func press() throws -> UUID {
+            let token=session.beginHeldSpeech(store)
+            let id=try #require(token)
+            #expect(session.heldSpeechID==id)
+            return id
+        }
+        func up(_ id:UUID) {
+            guard session.heldSpeechID==id else {return}
+            session.endHeldSpeech(store)
+            #expect(session.heldSpeechID==nil)
+        }
+        func awaitDecode(_ id:UUID) async throws {
+            while pending[id] == nil || timers[id] == nil {
+                try Task.checkCancellation()
+                await Task.yield()
+            }
+        }
+        func deadlineEnded(_ id:UUID) -> Bool {
+            // A fresh watchdog must not leave its predecessor sleeping.
+            guard let timer=timers[id],case .terminated=timer.yield(true) else {return false}
+            return true
+        }
+        func deliver(_ id:UUID,_ words:String) {
+            var result=ComposerSession.HeldUtterance()
+            result.append(words)
+            pending.removeValue(forKey:id)?.resume(returning:result)
+        }
+        func close() {
+            session.stop()
+            for value in pending.values {value.resume(throwing:CancellationError())}
+            pending.removeAll()
+            for timer in timers.values {timer.finish()}
+        }
+        var goals:[String] {prompts.compactMap{$0.split(separator:"\n").first.map(String.init)}}
+    }
+
+    @Test(.timeLimit(.minutes(1)),arguments:[false,true])
+    func failedFollowUpBeforeKeyUpReleasesOnlyItsOwnHold(revoked:Bool) async throws {
+        let f=Holds()
+        defer {f.close()}
+        f.session.mode = .acting
+        f.session.draft="Current task"
+        f.session.notice="Working on the original"
+        let first=try f.press()
+        let child=try #require(f.session.followUpMic)
+        let input=VoiceSession()
+        child.unbindLiveVoice()
+        child.bindLiveVoice(input,store:f.store,reference:nil,checkAccess:{_ in revoked ? .microphone:nil})
+        try #require(child.mode == .recording && f.session.heldSpeechID==first)
+
+        // The shortcut no longer owns a key-up once the decoder has stopped.
+        input.onDecoderFailure?("Local recognition stopped")
+        try #require(f.session.followUpMic==nil && f.session.acceptingHold)
+        #expect(f.session.controlHint==(revoked ? "Allow Microphone to start voice.":"Local recognition stopped"))
+        #expect(f.session.mode == .acting && f.session.notice=="Working on the original")
+        #expect(f.session.draft=="Current task" && f.session.queuedSpeech.isEmpty)
+
+        let retry=try f.press()
+        let replacement=try #require(f.session.followUpMic)
+        input.onDecoderFailure?("Stale failure")
+        f.up(first)
+        f.session.cancelHeldSpeech(first,store:f.store)
+        #expect(f.session.followUpMic===replacement && f.session.heldSpeechID==retry)
+        f.up(retry)
+        try await f.awaitDecode(retry)
+        f.deliver(retry,"Explain the total")
+        await replacement.waitForTask()
+        #expect(f.decodes==[retry] && f.deadlines==[retry] && f.releases==[retry])
+        #expect(f.session.followUpMic==nil && f.session.queuedSpeech==["Explain the total"])
+        #expect(f.session.mode == .acting && f.session.draft=="Current task" && f.prompts.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)),arguments:[true,false])
+    func rapidHoldsKeepDistinctInputAndOneDecoder(releaseEarly:Bool) async throws {
+        let f=Holds()
+        defer {f.close()}
+        let first=try f.press()
+        f.up(first)
+        let second=try f.press()
+        let child=try #require(f.session.followUpMic)
+        #expect(first != second && f.presses==[first,second] && f.releases==[first])
+        f.up(first)
+        f.session.cancelHeldSpeech(first,store:f.store)
+        #expect(f.session.heldSpeechID==second)
+        if releaseEarly {f.up(second)}
+        try await f.awaitDecode(first)
+        #expect(f.decodes==[first] && f.deadlines==[first])
+        #expect(f.prompts.isEmpty)
+        if releaseEarly {
+            var hints=[String?]()
+            f.session.showHint={hints.append($0)}
+            let retry=f.session.beginHeldSpeech(f.store)
+            #expect(retry==nil && f.session.controlHint=="Finishing. Hold again.")
+            #expect(hints==["Finishing. Hold again."])
+            f.session.expireControlHint()
+            #expect(hints==["Finishing. Hold again.",nil])
+            #expect(f.presses==[first,second])
+        }
+        f.deliver(first,"Describe the header")
+        await f.session.waitForTask()
+        #expect(f.goals==["Current user request \"Describe the header\""])
+        if !releaseEarly {f.up(second)}
+        try await f.awaitDecode(second)
+        #expect(f.decodes==[first,second] && f.deadlines==[first,second])
+        #expect(f.deadlineEnded(first))
+        #expect(f.releases==[first,second])
+        f.deliver(second,"Explain the total")
+        await child.waitForTask()
+        await f.session.waitForTask()
+        #expect(f.goals==["Current user request \"Describe the header\"","Current user request \"Explain the total\""])
+        #expect(f.deadlineEnded(second))
+        #expect(f.session.followUpMic==nil && f.session.acceptingHold && f.world.performed.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func separatedHoldsCanRepeatIdenticalWords() async throws {
+        let f=Holds()
+        defer {f.close()}
+        for _ in 0..<5 {
+            let id=try f.press()
+            f.up(id)
+            try await f.awaitDecode(id)
+            f.deliver(id,"Describe the header")
+            await f.session.waitForTask()
+            #expect(f.session.acceptingHold && f.session.followUpMic==nil)
+        }
+        #expect(Set(f.presses).count==5 && f.presses==f.releases && f.releases==f.decodes)
+        #expect(f.goals==Array(repeating:"Current user request \"Describe the header\"",count:5))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func cancelledHoldDoesNotCancelItsPredecessorOrSubmitALateResult() async throws {
+        let f=Holds()
+        defer {f.close()}
+        let first=try f.press()
+        f.up(first)
+        let cancelled=try f.press()
+        f.session.cancelHeldSpeech(cancelled,store:f.store)
+        f.up(cancelled)
+        let second=try f.press()
+        f.up(second)
+        try await f.awaitDecode(first)
+        f.deliver(first,"Describe the header")
+        await f.session.waitForTask()
+        try await f.awaitDecode(second)
+        let owner=try #require(f.session.followUpMic)
+        f.session.stop()
+        let third=try f.press()
+        f.deliver(second,"Ignored late words")
+        await owner.waitForTask()
+        #expect(f.session.heldSpeechID==third && f.prompts.count==1)
+        f.up(third)
+        try await f.awaitDecode(third)
+        f.deliver(third,"Explain the total")
+        await f.session.waitForTask()
+        #expect(f.decodes==[first,second,third] && f.prompts.count==2)
+        #expect(!f.prompts.joined().contains("Ignored late words"))
+    }
+
+    @Test(.timeLimit(.minutes(1)),arguments:[false,true])
+    func heldTimeoutAdmitsNextPressEvenIfTheDecoderIgnoresCancellation(childFirst:Bool) async throws {
+        let f=Holds()
+        defer {f.close()}
+        if childFirst {f.session.mode = .acting}
+        let first=try f.press()
+        f.up(first)
+        let next=try f.press()
+        f.up(next)
+        let owner=try #require(f.session.followUpMic)
+        if childFirst {f.session.mode = .draft}
+        try await f.awaitDecode(first)
+        f.timers[first]?.yield(true)
+        try await f.awaitDecode(next)
+        #expect(f.decodes==[first,next] && f.deadlines==[first,next])
+        f.deliver(first,"Ignore this late result")
+        f.deliver(next,"Explain the total")
+        await owner.waitForTask()
+        await f.session.waitForTask()
+        #expect(f.goals==["Current user request \"Explain the total\""])
+        #expect(f.session.followUpMic==nil && f.session.acceptingHold)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func queuedHoldStopsBothDrainsAndCannotReviveWhenTheFirstReturns() async throws {
+        let f=Holds()
+        defer {f.close()}
+        for _ in 0..<24 {
+            let first=try f.press()
+            f.up(first)
+            try await f.awaitDecode(first)
+            let next=try f.press()
+            f.up(next)
+            let child=try #require(f.session.followUpMic)
+            f.session.stop()
+            #expect(f.deadlineEnded(first))
+            f.deliver(first,"Discarded after stop")
+            await child.waitForTask()
+            #expect(f.session.acceptingHold && f.session.followUpMic==nil)
+            #expect(!f.decodes.contains(next) && !f.deadlines.contains(next))
+        }
+        #expect(f.prompts.isEmpty && f.session.queuedSpeech.isEmpty && f.world.frames==0)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func queuedHoldLosesRecordingAuthorityBeforeTheFirstFinal() async throws {
+        let f=Holds()
+        defer {f.close()}
+        let first=try f.press()
+        f.up(first)
+        try await f.awaitDecode(first)
+        let second=try f.press()
+        f.up(second)
+        let child=try #require(f.session.followUpMic)
+        f.session.canRecord={false}
+        f.deliver(first,"Describe the header")
+        await f.session.waitForTask()
+        await child.waitForTask()
+        #expect(f.decodes==[first] && f.deadlines==[first] && f.deadlineEnded(first))
+        #expect(f.session.followUpMic==nil && f.prompts.isEmpty && f.world.frames==0)
+        f.session.canRecord={true}
+        let retry=try f.press()
+        f.up(second)
+        #expect(f.session.heldSpeechID==retry)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func queuedHoldDoesNotReplaceAnActiveTaskWithItsError() async throws {
+        let f=Holds()
+        defer {f.close()}
+        f.session.mode = .acting
+        f.session.draft="Current task"
+        f.session.notice="Working on the original"
+        let first=try f.press()
+        f.up(first)
+        let second=try f.press()
+        f.up(second)
+        try await f.awaitDecode(first)
+        f.pending.removeValue(forKey:first)?.resume(throwing:CancellationError())
+        try await f.awaitDecode(second)
+        #expect(f.session.mode == .acting && f.session.notice=="Working on the original")
+        #expect(f.session.draft=="Current task" && f.session.queuedSpeech.isEmpty)
+        let owner=try #require(f.session.followUpMic)
+        f.deliver(second,"Explain the total")
+        await owner.waitForTask()
+        #expect(f.session.followUpMic==nil && f.session.queuedSpeech==["Explain the total"])
+        #expect(f.session.notice=="Working on the original" && f.prompts.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func queuedHoldCannotSurviveAnEarlierStopEverything() async throws {
+        let f=Holds()
+        defer {f.close()}
+        let first=try f.press()
+        f.up(first)
+        let next=try f.press()
+        try await f.awaitDecode(first)
+        f.deliver(first,"Stop everything")
+        await f.session.waitForTask()
+        #expect(f.session.followUpMic==nil && f.session.heldSpeechID==nil)
+        #expect(f.session.acceptingHold && f.releases==[first])
+        f.up(next)
+        #expect(f.prompts.isEmpty && f.session.queuedSpeech.isEmpty)
+    }
+
+    @Test func holdRepeatDuringClipTranscriptionGivesFeedbackWithoutReplacingTheRequest() throws {
+        let f=Holds()
+        defer {f.close()}
+        _=f.session.beginClipTranscription(ask:true)
+        f.session.notice="Transcribing"
+        for _ in 0..<3 {
+            let rejected=f.session.beginHeldSpeech(f.store)
+            #expect(rejected==nil && f.session.controlHint=="Finishing. Hold again.")
+            #expect(f.session.mode == .transcribing && f.session.notice=="Transcribing")
+        }
+        #expect(f.presses.isEmpty && f.deadlines.isEmpty)
+        f.session.stop()
+        let retry=try f.press()
+        #expect(f.session.controlHint==nil && f.presses==[retry])
+        f.session.cancelHeldSpeech(retry,store:f.store)
+    }
+
+    @Test func repeatedHeldQuestionsKeepTheImmediatelyPrecedingTurn() async {
+        await AgentLoopTests().usingStore {store in
+            _=store.set("spokenStatus","0")
+            _=store.set("localFast","0")
+            let world=SimulatedDesktop()
+            var prompts=[String]()
+            let session=ComposerSession(respond:{_,input,emit in
+                prompts.append(input.text)
+                emit("finish [answer] Clear",0)
+                return nil
+            })
+            session.canRecord={true}
+            session.injectedWorld=world
+            // Key release detaches its input before submitting each accepted final.
+            let first="Describe the header",next="Explain the total"
+            for (turn,words) in [first,next,next].enumerated() {
+                session.acceptLocalFinal(words,turn:turn+1,store:store,accepted:.task(words))
+                await session.waitForTask()
+                #expect(session.acceptingHold && session.queuedSpeech.isEmpty)
+            }
+            let previous=prompts.map { prompt in
+                prompt.split(separator:"\n").first { $0.hasPrefix("Previous request (context only)") }.map(String.init)
+            }
+            let label="Previous request (context only) "
+            #expect(previous == [nil,label+String(reflecting:first),label+String(reflecting:next)])
+            #expect(world.frames==3 && world.performed.isEmpty)
+        }
+    }
+
+    @Test func completingTaskCannotTalkOverAHeldFollowUp() async {
+        await AgentLoopTests().usingStore {store in
+            _=store.set("spokenStatus","0")
+            _=store.set("localFast","0")
+            let world=SimulatedDesktop()
+            let session=ComposerSession(respond:{_,_,emit in
+                emit("finish [answer] Clear",0)
+                return nil
+            })
+            session.injectedWorld=world
+            session.canRecord={true}
+            session.onTaskEnd={ [weak session] ok,_,_ in
+                guard let session,world.frames==1 else {return}
+                guard ok,session.mode == .acting,session.voiceTask else {
+                    Issue.record("Expected a completing voice task")
+                    return
+                }
+                // Install the capture-only child but deny it before recorder startup.
+                session.canRecord={ [weak session] in session?.followUpMic==nil }
+                session.beginHeldSpeech(store)
+                session.canRecord={true}
+                guard let mic=session.followUpMic,!mic.preparingVoice else {
+                    Issue.record("Expected a follow-up without a recorder")
+                    return
+                }
+                #expect(!session.speaking && session.queuedSpeech.isEmpty)
+                #expect(!session.canSpeakVoiceReply)
+                session.finishFollowUp(mic,words:"Explain the total",store:store)
+                #expect(session.followUpMic==nil && session.queuedSpeech==["Explain the total"])
+                #expect(!session.canSpeakVoiceReply)
+            }
+            session.acceptLocalFinal("Describe the header",turn:1,store:store,accepted:.task("Describe the header"))
+            await session.waitForTask()
+            #expect(world.frames==2 && world.performed.isEmpty)
+            #expect(session.canSpeakVoiceReply && session.acceptingHold && session.queuedSpeech.isEmpty)
+        }
+    }
+
     @Test func heldTurnsNeverExecuteOneSurvivingHalfOrLoseTheRejection() {
         var first=ComposerSession.HeldUtterance()
         first.append("  Open Notes  ")
@@ -495,10 +904,17 @@ import AssistantControl
             #expect(session.acceptingHold)
             let voice=prepare(session,store:store,world:world)
             defer {session.unbindLiveVoice()}
+            var interruptions=0
+            voice.onBarge={interruptions+=1}
             session.mode = .acting
+            session.canRecord={false}
             session.beginHeldSpeech(store)
-            #expect(session.followUpMic==nil && session.controlHint=="Listening")
+            #expect(interruptions==0)
+            session.canRecord={true}
+            session.beginHeldSpeech(store)
+            #expect(session.followUpMic==nil && session.heldSpeechID==nil && session.controlHint=="Listening")
             session.endHeldSpeech(store)
+            #expect(interruptions==1)
             #expect(session.autoAsk && session.mode == .acting)
             await send("Stop listening",to:voice)
             #expect(!session.autoAsk && session.mode == .draft)

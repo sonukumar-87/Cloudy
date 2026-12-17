@@ -211,10 +211,9 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             if !session.autoAsk && !session.preparingVoice { display(time) }
         }
         shortcuts.onTalkStart = { [weak self] in
-            guard let self,session.acceptingHold else {return nil}
-            if !session.busy && !session.autoAsk {reveal()}
-            session.beginHeldSpeech(preferences)
-            return session.heldSpeechID
+            guard let self else {return nil}
+            if session.acceptingHold && session.mayChangeVoiceInput {reveal()}
+            return session.beginHeldSpeech(preferences)
         }
         shortcuts.onTalkEnd = { [weak self] id in
             guard let self,session.heldSpeechID==id else {return}
@@ -321,6 +320,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         session.pointer.show(nil)
     }
     func applicationWillTerminate(_ notification: Notification) {
+        SpeechStandby.shared.discard()
         LocalModelServer.shared.stop()
         LocalModelServer.variant.stop()
         session.hub?.shutdown()

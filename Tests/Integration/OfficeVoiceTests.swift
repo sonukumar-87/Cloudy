@@ -35,6 +35,48 @@ import AssistantControl
         #expect(VoiceReference(center:unit(0),enrolled:false).compare(same) == .mixed)
     }
 
+    @Test func acceptedFinalInterruptsAReplyBeforeDispatchEvenWithoutAnAcceptedPreview() {
+        let voice=VoiceSession()
+        voice.configureFocus(.init(center:unit(0),enrolled:true))
+        var events=[String]()
+        voice.onBarge={events.append("interrupt")}
+        voice.onWords={_,text in events.append(text)}
+        voice.reception={words,_ in
+            .init(accept:VoiceIntent.check(words,requireName:true) != .ignore,hold:false)
+        }
+
+        let request="Cloudy, explain the total"
+        voice.receiveCaption(request,final:false,features:clip())
+        voice.receiveCaption(request,final:false,features:clip())
+        voice.receiveCaption(request,final:true,features:clip())
+        #expect(events == ["interrupt",request])
+        events.removeAll()
+        voice.receiveCaption(request,final:true,features:clip(1))
+        voice.receiveCaption("Explain the total",final:true,features:clip())
+        #expect(events.isEmpty)
+
+        // A fast second request may have no preview or only a rejected one.
+        voice.receiveCaption(request,final:true,features:clip())
+        voice.receiveCaption("Explain the total",final:false,features:clip())
+        voice.receiveCaption(request,final:true,features:clip())
+        #expect(events == ["interrupt",request,"interrupt",request])
+    }
+
+    @Test func bargeInCannotDeliverAcrossAStopOrInputChange() {
+        for stop in [true,false] {
+            let voice=VoiceSession()
+            var requests=[String]()
+            voice.onWords={_,text in requests.append(text)}
+            voice.onBarge={ [weak voice] in
+                if stop {voice?.stop()} else {voice?.suspendInput()}
+            }
+            voice.receiveCaption("Explain the total",final:true)
+            voice.onBarge={}
+            voice.receiveCaption("Describe the header",final:true)
+            #expect(requests == (stop ? [] : ["Describe the header"]))
+        }
+    }
+
     @Test func filteredVoiceGetsFeedbackAndNextCommandCanStart() {
         let voice=VoiceSession()
         voice.configureFocus(.init(center:unit(0),enrolled:true))
@@ -174,7 +216,7 @@ import AssistantControl
     /// Replay public human recordings through the same VAD entry point as the mic.
     /// A delayed callback may coalesce buffers, but must not change turn boundaries.
     @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
-    func recordedSpeechKeepsItsPauseBoundariesAcrossPacketSizes() throws {
+    func recordedSpeechKeepsItsPauseBoundariesAcrossPacketSizes() async throws {
         func replay(_ audio:Data, packets:[Int]) -> [Int] {
             let voice=VoiceSession()
             var starts=0, offsets=[Int](), delivered=Data()
@@ -204,8 +246,13 @@ import AssistantControl
             let audio=speech.withUnsafeBytes{Data($0)}+Data(count:tailSamples * MemoryLayout<Int16>.stride)
             let baseline=replay(audio,packets:[320])
             #expect((baseline.last ?? Int.max) <= speech.count + 16_000 * 126 / 100)
+            // Keep each continuous replay synchronous. Let other UI work
+            // run between the independent recording sessions.
+            await Task.yield()
             #expect(replay(audio,packets:[4000])==baseline)
+            await Task.yield()
             #expect(replay(audio,packets:[157,991,1024,3103,61])==baseline)
+            await Task.yield()
         }
     }
     /// A public, recorded, non-Mac speaker fixture exercises packetization

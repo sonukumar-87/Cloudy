@@ -89,6 +89,15 @@ public enum LocalRequest: Equatable, Sendable {
         let sites = ["google":"www.google.com","gmail":"mail.google.com","google maps":"maps.google.com",
                      "google drive":"drive.google.com","google docs":"docs.google.com","wikipedia":"www.wikipedia.org"]
         if let host = sites[s.lowercased()], let link = URL(string:"https://" + host + "/") { return .website(link) }
+        // Unhandled tab requests (including counts and extra steps) need
+        // browser context. Never pass them on as a possible app name.
+        let words=s.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber})
+        if let tab=words.firstIndex(where:{$0=="tab" || $0=="tabs"}) {
+            let qualifiers:Set<Substring>=["a","new","another","blank","private","incognito","browser"]
+            let continuations:Set<Substring>=["in","on","for","with","and","then","to"]
+            if tab==words.count-1 || !qualifiers.isDisjoint(with:words[..<tab]) ||
+                continuations.contains(words[tab+1]) {return nil}
+        }
         guard (1...70).contains(s.count), s.range(of:#"^[\p{L}\p{N} +()\-]+$"#,options:.regularExpression) != nil else { return nil }
         return .app(s)
     }

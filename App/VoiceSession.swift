@@ -695,10 +695,10 @@ struct SpeechLevels {
     private var lastWords = ContinuousClock.now
     private var preview = ""
     private var hearing = false
-    func start(sample:VoiceSample,prepared:VoiceCaption? = nil,permitted:@escaping ()->Bool) {
+    func start(sample:VoiceSample,prepared:VoiceCaption? = nil,buffered:VoicePacketBuffer? = nil,permitted:@escaping ()->Bool) {
         self.permitted = permitted
         VoiceTimeline.mark(.listening)
-        replaceInput(sample,prepared:prepared)
+        replaceInput(sample,prepared:prepared,buffered:buffered)
     }
     func suspendInput() {
         detachDecoder()
@@ -769,6 +769,7 @@ struct SpeechLevels {
         try checkInput()
         await waitForCaptions()
         try checkInput()
+        decoder.finishHeldWorker()
     }
     func consumeHeldPacket(_ bytes:Data,rate:UInt32) {
         guard let decoder=caption,!done else {return}
@@ -805,10 +806,10 @@ struct SpeechLevels {
         hearing = false
         meter(0)
     }
-    func replaceInput(_ sample:VoiceSample,prepared:VoiceCaption? = nil) {
+    func replaceInput(_ sample:VoiceSample,prepared:VoiceCaption? = nil,buffered:VoicePacketBuffer? = nil) {
         guard !done else {return}
         if caption != nil {suspendInput()}
-        let packets=VoicePacketBuffer(sample)
+        let packets=buffered ?? VoicePacketBuffer(sample)
         self.packets=packets
         liveSample=sample
         if let prepared {recognitionLocale=prepared.locale;hosted=prepared.hosted;selectedEngine=prepared.engine}
@@ -1201,6 +1202,13 @@ struct SpeechLevels {
             policy=reception?(words,background) ?? Reception(accept:true,hold:true)
         }
         else {policy=Reception(accept:false,hold:false)}
+        // A short turn can reach its final before any preview passes the
+        // speaker and intent checks. Interrupt the old reply before dispatch.
+        if policy.accept && !hearing {
+            let source=inputGeneration
+            onBarge()
+            guard !done,inputGeneration==source else {return}
+        }
         if !final {
             if policy.accept {
                 withdrawnAt=nil
@@ -1211,7 +1219,6 @@ struct SpeechLevels {
                 withdrawnAt=lastWords
             }
             preview = policy.accept ? words : ""
-            if policy.accept && !hearing {onBarge()}
             hearing = policy.accept
             if !explicitlyAddressed,caption?.hosted==nil,caption?.engine == .parakeet {
                 activity.offerFinish(hearing,for:turn)

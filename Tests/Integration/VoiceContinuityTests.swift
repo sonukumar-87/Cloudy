@@ -591,7 +591,8 @@ import AssistantControl
 
     private func attachDecoder(to voice:VoiceSession) -> VoiceCaption {
         let caption=VoiceCaption(engine:.parakeet,injected:LocalCaptionStream(decode:{_ in ""}))
-        voice.start(sample:VoiceSample(rate:16000),prepared:caption,permitted:{true})
+        // PacketFixture drives the gate directly, with no live input to poll.
+        voice.attachDecoder(caption)
         return caption
     }
 
@@ -672,7 +673,7 @@ import AssistantControl
         #expect(events==["Open Notes","miss","miss","miss","miss","Switch"])
     }
 
-    @Test func packetNoiseCannotAccumulateAnOnsetOrSuppressValidWords() {
+    @Test func packetNoiseCannotAccumulateAnOnsetOrSuppressValidWords() async {
         let isolated=level(320)+level(7680,0)
         var sparse=Data()
         for _ in 0..<6 {sparse+=level(320)+level(3200,0)}
@@ -691,6 +692,7 @@ import AssistantControl
                 #expect(fixture.words.isEmpty)
                 fixture.voice.receiveCaption("Stop",final:true,endingAt:input.count/2)
                 #expect(fixture.words==["Stop"])
+                await Task.yield()
             }
         }
     }
@@ -730,7 +732,7 @@ import AssistantControl
         #expect(fixture.starts == 1)
         #expect(fixture.pauses == [79200])
     }
-    @Test func packetRoomNoiseAfterLoudSpeechDoesNotJoinRepeatedRequests() {
+    @Test func packetRoomNoiseAfterLoudSpeechDoesNotJoinRepeatedRequests() async {
         // A steady room can sit above the original gate for the entire
         // pause. Include short ticks in the room and a real one-second breath.
         let voice=level(48000,6000)
@@ -747,6 +749,8 @@ import AssistantControl
             #expect(fixture.starts==2)
             #expect(fixture.pauses==[92000,212000])
             #expect(fixture.voice.activity.idle)
+            // Each packetization still delivers its entire backlog in one actor turn.
+            await Task.yield()
         }
     }
     @Test func packetShortCommandRearmsAfterRaisedNoiseAndThenQuietSpeech() {
@@ -790,7 +794,7 @@ import AssistantControl
         #expect(holds==[true,false] && visible.isEmpty)
         voice.stop()
     }
-    @Test func packetBreathAndPauseBoundariesSurviveResamplingAndBacklog() {
+    @Test func packetBreathAndPauseBoundariesSurviveResamplingAndBacklog() async {
         // 100 ms speech, 180 ms breath, 60 ms speech and 295 ms quiet.
         // The next request begins inside the same input packet as the pause.
         let expected=level(1600)+level(2880,0)+level(960)+level(4720,0)+level(1920)+level(4720,0)
@@ -804,6 +808,7 @@ import AssistantControl
                 #expect(fixture.starts==2)
                 #expect(fixture.pauses==[10160,16800])
                 #expect(fixture.voice.activity.idle)
+                await Task.yield()
             }
         }
     }
@@ -1135,7 +1140,7 @@ import AssistantControl
         #expect(session.queuedSpeech.isEmpty && !session.busy)
     }
 
-    @Test func twoHoursOfMeterTicks() {
+    @Test @concurrent nonisolated func twoHoursOfMeterTicks() async {
         // Exactly 720 turns of ten seconds on the sample clock. No wall-clock wait.
         var commits = 0
         for i in 0..<720 {
@@ -1148,7 +1153,7 @@ import AssistantControl
         #expect(commits == 720)
     }
 
-    @Test func silentFirstChannelAndContinuousInput() throws {
+    @Test @concurrent nonisolated func silentFirstChannelAndContinuousInput() async throws {
         let sample = VoiceSample(rate:24000)
         sample.useRollingBuffer()
         let format = try #require(AVAudioFormat(standardFormatWithSampleRate:24000,channels:2))

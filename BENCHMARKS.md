@@ -2,7 +2,7 @@
 
 17 December 2026 · Apple M4 Pro · 48 GiB unified memory · macOS 26.6 (25G72)
 
-**How long until the first click?** In a simulated two-step task, local Qwen took a median **75 ms** to press Next across five fresh launches. In an earlier separate Codex check, GPT-6.1 Terra took **2,054 ms** in one run. Both reached Finish. These timings start with the task in hand. They exclude speaking and transcription.
+**How long until the first click?** In a simulated two-step task, local Qwen took a median **75 ms** to press Next. We launched the app five times and warmed the planner before timing each task. In an earlier separate Codex check, GPT-6.1 Terra took **2,054 ms** in one run. Both reached Finish. These timings start with the task in hand. They exclude speaking and transcription.
 
 ## From a request to an action
 
@@ -17,6 +17,14 @@ There are two different waits in these numbers. The **2,054 ms** above came from
 | Same pictures with Freefall and Codex | 3,698 ms | First parsable click command in 6 trials |
 
 The window jobs used disposable test apps and required the correct final count. The picture tests used the same warmed Codex model in both apps. Both adapters found the right target six times. No clicks were sent to the Mac in those picture tests. The small sample cannot tell us which app is faster in general. **None of these timers include dictation.** The [full comparison and raw runs](docs/codex-and-native.md) explain the setup, misses and limits. The published Preview 1 DMG predates the new named-button path.
+
+### Does a second voice request reload Parakeet?
+
+On this Mac the first load took 625 ms in the development build. Across the next five requests within a minute, median decoder setup was **0.25 ms** with reuse and **639 ms** with a new worker each time. Decoding the complete clips on the warm worker took another **65–208 ms**. Both paths returned the same final text in six of six pairs.
+
+We replayed six public LibriSpeech clips from five recordings, alternating which path went first. Each request got a fresh caption stream. Only the model process could be reused. We also checked worker expiry, cancellation, late cleanup and the first request after expiry. The clips were already in memory. These timings exclude microphone startup, speaking, silence detection, planning and desktop input. In normal use some setup overlaps speech. They do **not** predict a 639 ms improvement after every utterance.
+
+[Paired local timings](benchmarks/held-speech.csv) · [Voice setup](CLOUDY.md#choose-how-cloudy-listens)
 
 ## Local recheck on December 17
 

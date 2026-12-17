@@ -117,7 +117,7 @@ import UniformTypeIdentifiers
         guard !IsSecureEventInputEnabled() else { throw Failure.blocked }
     }
 
-    private static func windows() throws -> [Policy.Window] {
+    private static func windows(for choice: Choice? = nil) throws -> [Policy.Window] {
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                    kCGNullWindowID) as? [[String: Any]] else {
             throw Failure.stale
@@ -127,6 +127,9 @@ import UniformTypeIdentifiers
                   row[kCGWindowIsOnscreen as String] as? Bool == true,
                   let number = row[kCGWindowNumber as String] as? CGWindowID,
                   let pid = row[kCGWindowOwnerPID as String] as? pid_t,
+                  // Validation needs every competing window from the same process
+                  // and every occurrence of the selected ID, even under a different PID.
+                  choice == nil || choice?.id == number || choice?.pid == pid,
                   let box = row[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: box), Policy.valid(bounds) else { return nil }
             return Policy.Window(id: number, pid: pid, bounds: bounds)
@@ -206,11 +209,22 @@ import UniformTypeIdentifiers
     private func validate(_ expected: Policy.Window? = nil) throws -> Policy.Window {
         guard ax != nil else { throw Failure.closed }
         try Self.preflight()
+        #if DEBUG
+        var validation="owner"
+        defer {
+            if let side=WindowWorkspaceAX.fixtureSide,!validation.isEmpty {
+                print("Workspace fixture validation stopped",side,validation)
+            }
+        }
+        #endif
         let app = try Self.application(choice.pid)
         guard (choice.bundle == nil || choice.bundle == app.bundleIdentifier),
               (choice.launched == nil || choice.launched == app.launchDate),
               owner.map({ !$0.isTerminated && $0.isEqual(app) }) ?? true else { throw Failure.stale }
-        let inventory = try Self.windows()
+        let inventory = try Self.windows(for: choice)
+        #if DEBUG
+        validation=inventory.contains(where:{$0.id==choice.id}) ? "geometry" : "window off display"
+        #endif
         guard let window = inventory.first(where: { $0.id == choice.id }), window.pid == choice.pid,
               expected == nil || expected == window else { throw Failure.stale }
         try window.verify(among: inventory)
@@ -223,6 +237,9 @@ import UniformTypeIdentifiers
                                   frontPID: front?.processIdentifier, frontBundle: front?.bundleIdentifier)
         }
         owner = app
+        #if DEBUG
+        validation=""
+        #endif
         return window
     }
 
@@ -321,21 +338,35 @@ import UniformTypeIdentifiers
             return Observation(image:Data(),text:rows.text,size:window.bounds.size,
                                squares:rows.squares,chessTurn:rows.turn,readback:rows.readback)
         }
+        #if DEBUG
+        var readStage="AX preparation"
+        defer {
+            if let side=WindowWorkspaceAX.fixtureSide,!readStage.isEmpty {
+                print("Workspace fixture observation stopped",side,readStage)
+            }
+        }
+        #endif
         async let traversal:Void = ax.prepare(window,firstScan:firstScan)
         let matches = try await Self.shareable().filter { $0.windowID == window.id }
         // Inspect the whole selected AX subtree for private panes both before
         // taking pixels and before returning them to the caller.
         try await traversal
+        #if DEBUG
+        readStage=matches.count==1 ? "source mismatch" : "shareable window absent"
+        #endif
         _ = try validate(window)
         guard matches.count == 1, let source = matches.first, let owner else { throw Failure.stale }
         try Self.verify(source, window: window, app: owner)
+        #if DEBUG
+        readStage="snapshot + AX confirmation"
+        #endif
         // The two AX scans bracket this optional main-window identity. Both
         // require a unique AXWindows match and the same pinned AX object.
         // A verification-only read cannot offer a menu. It still requires
         // the same source, background owner and pinned window on both scans.
         let main = purpose == .pressVerification ? nil : try? mainWindow(window, discovering: true)
         let encode: PictureEncoder?
-        if purpose == .pressVerification || (purpose == .buttonLookup && compactPicture && !choice.appleChess) {
+        if purpose == .pressVerification || (purpose == .buttonLookup && !choice.appleChess) {
             encode=nil
         } else {
             let pixels = try await Self.capture(source,compact:compactPicture || localMatch)
@@ -354,6 +385,9 @@ import UniformTypeIdentifiers
         centers = rows.centers
         gesture?.observe(window,centers:centers,owner:owner)
         actions = 0
+        #if DEBUG
+        readStage=""
+        #endif
         return Observation(image: image.data, text: text, size: image.size, squares: rows.squares,chessTurn:rows.turn,readback:rows.readback)
     }
 

@@ -375,6 +375,37 @@ import Darwin
         throw Failure.ready
     }
 
+    // The real inactive-window driver and its cursor, with both model
+    // adapters replaced by a failing closure. A fallback fails the check.
+    private static func namedButtons(_ child:Child, profile:AgentProfile) async throws {
+        try child.check()
+        let surface=WindowMenuSurface(child.choice)
+        let job=WindowAgent(target:child.choice,surface:surface,provider:"Offline fixture",
+                            profileID:profile.id,external:false,vision:true,limit:3,deadline:.seconds(20))
+        defer {job.stop()}
+        let start=ContinuousClock.now
+        func elapsed()->Int {Int(start.duration(to:.now)/Duration.milliseconds(1))}
+        var acknowledged=[Int]()
+        surface.onAcknowledged={acknowledged.append(elapsed())}
+        let label=profile.id==AgentProfile.codex.id ? "codex" : "local"
+        WindowWorkspaceAX.$fixtureSide.withValue(child.side+"-named") {
+            job.run("Please press Increment then click Increment") { _,_,_ in
+                throw Failure.evidence // No network, credentials, model or private desktop.
+            }
+        }
+        await job.waitUntilDone()
+        let total=elapsed()
+        try child.check()
+        print("Workspace buttons",child.side,label,"accepted-ms",acknowledged,"verified-ms",total,
+              "attempts",job.calls,"steps",job.steps,"complete",job.complete)
+        guard job.complete,job.calls==0,job.steps==2,acknowledged.count==2 else {throw Failure.evidence}
+        let confirmation=WindowWorkspace(child.choice)
+        defer {confirmation.close()}
+        let frame=try await confirmation.readWindow()
+        _=try Controls(frame.text,count:4,value:child.side+" sky")
+        try child.check()
+    }
+
     private static func direct(_ child: Child) async throws {
         let batch = WindowBatch(surface: Surface(child, start: 0), limit: 2, duration: .seconds(15))
         defer { batch.close() }
@@ -787,6 +818,20 @@ import Darwin
             try await mcp(children, folder: folder, base: base)
             try watch.check()
             print("Workspace fixture PASS",children.count,"MCP sessions, all counts 2,",watch.activity)
+            if CommandLine.arguments.contains("--named-buttons") {
+                stage = "named buttons"
+                guard !CommandLine.arguments.contains("--combined-client"),
+                      !CommandLine.arguments.contains("--background-menu"),
+                      !CommandLine.arguments.contains("--with-local-planner") else {throw Failure.preflight}
+                try await withThrowingTaskGroup(of:Void.self) { group in
+                    for (i,child) in children.enumerated() {
+                        group.addTask { try await namedButtons(child,profile:i.isMultiple(of:2) ? .codex:.onDevice) }
+                    }
+                    try await group.waitForAll()
+                }
+                try watch.check()
+                print("Workspace fixture PASS",children.count,"verified two-press sequences, all counts 4,",watch.activity)
+            }
             if CommandLine.arguments.contains("--background-menu") {
                 stage = "background-menu"
                 try await menu(blue, unchanged: gold)

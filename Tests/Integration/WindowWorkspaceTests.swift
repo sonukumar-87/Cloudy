@@ -515,7 +515,7 @@ struct WindowWorkspaceTests {
         #expect(throws: Failure.stale) { try rows.verify(1, .press, fresh: [second, first]) }
     }
 
-    @MainActor @Test func unreportedAndDuplicateEntriesAreNeverActionable() throws {
+    @Test @concurrent nonisolated func unreportedAndDuplicateEntriesAreNeverActionable() async throws {
         var refs = Rows()
         var long = button
         long.title = String(repeating: "a", count: 160)
@@ -526,7 +526,9 @@ struct WindowWorkspaceTests {
         #expect(shown < list.count)
         #expect(refs.centers.count == shown && refs.centers[shown + 1] == nil)
         #expect(throws: Failure.stale) { try refs.lookup(shown, .press) }
-        try WindowActionReceipt.$current.withValue(WindowActionReceipt.Progress()) { () throws -> Void in
+        // Only the press counters belong on the main actor. The 512-row scan is pure.
+        let progress = await MainActor.run { WindowActionReceipt.Progress() }
+        try WindowActionReceipt.$current.withValue(progress) { () throws -> Void in
             let published=try refs.lookup(shown, .press)
             let verified=try refs.verify(shown, .press, fresh: list)
             #expect(published.identity == shown - 1)

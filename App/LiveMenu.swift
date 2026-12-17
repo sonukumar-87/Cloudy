@@ -283,7 +283,11 @@ enum LiveMenu {
     /// Reuse the request grammar only to recognize the *same*, unambiguous
     /// command in a trusted app. Partial labels and synonyms from ranking
     /// are never sufficient to choose or dispatch a menu on their own.
-    static func indices(of action:NativeShortcut,in items:[Item],pid:pid_t)->[Int] {
+    static func indices(of action:NativeShortcut,in items:[Item],pid:pid_t,scoped:Bool=false)->[Int] {
+        // Unscoped menu discovery also runs in non-browsers. A Reload
+        // command there can replace a document or reload a project.
+        if action == .reload && !scoped {return []}
+        if case .pageScroll=action {return []}
         var matches=[Int]()
         for (index,item) in items.enumerated() where item.pid == pid && item.offered {
             let label=item.label.trimmingCharacters(in:.init(charactersIn:".… "))
@@ -292,12 +296,15 @@ enum LiveMenu {
                   let resolved=menuTitle[label.lowercased()] ?? NativeShortcut.parse(words),
                   resolved==action || (resolved == .find && [.findPage,.findDocument].contains(action))
             else {continue}
+            if action == .reload {
+                guard item.path.count==2,item.path.first=="View",item.label==label else {continue}
+            }
             matches.append(index)
         }
         return matches
     }
-    static func index(of action:NativeShortcut,in items:[Item],pid:pid_t)->Int? {
-        let matches=indices(of:action,in:items,pid:pid)
+    static func index(of action:NativeShortcut,in items:[Item],pid:pid_t,scoped:Bool=false)->Int? {
+        let matches=indices(of:action,in:items,pid:pid,scoped:scoped)
         return matches.count==1 ? matches.first:nil
     }
 
@@ -313,6 +320,8 @@ enum LiveMenu {
             if words.starts(with:scope) {words.removeFirst(scope.count)}
             else if words.suffix(scope.count).elementsEqual(scope) {words.removeLast(scope.count)}
         }
+        // A literal menu title must not bypass the typed recipient check.
+        if !lookup,let action=NativeShortcut.parse(words),action.key==nil {return nil}
         var branch:String?
         if words.last=="menu",let from=words.lastIndex(of:"from"),from>0 {
             var menu=Array(words[(from+1)...].dropLast())
@@ -439,8 +448,8 @@ extension LiveMenu {
         // it twice only helps when a time limit actually interrupted the scan.
         var timedOut = false
         func defaultAvailable(_ action:NativeShortcut,pid:pid_t)->Bool {
-            guard complete,indices(of:action,in:items,pid:pid).isEmpty,
-                  let chord=Binding(["right_bracket":"]","left_bracket":"[","equal":"=","minus":"-"][action.key] ?? action.key,modifiers:action.usesShift ? 1:0) else {return false}
+            guard complete,let key=action.key,indices(of:action,in:items,pid:pid).isEmpty,
+                  let chord=Binding(["right_bracket":"]","left_bracket":"[","equal":"=","minus":"-"][key] ?? key,modifiers:action.usesShift ? 1:0) else {return false}
             return !bindings.contains(where:chord.conflicts)
         }
     }
@@ -677,8 +686,12 @@ extension LiveMenu {
         mutating func matches(_ command:DesktopCommand,action:NativeShortcut,menus:[Item],
                               offered:[Item],pid:pid_t)->Bool {
             if command.kind == .release {held.removeAll();return false}
+            if case .pageScroll(let page)=action {
+                guard command.kind == .scroll,let dy=command.numbers.first else {return false}
+                return page.direction == .up ? dy>0:dy<0
+            }
             if let n=command.options["menu"].flatMap(Int.init) {
-                return held.isEmpty && LiveMenu.index(of:action,in:offered,pid:pid)==n-1
+                return held.isEmpty && LiveMenu.index(of:action,in:offered,pid:pid,scoped:true)==n-1
             }
             guard command.kind == .press || command.kind == .hold,
                   command.options["element"]==nil else {return false}
@@ -689,7 +702,7 @@ extension LiveMenu {
                     held.insert(["cmd":"command","ctrl":"control"][bare] ?? bare)
                 }
             }
-            if let i=LiveMenu.index(of:action,in:menus,pid:pid),let binding=menus[i].binding,
+            if let i=LiveMenu.index(of:action,in:menus,pid:pid,scoped:true),let binding=menus[i].binding,
                held==Set(binding.names),(binding.key==key || binding.keyName==key) {return true}
             if key=="tab" {
                 if action == .nextTab && held==["control"] {return true}

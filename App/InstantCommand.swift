@@ -162,6 +162,7 @@ enum InstantCommand:Equatable {
             let result = try await NSWorkspace.shared.openApplication(at:app,configuration:.init())
             guard result.bundleIdentifier == id,!result.isTerminated else {throw AgentFailure.inactive}
             return .init("Opened "+name,chromePID:id == "com.google.Chrome" ? result.processIdentifier : nil)
+        case .again:throw AgentFailure.blocked
         default:break
         }
         let app:NSRunningApplication
@@ -171,7 +172,7 @@ enum InstantCommand:Equatable {
                 focused:AgentCapture.foreground,
                 running:{NSRunningApplication.runningApplications(withBundleIdentifier:$0.rawValue)})
         } else {app=try AgentCapture.foreground()}
-        guard let id = app.bundleIdentifier,Self.allowed(id),let lines else {throw AgentFailure.blocked}
+        guard let id = app.bundleIdentifier,Self.allowed(id) else {throw AgentFailure.blocked}
         let pid=app.processIdentifier
         @MainActor func validateRecipient() throws {
             try Task.checkCancellation()
@@ -185,7 +186,13 @@ enum InstantCommand:Equatable {
         var observed:LiveMenu.Item?
         var tabCheck:(NativeShortcut,BrowserTabState)?
         var directMenu=false
-        if case .shortcut(let shortcut,_) = self {
+        if case .shortcut(let shortcut,_) = self,case .pageScroll=shortcut {
+            guard let mouse=CGEvent(source:nil)?.location else {throw Fallback.needsAgent}
+            let target=try await shortcut.target(pid:pid,bundleID:id,pointer:mouse)
+            if let repeatingTarget,target != repeatingTarget {throw AgentFailure.stale}
+            lease=target
+            point=mouse
+        } else if case .shortcut(let shortcut,_) = self {
             let narrow = id=="com.google.Chrome" && !LiveMenu.tabBranches(for:shortcut).isEmpty
             async let matching=narrow ? LiveMenu.tabCommand(shortcut,pid:pid) : nil
             async let before=BrowserTabState.relevant(shortcut) ? BrowserTabState.read(pid:pid,budget:.milliseconds(105)) : nil
@@ -222,17 +229,23 @@ enum InstantCommand:Equatable {
         let bounds = CGDisplayBounds(screen)
         let space = PictureSpace(displayID:screen,bounds:bounds,size:bounds.size)
         let start = space.picture(point)
-        var parser = CommandStream()
-        try parser.append(lines)
-        let commands = try parser.finish(size:space.size,pointer:start)
+        var commands=[DesktopCommand]()
+        if observed==nil {
+            let recipe:String?
+            if case .shortcut(.pageScroll(let page),_)=self,let window=lease?.bounds {
+                recipe=page.lines(window:window,display:bounds,pointer:point)
+            } else {recipe=lines}
+            guard let recipe else {throw Fallback.needsAgent}
+            commands=try CommandParser.parse(recipe,size:space.size,pointer:start)
+        }
         let validate:@MainActor ()throws->Void = {
             try validateRecipient()
             if let lease,try WindowReader.lease(pid:lease.pid) != lease {throw AgentFailure.stale}
         }
         let device = DesktopInput(space:space,pointer:start,motion:"Balanced",keyDelay:0,pressMS:15,symbolic:false,guardTarget:validate,cursor:{_,_,_ in})
         defer {device.stop()}
-        if observed==nil,case .shortcut(let request,_)=self,
-           !device.supportsMenuKey(request.key,virtualKey:nil,shift:request.usesShift) {
+        if observed==nil,case .shortcut(let request,_)=self,let key=request.key,
+           !device.supportsMenuKey(key,virtualKey:nil,shift:request.usesShift) {
             throw Fallback.needsAgent
         }
         try device.start()

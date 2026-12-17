@@ -36,7 +36,10 @@ import QuartzCore
         self.driver=WindowWorkspace(target,gesture:WindowGesture())
     }
     private var firstRead=true
-    func focusSearch(_ request:String) {goal=request}
+    private var nextButton:String?
+    private(set) var usedNativeLookup=false
+    func focusSearch(_ request:String) {goal=request;nextButton=nil}
+    func lookForButton(_ title:String?) {nextButton=title}
     func computerThinking() async throws ->Bool {try await driver.computerThinking()}
     var usesCompactPictures:Bool {driver.compactPicture}
     func compactPictures() {driver.compactPicture=true}
@@ -56,14 +59,23 @@ import QuartzCore
     func readWindow() async throws -> WindowSample {
         offered=[]
         preparedMenu=nil
+        usedNativeLookup=false
+        let title=nextButton
+        nextButton=nil
         if playing || windowOnly {return try await driver.readWindow()}
         let terms=goal
-        let native=firstRead && driver.compactPicture && !target.appleChess && LocalWindowPlanner.canLookUpButton(terms)
+        let lookupGoal=title.map {"Press "+$0} ?? terms
+        let native = !target.appleChess && (title != nil ||
+            (firstRead && driver.compactPicture && LocalWindowPlanner.canLookUpButton(terms)))
         firstRead=false
         if native {
-            let lookup=try await read(terms:terms,native:true)
+            var lookup=try await read(terms:terms,native:true)
             if terms==goal,lookup.squares.isEmpty,
-               LocalWindowPlanner.hasUniqueButton(goal:terms,rows:lookup.text) {return lookup}
+               lookup.readback.complete,lookup.chessTurn==nil,
+               lookup.confirmButton(lookupGoal) {
+                usedNativeLookup=true
+                return lookup
+            }
             offered=[]
             preparedMenu=nil
         }

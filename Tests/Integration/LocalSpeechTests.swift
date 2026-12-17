@@ -6,6 +6,10 @@ import Synchronization
 import Testing
 @testable import DesktopAssistant
 
+// These fixtures launch the same local speech worker and use the same
+// system recognition resources. Keep their deadlines independent. The
+// concurrent input, cancellation and back-to-back turns inside tests remain.
+@Suite(.serialized)
 @MainActor struct LocalSpeechTests {
     nonisolated private static var root:URL {URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()}
 
@@ -443,7 +447,7 @@ import Testing
         #expect(misses==[audio.end] && output.isEmpty)
     }
 
-    @Test func wrappedPCMIsBoundedAndFinalizedAudioIsInaccessible() {
+    @Test @concurrent nonisolated func wrappedPCMIsBoundedAndFinalizedAudioIsInaccessible() async {
         var audio=CaptionAudio()
         let block=Array(repeating:Int16(18),count:16000)
         for _ in 0..<15 {audio.append(block)}
@@ -493,14 +497,14 @@ import Testing
             guard let pcm else {return ""}
             return pcm.last == 0 ? "…" : "Open"
         })
-        let input=VoiceSample(rate:16000)
         let caption=VoiceCaption(engine:.parakeet,injected:decoder)
         let session=VoiceSession()
         var words=[String](),holds=[Bool]()
         session.personalSpeech={_ in false}
         session.onWords={_,text in words.append(text)}
         session.holdChanged={holds.append($0)}
-        session.start(sample:input,prepared:caption,permitted:{true})
+        // send() supplies every packet directly. An empty capture source would time out.
+        session.attachDecoder(caption)
         defer {session.stop()}
         func send(_ data:Data) {
             session.consumeSpeech(data,rate:16000,submit:{caption.feed($0,rate:16000)},
@@ -621,6 +625,71 @@ import Testing
         let estimate=try #require(observe(end-160..<end).first)
         #expect(estimate>0.001 && estimate<reference*0.316)
         #expect(observe(end..<end+16000).isEmpty)
+    }
+
+    @Test func heldDecoderRetiresOnlyAfterACompleteDrain() async throws {
+        var parked=0,closed=0
+        func stream()->LocalCaptionStream {
+            LocalCaptionStream(decode:{_ in ""},shutdown:{closed+=1},park:{parked+=1})
+        }
+        let interrupted=stream()
+        interrupted.prepare()
+        interrupted.finishHeld()
+        interrupted.stop()
+        #expect(parked==0 && closed==1)
+        let clean=stream()
+        clean.prepare()
+        try await clean.drain()
+        clean.finishHeld()
+        // Release, cancellation and a late callback on the old session
+        // cannot retire or check out the same worker twice.
+        clean.stop()
+        clean.prepare()
+        clean.finishHeld()
+        clean.stop()
+        #expect(parked==1 && closed==1)
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
+                   FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)))
+    func consecutiveRecordedHoldsReuseOnlyTheDecoder() async throws {
+        let root=Self.root.appendingPathComponent("Build/LocalSpeech")
+        let pool=SpeechStandby(directory:root)
+        defer {pool.discard()}
+        var sessions=[VoiceSession]()
+        var previous=[String]()
+        defer {for session in sessions {session.stop()}}
+        for id in ["237-134500-0020","1089-134691-0000","237-134500-0020"] {
+            let source=try publicBuffer(id)
+            let stream=pool.open()
+            #expect(!pool.hasIdleWorker)
+            let caption=VoiceCaption(engine:.parakeet,injected:stream)
+            let session=VoiceSession(), input=VoiceSample(rate:16000)
+            session.start(sample:input,prepared:caption,permitted:{true})
+            // Cleanup of the last owner must not stop an active new user.
+            sessions.last?.stop()
+            sessions.append(session)
+            var cuts=[Int](),words=[String]()
+            caption.update={text,final,_,end in
+                guard final,let end else {return}
+                cuts.append(end);words.append(text)
+            }
+            input.append(source)
+            try await session.drainHeldSpeech(stopInput:{})
+            #expect(!words.isEmpty && pool.hasIdleWorker)
+            #expect(pool.launches==1)
+            if id=="237-134500-0020" {
+                #expect(cuts==[18640,31200])
+                if previous.isEmpty {previous=words}
+                else {#expect(previous==words)}
+            } else {#expect(!words.contains(where:previous.contains))}
+        }
+        let stale=pool.open()
+        stale.prepare()
+        try await stale.drain()
+        pool.discard()
+        stale.finishHeld()
+        #expect(!pool.hasIdleWorker)
     }
 
     @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
@@ -784,6 +853,70 @@ import Testing
         #expect(cuts==[speech.count*3])
     }
 
+    @Test(arguments:["quiet","stale","resumed","noise","empty"])
+    func keyReleaseReusesOnlyVerifiedEarlyWords(_ tail:String) async throws {
+        // Drive the detector clock directly. At 340 ms the ordinary 400 ms
+        // preview is not due, so only a silent speculative decode can run.
+        let signal=120*16,early=signal+220*16,release=signal+270*16
+        let calls=Mutex([Int]())
+        let decoder=LocalCaptionStream(decode:{pcm in
+            guard let pcm else {return ""}
+            calls.withLock{$0.append(pcm.count/2)}
+            if pcm.count==early*2 {return tail=="empty" ? "…":"Open Notes"}
+            return "Open Calendar"
+        })
+        let caption=VoiceCaption(engine:.parakeet,injected:decoder)
+        defer {caption.stop()}
+        var words=[String](),ends=[Int]()
+        caption.inSpeech={_,_ in true}
+        caption.update={line,final,_,end in
+            #expect(final)
+            words.append(line)
+            if let end {ends.append(end)}
+        }
+        caption.start()
+        try await decoder.drain()
+        caption.beganSpeech(at:0)
+        _=caption.feed(Data(count:early*2),rate:16000)
+        caption.recoverFinal(signalEnd:signal)
+        try await decoder.drain()
+        try #require(calls.withLock{$0} == [early])
+        #expect(words.isEmpty)
+
+        var extra=Data(count:(release-early)*2)
+        if tail=="noise" {extra[extra.count-1]=0x7f} // One spike missed by the gate.
+        _=caption.feed(extra,rate:16000)
+        if tail != "stale" {caption.recoverFinal(signalEnd:tail=="resumed" ? release:signal)}
+        try await caption.releaseKey()
+        try await caption.releaseKey()
+        #expect(calls.withLock{$0} == (tail=="quiet" ? [early]:[early,release]))
+        #expect(words == (tail=="quiet" ? ["Open Notes"]:["Open Calendar"]))
+        #expect(ends == [release])
+    }
+
+    @Test(arguments:[0,160])
+    func sameBufferPreviewRequiresTheSameSignalEnd(_ revision:Int) async throws {
+        let calls=Mutex(0)
+        let decoder=LocalCaptionStream(decode:{pcm in
+            if pcm != nil {calls.withLock{$0+=1}}
+            return "Open Notes"
+        })
+        defer {decoder.stop()}
+        var audio=CaptionAudio()
+        let signal=8000
+        audio.append(Array(repeating:0,count:signal+220*16))
+        decoder.prepare()
+        try await decoder.drain()
+        decoder.begin(0)
+        decoder.advance(&audio,signalEnd:signal)
+        try await decoder.drain()
+        try #require(calls.withLock{$0}==1)
+        decoder.advance(&audio,signalEnd:signal+revision,final:true)
+        try await decoder.drain()
+        #expect(calls.withLock{$0} == (revision==0 ? 1:2))
+        #expect(audio.through==audio.end)
+    }
+
     @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
                    FileManager.default.fileExists(atPath:Self.root.appendingPathComponent("Build/LocalSpeech/start").path)))
     func publicRecordingReusesOnlyCompleteSpeech() async throws {
@@ -913,6 +1046,11 @@ import Testing
                 session.consumeSpeech(block,rate:16000,submit:{caption.feed($0,rate:16000)},
                                       finalize:{caption.finalizePause(signalEnd:session.activity.signalEnd)})
                 caption.recoverFinal(signalEnd:session.activity.signalEnd)
+                // Keep the first cut queued through a full 14-second ring wrap.
+                // Then yield once per sample-clock second of the remaining silence.
+                if i>=speech.count+15*VoiceExcerpt.rate,i.isMultiple(of:VoiceExcerpt.rate),session.activity.idle {
+                    await Task.yield()
+                }
             }
             try await decoder.drain()
             await session.waitForCaptions()

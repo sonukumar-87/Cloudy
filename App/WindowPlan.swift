@@ -54,11 +54,17 @@ struct WindowReadback: Sendable {
         var value:String?
         var number:Double?
         var group:Int?             // siblings within this observation only
+        var bounds:CGRect?         // Global AX points. Never use image pixels for this test.
+        // A hidden control loses its row number. This process-local hint
+        // can veto a stale destination when it returns. A hash collision
+        // can only postpone a press, never identify or authorize one.
+        var buttonHash:Int?
     }
     var controls=[Int:Control]()  // keyed by the currently actionable row
     var complete=false
     var menus=[Int:String]()
     var checked=Set<String>()
+    var windowBounds:CGRect?
 
     // Only an independently verified shortcut can dispense with a fresh
     // menu checkmark. Acknowledgement alone never proves its effect.
@@ -100,11 +106,7 @@ struct WindowReadback: Sendable {
                     // A live elapsed time or unread count can be part of
                     // the button title. A digit change alone is insufficient.
                     if !after.label.isEmpty && Self.words(before.label) != Self.words(after.label) {return true}
-                    guard presses.count==1,let delta=Self.step(before.label),
-                          let old=counter(for:before),let new=next.counter(for:after),
-                          old.id==new.id,old.name==new.name else {return false}
-                    let expected=old.value.addingReportingOverflow(delta)
-                    return !expected.overflow && expected.partialValue==new.value
+                    return presses.count==1 && expectedStep(for:before)?.confirmed(in:next)==true
                 }
                 // A navigation can replace a whole page. Dropping a single
                 // target, clipping the list or re-numbering it is insufficient.
@@ -135,6 +137,31 @@ struct WindowReadback: Sendable {
 
     private static func words(_ label:String)->[Substring] {
         label.lowercased().split { !$0.isLetter }
+    }
+
+    // A page can report a temporary title change and then roll back. Carry
+    // only the expected counter state across the repaint, never the old view.
+    struct ExpectedStep:Sendable {
+        let buttonID:Int
+        let action:String
+        let counterID:Int
+        let unit:String
+        let value:Int
+
+        func confirmed(in readback:WindowReadback)->Bool {
+            guard let button=readback.controls.values.first(where:{$0.id==buttonID && $0.role=="AXButton"}),
+                  button.enabled,button.label.lowercased()==action,
+                  let current=readback.counter(for:button) else {return false}
+            return current.id==counterID && current.name==unit && current.value==value
+        }
+    }
+
+    func expectedStep(for button:Control)->ExpectedStep? {
+        guard let delta=Self.step(button.label),let old=counter(for:button) else {return nil}
+        let expected=old.value.addingReportingOverflow(delta)
+        guard !expected.overflow else {return nil}
+        return ExpectedStep(buttonID:button.id,action:button.label.lowercased(),
+                            counterID:old.id,unit:old.name,value:expected.partialValue)
     }
 
     // Only an explicit numeric step has a predictable sibling result. Bind
@@ -181,6 +208,14 @@ struct WindowSample: Sendable {
     var squares:[Int:String] = [:]
     var chessTurn:ChessTurn?
     var readback=WindowReadback()
+    // Only reuse a literal-row check within the same immutable text snapshot.
+    // Binding still checks the current typed control, clipping and exposure.
+    private(set) var uniqueButtonGoal:String? = nil
+    mutating func confirmButton(_ goal:String) -> Bool {
+        guard LocalWindowPlanner.hasUniqueButton(goal:goal,rows:text) else {return false}
+        uniqueButtonGoal=goal
+        return true
+    }
 
     /// Row numbers change when Chess replaces a virtual button. Verify the
     /// piece and both coordinates, even when the reply is already visible.
@@ -492,6 +527,8 @@ struct WindowActionReceipt:Encodable,Sendable {
     func menuPlan(for request:String)->String? {(surface as? WindowMenuSurface)?.menuPlan(for:request)}
     func rankMenus(for request:String) {(surface as? WindowMenuSurface)?.focusSearch(request)}
     var compactPictures:Bool {surface.usesCompactPictures}
+    var needsFullPicture:Bool {compactPictures || (surface as? WindowMenuSurface)?.usedNativeLookup==true}
+    func lookForButton(_ title:String?) {(surface as? WindowMenuSurface)?.lookForButton(title)}
     func startLocalMatch() {(surface as? WindowMenuSurface)?.startLocalMatch()}
     func opponentStillPlaying() async throws -> Bool {
         try check()
@@ -564,7 +601,7 @@ struct WindowActionReceipt:Encodable,Sendable {
         if !now.verificationOnly {current=now}
         return now
     }
-    func apply(_ actions:[WindowOperation],snapshot:UUID,exposedRows:Set<Int>?=nil,directPress:Bool=false,
+    func apply(_ actions:[WindowOperation],snapshot:UUID,exposedRows:Set<Int>?=nil,directPress:Bool=false,earlyRead:Bool=false,
                beforeAction:() async throws -> Void = {},valid:()->Bool = {true}) async throws -> View {
         func currentRevision() throws {
             try check()
@@ -680,7 +717,7 @@ struct WindowActionReceipt:Encodable,Sendable {
             }
             // Give local AX controls an early chance to confirm. A slow
             // paint gets another observation without repeating input.
-            let quick = compactPictures && !move
+            let quick = (compactPictures || earlyRead) && !move
             try await Task.sleep(for:.milliseconds(quick ? 16:75))
             try currentRevision()
             result=try await sample()

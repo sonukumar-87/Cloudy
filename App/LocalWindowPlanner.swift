@@ -21,10 +21,105 @@ struct LocalWindowPlanner {
     let instructions:String
     let input:String
 
+    static func literalPunctuation(_ request:String) -> Bool {
+        !request.contains("?") && !request.contains("…") && !request.contains("..")
+    }
+
+    // A trailing ellipsis denotes another command in many Mac menus.
+    // Treat either variant as a potential collision, never as a match.
+    static func buttonName(_ text:String) -> String {
+        var label=Target.name(text)
+        if label.hasSuffix("...") {label=String(label.dropLast(3)).trimmingCharacters(in:.whitespaces)}
+        return label
+    }
+
     static func canLookUpButton(_ request:String)->Bool {
-        guard case .press(let label)?=Target(request) else {return false}
+        guard literalPunctuation(request),case .press(let label)?=Target(request) else {return false}
         let text=request.trimmingCharacters(in:.whitespaces).lowercased()
         return !label.isEmpty && ["press ","click ","tap "].contains(where:{text==$0+label})
+    }
+
+    /// Resolve explicit presses from the current Accessibility tree, independently
+    /// of the hosted planner. Bind exactly one row at a time. A later page may
+    /// reuse the same row number for an entirely different button.
+    struct BoundPress {
+        let response:String
+        let expectedStep:WindowReadback.ExpectedStep?
+        let nextTitle:String?
+        // Keep identities only for potential old destinations. A suspended
+        // sequence must not retain a prior screen image or text fields.
+        let priorDestinations:[(id:Int,hash:Int?,label:String,enabled:Bool)]
+
+        /// A first repaint can disable the old navigation button without
+        /// replacing the old page. A changed counter beside a stable button
+        /// is a different case. The goal may intentionally repeat a press.
+        func mayStillBeOldPage(after:WindowReadback) -> Bool {
+            guard !priorDestinations.isEmpty else {return false}
+            // A re-enabled Next button can also mean loading failed. Only
+            // the matching sibling counter can prove this was a real step.
+            if expectedStep?.confirmed(in:after)==true {return false}
+            return after.controls.values.contains { new in
+                guard new.role=="AXButton" else {return false}
+                return priorDestinations.contains { old in
+                    let returned=old.hash != nil && old.hash==new.buttonHash
+                    return (old.id==new.id || returned) && old.label==new.label && old.enabled==new.enabled
+                }
+            }
+        }
+        var isLast:Bool {nextTitle==nil}
+    }
+
+    // Parse the entire request before considering the first press. Later
+    // titles are hints for observation, never pre-authorized row numbers.
+    static func pressTitles(_ request:String) -> [String]? {
+        guard literalPunctuation(request),let words=NativeShortcut.words(request),
+              !words.isEmpty,words.last != "then" else {return nil}
+        let clauses=words.split(separator:"then",omittingEmptySubsequences:false)
+        var titles=[String]()
+        for (i,clause) in clauses.enumerated() {
+            var part=clause
+            if i+1<clauses.count && part.last=="and" {part=part.dropLast()}
+            let title=part.dropFirst().joined(separator:" ")
+            guard canLookUpButton(part.joined(separator:" ")),
+                  !WindowWorkspacePolicy.restrictedControl(title) else {return nil}
+            titles.append(title)
+        }
+        return titles
+    }
+    static func bindPress(_ request:String, to sample:WindowSample, exposed:String,
+                          verified:Int) -> BoundPress? {
+        guard let titles=pressTitles(request) else {return nil}
+        return bindPress(titles:titles,to:sample,exposed:exposed,verified:verified)
+    }
+    static func bindPress(titles:[String], to sample:WindowSample, exposed:String,
+                          verified:Int) -> BoundPress? {
+        guard sample.readback.complete,sample.squares.isEmpty,sample.chessTurn==nil,
+              titles.indices.contains(verified) else {return nil}
+        let target=titles[verified]
+        // Require both an exact typed control and its complete, exposed press
+        // row. Text from OCR or a newly truncated window cannot create a target.
+        let matches=sample.readback.controls.filter { buttonName($0.value.label)==target }
+        guard matches.count==1,let (index,control)=matches.first,control.enabled,
+              control.role=="AXButton",control.value==nil,control.label.lowercased()==target,
+              control.label.count<180,!control.label.hasSuffix("..."),
+              !control.label.contains("[redacted]"),LogRedactor.clean(control.label)==control.label else {return nil}
+        if let bounds=control.bounds {
+            let window=sample.readback.windowBounds ?? CGRect(origin:.zero,size:sample.size)
+            guard WindowWorkspacePolicy.valid(bounds),window.contains(bounds) else {return nil}
+        }
+        let line="[#\(index)] AXButton \(WindowWorkspacePolicy.quoted(control.label)) (press)"
+        guard exposed.split(separator:"\n").contains(where:{$0==line}),
+              sample.uniqueButtonGoal=="Press "+target || hasUniqueButton(goal:"Press "+target,rows:sample.text) else {return nil}
+        let next=titles.dropFirst(verified+1).first
+        var old=[(id:Int,hash:Int?,label:String,enabled:Bool)]()
+        if let next,next != target {
+            for item in sample.readback.controls.values where item.role=="AXButton" && buttonName(item.label)==next {
+                old.append((item.id,item.buttonHash,item.label,item.enabled))
+            }
+        }
+        return BoundPress(response:#"{"actions":[{"type":"press","index":\#(index)}]}"#,
+                          expectedStep:old.isEmpty ? nil:sample.readback.expectedStep(for:control),
+                          nextTitle:next,priorDestinations:old)
     }
 
     static func hasUniqueButton(goal:String,rows:String)->Bool {

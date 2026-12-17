@@ -457,7 +457,9 @@ private struct WindowAgentRow:View {
     private var codexSelection: Binding<String?> {
         Binding(get: { codexModel }, set: { model in
             guard canChangeCodex, model != codexModel else { return }
-            if let model, codexModels?.choices.contains(model) != true { return }
+            if let model {
+                guard codexModels?.choices.contains(model) == true else { return }
+            } else if codexModels?.defaultRejected == true { return }
             codexModel = model
             CodexPlanner.discardIdle()
             session.resetDestination()
@@ -470,19 +472,23 @@ private struct WindowAgentRow:View {
         let choices = codexModels?.choices ?? []
         let loading = !preview && (hub.codexAccess.checking || (hub.codexAccess.ready && codexModels == nil && codexError == nil))
         let missing = codexModel.map { !choices.contains($0) } ?? false
+        let defaultRejected = codexModels?.defaultRejected == true
         let defaultLabel = codexModels?.defaultModel.map { "Account default · " + CodexModels.title($0) } ?? "Account default"
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Codex model").font(.headline)
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }
-                Button { Task {await hub.codexAccess.check()} } label: { Image(systemName: "arrow.clockwise") }
+                Button { Task {await hub.codexAccess.check()} } label: {
+                    if !hub.codexAccess.ready && !loading && !preview { Text("Check again") }
+                    else { Image(systemName: "arrow.clockwise") }
+                }
                     .buttonStyle(SoftButton()).disabled(loading || preview)
                     .accessibilityLabel("Refresh Codex models")
                     .accessibilityIdentifier("agents.codex.refresh")
             }
             Picker("Codex model", selection: codexSelection) {
-                Text(defaultLabel).tag(String?.none)
+                Text(defaultLabel).tag(String?.none).disabled(defaultRejected)
                 ForEach(choices, id: \.self) { model in Text(CodexModels.title(model)).tag(Optional(model)) }
                 if missing, let codexModel {
                     Text(CodexModels.title(codexModel)).tag(Optional(codexModel))
@@ -497,6 +503,8 @@ private struct WindowAgentRow:View {
             }
             if let codexError {
                 hint(codexError)
+            } else if defaultRejected {
+                hint("Codex rejected the account default. Choose another model or refresh the list.")
             } else if let codexModels, codexModels.defaultModel == nil {
                 if let recommended = codexModels.recommended {
                     hint("Codex recommends \(recommended). The account default couldn’t be verified.")
@@ -505,9 +513,19 @@ private struct WindowAgentRow:View {
                 }
             }
             if codexModels != nil && missing {
-                hint("Your saved model isn’t listed. Choose another model or switch to the account default.")
+                hint("Your saved model isn’t listed. It stays selected until you change it.")
             } else if codexModels != nil && choices.isEmpty {
                 hint("Codex didn’t list any models that accept text and images.")
+            }
+            // A model can be listed but rejected at turn time. Keep the
+            // explicit reset available even if the catalog failed to load.
+            if let saved = codexModel, hub.codexAccess.ready, !defaultRejected {
+                Button("Use Account default") {
+                    guard catalogID == hub.codexAccess.catalogID, saved == codexModel else {return}
+                    codexSelection.wrappedValue = nil
+                }
+                .buttonStyle(SoftButton()).disabled(!canChangeCodex)
+                .accessibilityIdentifier("agents.codex.useDefault")
             }
         }
         .task(id:ObjectIdentifier(hub)) {

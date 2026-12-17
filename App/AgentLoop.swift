@@ -526,12 +526,25 @@ extension AgentJournal:AgentHistory {}
                 // Keep the normal parser, policy, live AX recheck and next-frame verification.
                 // A direct press replaces only the model's choice, never the outcome.
                 let button:String? = {
-                    guard exactMenu==nil,let row=localPrompt?.exactButtonRow,
-                          calls==0,revision==version,observingRevision==version,unresolved==nil,
+                    guard exactMenu==nil,calls==0,revision==version,observingRevision==version,unresolved==nil,
                           checkpoint.additions.isEmpty,checkpoint.interruptedContext==nil,
                           !checkpoint.acted,!checkpoint.needsReadback,!checkpoint.partialGoal,
                           frame.recent.isEmpty
                     else {return nil}
+                    let row:Int
+                    if let exact=localPrompt?.exactButtonRow {row=exact}
+                    else {
+                        // Reuse the same literal button resolver for Codex. Its
+                        // local choice prompt and "missing" result never replace
+                        // the full visual request for an ambiguous target.
+                        guard route?.custom == .codex,steps==1,!isRetry,version==0,
+                              !checkpoint.hasProgress,!checkpoint.drew,
+                              let words=NativeShortcut.words(goal),
+                              LocalWindowPlanner.canLookUpButton(words.joined(separator:" ")),
+                              let exact=LocalDesktopPrompt(goal:goal,frame:frame,context:"",
+                                  first:true,snapshot:snapshot).exactButtonRow else {return nil}
+                        row=exact
+                    }
                     let line="press #\(row)\n"
                     guard let batch=try? CommandParser.parse(line,size:space.size,pointer:frame.pointer),
                           AgentPolicy.decision(batch,frame:frame) == .ordinary else {return nil}

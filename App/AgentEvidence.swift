@@ -142,7 +142,7 @@ struct AgentEvidence:Sendable {
         guard let goal,let target,target.role=="AXButton",!target.path.isEmpty,
               target.bounds?.isEmpty==false,target.state.split(separator:",").contains("AXPress"),
               var words=NativeShortcut.words(goal),let verb=words.first,
-              ["open","close","show","hide","toggle","enable","disable","press","click"].contains(verb),
+              ["open","close","show","hide","toggle","enable","disable","press","click","tap"].contains(verb),
               !hasMoreSteps(goal) else {return false}
         words.removeFirst()
         if words.first=="the" {words.removeFirst()}

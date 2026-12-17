@@ -20,7 +20,7 @@ import Observation
         await CodexAvailability.probe().message
     }
 
-    private static let pool = CodexWorkerPool { CodexProcess() }
+    fileprivate static let pool = CodexWorkerPool { CodexProcess() }
     static func discardIdle() { pool.discardIdle() }
     static func prewarm() { pool.prewarm() }
     static func run(_ trial: TextTrial, delta: ComposerSession.Delta?) async throws -> String {
@@ -83,6 +83,20 @@ protocol CodexWorker: Actor {
 }
 
 @MainActor final class CodexWorkerPool {
+    // A login check and any pickers relying on it share this snapshot.
+    // A rejection retires it even if a slower status probe later says ready.
+    @MainActor @Observable final class Login {
+        var failure:CodexLogin?
+    }
+    fileprivate private(set) var login = Login()
+
+    private func rejectLogin(_ reason:CodexLogin) {
+        guard reason != .ready else {return}
+        login.failure = reason
+        login = Login()
+        discardIdle()
+    }
+
     private struct Worker: Sendable {
         let server: any CodexWorker
         let started: Task<Void,Error>
@@ -155,6 +169,9 @@ protocol CodexWorker: Actor {
             return reply
         } catch {
             worker.stop()
+            if version == generation, !Task.isCancelled, case CodexFailure.login(let reason) = error {
+                rejectLogin(reason)
+            }
             throw error
         }
     }
@@ -172,7 +189,11 @@ protocol CodexWorker: Actor {
             }
         }
     }
-    private(set) var result:Result?
+    private let pool:CodexWorkerPool
+    private var checkedLogin:CodexWorkerPool.Login?
+    private var snapshot:Result?
+    init(pool:CodexWorkerPool = CodexPlanner.pool) { self.pool=pool }
+    var result:Result? { checkedLogin?.failure.map(Result.known) ?? snapshot }
     private(set) var checking=false
     private(set) var revision=0
     var ready:Bool { !checking && result == .known(.ready) }
@@ -188,12 +209,17 @@ protocol CodexWorker: Actor {
                _ read:@escaping @MainActor () async -> Result = { await CodexAvailability.probe() }) async {
         guard !Task.isCancelled,!checking, !ifNeeded || !ready else {return}
         checking=true
+        let login=pool.login
         // The bounded check belongs to the hub. Closing the initiating
         // view must not cancel the probe or strand another observer.
         let value=await Task { @MainActor in await read() }.value
         checking=false
-        result=value
+        checkedLogin=login
+        snapshot=value
         revision += 1
+        if login === pool.login, case .known(let state)=value, state == .signedOut || state == .apiKey {
+            pool.discardIdle()
+        }
     }
     struct CatalogID:Equatable {
         let source:ObjectIdentifier
@@ -203,16 +229,17 @@ protocol CodexWorker: Actor {
         ready ? CatalogID(source:ObjectIdentifier(self),revision:revision) : nil
     }
     func loginFailed(_ login:CodexLogin) {
-        guard !checking,login != .ready else {return}
-        result = .known(login)
+        guard !checking,login != .ready,checkedLogin === pool.login else {return}
+        snapshot = .known(login)
+        pool.discardIdle()
     }
 }
 
 enum CodexLogin: String, Sendable {
     case ready = "Ready with ChatGPT"
-    case apiKey = "Codex is using an API key. Sign in with ChatGPT instead."
-    case signedOut = "Sign in to Codex with ChatGPT."
-    case unknown = "Couldn’t verify Codex login. Check the Codex CLI."
+    case apiKey = "Codex is using an API key. Run codex login in Terminal, choose ChatGPT, then click Check again."
+    case signedOut = "Run codex login in Terminal, sign in with ChatGPT, then click Check again in Cloudy."
+    case unknown = "Couldn’t verify ChatGPT sign-in. Run codex login status in Terminal, then click Check again."
 
     // Never surface raw stderr, which can include account details.
     static func parse(_ data: Data, exit: Int32) -> Self {
@@ -228,7 +255,44 @@ enum CodexLogin: String, Sendable {
 }
 
 enum CodexFailure: LocalizedError, Equatable {
-    case missing, launch, timeout, interrupted, incompatible, model, tool, failed, login(CodexLogin)
+    case missing, launch, timeout, interrupted, incompatible, model, accountDefault, tool, failed, login(CodexLogin)
+
+    // Codex can wrap an API error in a JSON-RPC data field or encode the
+    // response body in its message. Only return fixed, local descriptions.
+    fileprivate static func rejection(_ value:Any?, hasOverride:Bool, depth:Int = 0) -> Self {
+        guard depth < 4, let error = value as? [String:Any] else {return .failed}
+        let info = error["codexErrorInfo"]
+        let http = (info as? [String:Any])?["httpConnectionFailed"] as? [String:Any]
+        if info as? String == "unauthorized" || error["status"] as? Int == 401 || http?["httpStatusCode"] as? Int == 401 {
+            return .login(.signedOut)
+        }
+        for field in ["code","type","subreason"] {
+            switch error[field] as? String {
+            case "unauthorized","authentication_error","invalid_authentication","token_expired","invalid_token":
+                return .login(.signedOut)
+            case "model_not_found","invalid_model","model_not_available","unsupported_model",
+                 "model_not_supported","chatgpt_account_model_not_supported":
+                return hasOverride ? .model : .accountDefault
+            default: break
+            }
+        }
+        for key in ["error","data"] {
+            if let nested = error[key] {
+                let issue = rejection(nested,hasOverride:hasOverride,depth:depth+1)
+                if issue != .failed {return issue}
+            }
+        }
+        if let message = error["message"] as? String, message.utf8.count <= 16_384 {
+            if let start = message.firstIndex(of:"{"), let end = message.lastIndex(of:"}"), start < end,
+               let body = try? JSONSerialization.jsonObject(with:Data(message[start...end].utf8)) {
+                return rejection(body,hasOverride:hasOverride,depth:depth+1)
+            }
+            if message.hasSuffix("model is not supported when using Codex with a ChatGPT account.") {
+                return hasOverride ? .model : .accountDefault
+            }
+        }
+        return .failed
+    }
 
     var errorDescription: String? {
         switch self {
@@ -237,7 +301,8 @@ enum CodexFailure: LocalizedError, Equatable {
         case .timeout: "Codex timed out. Try again."
         case .interrupted: "Codex closed before the reply was complete."
         case .incompatible: "This Codex version couldn’t provide an isolated reply."
-        case .model: "Codex couldn’t use the selected model. Check Settings → Agents → Models."
+        case .model: "Codex couldn’t use the saved model. With ChatGPT plan selected, choose Account default or another model in Settings → General → Codex model."
+        case .accountDefault: "Codex couldn’t use the account default. With ChatGPT plan selected, refresh the list in Settings → General → Codex model and choose another model."
         case .tool: "Codex requested a tool. Cloudy stopped the turn."
         case .failed: "Codex couldn’t complete the turn. Check ChatGPT access and usage limits."
         case .login(let login): login.rawValue
@@ -403,9 +468,15 @@ struct CodexExchange {
     private mutating func accept(_ frame: Object) throws -> [Object] {
         if let id = frame["id"] {
             guard frame["method"] == nil else { throw CodexFailure.tool }
-            if pending == 3, model != nil, id as? Int == requestBase + pending, frame["error"] != nil { throw CodexFailure.model }
-            guard id as? Int == requestBase + pending, frame["error"] == nil,
-                  let result = frame["result"] as? Object else { throw CodexFailure.failed }
+            guard id as? Int == requestBase + pending else { throw CodexFailure.failed }
+            if let error = frame["error"] {
+                guard (2...4).contains(pending) else { throw CodexFailure.failed }
+                let issue = CodexFailure.rejection(error,hasOverride:model != nil)
+                if case .login = issue {throw issue}
+                guard pending != 2 else {throw CodexFailure.failed}
+                throw issue
+            }
+            guard let result = frame["result"] as? Object else { throw CodexFailure.failed }
             let requests = try response(result)
             pending += 1
             return requests
@@ -419,8 +490,11 @@ struct CodexExchange {
         if method == "turn/started", turn == nil, let eventTurn { turn = eventTurn }
         guard let turn, eventTurn == turn else { return [] }
         switch method {
-        case "error": throw CodexFailure.failed
+        case "error": throw CodexFailure.rejection(p["error"],hasOverride:model != nil)
         case "turn/completed":
+            if info?["status"] as? String == "failed" {
+                throw CodexFailure.rejection(info?["error"],hasOverride:model != nil)
+            }
             guard pending == 5, info?["status"] as? String == "completed" else { throw CodexFailure.failed }
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ComposerFailure.noOutput }
             // Deltas may be only a prefix. The final message supplies the authoritative text.
@@ -500,6 +574,7 @@ struct CodexExchange {
 struct CodexModels: Sendable {
     var choices: [String] = []
     var defaultModel: String?
+    var defaultRejected = false
     var recommended: String?
 
     /// Format labels only. Keep the exact server ID in preferences and thread/start.
@@ -542,10 +617,13 @@ struct CodexModelDiscovery {
         }
         guard frame["method"] == nil else { throw CodexFailure.tool }
         guard responseID as? Int == id else { throw CodexFailure.failed }
-        if frame["error"] != nil {
+        if let error = frame["error"] {
+            let issue = CodexFailure.rejection(error,hasOverride:false)
+            if case .login = issue {throw issue}
             // A rejected empty thread doesn't invalidate a verified model list.
-            // Keep the default unknown and never surface the server's error text.
+            // Distinguish an explicitly rejected model from an inconclusive probe.
             guard current["method"] as? String == "thread/start" else { throw CodexFailure.failed }
+            models.defaultRejected = issue == .accountDefault
             request = nil
             return nil
         }

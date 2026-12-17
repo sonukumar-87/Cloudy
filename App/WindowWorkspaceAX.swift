@@ -176,7 +176,7 @@ actor WindowWorkspaceAX {
         // Do not let a long list of toggles add an unbounded IPC pass.
         // Missing levels leave those actions unverified.
         let until=ContinuousClock.now.advanced(by:.milliseconds(100))
-        let readback=try published.withLevels { handle in
+        var readback=try published.withLevels { handle in
             guard ContinuousClock.now<until else {return nil}
             let value=try attributes(handle.element,[kAXValueAttribute])[kAXValueAttribute]
             return (value as? NSNumber)?.doubleValue
@@ -206,6 +206,7 @@ actor WindowWorkspaceAX {
             }
         }
         budget.completedScan()
+        readback.windowBounds=window.bounds
         return (text, rows.squares, turn, centers, readback)
     }
 
