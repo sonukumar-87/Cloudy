@@ -5,6 +5,58 @@ import AssistantControl
 @testable import DesktopAssistant
 
 struct NativeShortcutTests {
+    @Test func directBrowserSearchBindsRecipientAndQueryTogether() throws {
+        for host in NativeShortcut.Host.allCases where host.browser {
+            for name in host.names {
+                let phrase="NASA satellite photos"
+                let requests=["Open "+name+" and search "+phrase,
+                              "Open "+name+", search "+phrase,
+                              "Open "+name+", and search "+phrase,
+                              "Cloudy, could you launch "+name+" and then search for "+phrase+"?",
+                              "Search for "+phrase+" in "+name+" please."]
+                for request in requests {
+                    let plan=try #require(BrowserSearch.parse(request),Comment(rawValue:request))
+                    #expect(plan.browser==host && plan.query==phrase && !plan.video)
+                    #expect(InstantCommand.parse(request) == .search(plan))
+                    #expect(plan.url.absoluteString=="https://www.google.com/search?q=NASA%20satellite%20photos")
+                }
+            }
+        }
+        let quoted=try #require(BrowserSearch.parse("Open Chrome and search YouTube for “C++ & stars and planets”"))
+        #expect(quoted.browser == .chrome && quoted.video)
+        #expect(quoted.url.absoluteString=="https://www.youtube.com/results?search_query=C%2B%2B%20%26%20stars%20and%20planets")
+        let clip=try #require(BrowserSearch.parse("Open Chrome and search for NASA on YouTube"))
+        #expect(clip.browser == .chrome && clip.video && clip.query=="NASA")
+        let web=try #require(BrowserSearch.parse("Search the web for weather in Paris"))
+        #expect(web.browser==nil && web.query=="weather in Paris")
+    }
+
+    @Test func screenReferencesAndCompoundRequestsStayOutOfDirectSearch() {
+        for text in ["Search for orchids","Search Notes for receipts","Search this page for NASA",
+                     "Search Google Drive for payroll","Search Google for invoices in Apple Mail",
+                     "Open Chrome and search Google Photos for receipts",
+                     "Open Chrome, search for “Budget.PDF”","Search Google for invoices in Gmail",
+                     "Open Chrome and search for what is on screen","Open Chrome, open Safari and search NASA",
+                     "Open Chrome and search NASA satellite photos then explain the first photo",
+                     "Open Chrome and search for these photos","Open Chrome and search for this",
+                     "Open Chrome and search for payroll in Notes","Open Chrome and search for NASA in Safari",
+                     "Search for pizza in the current tab","Open Safari and search in my history",
+                     "Search Google for photos in a new tab","Search Google for it","Search for this in Chrome",
+                     "Open Chrome and search for NASA in the background","Open Chrome and search for the selected text",
+                     "Search Google for my clipboard","Don't open Chrome and search for this",
+                     "Type open Chrome and search NASA","Open Chrome and search https://example.org",
+                     "Open Chrome then search Notes for receipts","Open Chrome and search for “planets” then read them"] {
+            #expect(BrowserSearch.parse(text)==nil,Comment(rawValue:text))
+        }
+    }
+
+    @MainActor @Test func searchCannotActivateABrowserWhenWindowBound() async throws {
+        let search=try #require(BrowserSearch.parse("Open Chrome and search NASA satellite photos"))
+        await #expect(throws:AgentFailure.blocked) {
+            _=try await InstantCommand.search(search).run(allowBrowserActivation:false)
+        }
+    }
+
     @Test func countingTabsSkipsSelectionWhileAdjacentTabsRequireIt() throws {
         for action in [NativeShortcut.newTab,.closeTab,.nextTab,.previousTab] {
             var reads=0

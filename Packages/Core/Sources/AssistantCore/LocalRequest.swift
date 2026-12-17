@@ -5,7 +5,9 @@ import Foundation
 public enum LocalRequest: Equatable, Sendable {
     case app(String), website(URL), search(String), youtube(String,play:Bool)
     case chromeProfile(ChromeProfileRequest)
-    public static func parse(_ input:String, recentChrome:Bool = false) -> Self? {
+    /// Shared by native search and the optional local action parser.
+    /// Preserve the case and punctuation of any literal query.
+    public static func directCommand(_ input:String)->String? {
         guard input.count < 360, LogRedactor.clean(input) == input else { return nil }
         let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:",.!?"))
         var s = input.trimmingCharacters(in:trim)
@@ -15,8 +17,16 @@ public enum LocalRequest: Equatable, Sendable {
             s = s.replacingOccurrences(of:pattern,with:"",options:[.regularExpression,.caseInsensitive]).trimmingCharacters(in:trim)
         }
         strip(#"^(?:(?:hey|hi|hello|okay|ok|um|uh|assistant|cloudy|please|just|can you|would you|will you|could you|can we|could we|are you able to|go ahead and|i want you to|i['’]d like you to)[, ]+)+"#)
-        strip(#"^(?:search(?: and)?|in (?:google )?chrome,?)\s+(?=open )"#)
         strip(#"(?:[ ,]+(?:please|for me|right now))+$"#)
+        return s.isEmpty ? nil:s
+    }
+    public static func parse(_ input:String, recentChrome:Bool = false) -> Self? {
+        guard var s=directCommand(input) else {return nil}
+        let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:",.!?"))
+        func strip(_ pattern:String) {
+            s = s.replacingOccurrences(of:pattern,with:"",options:[.regularExpression,.caseInsensitive]).trimmingCharacters(in:trim)
+        }
+        strip(#"^(?:search(?: and)?|in (?:google )?chrome,?)\s+(?=open )"#)
         strip(#"^(?:hear|read) (?:me|my message)[,!.?]+\s+(?:please |can you )?"#)
         if let profile = ChromeProfileRequest.parse(s,recentChrome:recentChrome) {
             return .chromeProfile(profile)
@@ -41,7 +51,7 @@ public enum LocalRequest: Equatable, Sendable {
             }
         }
         let target = s.lowercased()
-        if target.trimmingCharacters(in:CharacterSet(charactersIn:"\"“”")).range(of:#"\.(?:pdf|jpe?g|docx?|pptx?|xlsx?|mp4|mov|png|txt|zip|dmg|csv|md|swift)$"#,options:.regularExpression) != nil { return nil }
+        guard !looksLikeFile(target) else {return nil}
         if action != "find", ["youtube","you tube","youtube.com"].contains(target) {
             return .website(URL(string:"https://www.youtube.com/")!)
         }
@@ -53,7 +63,15 @@ public enum LocalRequest: Equatable, Sendable {
         let videoSuffix = #"\s+(?:on|from|in|using)\s+you\s?tube(?:\.com)?$"#
         if search {
             let original = s
-            strip(#"^(?:the web |google )(?:for )?"#)
+            // "Search Google Drive for payroll" targets Drive. Only a
+            // provider immediately followed by "for" owns a scoped query.
+            let sourceWords=target.split(separator:" ")
+            if action=="search",let separator=sourceWords.firstIndex(of:"for"),
+               !target.hasPrefix("“"),!target.hasPrefix("\""),
+               !["google","the web","youtube","you tube","youtube.com"].contains(sourceWords[..<separator].joined(separator:" ")) {
+                return nil
+            }
+            if action=="search" {strip(#"^(?:the web |google )(?:for )?"#)}
             strip(#"\s+on google$"#)
             let explicit = s != original
             // Find belongs to the current responder unless a provider is
@@ -102,10 +120,17 @@ public enum LocalRequest: Equatable, Sendable {
         return .app(s)
     }
 
+    private static func looksLikeFile(_ target:String) -> Bool {
+        target.trimmingCharacters(in:CharacterSet(charactersIn:"\"“”")).range(
+            of:#"\.(?:pdf|jpe?g|docx?|pptx?|xlsx?|mp4|mov|png|txt|zip|dmg|csv|md|swift)$"#,
+            options:[.regularExpression,.caseInsensitive]) != nil
+    }
+
     /// Accept one subject. Whole quoted queries preserve literal connectors.
     /// An ambiguous clause or a local scope belongs to the contextual path.
-    private static func searchSubject(_ text:String,bareSearch:Bool = false) -> String? {
-        guard !text.isEmpty else {return nil}
+    public static func searchSubject(_ text:String,bareSearch:Bool = false) -> String? {
+        guard !text.isEmpty,text.count<360,!looksLikeFile(text),!text.contains(where:\.isNewline),
+              !text.contains("://"),!text.contains("@"),!text.contains("\\"),LogRedactor.clean(text)==text else {return nil}
         let quotes="\"“”"
         if text.contains(where:quotes.contains) {
             guard text.count>2,
@@ -119,13 +144,20 @@ public enum LocalRequest: Equatable, Sendable {
         let connectors:Set<Substring> = ["and","or","then","also","before","after","without","instead","but","if"]
         let references:Set<Substring> = ["my","our","this","that","these","those"]
         let scope:Set<Substring> = ["on","in","inside","within","from"]
-        guard let first=words.first, connectors.isDisjoint(with:words),
-              !scope.contains(first), !references.contains(first) else {return nil}
+        let localScope:Set<Substring> = ["notes","mail","finder","messages","calendar","files","safari","chrome",
+            "firefox","edge","brave","chromium","slack","photos","pages","numbers","preview","textedit","sheets",
+            "background","clipboard","selection","profile","tab","window","browser","document","folder","history",
+            "screen","desktop","inbox","drive","outlook","gmail","downloads","keychain"]
+        guard let first=words.first,connectors.isDisjoint(with:words),references.isDisjoint(with:words),
+              !scope.contains(first),first != "it",
+              !words.starts(with:["the","selected"]),!words.starts(with:["the","current"]),
+              !words.contains("clipboard"),!words.contains("there"),!words.contains("while") else {return nil}
         // "Search X for Y" scopes the search to X. "Search for X" already
         // consumed the preposition in the verb, so X may contain another "for".
         if bareSearch && (first=="the" || words.contains("for")) {return nil}
         for (word,next) in zip(words,words.dropFirst()) where scope.contains(word) {
-            if next=="the" || references.contains(next) {return nil}
+            if ["the","a","an","another","new","current","same","apple","microsoft","google"].contains(next) ||
+                localScope.contains(next) {return nil}
         }
         return text
     }

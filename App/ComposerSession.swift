@@ -2331,6 +2331,7 @@ import Observation
                 if let repeating {target=repeating.target}
                 else if runInstant==nil,injectedWorld==nil,case .shortcut=command {target=nil}
                 else if case .quit=command {target=nil}
+                else if case .search=command {target=nil}
                 else {target=recipient()}
                 let result:MacActions.Result
                 if let runInstant {result = try await runInstant(command)}
@@ -2351,7 +2352,7 @@ import Observation
                 // closing it, or a new instance of an app that just quit.
                 if !result.problem {
                     switch command {
-                    case .quit,.shortcut(.closeTab,_):break
+                    case .quit,.search,.shortcut(.closeTab,_):break
                     default:
                         let verified=target ?? result.deliveredTo.map(Recipient.window)
                         rememberForeground(original,.instant(command),from:verified,store:store)
@@ -2739,6 +2740,11 @@ import Observation
            let scope=request.independent(in:hub.runningApps(),front:hub.foregroundPID(),browserTab:true) {
             background(.find(scope),hub:hub,store:preferences)
             return
+        }
+        // A URL launch cannot be restricted to just one existing window.
+        // Guide, private and pinned tasks have already branched above.
+        if case .search=quick,preferences.value("workMode") != "Foreground" || savedProgress != nil {
+            quick=nil
         }
         if let quick {
             pendingQuestion=false

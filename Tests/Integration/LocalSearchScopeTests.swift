@@ -5,6 +5,10 @@ import Testing
 struct LocalSearchScopeTests {
     @Test(arguments: [
         "Search for “notes.pdf”","Search for tulips if the page is open",
+        "Search for payroll in Notes","Search for invoices in Mail","Search for orchids in a new tab",
+        "Search Google Drive for confidential payroll","Search Google Photos for receipts",
+        "Search for invoices in Apple Mail","Search for invoices in Microsoft Outlook",
+        "Search for it", "Search for the selected text", "Search for my clipboard",
         "Find YouTube in the document","Find Next in the document on Google",
         "Search for tulips on this page on YouTube","Search YouTube and open a link",
         "Find next", "Please find previous.", "Find the next match", "Find tulips",
