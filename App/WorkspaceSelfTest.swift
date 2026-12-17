@@ -892,10 +892,15 @@ extension WorkspaceSelfTest {
                             external:false,limit:4,deadline:.seconds(18))
         defer {job.stop()}
         let start=Date()
-        var presses=0
-        surface.onAcknowledged={print(route.model,"accepted at",Int(-start.timeIntervalSinceNow*1000),"ms")}
+        var presses=0,acknowledged=0
+        surface.onAcknowledged={
+            acknowledged+=1
+            print(route.model,"accepted at",Int(-start.timeIntervalSinceNow*1000),"ms")
+        }
         let modelOnly=CommandLine.arguments.contains("--infer-control")
-        job.run(modelOnly ? "Please press Increment":"Press Increment") { input,instructions,picture in
+        // "Choose" requires a planner turn even when the AX label is unique.
+        job.run(modelOnly ? "Please choose Increment":"Press Increment") { input,instructions,picture in
+            guard modelOnly,!picture.isEmpty else {throw Failure.evidence}
             if presses==0 {print(route.model,"captured in",Int(-start.timeIntervalSinceNow*1000),"ms")}
             try child.check()
             let reply=try await route.runWindow(input,instructions:instructions,image:picture)
@@ -917,7 +922,8 @@ extension WorkspaceSelfTest {
         let confirmed=frame.text.contains("AXStaticText \"Count "+String(count+1)+"\" (read)")
         print(route.model,"local agent",job.complete,job.status,"increment readback",confirmed,
               "total ms",Int(-start.timeIntervalSinceNow*1000))
-        guard job.complete,presses==1,confirmed else {throw Failure.evidence}
+        guard job.complete,acknowledged==1,confirmed,presses==(modelOnly ? 1:0),
+              (job.calls>0)==modelOnly else {throw Failure.evidence}
     }
 
     /// Integration probe for the signed app. No desktop control or microphone.

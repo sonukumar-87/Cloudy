@@ -16,6 +16,7 @@ struct LocalWindowPlanner {
     private let unverified:Bool
     private let changed:Bool
     private let fieldText:String?
+    private let textOnlyChoice:Bool
     private let exactButton:String?
     // Used only to recognize completion after the planner selected this
     // exact row and the window confirmed the change. Never selects a row.
@@ -136,10 +137,14 @@ struct LocalWindowPlanner {
         try route.checkDispatch()
         let view=try LocalWindowPlanner(request)
         return try await view.plan { thinking in
-            let trial=TextTrial(model:route.model,text:view.input,speed:route.speed,effort:nil,
-                                image:route.vision && !image.isEmpty ? image:nil,agentInstructions:view.instructions)
+            let trial=view.trial(model:route.model,speed:route.speed,image:route.vision && !image.isEmpty ? image:nil)
             return try await route.compatible(trial,localThinking:thinking,delta:nil)
         }
+    }
+
+    func trial(model:String,speed:String,image:Data?) -> TextTrial {
+        TextTrial(model:model,text:input,speed:speed,effort:nil,
+                  image:textOnlyChoice ? nil:image,agentInstructions:instructions)
     }
 
     @MainActor func plan(using infer:(Bool) async throws -> String) async throws -> String {
@@ -327,16 +332,21 @@ struct LocalWindowPlanner {
         let rows=lines.dropFirst(divider+1)
         // WindowWorkspaceRows can stop at a complete line near 16 KiB.
         // Stay well inside that boundary, as for literal button lookups.
-        let firstRead=firstStep && readOnly && !pending && feedback.isEmpty && request.utf8.count<5_000 &&
+        let initial=firstStep && !pending && feedback.isEmpty && request.utf8.count<5_000 &&
             !header.contains(where:{$0.hasPrefix("Verified presses ") && $0 != "Verified presses 0"})
-        let requested=firstRead ? Self.requestedField(original) : nil
+        let requested=initial && readOnly ? Self.requestedField(original) : nil
         var fields=[String:String]()
-        func offer(_ choice:Choice,_ description:String,_ label:String,menu:Bool=false,button:Bool=false) {
+        var formLabels=Set<String>()
+        func offer(_ choice:Choice,_ description:String,_ label:String,menu:Bool=false,button:Bool=false,field:Bool=false) {
             let code=Self.code(options.count)
             options[code]=choice
             actions.append(code+" "+description)
-            if let target,let decoded=try? JSONDecoder().decode(String.self,from:Data(label.utf8)),
-               target.matches(choice,label:decoded,menu:menu) {
+            if let target,let decoded=try? JSONDecoder().decode(String.self,from:Data(label.utf8)) {
+                if initial,case .field=target,field || button || menu,
+                   !decoded.isEmpty,decoded.count<180,Target.name(decoded)==decoded.lowercased() {
+                    formLabels.insert(decoded.lowercased())
+                }
+                guard target.matches(choice,label:decoded,menu:menu) else {return}
                 matches.append(code)
                 if lastPress,!pair,button,case .press(let index)=choice {lastButton=index}
                 // Only a literal, one-step invocation of a live button can
@@ -383,7 +393,7 @@ struct LocalWindowPlanner {
                     }
                 case ("AXTextField","set"),("AXTextArea","set"):
                     if value=="\"\"" {
-                        offer(.set(index),"Set "+label+(literal.map{" to "+String(reflecting:$0)} ?? ""),label)
+                        offer(.set(index),"Set "+label+(literal.map{" to "+String(reflecting:$0)} ?? ""),label,field:role=="AXTextField")
                         continue
                     }
                 case ("AXScrollBar","scrollUp"),("AXScrollBar","scrollDown"),("AXScrollBar","scrollUp,scrollDown"):
@@ -401,6 +411,15 @@ struct LocalWindowPlanner {
         // Only copy a visible scalar into a terminal answer. The rendered
         // rows alone cannot authorize an action or verify a previous write.
         fieldReading=fields.count==rows.count ? requested.flatMap {fields[$0]} : nil
+        // Omit pixels only for a complete form and an explicitly quoted value.
+        // Qwen must still choose the matching letter and pass resolve's checks.
+        if initial,!readOnly,goal==original,matches.count==1,formLabels.count==rows.count,
+           !header.contains(where:{$0.hasPrefix("Current live turn:")}),
+           case .field(let name)?=target,!name.isEmpty,let literal,!literal.contains("\""),
+           (try? WindowWorkspacePolicy.checkValue(literal)) != nil {
+            let quoted=WindowWorkspacePolicy.quoted(literal).lowercased()
+            textOnlyChoice=literalRequest=="set \(name) to \(quoted)" || literalRequest=="type \(quoted) into \(name)"
+        } else {textOnlyChoice=false}
         choices=options
         matchingCodes=target == nil ? nil : matches
         exactButton=matches.count==1 ? exact:nil

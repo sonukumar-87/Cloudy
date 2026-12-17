@@ -386,21 +386,26 @@ extension WindowWorkspace:WindowSurface {
             // delivery must go through the usual recovery path.
             let bound:LocalWindowPlanner.BoundPress?
             let firstChoice=calls==0 && steps==0 && !parseRetried
+            // A single Qwen request can use the same normalized title as a
+            // sequence on the AX-only lookup. Keep full views on the planner path.
+            let nativeLookup=state.sample.image.isEmpty && batch.needsFullPicture
             if let initialTitles,menu==nil,!batch.needsEvidence,
                firstChoice || remainingTitle != nil,
-               !managed || steps>0 || initialTitles.count>=2 {
+               !managed || initialTitles.count>=2 || nativeLookup {
                 // A request for observation can add steps. Only confirmed
                 // presses consume a title. An explicit redirect resets both.
                 bound=LocalWindowPlanner.bindPress(titles:initialTitles,to:state.sample,exposed:dataRows,verified:batch.verifiedPressCount)
             } else {bound=nil}
             let resolved=menu ?? bound?.response
-            let localView=managed && resolved==nil && remainingTitle==nil ? try? LocalWindowPlanner(input):nil
-            let direct=resolved ?? (try? localView?.directButtonPlan())
-            if localGame==nil && direct==nil && vision && state.sample.image.isEmpty && batch.needsFullPicture {
+            // A rejected AX lookup must get fresh evidence before the
+            // planner's literal row shortcut can consider the same label.
+            if localGame==nil && resolved==nil && vision && nativeLookup {
                 state=try await batch.observe()
                 guard !state.sample.image.isEmpty else {throw WindowWorkspace.Failure.capture}
                 continue
             }
+            let localView=managed && resolved==nil && remainingTitle==nil ? try? LocalWindowPlanner(input):nil
+            let direct=resolved ?? (try? localView?.directButtonPlan())
             if localGame==nil && direct==nil {calls+=1}
             let turnBoard=state.sample
             let solver=localGame

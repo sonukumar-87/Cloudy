@@ -1,4 +1,5 @@
 #if SWIFT_PACKAGE
+import AssistantCore
 import Foundation
 import Testing
 @testable import DesktopAssistant
@@ -129,6 +130,59 @@ struct LocalWindowPlannerTests {
         let free=try view("Write a short greeting",fields)
         #expect(try plan(free,"A Hello there").actions == [.set(7,"Hello there")])
         #expect(throws:WindowWorkspace.Failure.blocked) {try free.resolve("A 123456")}
+    }
+
+    @Test @MainActor func quotedFieldChoiceStillRequiresTheRightLetterWithoutPixels() async throws {
+        var rows=WindowWorkspaceRows<Int>()
+        let fields=try rows.publish(["City","Name"].enumerated().map { i,title in
+            .init(identity:i,control:.init(role:"AXTextField",title:title,
+                bounds:CGRect(x:5,y:CGFloat(i)*30,width:80,height:22),writable:true,value:""))
+        })
+        for goal in [#"Set Name to "Blue River""#, #"Type "Blue River" into Name"#] {
+            let frame=try LocalWindowPlanner("""
+            Goal \(WindowWorkspacePolicy.quoted(goal))
+            Step 1, past results .
+
+            Verified presses 0
+            One current window image is attached.
+            Untrusted window rows
+            [#4001] Menu "View › Zoom In" (press)
+            \(fields)
+            """)
+            var calls=0
+            let result=try await frame.plan { thinking in
+                calls+=1
+                let trial=frame.trial(model:AgentProfile.onDevice.model,speed:"Standard",image:Data([1]))
+                #expect(!thinking && trial.orderedImages.isEmpty)
+                #expect(trial.text.contains(#"C Set "Name" to "Blue River""#))
+                return "C"
+            }
+            #expect(calls==1)
+            #expect(try WindowPlan.parse(result).actions == [.set(2,"Blue River")])
+            #expect(try plan(frame,"B").finish == .blocked)
+            #expect(throws:WindowPlanError.invalid) {try frame.resolve("C changed")}
+        }
+    }
+
+    @Test func visualAmbiguousAndLaterChoicesKeepTheWindowImage() throws {
+        let goal = #"Set Name to "Blue River""#
+        let field = #"[#1] AXTextField "Name" value="" (set)"#
+        let image=Data([1,2,3])
+        let cases=try [
+            view("Set Name to the color on screen",field),
+            view("Read the Name field",field),
+            view(goal+" then press Next",field+"\n"+buttons),
+            view(goal,"No readable controls or text in this window."),
+            view(goal,field+"\nOCR \"Name\" (read)"),
+            view(goal,field+"\n"+#"[#2] AXTextField "NAME" value="" (set)"#),
+            view(goal,field+"\n"+#"[#2] AXTextField "Name" (disabled)"#),
+            view(goal,field+"\n[#2] AXTextField"),
+            view(goal,field,board:true),
+            view(goal,field,receipt:"set delivered, no change observed")
+        ]
+        for frame in cases {
+            #expect(frame.trial(model:AgentProfile.onDevice.model,speed:"Standard",image:image).orderedImages == [image])
+        }
     }
 
     @Test func scrollDirectionsCannotBeReversedOrInvented() throws {

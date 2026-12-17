@@ -32,10 +32,12 @@ import Testing
     final class Surface:WindowSurface {
         var actions=[String]()
         var watched=0
+        var pictures=0
         var count=0
         var value=""
         var ignore=false
         var nativeFirst=false
+        var firstReadComplete=true
         var usesCompactPictures=false
         var addOCR=false
         var prependRows=""
@@ -57,12 +59,13 @@ import Testing
         private func frame(native:Bool) throws -> WindowSample {
             try Task.checkCancellation()
             watched+=1
+            if !native {pictures+=1}
             onFrame?()
             var evidence=WindowReadback(controls:[
                 1:.init(id:1,role:"AXButton",label:"Increment",group:1),
                 2:.init(id:2,role:"AXStaticText",label:"Score \(count)",group:1),
                 3:.init(id:3,role:"AXTextField",label:"Name",value:value,group:1)
-            ],complete:true)
+            ],complete:firstReadComplete || watched>1)
             if let clock {
                 evidence.controls[4] = .init(id:4,role:"AXStaticText",label:"Clock second \(clock)",group:1)
             }
@@ -105,6 +108,62 @@ import Testing
         await agent.waitUntilDone()
         #expect(agent.complete && agent.calls==0 && s.actions==["press"])
         #expect(s.watched==changedOn && s.evidenceRequests==changedOn-1)
+        #expect(s.pictures==0)
+    }
+
+    @Test(arguments:["Press Increment","Please press Increment","Cloudy, please click Increment.","Could you tap Increment please"])
+    func qwenBindsOneNamedButtonAndVerifiesWithoutPictures(_ goal:String) async {
+        for profile in [AgentProfile.onDevice.id,AgentProfile.community.id] {
+            let s=Surface()
+            s.nativeFirst=true
+            s.usesCompactPictures=true
+            s.evidenceRead={ $0 }
+            let job=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:profile,external:false)
+            job.run(goal) { _,_,_ in
+                Issue.record("A bound button should bypass the planner")
+                throw WindowPlanError.invalid
+            }
+            await job.waitUntilDone()
+            #expect(job.complete && job.calls==0 && job.steps==1)
+            #expect(s.actions==["press"] && s.count==1)
+            #expect(s.watched==2 && s.evidenceRequests==1 && s.pictures==0)
+        }
+    }
+
+    @Test(arguments:["Press Increment","Please press Increment"])
+    func qwenAmbiguousButtonRequiresAFreshViewAndRejectsAGuess(_ goal:String) async {
+        let s=Surface()
+        s.nativeFirst=true
+        s.usesCompactPictures=true
+        // Only the refreshed view shows the collision. The first rendered
+        // row alone looks actionable, but its typed AX scan is incomplete.
+        s.firstReadComplete=false
+        s.onFrame={ [weak s] in
+            if s?.watched==2 {s?.appendRows="\n[#4001] Menu \"Edit › Increment\" (press)"}
+        }
+        let job=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+        job.run(goal) { input,_,image in
+            #expect(!image.isEmpty && s.watched==2 && s.actions.isEmpty)
+            let view=try LocalWindowPlanner(input)
+            #expect(try view.directButtonPlan()==nil)
+            return try view.resolve("A")
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.conclusion == .blocked && job.calls==1)
+        #expect(s.pictures==1 && s.actions.isEmpty && s.evidenceRequests==0)
+    }
+
+    @Test func qwenUnconfirmedPolitePressNeverReplansOrRepeats() async {
+        let s=Surface()
+        s.nativeFirst=true
+        s.usesCompactPictures=true
+        s.evidenceRead={ $0 }
+        s.ignore=true
+        let job=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.community.id,external:false)
+        job.run("Please press Increment") { _,_,_ in throw WindowPlanError.invalid }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.status==WindowPlanError.noChange.errorDescription && job.calls==0)
+        #expect(s.actions==["press"] && s.count==0 && s.pictures==0 && s.evidenceRequests>0)
     }
 
     @Test(arguments:[false,true])
@@ -615,6 +674,8 @@ import Testing
             LocalWindowPlanner.bindPress(goal,to:s,exposed:rows ?? row,verified:verified) != nil
         }
         #expect(match())
+        #expect(!match("Press .Browse"))
+        #expect(LocalWindowPlanner.pressTitles("Please press .NET")==[".net"])
         #expect(!match("Press Browse..."))
         #expect(!match("Press Browse…"))
         #expect(!match("Click Browse?"))

@@ -51,9 +51,9 @@ enum NativeShortcut: Equatable {
         let punctuation=CharacterSet(charactersIn:",.!?")
         var words = raw.lowercased().split(whereSeparator:\.isWhitespace).map { token in
             let word=token.trimmingCharacters(in:punctuation)
-            // A leading decimal separator is part of the quantity. Never
-            // turn ".1 page" into "1 page" or ",100%" into "100%".
-            if word.first?.isNumber==true && token.first?.isNumber != true {return String(token)}
+            // A leading separator can belong to a number or a control
+            // label. Never turn ".1 page" into "1 page" or ".NET" into "NET".
+            if token.first != word.first {return String(token)}
             return word
         }
         if ["hey","hi","ok","okay"].contains(words.first ?? "") {words.removeFirst()}
