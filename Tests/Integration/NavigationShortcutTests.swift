@@ -26,6 +26,7 @@ struct NavigationShortcutTests {
                      "Reload the project","What's the shortcut for Reload?", "Type “reload”","Refresh the selected text",
                      "Page down twice","Scroll up 3 pages","Scroll down by two pages","Next page","Go back a page",
                      "Scroll down half a page then click","Page up in Finder","Scroll down a page in the sidebar",
+                     "Scroll down .1 page","Scroll down ,1 page","Reset zoom to .100%","Reset zoom to ,100%",
                      "Scroll half a page","Scroll up one page down","Scroll down to page 2","A little more"] {
             #expect(InstantCommand.parse(goal)==nil,Comment(rawValue:goal))
             #expect(NativeShortcut.request(goal)==nil,Comment(rawValue:goal))

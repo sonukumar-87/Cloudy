@@ -48,8 +48,13 @@ enum NativeShortcut: Equatable {
     /// Keep quotes, negation, counts, destinations and all user content significant.
     static func words(_ raw:String) -> [String]? {
         guard raw.utf8.count <= 560,raw.count <= 140,!raw.contains(where:\.isNewline) else {return nil}
-        var words = raw.lowercased().split(whereSeparator:\.isWhitespace).map {
-            $0.trimmingCharacters(in:CharacterSet(charactersIn:",.!?"))
+        let punctuation=CharacterSet(charactersIn:",.!?")
+        var words = raw.lowercased().split(whereSeparator:\.isWhitespace).map { token in
+            let word=token.trimmingCharacters(in:punctuation)
+            // A leading decimal separator is part of the quantity. Never
+            // turn ".1 page" into "1 page" or ",100%" into "100%".
+            if word.first?.isNumber==true && token.first?.isNumber != true {return String(token)}
+            return word
         }
         if ["hey","hi","ok","okay"].contains(words.first ?? "") {words.removeFirst()}
         if words.first == "cloudy" {words.removeFirst()}
