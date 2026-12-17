@@ -104,6 +104,9 @@ extension AgentJournal:AgentHistory {}
         var lastApplication:String?
         var interruptedContext:String?
         var attemptedShortcut:NativeShortcut?
+        // Only for a single independent command in a named application. A
+        // pause must not reopen the delivery path after an uncertain result.
+        var transferActionAttempted=false
         func goal(_ initial:String)->String {
             ([initial]+additions).joined(separator:" ")
         }
@@ -388,6 +391,9 @@ extension AgentJournal:AgentHistory {}
         var operations:[String] = []
         var verifyRevision:Int?
         var tabBefore:BrowserTabState?
+        let namedRequest = (preferLocal || preferBindings) && unresolved==nil &&
+            checkpoint.repeatingTarget==nil && checkpoint.interruptedContext==nil &&
+            checkpoint.additions.isEmpty ? AgentEvidence.transfer(request):nil
         var launched=false
         var menuSearch:(query:String,lease:FocusLease,revision:Int)?
         while steps < limit || retrying || compatibilityRetry || verifyRevision != nil {
@@ -486,8 +492,30 @@ extension AgentJournal:AgentHistory {}
                 let space = frame.space
                 let version = revision
                 let goal = checkpoint.goal(request)
+                // A scoped operation may already identify its destination completely.
+                // Use only the user's original instruction. Repeats, corrections,
+                // interrupted tasks and referrals still need their full context.
+                let named = version==0 && checkpoint.additions.isEmpty ? namedRequest:nil
+                let transfer:AgentEvidence.Transfer? = {
+                    guard (preferLocal || preferBindings),steps==1,calls==0,!isRetry,
+                          observingRevision==0,version==0,unresolved==nil,
+                          !checkpoint.hasProgress,!checkpoint.acted,!checkpoint.drew,
+                          !checkpoint.partialGoal,!checkpoint.needsReadback,checkpoint.evidence==nil,
+                          checkpoint.interruptedContext==nil,checkpoint.repeatingTarget==nil,
+                          checkpoint.additions.isEmpty,frame.recent.isEmpty,
+                          frame.bundleID != nil,frame.ax.lease.window != 0 else {return nil}
+                    return named
+                }()
+                let wrongDestination = named.map { $0.host.rawValue != frame.bundleID } ?? false
+                let readbackOnly = named != nil && checkpoint.transferActionAttempted
+                if readbackOnly {
+                    feedback+=" The requested action was already sent. Only inspect or report the result."
+                } else if wrongDestination {
+                    feedback+=" The requested application is not active. Open that application or inspect again."
+                }
+                let onTarget=transfer.flatMap { $0.host.rawValue==frame.bundleID ? $0.remaining:nil }
                 let remaining=afterLaunch && version==0 && !isRetry && frame.menuComplete
-                    ? checkpoint.evidence?.afterLaunch(goal,in:frame) : nil
+                    ? checkpoint.evidence?.afterLaunch(goal,in:frame) : onTarget
                 let search=menuSearch.flatMap {
                     $0.revision==version && frame.ax.lease.sameWindow(as:$0.lease) ? $0.query:nil
                 }
@@ -545,7 +573,7 @@ extension AgentJournal:AgentHistory {}
                         let number:Int
                         if intent != nil {
                             guard let host,host.rawValue==frame.bundleID,let shortcut,
-                                  [.newTab,.newDocument,.newNote,.find,.findPage,.findDocument,.location].contains(shortcut),
+                                  AgentEvidence.standalone(shortcut),
                                   let i=LiveMenu.index(of:shortcut,in:frame.menuItems,pid:pid,scoped:true),
                                   let n=frame.offeredMenus.firstIndex(of:frame.menuItems[i]) else {return nil}
                             number=n+1
@@ -558,7 +586,7 @@ extension AgentJournal:AgentHistory {}
                         guard !item.checked,LiveMenu.unambiguous(item,in:frame.menuItems,complete:true) else {return nil}
                         return number
                     }
-                    guard steps==1,!checkpoint.hasProgress,canUseMenu else {return nil}
+                    guard transfer==nil,steps==1,!checkpoint.hasProgress,canUseMenu else {return nil}
                     if let intent,let i=LiveMenu.index(of:intent.action,in:frame.menuItems,pid:pid),
                        !frame.menuItems[i].checked,let n=frame.offeredMenus.firstIndex(of:frame.menuItems[i]) {
                         return n+1
@@ -629,7 +657,16 @@ extension AgentJournal:AgentHistory {}
                 }()
                 // Native shortcuts win. Try the helper at most once on a fresh
                 // goal, never on a recovery, a continuation or a motion query.
-                if let button {
+                if let transfer,onTarget==nil,exactMenu==nil,
+                   AgentPolicy.decision([],frame:frame) == .ordinary,
+                   let name=await transfer.installedName() {
+                    try await awaitSilence()
+                    guard version==revision else {try world.settle();retrying=true;continue}
+                    try world.validate(frame)
+                    // Approve only the launch. Keep the original goal intact so
+                    // launch evidence alone cannot finish the user's request.
+                    proposal=Self.checkedProposal("openApp "+name,goal:"open "+name,frame:frame)
+                } else if let button {
                     proposal=button
                 } else if exactMenu==nil,let route,steps==1,calls==0,maxCalls>0,
                    !isRetry,version==0,unresolved==nil,!checkpoint.hasProgress,
@@ -900,6 +937,20 @@ extension AgentJournal:AgentHistory {}
                                 inspecting=true
                                 break
                             }
+                            // Inspection and diagnostics can continue after a failed
+                            // handoff. A new menu, shortcut or pixel is not permission
+                            // to retry the same operation or use a different app.
+                            if (wrongDestination || readbackOnly),
+                               ![.inspect,.wait,.sleep,.release].contains(command.kind) {
+                                let launch=command.options["openApp"].flatMap(InstalledApp.resolve)
+                                if readbackOnly || launch.flatMap({Bundle(url:$0)?.bundleIdentifier}) != named?.host.rawValue {
+                                    final=readbackOnly
+                                        ? "[blocked] I sent the command once but couldn’t confirm the result."
+                                        : "[blocked] The requested app didn’t come to the front."
+                                    inspecting=true
+                                    break
+                                }
+                            }
                             let nativeAction=command.options["menu"] != nil || command.options["window"] != nil
                             if nativeAction {
                                 if changed || (!sent.isEmpty && alternative==nil) {
@@ -974,6 +1025,9 @@ extension AgentJournal:AgentHistory {}
                                 }
                                 // A timeout may arrive after delivery. Mark the
                                 // attempt before suspension, even on a first step.
+                                if named != nil,exactMenu != nil,command.options["menu"] != nil {
+                                    checkpoint.transferActionAttempted=true
+                                }
                                 pendingAttempt=attempt
                                 if let attempt {checkpoint.uncertain.insert(attempt)}
                                 detail = try await world.execute(command,on:frame)
@@ -1097,7 +1151,7 @@ extension AgentJournal:AgentHistory {}
                         let claim=AgentConclusion(final)
                         let missingProof=checkpoint.needsReadback && checkpoint.evidence?.confirmedResult(in:frame)==nil
                         let issue=claim.conflict(finding:finding,acted:checkpoint.acted,
-                                                 partial:checkpoint.partialGoal,missingProof:missingProof)
+                                                 partial:checkpoint.partialGoal || wrongDestination,missingProof:missingProof)
                         if let issue,!retrying,claim.kind == .done,!checkpoint.acted,checkpoint.uncertain.isEmpty {
                             // One recovery for a claimed action with no input.
                             // No replay of a previously delivered command.

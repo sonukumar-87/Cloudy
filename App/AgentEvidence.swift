@@ -201,36 +201,69 @@ struct AgentEvidence:Sendable {
         return Self.matchesPlacement(raw,goal:goal,app:frame.app)
     }
 
+    private static func launchName(_ goal:String)->String? {
+        guard var words=NativeShortcut.words(goal),
+              let verb=words.first,["open","launch","start"].contains(verb) else {return nil}
+        words.removeFirst()
+        if words.first=="up" {words.removeFirst()}
+        if words.first=="the" {words.removeFirst()}
+        if words.last=="app" {words.removeLast()}
+        let name=words.joined(separator:" ")
+        return ["camera","webcam","web cam","photobooth"].contains(name) ? "Photo Booth":name
+    }
     private func matchesLaunch(_ goal:String)->Bool {
-        if let expectedApp,var words=NativeShortcut.words(goal),
-           let verb=words.first,["open","launch","start"].contains(verb) {
-            words.removeFirst()
-            if words.first=="up" {words.removeFirst()}
-            if words.first=="the" {words.removeFirst()}
-            if words.last=="app" {words.removeLast()}
-            let name=words.joined(separator:" ")
-            let camera=["camera","webcam","web cam","photobooth"].contains(name)
-            guard let app=InstalledApp.resolve(camera ? "Photo Booth":name) else {return false}
-            return Bundle(url:app)?.bundleIdentifier==expectedApp
+        guard let expectedApp,let name=Self.launchName(goal),let app=InstalledApp.resolve(name) else {return false}
+        return Bundle(url:app)?.bundleIdentifier==expectedApp
+    }
+
+    private static func launchParts(_ goal:String)->(first:String,remaining:String)? {
+        guard let words=NativeShortcut.words(goal),
+              let split=words.firstIndex(where:{$0=="and" || $0=="then"}) else {return nil}
+        var tail=words[(split+1)...]
+        if words[split]=="and",tail.first=="then" {tail=tail.dropFirst()}
+        let remaining=tail.joined(separator:" ")
+        guard !remaining.isEmpty,!hasMoreSteps(remaining) else {return nil}
+        return (words[..<split].joined(separator:" "),remaining)
+    }
+
+    /// Only an independently requested operation can follow a change of app.
+    /// Destructive, selection-dependent and relative actions stay with the planner.
+    static func standalone(_ action:NativeShortcut)->Bool {
+        [.newTab,.newDocument,.newNote,.find,.findPage,.findDocument,.location].contains(action)
+    }
+    struct Transfer {
+        let host:NativeShortcut.Host
+        let remaining:String
+
+        @concurrent func installedName() async -> String? {
+            for alias in host.names {
+                guard !Task.isCancelled else {return nil}
+                if let url=InstalledApp.resolve(alias),Bundle(url:url)?.bundleIdentifier==host.rawValue {
+                    return url.deletingPathExtension().lastPathComponent
+                }
+            }
+            return nil
         }
-        return false
+    }
+    static func transfer(_ goal:String)->Transfer? {
+        if let scoped=NativeShortcut.request(goal),let host=scoped.app,
+           scoped.plan(for:host) != nil,standalone(scoped.action) {
+            return Transfer(host:host,remaining:goal)
+        }
+        guard let parts=launchParts(goal),let name=launchName(parts.first),
+              let target=NativeShortcut.Host.allCases.first(where:{$0.names.contains(name)}),
+              let request=NativeShortcut.request(parts.remaining),
+              let action=request.plan(for:target),standalone(action) else {return nil}
+        return Transfer(host:target,remaining:parts.remaining)
     }
 
     /// Derive the remaining instruction from the user's words. No command,
     /// menu index or coordinates from the previous window can cross a launch.
     func afterLaunch(_ goal:String,in frame:AgentFrame)->String? {
-        guard !uncertain,let expectedApp,frame.bundleID==expectedApp,frame.ax.lease.window != 0,
-              let words=NativeShortcut.words(goal) else {return nil}
-        if let request=NativeShortcut.request(goal),request.app?.rawValue==expectedApp {
-            return goal
-        }
-        guard let split=words.firstIndex(where:{$0=="and" || $0=="then"}),
-              matchesLaunch(words[..<split].joined(separator:" ")) else {return nil}
-        var tail=words[(split+1)...]
-        if words[split]=="and",tail.first=="then" {tail=tail.dropFirst()}
-        let remaining=tail.joined(separator:" ")
-        guard !remaining.isEmpty,!Self.hasMoreSteps(remaining) else {return nil}
-        return remaining
+        guard !uncertain,let expectedApp,frame.bundleID==expectedApp,frame.ax.lease.window != 0 else {return nil}
+        if let transfer=Self.transfer(goal),transfer.host.rawValue==expectedApp {return transfer.remaining}
+        guard let parts=Self.launchParts(goal),matchesLaunch(parts.first) else {return nil}
+        return parts.remaining
     }
 
     static func matchesPlacement(_ raw:String,goal:String,app:String)->Bool {

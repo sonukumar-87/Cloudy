@@ -771,6 +771,122 @@ final class PlannerMemoryDefaults: UserDefaults {
         .init(pid:89,indices:[2,id],path:["File","New Tab"],binding:.init(key,modifiers:0),
               checked:false,identity:id,enabled:true)
     }
+    @Test(arguments:["Open Safari and then make a new tab","Open a new tab in Safari","In Safari, open a new tab"],[false,true])
+    func verifiedBrowserTransferNeedsNoPlanner(_ request:String,alreadyActive:Bool) async throws {
+        try await usingStore {store in
+            let profiles=AgentProfiles(owner:store.profile)
+            for profile in [AgentProfile.codex, .onDevice] {
+                let world=SimulatedDesktop()
+                let live=tabMenu("j",id:19)
+                world.host=alreadyActive ? .safari:.chrome
+                world.app=alreadyActive ? "Safari":"Google Chrome"
+                world.bundleID=world.host?.rawValue
+                world.catalog=[alreadyActive ? live:tabMenu()]
+                world.tabs=alreadyActive ? 3:8
+                world.afterCommand={ c,w in
+                    if let app=c.options["openApp"] {
+                        #expect(app=="Safari")
+                        w.host = .safari; w.app="Safari"; w.bundleID=w.host?.rawValue
+                        w.catalog=[live]; w.tabs=3; w.windowID=99
+                    } else if c.options["menu"] != nil {w.tabs=4}
+                }
+                let route=AgentRoute(store:store,profiles:profiles,custom:profile)
+                let loop=AgentLoop(world:world,store:store,limit:4,route:route) {_,_,emit in
+                    emit("finish [blocked] Planner fallback\n",0)
+                    return nil
+                }
+                let result=try await loop.run(request,spoken:profile == .codex)
+                #expect(result.completed && result.calls==0)
+                #expect(world.frames==(alreadyActive ? 2:3))
+                #expect(world.performed.count==(alreadyActive ? 1:2))
+                #expect(world.dispatchedMenus==[live])
+                #expect(world.tabs==4)
+            }
+        }
+    }
+
+    @Test(arguments:["Open Safari and close the tab","Open Notes and open a new tab",
+                     "Launch Safari then make a new tab in Chrome","Open Safari and make a new tab then search for maps",
+                     "Open Safari or Chrome and make a new tab","He asked me to open Safari and make a new tab",
+                     "Open Safari and select my profile","Don't open a new tab in Safari",
+                     "Open Safari and type new tab","In Safari, click the link","Open Safari and undo"])
+    func transferRequiresOneIndependentCompatibleAction(_ text:String) {
+        #expect(AgentEvidence.transfer(text)==nil)
+    }
+
+    // A fallback can suggest the same operation even when the screen is
+    // changing. A different menu ID, a new window or a shortcut is still
+    // the same request. The model can inspect again but may not replay it.
+    @Test(arguments:["wrongApp","noProof","newWindow","reusedKey","replacedMenu","wrongClaim","tabClick"])
+    func namedTabFallbackCannotReplayOrRetarget(_ fault:String) async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            world.host = .chrome; world.bundleID=world.host?.rawValue; world.app="Google Chrome"
+            world.catalog=[tabMenu()]
+            world.tabs=1
+            let wrong=fault=="wrongApp" || fault=="wrongClaim"
+            var plans=0
+            let loop=AgentLoop(world:world,store:store,limit:7,preferLocal:true) { _,input,emit in
+                #expect(input.text.contains("Open a new tab in Safari"))
+                plans+=1
+                if plans==1 {emit("inspect\n",0)}
+                else if plans>2 {emit("finish [blocked] Could not confirm\n",0)}
+                else if fault=="wrongClaim" {emit("finish [done] Tab opened\n",0)}
+                else if fault=="reusedKey" {emit("hold command\npress t\nrelease\n",0)}
+                else if fault=="tabClick" {emit("move 70,50\nclick\n",0)}
+                else {emit("menu #1\n",0)}
+                return nil
+            }
+            world.afterCommand={ c,w in
+                if c.options["openApp"] != nil {
+                    w.host=wrong ? .chrome:.safari;w.bundleID=w.host?.rawValue
+                    w.app=wrong ? "Google Chrome":"Safari";w.tabs=3
+                } else if c.options["menu"] != nil {
+                    w.tabs=nil
+                    if fault=="newWindow" {w.windowID=66}
+                    if fault=="replacedMenu" {w.catalog=[tabMenu("j",id:21)]}
+                }
+            }
+            let r=try await loop.run("Open a new tab in Safari",spoken:true)
+            #expect(!r.completed)
+            #expect(plans==2)
+            #expect(world.performed.count==(wrong ? 1:2))
+            #expect(world.dispatchedMenus.count==(wrong ? 0:1))
+        }
+    }
+
+    @Test(arguments:["wrongApp","missingTabProof","correction","incompleteMenu","newWindow"])
+    func transferFallsBackWithTheGoalAndNeverReplays(_ fault:String) async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            world.host = .chrome; world.bundleID=world.host?.rawValue; world.app="Google Chrome"
+            world.catalog=[tabMenu()]
+            let request="Launch Safari then make a new tab"
+            let loop=AgentLoop(world:world,store:store,limit:5,preferLocal:true) { _,input,emit in
+                #expect(input.image != nil && input.text.contains(request))
+                if fault=="correction" {#expect(input.text.contains("wait instead"))}
+                emit("finish [ask] Please confirm\n",0)
+                return nil
+            }
+            world.afterCommand={ [weak loop] c,w in
+                if c.options["openApp"] != nil {
+                    w.host=fault=="wrongApp" ? .chrome:.safari
+                    w.bundleID=w.host?.rawValue; w.app=fault=="wrongApp" ? "Google Chrome":"Safari"
+                    w.completeMenu=fault != "incompleteMenu"
+                    w.tabs=2
+                    if fault=="correction" {loop?.clarify("wait instead")}
+                } else if c.options["menu"] != nil {
+                    w.tabs=fault=="missingTabProof" ? nil:3
+                    if fault=="newWindow" {w.windowID=53}
+                }
+            }
+            let r=try await loop.run(request,spoken:true)
+            #expect(!r.completed && r.calls==1)
+            #expect(world.performed.compactMap{$0.options["openApp"]}==["Safari"])
+            #expect(world.dispatchedMenus.count==(["newWindow","missingTabProof"].contains(fault) ? 1:0))
+        }
+    }
+
     @Test(arguments:[true,false],[true,false])
     func launchThenMenuUsesFreshBindingAndVerifiesTheNewTab(spoken:Bool,delayed:Bool) async throws {
         try await usingStore { store in
