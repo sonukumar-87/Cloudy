@@ -274,6 +274,9 @@ extension AgentJournal:AgentHistory {}
         if verb=="switch",name.first=="to" {name.removeFirst()}
         guard !name.isEmpty,!name.contains(where:verbs.contains),!name.contains("not") else {return nil}
         let withoutArticle=name.first=="the" ? Array(name.dropFirst()):name
+        // A selected sidebar or settings section called "Tabs" says
+        // nothing about which browser tab a relative request refers to.
+        if withoutArticle.contains("tab") || withoutArticle.contains("tabs") {return nil}
         let matches = frame.ax.nodes.filter { row in
             guard row.bounds?.intersection(frame.space.bounds).isEmpty == false else {return false}
             let label=row.label.lowercased().split(whereSeparator:\.isWhitespace).map(String.init)
@@ -809,10 +812,11 @@ extension AgentJournal:AgentHistory {}
                 if directMenu != nil || proposal != nil || localPrompt?.kind == .missing {
                     input = nil
                 } else {
+                    let labelsOnly=localPrompt?.labelsOnly == true
                     input = TextTrial(model:model,text:localPrompt?.input ?? desktopPrompt(),speed:speed,
-                                      effort:requestedEffort,image:frame.image,
+                                      effort:requestedEffort,image:labelsOnly ? nil:frame.image,
                                       agentInstructions:localPrompt?.instructions ?? Self.instructions,
-                                      earlierImages:frame.recent.map(\.jpeg))
+                                      earlierImages:labelsOnly ? []:frame.recent.map(\.jpeg))
                 }
                 let (chunks,pipe) = AsyncThrowingStream<String,Error>.makeStream()
                 let producer = Task { @MainActor in

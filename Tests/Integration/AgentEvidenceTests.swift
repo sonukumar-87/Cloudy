@@ -38,6 +38,12 @@ import AssistantScreenText
             AgentLoop.selectedGoal(request,frame:frame,verification:nil) != nil
         }
         #expect(selected("Please switch to Blue",original))
+        for label in ["Tabs","Next tab","Tab 3"] {
+            world.fixedLabel=label
+            let tabs=try await world.observe()
+            #expect(!selected("Switch to "+label,tabs))
+        }
+        world.fixedLabel="Blue"
         for request in ["Choose Blue and open it","Choose Blue then print","Do not choose Blue",
                         "Choose Blue. Select Blue","Choose Blue in A","Choose Blue twice"] {
             #expect(!selected(request,original),Comment(rawValue:request))

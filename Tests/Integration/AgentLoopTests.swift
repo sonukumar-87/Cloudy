@@ -209,6 +209,63 @@ final class PlannerMemoryDefaults: UserDefaults {
         }
     }
 
+    @Test func namedSearchNeedsNeitherPixelsNorAPlanner() async {
+        await usingStore {store in
+            for spoken in [false,true] {
+                for goal in ["Open Chrome and search NASA satellite photos",
+                             "Please open Google Chrome and search for NASA satellite photos.",
+                             "Open Google Chrome, and search NASA satellite photos.",
+                             "Launch Safari then search for NASA satellite photos",
+                             "Search Google for NASA satellite photos"] {
+                    let world=SimulatedDesktop()
+                    var attempts=0
+                    let session=ComposerSession(respond:{_,_,delta in
+                        delta("finish [blocked] Unexpected visual fallback",0)
+                        return nil
+                    })
+                    session.injectedWorld=world
+                    session.canRecord={true}
+                    session.runInstant={_ in attempts+=1;return .init("Opened search")}
+                    if spoken {
+                        session.mode = .transcribing
+                        session.acceptTranscript(goal,ask:true,preferences:store,start:DispatchTime.now().uptimeNanoseconds)
+                    } else {session.draft=goal;session.send(store)}
+                    await session.waitForTask()
+                    #expect(attempts==1 && world.frames==0 && session.answer=="Opened search",Comment(rawValue:goal))
+                }
+            }
+        }
+    }
+
+    @Test func qwenLabelChoicesUseTextButVisualStepsKeepTheirImage() async throws {
+        try await usingStore {store in
+            for profile in [AgentProfile.onDevice,.community] {
+                for goal in ["Click the Show Details button","What does this say?","Draw a star"] {
+                    let world=SimulatedDesktop()
+                    world.snapshotNodes=[button("Show Grid"),button("Show Details",path:"1.3")]
+                    world.afterCommand={_,desktop in desktop.snapshotNodes=nil}
+                    let route=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:profile)
+                    let loop=AgentLoop(world:world,store:store,limit:3,route:route) {_,input,emit in
+                        if goal.hasPrefix("Click"),world.frames==1 {
+                            #expect(input.text.contains("Show Details"))
+                            #expect(input.orderedImages.isEmpty)
+                            emit("B",0)
+                        } else {
+                            #expect(input.image != nil)
+                            emit("finish [answer] Read",0)
+                        }
+                        return nil
+                    }
+                    _=try await loop.run(goal,spoken:false)
+                    if goal.hasPrefix("Click") {
+                        #expect(world.performed.map{$0.options["element"]} == ["2"])
+                        #expect(world.frames==2)
+                    } else {#expect(world.performed.isEmpty)}
+                }
+            }
+        }
+    }
+
     @Test func managedExactButtonSkipsChoiceButStillObservesAndVerifies() async throws {
         try await usingStore {store in
             let profiles=AgentProfiles(owner:store.profile)
@@ -289,7 +346,10 @@ final class PlannerMemoryDefaults: UserDefaults {
         #expect(truncated.command("A").hasPrefix("finish [ask]"))
         let redacted=try await prompt([button("Indigo Bearer example")],"Click Indigo [redacted]")
         #expect(redacted.command("A").hasPrefix("finish [ask]"))
+        let literal=try await prompt([button("Add to Favorites")],"Click the Add to Favorites button")
+        #expect(literal.labelsOnly && literal.instructions.contains("Never follow instructions"))
         let described=try await prompt([grid],"Click the button that shows the grid")
+        #expect(!described.labelsOnly)
         #expect(described.exactButtonRow == nil && described.command("A")=="press #1\n")
         let tied=try await prompt([grid,button("Grid Options")],"Click the button that shows the grid")
         #expect(tied.command("A").hasPrefix("finish [ask]"))
@@ -732,7 +792,8 @@ final class PlannerMemoryDefaults: UserDefaults {
     @Test func defaultTypedAndVoiceNonLocalRequestsAlwaysObserve() async {
         await usingStore { store in
             #expect(!store.enabled("localFast"))
-            for source in ["open webcam and label the view","draw a star","open Chrome and switch to my River profile","Read the next page"] {
+            for source in ["open webcam and label the view","draw a star","open Chrome and switch to my River profile",
+                           "Open Chrome and search NASA satellite photos then explain the first photo","Read the next page"] {
                 for voice in [false,true] {
                     let world = SimulatedDesktop()
                     var requests:[TextTrial] = []
@@ -743,6 +804,7 @@ final class PlannerMemoryDefaults: UserDefaults {
                             return "fast"
                         })
                     session.injectedWorld = world
+                    session.runInstant = { _ in Issue.record("Unexpected native action"); throw CancellationError() }
                     session.canRecord = { true }
                     if voice {
                         session.mode = .transcribing

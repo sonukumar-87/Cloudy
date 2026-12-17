@@ -10,6 +10,9 @@ struct LocalDesktopPrompt {
     let input:String
     let instructions:String
     private(set) var exactButtonRow:Int?
+    // A unique, complete AX label can be selected by letter. Keep pixels for
+    // descriptions that depend on position, appearance or a creative canvas.
+    private(set) var labelsOnly=false
     private var candidates=[(row:Int,label:String)]()
     private var allowedRow:Int?
 
@@ -67,6 +70,7 @@ struct LocalDesktopPrompt {
                        }),
                        (snapshot ?? frame.text).split(separator:"\n").contains(where:{$0.hasPrefix("#\(pick.row) ")}) {
                         allowedRow=pick.row
+                        labelsOnly=workspace==nil && pick.literal
                         if candidates.count==1,node.role=="AXButton",LocalWindowPlanner.literalPunctuation(goal),
                            request.dropFirst().joined(separator:" ")==pick.label.lowercased(),
                            LocalWindowPlanner.canLookUpButton(request.joined(separator:" ")) {
@@ -76,7 +80,8 @@ struct LocalDesktopPrompt {
                 }
                 if workspace == nil || allowedRow != nil {
                     kind = .choose
-                    instructions=Self.principles+" Choose the single matching control. Reply with only its letter. If there is no match reply NONE."
+                    let scope=labelsOnly ? " Only text labels are provided.":""
+                    instructions=Self.principles+scope+" Choose the single matching control. Reply with only its letter. If there is no match reply NONE."
                     let rows=candidates.enumerated().map{String(UnicodeScalar(65+$0.offset)!)+" "+String(reflecting:$0.element.label)}
                     input="Available actions:\n"+rows.joined(separator:"\n")+"\nRequest: "+String(reflecting:goal)
                     return
@@ -101,11 +106,11 @@ struct LocalDesktopPrompt {
     }
 
     private static func uniqueChoice(_ request:[String],candidates:[(row:Int,label:String)],
-                                     terms:Set<String>)->(row:Int,label:String)? {
+                                     terms:Set<String>)->(row:Int,label:String,literal:Bool)? {
         var target=request.dropFirst()
         let literal=target.joined(separator:" ")
         let exact=candidates.filter {name($0.label)==literal}
-        if !exact.isEmpty {return exact.count==1 ? exact.first:nil}
+        if let match=exact.first {return exact.count==1 ? (match.row,match.label,true):nil}
         if target.first=="on" {target=target.dropFirst()}
         if target.first=="the" {target=target.dropFirst()}
         // Descriptions of function still need the planner. Literal names
@@ -117,14 +122,15 @@ struct LocalDesktopPrompt {
                 let scored=candidates.map { terms.intersection(words($0.label)).count }
                 guard let best=scored.max(),best>0,let i=scored.firstIndex(of:best),
                       scored.lastIndex(of:best)==i else {return nil}
-                return candidates[i]
+                return (candidates[i].row,candidates[i].label,false)
             }
             if ["named","called","labeled","labelled"].contains(target.first ?? "") {target=target.dropFirst()}
         }
         if target.last=="button" {target=target.dropLast()}
         let label=target.joined(separator:" ").trimmingCharacters(in:CharacterSet(charactersIn:"\"“”"))
         let matches=candidates.filter {name($0.label)==label}
-        return matches.count==1 ? matches.first:nil
+        guard matches.count==1,let match=matches.first else {return nil}
+        return (match.row,match.label,true)
     }
 
     func command(_ response:String)->String {
