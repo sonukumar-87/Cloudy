@@ -152,6 +152,38 @@ import Testing
         #expect(holds==[true,false,true,false,true,false])
     }
 
+    @Test func quietExpiryCannotResumeWorkAheadOfTheHeldFinal() async {
+        let voice=session()
+        voice.personalSpeech={_ in false}
+        var events=[String]()
+        voice.holdChanged={events.append($0 ? "held":"released")}
+        voice.onWords={_,words in events.append(words)}
+        voice.receiveCaption("Cloudy, stop",final:false)
+        voice.enqueueCaption("Cloudy, stop",final:true,audio:nil)
+        // The same pump tick can reach expiry before the final job starts.
+        voice.recoverPreview(at:.now.advanced(by:.seconds(3)))
+        #expect(events==["held"])
+        await voice.waitForCaptions()
+        #expect(events==["held","Cloudy, stop","released"])
+        voice.receiveCaption("Cloudy, stop",final:false)
+        voice.recoverPreview(at:.now.advanced(by:.seconds(3)))
+        #expect(events.suffix(2)==["held","released"])
+    }
+
+    @Test func olderPendingFinalDoesNotExtendAnAbandonedNewerHold() async {
+        let voice=session()
+        voice.personalSpeech={_ in false}
+        var events=[String]()
+        voice.holdChanged={events.append($0 ? "held":"released")}
+        voice.onWords={_,words in events.append(words)}
+        voice.enqueueCaption("Cloudy, open Notes",final:true,audio:nil)
+        voice.receiveCaption("Cloudy, stop",final:false)
+        voice.recoverPreview(at:.now.advanced(by:.seconds(3)))
+        #expect(events==["held","released"])
+        await voice.waitForCaptions()
+        #expect(events==["held","released","Cloudy, open Notes"])
+    }
+
     @Test func correctedAddresseeWithNamesOptionalDoesNotLeaveWorkHeld() {
         let voice=session(requireName:false)
         var holds=[Bool]()

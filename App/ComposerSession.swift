@@ -816,7 +816,9 @@ import Observation
         // A deliberate scheduling preface may itself span a breath.
         if let unfinished,hasOngoingTask,incoming.holdDuringSpeech {
             let pending = SpokenInstruction(unfinished)
-            if case .later = pending.plan {} else if !(pending.correction && pending.body.isEmpty) &&
+            let continuation = lastFragment.map{$0.duration(to:conversationNow()) <= .seconds(12)} == true &&
+                SpeechPhrase.continuesCommand(pending,with:incoming)
+            if case .later = pending.plan {} else if !continuation && !(pending.correction && pending.body.isEmpty) &&
                 !(pending.plan == .replace && incoming.plan == .clarify) {
                 clearPhrase()
             }
@@ -826,7 +828,8 @@ import Observation
         let plan = instruction.plan
         // A background job can continue while the user asks for another
         // action. Only explicit corrections or stop commands replace it.
-        if !agentActive, pausedRequest==nil, hub?.pinned==nil, (windowTurn != nil || hub?.controlledTask != nil),
+        if !agentActive, pausedRequest==nil, hub?.pinned==nil,
+           findingWindow==generation || windowTurn != nil || hub?.controlledTask != nil,
            let separate=instruction.parallelRequest {
             clearPhrase()
             lastVoiceTime=conversationNow()
@@ -927,7 +930,12 @@ import Observation
                 return
             }
         case .clarify:
-            if recent,let last = nextToClarify,let index = upcoming.lastIndex(where:{$0.number == last}) {
+            // A pause-prefaced constraint addresses live work even when
+            // the previous turn just scheduled a different request.
+            let currentConstraint = (instruction.body.first=="wait" || instruction.body.starts(with:["hold","on"])) &&
+                (agentActive || pausedRequest != nil || findingWindow==generation || hub?.pinnedTask != nil ||
+                 (windowTurn != nil && windowTurn?.id==hub?.controlledTask?.id))
+            if !currentConstraint,recent,let last = nextToClarify,let index = upcoming.lastIndex(where:{$0.number == last}) {
                 upcoming[index].text = SpeechPhrase.join(upcoming[index].text,combined)
                 MicTrace.shared.event("queued_continuation",turn)
                 return
@@ -1090,7 +1098,12 @@ import Observation
         voiceTask = pausedVoice
         startAgent(store,start:DispatchTime.now().uptimeNanoseconds)
     }
-    func cancelOne(_ store:SettingsStore) {cancelCurrent(store,clear:false)}
+    func cancelOne(_ store:SettingsStore) {
+        // Only a manual stop draws an audio boundary. A spoken stop can
+        // already have a newer, valid request waiting behind its final.
+        handsFree?.retirePendingSpeech()
+        cancelCurrent(store,clear:false)
+    }
     func cancelFromEscape(_ store:SettingsStore) {
         deferQueueForEscape(store)
         cancelOne(store)
@@ -1844,6 +1857,12 @@ import Observation
         handsFree.requestFinish(id)
         finishOption=nil
     }
+    // An accepted preview can overlap cold startup with the end of speech.
+    // Never give a provisional caption, image or action to the planner.
+    @ObservationIgnored var prepareVoicePlanner:(AgentProfile)->Void = { profile in
+        if profile == .codex {CodexPlanner.prewarm()}
+        else {profile.runtime?.prewarm()}
+    }
     func bindLiveVoice(_ input:VoiceSession,store:SettingsStore,reference:VoiceReference?,
                        checkAccess:@escaping @MainActor (PermissionCoordinator)->Capability? = ComposerSession.missingInputPermission) {
         let profile=store.profile
@@ -1875,7 +1894,15 @@ import Observation
                 text.isEmpty ? prior+" …" : SpeechPhrase.join(prior,text)
             } ?? text
             if liveText != visible { liveText = visible }
-            if speaking != hearing { speaking = hearing }
+            if speaking != hearing {
+                speaking = hearing
+                if hearing, !text.isEmpty, store.profile == profile,
+                   let hub, hub.owner == profile, let selected=hub.profiles.selected,
+                   selected.managedQwen || (selected == .codex && !hub.profiles.localOnly),
+                   case .ordinary = SpokenInstruction(text).plan {
+                    prepareVoicePlanner(selected)
+                }
+            }
         }
     }
     func unbindLiveVoice() {

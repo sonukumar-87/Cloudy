@@ -214,6 +214,20 @@ enum SpeechPhrase {
         return ["and","using","with","without","instead","actually","except","but"].contains(first) ||
             head.starts(with:["i","mean"]) || head.starts(with:["make","sure"])
     }
+    private static func afterRepeatedConjunction(_ text:String,matching last:String?)->String? {
+        guard let last,["and","then","or","but"].contains(last),
+              let first=text.split(maxSplits:1,whereSeparator:{$0.isWhitespace}).first,
+              first.lowercased()==last else {return nil}
+        return String(text[first.endIndex...]).trimmingCharacters(in:.whitespacesAndNewlines)
+    }
+    // A second imperative can restart at the last conjunction. Leave the
+    // literal wording and punctuation repair to join. Controls still win.
+    static func continuesCommand(_ prior:SpokenInstruction,with next:SpokenInstruction)->Bool {
+        guard prior.plan == .ordinary,next.plan == .clarify,
+              let tail=afterRepeatedConjunction(next.raw,matching:prior.body.last) else {return false}
+        let action=SpokenInstruction(tail)
+        return action.plan == .ordinary && action.direct
+    }
     static func join(_ first:String,_ second:String)->String {
         let left = first.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !left.isEmpty else {return second}
@@ -227,11 +241,9 @@ enum SpeechPhrase {
         if head.last=="." || head.last=="," {head.removeLast()}
         // A conjunction repeated across a breath between commands is
         // speech repair. Only collapse that single unquoted boundary.
-        if let word=incoming.split(maxSplits:1,whereSeparator:{$0.isWhitespace}).first,
-           ["and","then","or","but"].contains(String(word)),
-           head.split(whereSeparator:{$0.isWhitespace}).last==word {
+        let last=head.split(whereSeparator:{$0.isWhitespace}).last
+        if let tail=afterRepeatedConjunction(incoming,matching:last.map(String.init)) {
             let prior=SpokenInstruction(head)
-            let tail=String(incoming.dropFirst(word.count)).trimmingCharacters(in:.whitespacesAndNewlines)
             // Keep quotes and titles verbatim. A clear sentence break or
             // a redirected task can restart a command after a breath.
             if (left != head || prior.plan == .replace),!dictation(prior.body),
@@ -669,6 +681,25 @@ struct SpeechLevels {
         focusChanged(focus.description)
         MicTrace.shared.event(focus.reference == nil ? "speaker_automatic" : "speaker_saved")
     }
+    // The input device stays attached across a manual Stop. Revoke work
+    // already queued for speaker checks and decoder callbacks that still
+    // belong to audio submitted before that stop. Sample clocks restart
+    // when the input itself changes.
+    private var retiredThrough:Int?
+    func retirePendingSpeech() {
+        guard !done,!explicitlyAddressed else {return}
+        invalidateResults()
+        let cut=activity.submitted
+        if cut>0 {
+            retiredThrough=cut
+            caption?.discardNoise(through:cut)
+            _=activity.final(endingAt:cut)
+        }
+        pauses.removeAll()
+        window.removeAll(keepingCapacity:true)
+        continuity.finish(accepted:false)
+        clearPreview(through:Int.max)
+    }
     private func invalidateResults() {
         inputGeneration=UUID()
         previewJob?.cancel()
@@ -785,6 +816,7 @@ struct SpeechLevels {
         if local {decoder.recoverFinal(signalEnd:activity.signalEnd)}
     }
     private func detachDecoder() {
+        retiredThrough=nil
         invalidateResults()
         continuity.reset()
         activity=LiveSpeechGate(after:max(sequence,activity.nextID))
@@ -1019,6 +1051,9 @@ struct SpeechLevels {
                   withdrawnAt.duration(to:now) > .seconds(2) else {return}
         } else {
             guard quiet,lastWords.duration(to:now) > .seconds(2) else {return}
+            // A received final owns the hold until its checks finish.
+            // An older final cannot keep a newer abandoned preview alive.
+            if let heldTurn,heldTurn<=sequence,finalJob != nil {return}
         }
         // A subsequent rejected turn can still have its own final pending.
         if withdrawnAt==nil || heldTurn==previewTurn {
@@ -1030,6 +1065,7 @@ struct SpeechLevels {
         setHeldTurn(nil)
     }
     private func emptyCaption(endingAt end:Int) {
+        if let retiredThrough,end<=retiredThrough {return}
         let active=activity.ownsLatest(endingAt:end) ? activity.speaking : nil
         guard let turn=pauses.last(where:{$0.end==end})?.id ?? active else {return}
         MicTrace.shared.event("local_empty_final",turn)
@@ -1101,6 +1137,7 @@ struct SpeechLevels {
     /// old partial nor a late model result can reach a replacement device.
     func enqueueCaption(_ words:String,final:Bool,audio:VoiceExcerpt?,endingAt end:Int? = nil) {
         guard !done else {return}
+        if let retiredThrough,let end,end<=retiredThrough {return}
         let (turn,background)=beginCaption(words,final:final,endingAt:end)
         let stamp=revision,source=inputGeneration
         let addressed=explicitlyAddressed

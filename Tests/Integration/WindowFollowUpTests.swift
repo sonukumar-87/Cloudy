@@ -99,6 +99,48 @@ import AssistantShortcutKit
         func close() {hub.shutdown();session.unbindLiveVoice()}
     }
 
+    @Test(arguments:["And also open the new tab","Now open a tab"])
+    func independentSpeechDuringFirstWindowLookup(_ words:String) async throws {
+        let f=Fixture()
+        defer {f.close()}
+        let preview=f.preview
+        f.hub.findTarget={ [weak f] request in
+            let choice=try request.choose([preview])
+            f?.voice.receiveCaption(words,final:true)
+            return choice
+        }
+        f.voice.receiveCaption(f.original,final:true)
+        await f.session.waitForTask()
+        #expect(f.accepted==2 && f.hub.active(for:preview)?.request==f.original)
+        #expect(f.shortcuts == [.newTab] && f.session.queuedSpeech.isEmpty && f.desktop.frames==0)
+        #expect(f.session.mode == .recording)
+    }
+
+    @Test func windowConstraintBypassesRecentDeferredSpeech() async throws {
+        let f=Fixture()
+        defer {f.close()}
+        await f.say(f.original)
+        let job=try #require(f.hub.active(for:f.preview))
+        await f.say("After this open a new tab")
+        await f.say("Wait, only read the total")
+        #expect(job.request==f.original+" Wait, only read the total")
+        #expect(f.session.queuedSpeech==["open a new tab"] && f.shortcuts.isEmpty)
+        await f.finish(job)
+        #expect(f.shortcuts == [.newTab] && f.session.queuedSpeech.isEmpty && f.desktop.frames==0)
+    }
+
+    @Test func splitRequestKeepsItsDestinationDuringWindowWork() async throws {
+        let f=Fixture()
+        defer {f.close()}
+        await f.say(f.original)
+        let job=try #require(f.hub.active(for:f.preview))
+        await f.say("Open Notes and.")
+        f.voice.receiveCaption("and write a shopping list.",final:true)
+        #expect(f.session.draft=="Open Notes and write a shopping list.")
+        await f.session.waitForTask()
+        #expect(job.active && job.request==f.original && f.desktop.frames==1 && f.shortcuts.isEmpty)
+    }
+
     @Test(.timeLimit(.minutes(1)),arguments:[false,true])
     func relativeTurnDuringLookupKeepsItsOriginalWindow(intervening:Bool) async throws {
         let f=Fixture()
