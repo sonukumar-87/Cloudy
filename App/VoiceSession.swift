@@ -472,6 +472,7 @@ struct LiveSpeechGate {
 /// This never closes a turn. The ordinary pause (including breaths) still
 /// has to run out, and a louder word immediately resets that pause.
 struct SteadyRoomTone {
+    static let releaseFloor=0.00070
     private var power=0.0,low=0.0,high=0.0
     private var count=0,stable=0
     private var contrast=RoomContrast()
@@ -482,7 +483,7 @@ struct SteadyRoomTone {
         let level=sqrt(power/Double(count))
         defer {power=0;count=0}
         let quiet=contrast.observe(level,empty:empty)
-        guard level>=0.001,level<=foreground*0.316 else {stable=0;return quiet} // 10 dB drop
+        guard level>=Self.releaseFloor,level<=foreground*0.316 else {stable=0;return quiet} // 10 dB drop
         if stable==0 || max(high,level)>min(low,level)*2 { // 6 dB spread
             low=level;high=level;stable=0
         }
@@ -506,7 +507,7 @@ private struct RoomContrast {
         recent.append(level)
         if recent.count>4 {recent.removeFirst()}
         if recent.count==4 {sustained=max(sustained,recent.min() ?? 0)}
-        guard level>=0.001 else {band.removeAll(keepingCapacity:true);return nil}
+        guard level>=SteadyRoomTone.releaseFloor else {band.removeAll(keepingCapacity:true);return nil}
         if let start=band.first, max(start,level)>min(start,level)*1.35 {
             band.removeAll(keepingCapacity:true)
         }
@@ -519,6 +520,10 @@ private struct RoomContrast {
         // Parakeet heard no words in multiple overlapping previews.
         // A low, steady band can now be learned even without a prior rise.
         // The normal pause and final decode still run, preserving any words.
+        // A steady tail below the original onset threshold is audible
+        // only because the release threshold is lower. Let the normal
+        // pause resume even when the last word already yielded a caption.
+        if n==42,levels[n-1]<0.001,levels[n-1]<=levels[0]*1.15 {return levels[n-1]}
         if empty,n==42,typical<0.018,levels[n-1]<=levels[0]*1.30 {return typical}
         // It takes 750 ms to learn the original band. Once there has
         // been a clear rise, five matching blocks can confirm its return.
@@ -604,7 +609,10 @@ struct SpeechLevels {
         let multiplier=verifiedRoom>0 ? (activity.confirmed ? 1.4 : 1.6) : (activity.confirmed ? 1.95 : 2.65)
         let limit=leadingLimit ?? max(ceiling,verifiedRoom*1.6)
         let relative=activity.confirmed ? foreground*0.08 : 0
-        let cutoff=min(limit,max(0.0010,relative,baseline*multiplier))
+        // Let the end of an already-started whisper fall a little below
+        // the onset floor. Room tone and a recent loud voice still win.
+        let minimum=activity.confirmed && verifiedRoom>0 ? SteadyRoomTone.releaseFloor : 0.0010
+        let cutoff=min(limit,max(minimum,relative,baseline*multiplier))
         let signal=rms>=cutoff
         let ticks=Double(samples)/Double(VoiceExcerpt.rate/50)
         if signal {

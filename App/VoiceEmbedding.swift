@@ -47,6 +47,22 @@ struct VoiceExcerpt:Sendable,CustomStringConvertible,CustomDebugStringConvertibl
     let samples:[Float]
     let voicedSeconds:Double
     var duration:Double {Double(samples.count)/Double(Self.rate)}
+    /// The speech detector has already closed this phrase. A very soft
+    /// voice can clear the live detector yet fall below the speaker model's
+    /// fixed energy floor. Retry that measurement only for a varying signal
+    /// within 6 dB of the floor. Do not extend the cut or add any samples.
+    static func committedSpeech(_ input:[Float]) -> Self? {
+        if let original=Self(input) {return original}
+        let block=320
+        guard input.count>=minimumSamples,input.count<=maximum else {return nil}
+        let powers=stride(from:0,through:input.count-block,by:block)
+            .map {vDSP.meanSquare(input[$0..<($0+block)])}.sorted()
+        let low=powers[powers.count/5],high=powers[powers.count*9/10]
+        guard high.isFinite,high>=0.0000005,high<0.000008,high>=low*5 else {return nil}
+        // A level lift affects only the ranking of quiet windows. The
+        // speaker comparison, minimum speech time and ASR input stay intact.
+        return Self(vDSP.multiply(Float(2),input))
+    }
     /// Work in twenty millisecond windows. Remove only quiet margins.
     /// Keep internal breaths and a short tail for final consonants.
     init?(_ input:[Float]) {
@@ -153,8 +169,15 @@ actor VoiceEncoder {
 struct VoiceReference:Sendable {
     let center:VoiceVector
     let enrolled:Bool
+    let whisper:VoiceVector?
+    init(center:VoiceVector,enrolled:Bool,whisper:VoiceVector?=nil) {
+        self.center=center
+        self.enrolled=enrolled
+        self.whisper=enrolled ? whisper:nil
+    }
     private static let enrollmentFloor:Float = 0.35
     private static let clearMatch:Float = 0.44
+    private static let whisperMatch:Float = 0.65
     private static let minimumAgreement:Float = 0.21
     enum Verdict:String,Sendable,Equatable {
         case accepted, different, mixed, unclear
@@ -173,8 +196,18 @@ struct VoiceReference:Sendable {
     // The saved match always wins, even on the third or later command.
     func compare(_ clip:VoiceFeatures?,witnesses:[VoiceVector] = []) -> Verdict {
         let initial=compareSaved(clip)
-        guard enrolled,initial != .accepted,initial != .unclear,let clip,
-              witnesses.count==2,witnesses[0] != witnesses[1],
+        guard enrolled,initial != .accepted,initial != .unclear,let clip else {return initial}
+        // Whispering changes the speaker embedding, even when the words
+        // are clear. Only the user's separately enrolled quiet readings
+        // can supply this match. Never relax the normal voice threshold.
+        if let whisper,clip.whole.similarity(whisper)>=Self.whisperMatch {
+            if let a=clip.leading,let b=clip.trailing {
+                if a.similarity(b)>=Self.minimumAgreement,
+                   min(a.similarity(whisper),b.similarity(whisper))>=Self.enrollmentFloor,
+                   VoiceReference(center:whisper,enrolled:true).compareSaved(clip) == .accepted {return .accepted}
+            } else if clip.leading==nil,clip.trailing==nil {return .accepted}
+        }
+        guard witnesses.count==2,witnesses[0] != witnesses[1],
               witnesses[0].similarity(witnesses[1])>=Self.enrollmentFloor,
               witnesses.allSatisfy({$0.similarity(center)>=Self.clearMatch}) else {return initial}
         let original=clip.whole.similarity(center)

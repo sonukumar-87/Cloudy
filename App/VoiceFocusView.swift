@@ -8,6 +8,7 @@ struct VoiceFocusView: View {
     @State private var enrollment = VoiceEnrollment()
     @State private var readyProfile: UUID?
     @State private var confirmForget = false
+    @State private var confirmQuietRemoval = false
     @State private var retry = 0
     @Environment(\.skyScale) private var scale
     @Environment(\.colorScheme) private var scheme
@@ -69,11 +70,13 @@ struct VoiceFocusView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Cloudy will return to automatic voice focus on this Mac.")
+            Text(enrollment.whisperSaved ? "This removes both your normal voice and whisper from this Mac." :
+                 "Cloudy will return to automatic voice focus on this Mac.")
         }
     }
 
     private func close() {
+        confirmQuietRemoval = false
         confirmForget = false
         readyProfile = nil
         enrollment.cancel()
@@ -121,12 +124,41 @@ struct VoiceFocusView: View {
                 .buttonStyle(SoftButton())
                 .accessibilityIdentifier("voiceFocus.forget")
             }
+            if enrollment.whisperSaved {
+                row("Your whisper reference is saved alongside your usual voice.",title:"Quiet speech") {
+                    Button("Forget whisper") {
+                        guard available else {return}
+                        confirmQuietRemoval=true
+                    }
+                    .buttonStyle(SoftButton())
+                    .accessibilityIdentifier("voiceFocus.forgetWhisper")
+                    .confirmationDialog("Forget your whisper?",isPresented:$confirmQuietRemoval) {
+                        Button("Forget whisper",role:.destructive) {
+                            guard available else {return}
+                            enrollment.forgetWhisper()
+                        }
+                        Button("Cancel",role:.cancel) {}
+                    } message: {Text("Your usual voice will stay saved.")}
+                }
+            } else {
+                row("Whisper three short phrases to add a quiet voice alongside your usual one.",title:"Quiet speech") {
+                    Button("Learn my whisper") {
+                        guard available else {return}
+                        enrollment.begin(profile,whisper:true)
+                    }
+                    .buttonStyle(SoftButton())
+                    .accessibilityHint("Shows the first phrase with the microphone off.")
+                    .accessibilityIdentifier("voiceFocus.learnWhisper")
+                }
+            }
             GuestVoiceControl(session: session, profile: profile, live: false)
         case .review where enrollment.index == 3:
-            row("Save a voice reference in this Mac’s Keychain? Recordings are discarded.") {
+            row(enrollment.learningWhisper ?
+                "Save a whisper reference alongside your usual voice in this Mac’s Keychain? Recordings are discarded." :
+                "Save a voice reference in this Mac’s Keychain? Recordings are discarded.") {
                 HStack(spacing: 8) {
                     cancelButton
-                    Button("Save my voice") {
+                    Button(enrollment.learningWhisper ? "Save my whisper" : "Save my voice") {
                         guard available, case .review = enrollment.state, enrollment.index == 3 else { return }
                         enrollment.save()
                     }
@@ -135,7 +167,9 @@ struct VoiceFocusView: View {
                 }
             }
         case .review, .preparing, .reading:
-            row("When you see “Speak now”, read the phrase in your usual voice. Setup stays on this Mac.",
+            row(enrollment.learningWhisper ?
+                "When you see “Whisper now”, whisper the full phrase at your usual distance. Setup stays on this Mac." :
+                "When you see “Speak now”, read the phrase in your usual voice. Setup stays on this Mac.",
                 title: "Reading \(enrollment.index + 1) of 3 · 5 seconds") { cancelButton }
             Text(verbatim: enrollment.phrase)
                 .font(.system(size: 16 * scale, weight: .medium, design: .rounded))
@@ -183,7 +217,7 @@ struct VoiceFocusView: View {
                 ProgressView().controlSize(.small).accessibilityHidden(true)
                 Text("Getting the microphone ready…")
             case .reading:
-                Label("Speak now", systemImage: "mic.fill").fixedSize()
+                Label(enrollment.learningWhisper ? "Whisper now" : "Speak now", systemImage: "mic.fill").fixedSize()
                 ProgressView(value: enrollment.progress)
                     .progressViewStyle(.linear).accessibilityLabel("Reading progress")
                 HStack(alignment: .center, spacing: 3) {

@@ -433,6 +433,45 @@ import Testing
         #expect(edges == [.began(1),.quiet(1,finalize:true),.began(2),.quiet(2,finalize:true)])
     }
 
+    @Test(arguments:[0.0012,0.002,0.004])
+    func lowSteadyTailLetsASecondCommandStart(voice:Double) {
+        var gate=LiveSpeechGate(),levels=SpeechLevels(),cursor=0
+        var edges=[LiveSpeechGate.Edge]()
+        func observe(_ rms:Double,forMS ms:Int) {
+            let limit=cursor+ms*VoiceExcerpt.rate/1000
+            while cursor<limit {
+                let end=min(limit,cursor+gate.windowSamples)
+                let level=levels.observe(rms,samples:end-cursor,activity:gate)
+                if let edge=gate.hear(level.signal,samples:cursor..<end) {edges.append(edge)}
+                cursor=end
+            }
+        }
+        observe(0.0004,forMS:300)
+        observe(voice,forMS:600)
+        gate.noteCaption("Open Notes",endingAt:cursor)
+        observe(0.0008,forMS:1900)
+        #expect(edges == [.began(1),.quiet(1,finalize:true)])
+        observe(0.003,forMS:500)
+        #expect(gate.speaking==2)
+    }
+
+    @Test func shortQuietAnswerUsesOnlyTheTailFromItsOwnPause() throws {
+        for blocks in 12...14 {
+            var window=CaptionAudio()
+            let end=320*blocks
+            var frames=[Int16](repeating:40,count:end)
+            for i in 0..<(4*320) {frames[i]=17}
+            frames.append(contentsOf:repeatElement(0,count:4800-end))
+            window.append(frames)
+            window.speech.begin(0)
+            window.speech.close(signalEnd:end,through:4800)
+            let excerpt=window.excerpt(samples:0..<end,final:true)
+            let clip=try #require(excerpt)
+            #expect(clip.voicedSeconds>=0.24)
+            #expect(window.excerpt(samples:0..<4800,final:true)==nil)
+        }
+    }
+
     @Test func delayedHalfSecondPreviewCannotCutOffThreeSecondsOfSpeech() async {
         var gate=LiveSpeechGate()
         _=gate.hear(true,samples:0..<8_000)
@@ -743,6 +782,37 @@ import Testing
         let buffer=try publicBuffer(id)
         let channel=try #require(buffer.floatChannelData?[0])
         return (0..<Int(buffer.frameLength)).map{Int16(clamping:Int(channel[$0]*32767))}
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
+    func softSpeechOnlyRecoversEvidenceOnItsOwnCommittedPhrase() throws {
+        let source=try publicSpeech()
+        // Scale the human recording just below the fixed speaker-energy floor.
+        let x=source.map{Float($0)/32768}
+        let powers=stride(from:0,through:x.count-320,by:320).map {start in
+            x[start..<start+320].reduce(Float.zero){$0+$1*$1}/320
+        }.sorted()
+        let ratio=sqrt(Float(0.0000013)/powers[powers.count*9/10])
+        let pcm=source.map{Int16(clamping:Int((Float($0)*ratio).rounded()))}
+        let values=pcm.map{Float($0)/32768}
+        #expect(VoiceExcerpt(values)==nil)
+        let range=0..<pcm.count
+        var window=CaptionAudio()
+        window.append(pcm)
+        window.speech.begin(0)
+        #expect(window.excerpt(samples:range,final:false)==nil)
+        window.speech.close(signalEnd:pcm.count,through:pcm.count)
+        let measured=window.excerpt(samples:range,final:true)
+        let clip=try #require(measured)
+        #expect(clip.voicedSeconds>=0.24 && clip.samples.count<=pcm.count)
+        #expect(window.excerpt(samples:range,final:true)==nil)
+        #expect(VoiceExcerpt.committedSpeech(Array(repeating:0.0011,count:16000))==nil)
+        #expect(VoiceExcerpt.committedSpeech(values.map{$0/10})==nil)
+        #expect(VoiceExcerpt.committedSpeech(Array(values.prefix(4000)))==nil)
+        var incomplete=CaptionAudio()
+        incomplete.append(pcm)
+        incomplete.speech.begin(0)
+        #expect(incomplete.excerpt(samples:range,final:true)==nil)
     }
 
     @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))

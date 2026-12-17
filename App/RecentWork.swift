@@ -48,7 +48,7 @@ import Observation
         var tip: String? {
             switch self {
             case .missed: "Check the level bars and selected microphone in Voice."
-            case .mismatch: "For another speaker, use guest mode or review your voice profile."
+            case .mismatch: "If you were whispering, try Learn my whisper in Voice settings. For someone else, use guest mode."
             case .overlap: "The voice match varied during this request. Try again closer to the microphone."
             case .unclear: "Move closer to the microphone or hold your talk shortcut."
             case .address: "Try a direct request or hold your talk shortcut."

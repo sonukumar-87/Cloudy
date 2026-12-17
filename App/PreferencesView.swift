@@ -227,7 +227,7 @@ struct PreferencesView: View {
         let models = showOpenAI ? matchingRows(["agent","speed"]) : []
         let advanced = general ? matchingRows(hosted ? ["effort","customEffort","steps","localFast","saveHistory"] : ["steps","localFast","saveHistory"]) : []
         let mic = audio && matches("Voice microphone review access")
-        let ask = audio && matches("Voice Apple speech Automatic Parakeet GPT Live input output spoken reply replies Realtime System voice OpenAI API key language recognition dictation English India Hands-free voice Ask after a pause auto ask focus match speaker require Cloudy name office background people learn my voice local keychain")
+        let ask = audio && matches("Voice Apple speech Automatic NVIDIA Parakeet Whisper Quiet speech GPT Live input output spoken reply replies Realtime System voice OpenAI API key language recognition dictation English India Hands-free voice Ask after a pause auto ask focus match speaker require Cloudy name office background people learn my voice local keychain")
         let transcription = audio && hosted ? matchingRows(["transcribe"]) : []
         let style = appearance ? matchingRows(["theme","compactTask","motionFX","effectSound"]) : []
         let placement = appearance ? matchingRows(["offset","motion"]) : []

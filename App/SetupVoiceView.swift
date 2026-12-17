@@ -84,7 +84,7 @@ struct SpeechKeyUse:Equatable {
                 hint("Your saved API input is inactive. Cloudy listens on this Mac.")
             }
             if local.decoder == .parakeet {
-                hint(installed ? "Parakeet v3 · On this Mac. It recognizes 25 languages without a fixed language setting." :
+                hint(installed ? "NVIDIA Parakeet v3 listens on this Mac. It detects 25 languages automatically, including English." :
                      "Parakeet is missing. Select Apple Speech or reinstall the local model.")
             }
             if InstallLocations.packaged && !installed {
@@ -110,7 +110,7 @@ struct SpeechKeyUse:Equatable {
                 } else {failed=true}
             })) {
                 Text("Automatic").tag(LocalSpeechEngine.automatic.rawValue)
-                Text(installed ? "Parakeet v3":"Parakeet v3 · Missing").tag("parakeet").disabled(!installed)
+                Text(installed ? "NVIDIA Parakeet v3":"NVIDIA Parakeet v3 · Missing").tag("parakeet").disabled(!installed)
                 Text("Apple Speech").tag("apple")
                 if hosted {
                     Divider()

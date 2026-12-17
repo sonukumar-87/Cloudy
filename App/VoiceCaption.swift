@@ -159,6 +159,9 @@ struct CaptionSpeech {
         guard stop<=min(end,pause.cut) else {return nil}
         return voice.upperBound..<stop
     }
+    func completePhrase(_ range:Range<Int>) -> Bool {
+        pauses.contains{$0.voice==range && $0.cut>=range.upperBound}
+    }
     func ranges(for span:Range<Int>,final:Bool,through:Int,end:Int) -> [Range<Int>] {
         var first=max(through,span.lowerBound)
         var last=span.upperBound
@@ -255,6 +258,8 @@ struct CaptionAudio {
         let b=span.upperBound
         guard b>through else {return nil}
         var ranges=speech.ranges(for:span,final:final,through:through,end:end)
+        // Check the VAD's original range before adding the encoder's quiet tail.
+        let complete=final && ranges.count==1 && speech.completePhrase(ranges[0])
         // The encoder needs 300 ms of real input. Preserve only quiet margin
         // below the voice detector's floor, and never change the match score
         // thresholds or the minimum amount of actual speech.
@@ -290,6 +295,9 @@ struct CaptionAudio {
                       leading.start==range.lowerBound,leading.values.count==range.count else {return nil}
                 for value in leading.values {input.append(Float(value)/32768)}
             }
+        }
+        if complete {
+            return VoiceExcerpt.committedSpeech(input)
         }
         return VoiceExcerpt(input)
     }

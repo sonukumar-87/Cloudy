@@ -102,6 +102,10 @@ For either **GPT Live · API** or **GPT Realtime · API**, confirm **Use paid AP
 
 For the best separation, stop listening, open **Settings → Voice → Learn my voice** and read the three lines in a quiet spot using your normal microphone. Tap **Start reading** before each line and wait for **Speak now**. Each reading ends in five seconds. A short or inconsistent reading can be repeated. Choose **Save my voice** to keep a single numerical voice reference in this Mac’s Keychain for this profile. The setup never submits a task, saves audio or sends a sample to an online service. **Cancel** discards unfinished setup. **Forget my voice** deletes the saved reference.
 
+If you often whisper, keep your normal profile and choose **Settings → Voice → Learn my whisper**. Tap **Start reading** for each phrase. Wait for **Whisper now**, then whisper at your usual distance from the mic. Select **Save my whisper** after all three. Cloudy compares a request with your usual voice first. If that fails, it can try your whisper reference on this Mac. **Forget whisper** removes just that reference. **Forget my voice** removes both.
+
+A moving level bar means the mic is receiving sound. **Voice didn’t match** means Cloudy couldn’t match the speaker. **No clear words** means it had no usable transcript. Changing the transcription model alone cannot fix a speaker mismatch.
+
 If someone else is using this Mac, choose **Settings → Voice → Guest for one session** after saving your voice. Or open the cloud between tasks and enable **Guest for this session**. The first clear guest instruction sets the temporary reference. Stopping listening restores the saved reference. A speaker change clears the short conversation context.
 
 Without setup, Cloudy uses the first clear, complete instruction long enough to compare as its reference for that microphone session. Someone else can be first. End and restart listening if the wrong voice was picked.

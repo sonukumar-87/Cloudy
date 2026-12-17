@@ -18,14 +18,24 @@ actor VoiceReferenceStore {
                 kSecAttrSynchronizable as String:false,
                 kSecUseAuthenticationContext as String:context]
     }
+    // One local Keychain item keeps the pair atomic. Existing single
+    // references are never rewritten merely by opening the settings.
+    private struct Pair:Codable {let voice:[Float];let whisper:[Float]}
     static func decode(_ bytes:Data)throws -> VoiceReference {
-        guard bytes.count<=8192,
-              let raw=try? PropertyListDecoder().decode([Float].self,from:bytes),
-              let vector=VoiceVector(raw) else {throw Issue.inaccessible}
-        return VoiceReference(center:vector,enrolled:true)
+        guard bytes.count<=8192 else {throw Issue.inaccessible}
+        let decoder=PropertyListDecoder()
+        if let raw=try? decoder.decode([Float].self,from:bytes),let vector=VoiceVector(raw) {
+            return VoiceReference(center:vector,enrolled:true)
+        }
+        guard let pair=try? decoder.decode(Pair.self,from:bytes),
+              let normal=VoiceVector(pair.voice),let quiet=VoiceVector(pair.whisper) else {throw Issue.inaccessible}
+        return VoiceReference(center:normal,enrolled:true,whisper:quiet)
     }
     static func encode(_ reference:VoiceReference)throws -> Data {
         guard reference.enrolled else {throw Issue.inaccessible}
+        if let quiet=reference.whisper {
+            return try PropertyListEncoder().encode(Pair(voice:reference.center.coordinates,whisper:quiet.coordinates))
+        }
         return try PropertyListEncoder().encode(reference.center.coordinates)
     }
     func load(_ profile:UUID)throws -> VoiceReference? {
@@ -50,6 +60,10 @@ actor VoiceReferenceStore {
         }
         guard status==errSecSuccess else {throw Issue.inaccessible}
     }
+    func setWhisper(_ quiet:VoiceVector?,profile:UUID)throws {
+        guard let saved=try load(profile) else {throw Issue.inaccessible}
+        try save(VoiceReference(center:saved.center,enrolled:true,whisper:quiet),profile:profile)
+    }
     func forget(_ profile:UUID)throws {
         let status=SecItemDelete(item(profile) as CFDictionary)
         guard status==errSecSuccess || status==errSecItemNotFound else {throw Issue.inaccessible}
@@ -63,6 +77,8 @@ actor VoiceReferenceStore {
     private(set) var progress=0.0
     private(set) var error:String?
     private(set) var index=0
+    private(set) var learningWhisper=false
+    private(set) var whisperSaved=false
     private let prompts=[
         "Open a new tab and show me the weather for today.",
         "Please bring up my notes and start a shopping list.",
@@ -81,11 +97,13 @@ actor VoiceReferenceStore {
         let token=generation
         profile=id
         saved=false
+        whisperSaved=false
         state = .loading
         do {
             let value=try await VoiceReferenceStore.shared.load(id)
             guard token==generation,!Task.isCancelled else {return}
             saved=value != nil
+            whisperSaved=value?.whisper != nil
             state=saved ? .saved : .automatic
         } catch {
             guard token==generation,!Task.isCancelled else {return}
@@ -93,9 +111,10 @@ actor VoiceReferenceStore {
             self.error="Unlock the login Keychain to check your saved voice."
         }
     }
-    func begin(_ id:UUID) {
-        guard profile==id,state == .automatic || state == .saved else {return}
+    func begin(_ id:UUID,whisper:Bool=false) {
+        guard profile==id,state == (whisper ? .saved:.automatic) else {return}
         cancel()
+        learningWhisper=whisper
         state = .review
     }
     func cancel() {
@@ -105,6 +124,7 @@ actor VoiceReferenceStore {
         if let active {_=active.finish(keep:false)}
         active=nil
         level=0;progress=0;index=0
+        learningWhisper=false
         readings.removeAll()
         if state != .unavailable {
             error=nil
@@ -136,7 +156,8 @@ actor VoiceReferenceStore {
                 try Task.checkCancellation()
                 guard generation==token else {return}
                 guard let audio,audio.voicedSeconds>=1.25 else {
-                    error="That was too quiet or short. Read the full sentence at your usual volume."
+                    error=learningWhisper ? "Move a little closer and whisper the full sentence." :
+                        "That was too quiet or short. Read the full sentence at your usual volume."
                     return
                 }
                 let sample=try await VoiceEncoder.shared.extract(audio)
@@ -163,7 +184,7 @@ actor VoiceReferenceStore {
         try Task.checkCancellation()
         guard generation==token,let sample=recorder.liveSample else {throw CancellationError()}
         active=recorder
-        sample.useRollingBuffer()
+        sample.beginListening()
         var converter=VoiceResampler()
         var pcm=[Float]()
         let start=DispatchTime.now().uptimeNanoseconds
@@ -175,20 +196,24 @@ actor VoiceReferenceStore {
             while let block=sample.nextBlock() {
                 pcm.append(contentsOf:converter.convert(block.0,rate:block.1).map{Float($0)/32768})
             }
-            level=min(1,max(0,sample.level*7))
+            level=min(1,max(0,sample.level*(learningWhisper ? 22:7)))
             progress=min(1,Double(DispatchTime.now().uptimeNanoseconds-start)/5e9)
         }
-        return VoiceExcerpt(pcm)
+        return learningWhisper ? VoiceExcerpt.committedSpeech(pcm) : VoiceExcerpt(pcm)
     }
     func save() {
         guard state == .review,index==3,let reference=VoiceReference.enrolled(readings) else {return}
-        write(reference)
+        write(reference,whisperOnly:learningWhisper)
+    }
+    func forgetWhisper() {
+        guard state == .saved,whisperSaved else {return}
+        write(nil,whisperOnly:true)
     }
     func forget() {
         guard state == .saved else {return}
         write(nil)
     }
-    private func write(_ reference:VoiceReference?) {
+    private func write(_ reference:VoiceReference?,whisperOnly:Bool=false) {
         guard let profile,current==nil else {return}
         let token=generation
         let previous=state
@@ -196,10 +221,12 @@ actor VoiceReferenceStore {
         error=nil
         current=Task { [weak self] in
             do {
-                if let reference {try await VoiceReferenceStore.shared.save(reference,profile:profile)}
+                if whisperOnly {try await VoiceReferenceStore.shared.setWhisper(reference?.center,profile:profile)}
+                else if let reference {try await VoiceReferenceStore.shared.save(reference,profile:profile)}
                 else {try await VoiceReferenceStore.shared.forget(profile)}
                 guard let self,generation==token else {return}
-                saved=reference != nil
+                saved=whisperOnly || reference != nil
+                whisperSaved=whisperOnly && reference != nil
                 cancel()
             } catch {
                 guard let self,generation==token else {return}

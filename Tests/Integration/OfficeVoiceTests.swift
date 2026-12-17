@@ -160,6 +160,50 @@ import AssistantControl
         #expect(throws:(any Error).self) {try VoiceReferenceStore.decode(Data())}
         #expect(throws:(any Error).self) {try VoiceReferenceStore.encode(.init(center:a,enrolled:false))}
     }
+    @Test func whisperIsOptInAndNormalReferencesRemainReadable() throws {
+        let original=unit(0),quiet=unit(1)
+        let bytes=try PropertyListEncoder().encode(original.coordinates)
+        let legacy=try VoiceReferenceStore.decode(bytes)
+        #expect(legacy.whisper==nil && legacy.center==original && legacy.compare(clip(1)) == .different)
+        let pair=VoiceReference(center:legacy.center,enrolled:true,whisper:quiet)
+        let restored=try VoiceReferenceStore.decode(VoiceReferenceStore.encode(pair))
+        #expect(restored.center==original && restored.whisper==quiet)
+        #expect(restored.compare(clip()) == .accepted && restored.compare(clip(1)) == .accepted)
+        #expect(restored.compare(clip(2)) == .different)
+        #expect(restored.compare(clip(1,2)) == .mixed)
+        #expect(restored.compare(clip(1,nil,0.1)) == .unclear)
+        var focus=VoiceFocus(restored)
+        #expect(focus.assess("Open Notes",features:clip(1),personal:true) == .conversation)
+        _=focus.setGuest(true)
+        _=focus.learn("Open Notes",features:clip(2))
+        #expect(focus.assess("Open Notes",features:clip(1),personal:false) == .otherSpeaker)
+        _=focus.setGuest(false)
+        #expect(focus.assess("Open Notes",features:clip(1),personal:false) == .pass)
+        let cleared=VoiceReference(center:restored.center,enrolled:true)
+        #expect(try VoiceReferenceStore.encode(cleared)==bytes)
+        #expect(cleared.compare(clip(1)) == .different)
+        #expect(VoiceReference(center:original,enrolled:false,whisper:quiet).whisper==nil)
+        let malformed=try PropertyListEncoder().encode(["voice":original.coordinates,"whisper":[Float(1)]])
+        #expect(throws:(any Error).self) {try VoiceReferenceStore.decode(malformed)}
+    }
+    @Test func aWhisperNeedsStrongerEvidenceAndTwoConsistentEnds() throws {
+        let reference=VoiceReference(center:unit(0),enrolled:true,whisper:unit(1))
+        func soft(_ score:Float)throws->VoiceVector {
+            var v=[Float](repeating:0,count:256)
+            v[1]=score;v[2]=sqrt(1-score*score)
+            return try #require(VoiceVector(v))
+        }
+        let weak=try soft(0.61),clear=try soft(0.70),partial=try soft(0.28)
+        #expect(reference.compare(.init(whole:weak,leading:weak,trailing:weak,seconds:1.6)) == .different)
+        #expect(reference.compare(.init(whole:clear,leading:clear,trailing:clear,seconds:1.6)) == .accepted)
+        #expect(reference.compare(.init(whole:clear,leading:clear,trailing:partial,seconds:1.6)) != .accepted)
+        #expect(reference.compare(.init(whole:clear,leading:nil,trailing:nil,seconds:0.8)) == .accepted)
+        let front=try soft(0.5)
+        var reversed=front.coordinates
+        reversed[2] *= -1
+        let back=try #require(VoiceVector(reversed))
+        #expect(reference.compare(.init(whole:clear,leading:front,trailing:back,seconds:1.6)) == .mixed)
+    }
     @Test(.enabled(if: FileManager.default.fileExists(atPath: Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc").path), "Run python3 -IB tools/fetch_speaker_model.py --fetch for voice weights"))
     func realModelLoadsFromThePackagedResources() async throws {
         let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
