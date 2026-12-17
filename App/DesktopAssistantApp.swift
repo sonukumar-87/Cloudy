@@ -5,6 +5,7 @@ import AssistantPermissions
 import ServiceManagement
 import SwiftUI
 import AppKit
+import AVFoundation
 
 @MainActor
 private struct LoginAgent: HelperRegistrationService {
@@ -304,6 +305,14 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         rememberForeground()
         windows["welcome"]?.close()
         shortcuts.panel.show(settings: preferences, controller: shortcuts, sent: time, session: session)
+        guard session.mayChangeVoiceInput, !session.usesHostedVoice(preferences),
+              AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return}
+        VoiceRecorder.prepareStoppedInput()
+        Task(priority:.utility) {try? await VoiceEncoder.shared.prime()}
+        Task(priority:.utility) {await SpeechAudience.shared.prepare()}
+        if !session.usesLiveAPI(preferences), LocalSpeechEngine.current(LiveSpeechLocale.preferred()) == .parakeet {
+            SpeechStandby.shared.prewarm()
+        }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         reveal()

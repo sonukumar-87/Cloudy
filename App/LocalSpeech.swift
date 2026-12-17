@@ -108,6 +108,38 @@ final class SpeechPipe:@unchecked Sendable {
     private let lifetime:Duration
     private var idle:SpeechPipe?
     private var expiry:Task<Void,Never>?
+    private var warming:Task<Void,Never>?
+    // Start only the local process. Its first exchange has no audio.
+    // A click while it starts checks out that same serialized pipe.
+    func prewarm() {
+        guard warming==nil,!hasIdleWorker,LocalSpeechEngine.installed(in:directory) else {return}
+        clear()
+        let pipe=SpeechPipe(directory:directory)
+        launches+=1
+        idle=pipe
+        warming=Task { [weak self] in
+            do {
+                _=try await pipe.request()
+                guard let self,self.idle===pipe else {return}
+                self.warming=nil
+                self.storeIdle(pipe)
+            } catch {
+                guard let self,self.idle===pipe else {return}
+                self.clear()
+            }
+        }
+    }
+
+    private func storeIdle(_ pipe:SpeechPipe) {
+        idle=pipe
+        let end=ContinuousClock.now.advanced(by:lifetime)
+        until=end
+        expiry=Task { @MainActor [weak self,weak pipe] in
+            do {try await Task.sleep(until:end,clock:.continuous)} catch {return}
+            guard let self,self.idle===pipe else {return}
+            self.clear()
+        }
+    }
     private var generation=UUID()
     private var until=ContinuousClock.Instant.now
     private(set) var launches=0
@@ -126,14 +158,17 @@ final class SpeechPipe:@unchecked Sendable {
     private func clear() {
         expiry?.cancel()
         expiry=nil
+        warming?.cancel()
+        warming=nil
         idle?.stop()
         idle=nil
     }
 
     func open() -> LocalCaptionStream {
         let pipe:SpeechPipe
-        if let current=idle,hasIdleWorker,LocalSpeechEngine.installed(in:directory) {
+        if let current=idle,hasIdleWorker || warming != nil,LocalSpeechEngine.installed(in:directory) {
             idle=nil
+            warming=nil
             expiry?.cancel()
             expiry=nil
             pipe=current
@@ -148,14 +183,7 @@ final class SpeechPipe:@unchecked Sendable {
             guard let self,self.generation==epoch,pipe.available,
                   LocalSpeechEngine.installed(in:self.directory) else {pipe.stop();return}
             self.clear()
-            self.idle=pipe
-            let end=ContinuousClock.now.advanced(by:self.lifetime)
-            self.until=end
-            self.expiry=Task { @MainActor [weak self,weak pipe] in
-                do {try await Task.sleep(until:end,clock:.continuous)} catch {return}
-                guard let self,let pipe,self.idle===pipe else {return}
-                self.clear()
-            }
+            self.storeIdle(pipe)
         })
     }
 }

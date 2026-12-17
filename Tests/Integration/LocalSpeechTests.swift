@@ -864,6 +864,9 @@ import Testing
         let root=Self.root.appendingPathComponent("Build/LocalSpeech")
         let pool=SpeechStandby(directory:root)
         defer {pool.discard()}
+        pool.prewarm()
+        pool.prewarm()
+        #expect(pool.launches==1)
         var sessions=[VoiceSession]()
         var previous=[String]()
         defer {for session in sessions {session.stop()}}

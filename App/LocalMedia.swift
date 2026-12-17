@@ -255,9 +255,17 @@ struct VoiceRouteKey:Equatable,Sendable {
 }
 final class StoppedInputSlot<Value>: @unchecked Sendable {
     private var item:(key:VoiceRouteKey,value:Value,expires:ContinuousClock.Instant)?
+    private let lifetime:Duration
+    init(lifetime:Duration = .seconds(90)) { self.lifetime=lifetime }
+    func contains(_ route:VoiceRouteKey,at now:ContinuousClock.Instant = .now)->Bool {
+        lock.withLock {
+            guard let item else {return false}
+            return item.key==route && item.expires>now
+        }
+    }
     private let lock=NSLock()
     func put(_ value:Value,for key:VoiceRouteKey,at now:ContinuousClock.Instant = .now) {
-        lock.withLock {item=(key,value,now.advanced(by:.seconds(90)))}
+        lock.withLock {item=(key,value,now.advanced(by:lifetime))}
     }
     func take(_ route:VoiceRouteKey?,at now:ContinuousClock.Instant = .now)->Value? {
         lock.withLock {
@@ -275,7 +283,39 @@ final class StoppedInputSlot<Value>: @unchecked Sendable {
 /// releasing the engine to the audio worker, even when switching devices.
 final class VoiceRecorder: @unchecked Sendable {
     @MainActor private static let hardware = AudioHardwareLane()
-    private static let stopped=StoppedInputSlot<AVAudioEngine>()
+    static let standbyTime:Duration = .seconds(15*60)
+    private static let stopped=StoppedInputSlot<AVAudioEngine>(lifetime:standbyTime)
+    @MainActor private static var preparing=false
+    @MainActor private static var opening=0
+    @MainActor private static weak var activeRecorder:VoiceRecorder?
+    @MainActor static func prepareStoppedInput() {
+        guard !preparing,opening==0,activeRecorder?.sample==nil,
+              AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return}
+        preparing=true
+        let uid=UserDefaults.standard.string(forKey:MicrophoneRoute.preference) ?? ""
+        let job=hardware.run {
+            let target=MicrophoneRoute.preferred(uid)
+            // Never touch an external headset's Bluetooth routing ahead of a request.
+            guard target.id != 0,target.builtIn,uid.isEmpty || target.uid==uid else {return}
+            let key=VoiceRouteKey.current(target)
+            guard !stopped.contains(key),AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return}
+            _=stopped.take(nil)
+            let setup=VoiceRecorder(engine:AVAudioEngine())
+            try setup.configureEcho(target)
+            guard !setup.engine.isRunning,setup.engine.inputNode.isVoiceProcessingEnabled,
+                  AVCaptureDevice.authorizationStatus(for:.audio) == .authorized,
+                  key==VoiceRouteKey.current(target) else {return}
+            park(setup.engine,for:key)
+        }
+        Task { _=await job.result; preparing=false }
+    }
+    private static func park(_ engine:AVAudioEngine,for key:VoiceRouteKey) {
+        stopped.put(engine,for:key)
+        Task { @MainActor in
+            try? await Task.sleep(for:standbyTime)
+            _ = hardware.run {stopped.expire()}
+        }
+    }
     private var engine:AVAudioEngine
     private var configured:VoiceRouteKey?
     private init(engine:AVAudioEngine) {self.engine=engine}
@@ -289,6 +329,8 @@ final class VoiceRecorder: @unchecked Sendable {
     var liveSample: VoiceSample? { sample }
     private(set) var echoEnabled = false
     @MainActor static func open(live:Bool,preferred:String,reconnecting:Bool=false) async throws -> VoiceRecorder {
+        opening+=1
+        defer {opening-=1}
         let worker = hardware.run {
             let target = live ? MicrophoneRoute.preferred(preferred) : MicrophoneRoute(MicrophoneRoute.defaultID)
             if reconnecting && target.uid != preferred {throw ComposerFailure.paused}
@@ -336,6 +378,7 @@ final class VoiceRecorder: @unchecked Sendable {
             _ = active.finish(keep:false)
             throw CancellationError()
         }
+        activeRecorder=active
         return active
     }
     private func choose(_ target:MicrophoneRoute) throws {
@@ -343,30 +386,35 @@ final class VoiceRecorder: @unchecked Sendable {
         guard target.id != 0 else {throw ComposerFailure.paused}
         if target.id != unit.deviceID {try unit.setDeviceID(target.id)}
     }
+    // This configures only the stopped audio graph. No tap or buffer
+    // exists until the user asks to listen and open() calls beginCapture.
+    private func configureEcho(_ target:MicrophoneRoute) throws {
+        guard target.id != 0 else {throw ComposerFailure.paused}
+        let node = engine.inputNode
+        MicTrace.shared.event("input_node_ready")
+        if target.id != MicrophoneRoute.defaultID {try choose(target)}
+        MicTrace.shared.event("input_bound")
+        try Task.checkCancellation()
+        try node.setVoiceProcessingEnabled(true)
+        MicTrace.shared.event("processing_ready")
+        try Task.checkCancellation()
+        if target.id != MicrophoneRoute.defaultID && MicrophoneRoute.active(node,requested:target).id != target.id {
+            try choose(target)
+        }
+        if node.isVoiceProcessingEnabled {
+            node.isVoiceProcessingBypassed = false
+            node.isVoiceProcessingAGCEnabled = true
+            var duck = node.voiceProcessingOtherAudioDuckingConfiguration
+            duck.enableAdvancedDucking = false
+            duck.duckingLevel = .min
+            node.voiceProcessingOtherAudioDuckingConfiguration = duck
+        }
+    }
     private func start(live:Bool,target:MicrophoneRoute) throws {
         try Task.checkCancellation()
         if live {
             do {
-                guard target.id != 0 else {throw ComposerFailure.paused}
-                let node = engine.inputNode
-                MicTrace.shared.event("input_node_ready")
-                if target.id != MicrophoneRoute.defaultID {try choose(target)}
-                MicTrace.shared.event("input_bound")
-                try Task.checkCancellation()
-                try node.setVoiceProcessingEnabled(true)
-                MicTrace.shared.event("processing_ready")
-                try Task.checkCancellation()
-                if target.id != MicrophoneRoute.defaultID && MicrophoneRoute.active(node,requested:target).id != target.id {
-                    try choose(target)
-                }
-                if node.isVoiceProcessingEnabled {
-                    node.isVoiceProcessingBypassed = false
-                    node.isVoiceProcessingAGCEnabled = true
-                    var duck = node.voiceProcessingOtherAudioDuckingConfiguration
-                    duck.enableAdvancedDucking = false
-                    duck.duckingLevel = .min
-                    node.voiceProcessingOtherAudioDuckingConfiguration = duck
-                }
+                try configureEcho(target)
                 try beginCapture(live:true,target:target)
                 return
             } catch {
@@ -426,11 +474,7 @@ final class VoiceRecorder: @unchecked Sendable {
             guard let key,!engine.isRunning,
                   AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return}
             engine.reset()
-            Self.stopped.put(engine,for:key)
-            Task { @MainActor in
-                try? await Task.sleep(for:.seconds(90))
-                _ = Self.hardware.run {Self.stopped.expire()}
-            }
+            Self.park(engine,for:key)
         }
         return keep ? clip.wav() : nil
     }

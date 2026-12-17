@@ -924,6 +924,18 @@ import AssistantControl
             #expect(session.queuedSpeech == ["Cloudy, click the blue button","Click Save","Cloudy click on the first link"])
         }
     }
+    @Test func preparedInputSurvivesATypicalBreakAndExpiresWithoutMovingTheDeadline() {
+        let slot=StoppedInputSlot<Int>(lifetime:VoiceRecorder.standbyTime)
+        let now=ContinuousClock.now
+        let key=VoiceRouteKey(input:8,uid:"fixture",systemInput:8,output:2)
+        slot.put(1,for:key,at:now)
+        slot.expire(at:now.advanced(by:.seconds(90)))
+        #expect(slot.contains(key,at:now.advanced(by:.seconds(600))))
+        #expect(slot.take(key,at:now.advanced(by:.seconds(900)))==nil)
+        slot.put(2,for:key,at:now)
+        #expect(slot.take(key,at:now.advanced(by:.seconds(180)))==2)
+        #expect(!slot.contains(key))
+    }
     @Test func stoppedInputIsSingleUseAndBoundToBothSidesOfTheAudioRoute() {
         let slot=StoppedInputSlot<Int>()
         let now=ContinuousClock.now
