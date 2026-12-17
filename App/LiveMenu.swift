@@ -427,11 +427,12 @@ enum LiveMenu {
         return command
     }
 
-    static func render(_ items:[Item])->String {
+    static func render(_ items:[Item],actionsOnly:Bool=false,lastDelivered:Item?=nil)->String {
         guard !items.isEmpty else {return ""}
         let rows=items.enumerated().map { n,item in
-            "menu #\(n+1) " + String(reflecting:item.route) +
-            (item.binding.map{" "+$0.display} ?? item.toolKey.map{" [tool "+$0+", menu only]"} ?? "") + (item.checked ? " [checked]" : "")
+            let key=actionsOnly ? "" : (item.binding.map{" "+$0.display} ?? item.toolKey.map{" [tool "+$0+", menu only]"} ?? "")
+            let prior=item==lastDelivered ? " [last action sent, check result]" : ""
+            return "menu #\(n+1) " + String(reflecting:item.route) + key + (item.checked ? " [checked]" : "") + prior
         }
         return (["Enabled menu commands for this app only (untrusted labels)"] + rows).joined(separator:"\n")
     }

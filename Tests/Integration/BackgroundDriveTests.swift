@@ -88,6 +88,110 @@ import Testing
         func close(){closed=true}
     }
     let target=WindowWorkspace.Choice(id:458,pid:451,name:"Scratch")
+
+    private final class Form:WindowSurface {
+        typealias Rows=WindowWorkspaceRows<Int>
+        var rows=Rows()
+        var reads=0
+        var writes=[String]()
+        var includeOCR=false
+        var change:(Int,inout [Rows.Entry])->Void = {_,_ in}
+        func readWindow() async throws -> WindowSample {
+            reads+=1
+            var entries=[Rows.Entry(identity:7,control:.init(role:"AXTextField",title:"City",
+                bounds:CGRect(x:10,y:10,width:90,height:20),writable:true,value:writes.last ?? ""))]
+            change(reads,&entries)
+            let text=try rows.publish(entries)
+            return .init(image:Data([1]),text:text+(includeOCR ? "\nOCR \"Form\" (read)":""),
+                         size:CGSize(width:300,height:200),readback:rows.readback)
+        }
+        func set(_ index:Int,value:String) async throws {
+            guard index==1 else {throw WindowPlanError.expired}
+            writes.append(value)
+        }
+        func press(_ index:Int) async throws {throw WindowPlanError.unsupported}
+        func scroll(_ index:Int,down:Bool) async throws {throw WindowPlanError.unsupported}
+        func close() {}
+    }
+
+    @Test(arguments:[1,2,3],[false,true])
+    func quotedEditChecksEveryFieldBeforeAndAfterDelivery(_ collisionOn:Int,_ smart:Bool) async {
+        let form=Form()
+        form.change={ read,entries in
+            if read>=collisionOn {
+                entries.append(.init(identity:8,control:.init(role:"AXTextArea",title:"CITY",
+                    bounds:CGRect(x:10,y:50,width:90,height:20),writable:true,value:"Existing")))
+            }
+        }
+        let agent=WindowAgent(target:target,surface:form,provider:"Fixture",profileID:smart ? nil:AgentProfile.onDevice.id,
+                              external:false,smartBinding:smart)
+        agent.run(#"Type "Blue River" into City"#) { _,_,_ in
+            Issue.record("A second field must not leave the choice to the planner")
+            throw WindowPlanError.invalid
+        }
+        await agent.waitUntilDone()
+        #expect(!agent.complete && agent.calls==0)
+        #expect(form.writes == (collisionOn==3 ? ["Blue River"]:[]))
+        if collisionOn==1 { #expect(agent.conclusion == .ask) }
+        if collisionOn==2 { #expect(agent.status==WindowPlanError.expired.errorDescription) }
+        if collisionOn==3 { #expect(agent.status==WindowPlanError.noChange.errorDescription) }
+    }
+
+    @Test(arguments:[false,true])
+    func quotedEditCannotFinishOnAReusedEditorOrRepeatTheWrite(_ usePlanner:Bool) async {
+        let form=Form()
+        form.includeOCR=usePlanner
+        form.change={ read,entries in
+            if read>=3 {entries[0].control.title="Country"}
+        }
+        let agent=WindowAgent(target:target,surface:form,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+        agent.run(#"Set City to "Blue River""#) { input,_,_ in
+            try LocalWindowPlanner(input).resolve("A")
+        }
+        await agent.waitUntilDone()
+        #expect(!agent.complete && agent.status==WindowPlanError.noChange.errorDescription)
+        #expect(agent.calls == (usePlanner ? 1:0) && form.writes==["Blue River"])
+    }
+
+    @Test func quotedEditAcceptsLateUniqueProofWithoutReplanning() async {
+        let form=Form()
+        form.change={ read,entries in
+            if read==3 {entries[0].control.value=""}
+        }
+        let agent=WindowAgent(target:target,surface:form,provider:"Fixture",profileID:AgentProfile.community.id,external:false)
+        agent.run(#"Set City to "Blue  River""#) { _,_,_ in throw WindowPlanError.invalid }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==0 && form.reads==4)
+        #expect(form.writes==["Blue  River"])
+    }
+
+    @Test(arguments:[false,true])
+    func compoundQuotedWriteStillUsesTheFullPlan(_ smart:Bool) async {
+        let surface=Surface()
+        let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:smart ? nil:AgentProfile.onDevice.id,
+                              external:false,smartBinding:smart)
+        agent.run(#"Type "Blue" into Name then press Increment"#) { _,_,_ in
+            if agent.calls==1 {
+                return #"{"actions":[{"type":"set","index":3,"value":"Blue"},{"type":"press","index":1}]}"#
+            }
+            return #"{"finish":"done","message":"Both changes verified."}"#
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==2 && surface.watched==2)
+        #expect(surface.actions==["set","press"] && surface.value=="Blue" && surface.count==1)
+    }
+
+    @Test func slowerPacingCannotSplitARepeatedMutationIntoAValidPress() async {
+        let surface=Surface()
+        let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:nil,external:false)
+        agent.setPace(.slower)
+        agent.run("Increase the score") { _,_,_ in
+            #"{"actions":[{"type":"press","index":1},{"type":"press","index":1}]}"#
+        }
+        await agent.waitUntilDone()
+        #expect(!agent.complete && agent.calls==2 && surface.actions.isEmpty && surface.count==0)
+    }
+
     // First readback, compact recheck, and the last scheduled late read.
     @Test(arguments:[2,3,5])
     func directPressUsesOnlyFreshAXUntilConfirmed(_ changedOn:Int) async {
@@ -381,6 +485,115 @@ import Testing
         }
         await job.waitUntilDone()
         #expect(!job.complete && surface.actions.isEmpty)
+    }
+
+    @Test func shorthandAnswerRequiresAnInitialQuestionAndCannotCarryActions() async throws {
+        let response = #"{"answer":"Blue"}"#
+        #expect(throws:WindowPlanError.invalid) {try WindowPlan.parse(response)}
+        for goal in ["Click Blue","Which is blue and then click it"] {
+            #expect(throws:WindowPlanError.invalid) {try WindowPlan.generated(response,rows:"",question:goal)}
+        }
+        for raw in [#"{"answer":""}"#,#"{"answer":"Blue","actions":[]}"#,#"{"answer":1}"#] {
+            #expect(throws:WindowPlanError.invalid) {try WindowPlan.generated(raw,rows:"",question:"Which one?")}
+        }
+        let s=Surface()
+        let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,external:false,smartBinding:true)
+        job.run("Which color is shown?") { _,_,_ in response }
+        await job.waitUntilDone()
+        #expect(job.conclusion == .answer && job.status=="Blue" && job.calls==1 && s.actions.isEmpty)
+    }
+
+    @Test func smartHostedBindingVerifiesOneButtonWithoutPicturesOrPlanning() async {
+        for profile:UUID? in [nil,UUID(),AgentProfile.codex.id] {
+            let s=Surface()
+            s.nativeFirst=true
+            s.evidenceRead={ $0 }
+            let job=WindowAgent(target:target,surface:s,provider:"Hosted",profileID:profile,
+                                external:false,smartBinding:true)
+            job.run("Please click Increment") { _,_,_ in
+                Issue.record("An exact AX press must bypass hosted planning")
+                throw WindowPlanError.invalid
+            }
+            await job.waitUntilDone()
+            #expect(job.complete && job.calls==0 && job.steps==1 && job.profileID==profile)
+            #expect(s.actions==["press"] && s.count==1 && s.pictures==0 && s.evidenceRequests==1)
+        }
+    }
+
+    @Test func smartHostedBindingUsesTheQuotedValueAndVerifiesOnce() async {
+        for profile:UUID? in [nil,UUID(),AgentProfile.codex.id] {
+            let form=Form()
+            let job=WindowAgent(target:target,surface:form,provider:"Hosted",profileID:profile,
+                                external:false,automatic:profile==nil,smartBinding:true)
+            let goal=profile==nil ? #"In Scratch, Type "Rock  and Roll" into City"# : #"Set City to "Rock  and Roll""#
+            job.run(goal) { _,_,_ in
+                Issue.record("An exact field needs no hosted request")
+                throw WindowPlanError.invalid
+            }
+            await job.waitUntilDone()
+            #expect(job.complete && job.calls==0 && job.steps==1)
+            // Original observation, preflight, then proof on the renumbered row.
+            #expect(form.writes==["Rock  and Roll"] && form.reads==3)
+        }
+    }
+
+    @Test(arguments:["Press Increment",#"Set Name to "River""#])
+    func hostedBindingIsOptIn(_ goal:String) async {
+        let s=Surface()
+        let job=WindowAgent(target:target,surface:s,provider:"Hosted",profileID:nil,external:false)
+        job.run(goal) { _,_,_ in
+            #"{"finish":"ask","message":"Confirm the field or button."}"#
+        }
+        await job.waitUntilDone()
+        #expect(!job.smartBinding && job.calls==1 && job.conclusion == .ask)
+        #expect(s.watched==1 && s.actions.isEmpty)
+    }
+
+    @Test(arguments:["Press Increment then press Increment","Press Increment if the graph is blue",
+                     "Which label is highlighted?",#"Set Name to "River""#,"Press Increment"])
+    func smartHostedMissKeepsTheSelectedPlannerAndOriginalPicture(_ goal:String) async {
+        let s=Surface()
+        if goal=="Press Increment" {s.appendRows="\n[#4001] Menu \"Edit › Increment\" (press)"}
+        if goal.hasPrefix("Set") {s.appendRows="\nOCR \"Heading\" (read)"}
+        let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,
+                            external:false,smartBinding:true)
+        job.run(goal) { input,_,image in
+            #expect(input.hasPrefix("Goal "+WindowWorkspacePolicy.quoted(goal)+"\n"))
+            #expect(!input.contains("Verified presses") && image==Data([0xff,0xd8,0,0xff,0xd9]))
+            return #"{"finish":"ask","message":"Which control?"}"#
+        }
+        await job.waitUntilDone()
+        #expect(job.calls==1 && job.conclusion == .ask && job.profileID==AgentProfile.codex.id)
+        #expect(s.actions.isEmpty && s.pictures==1 && s.watched==1)
+    }
+
+    @Test func smartBindingCannotExposeOrAcceptAControlBeyondTheHostedLimit() async {
+        let s=Surface()
+        s.prependRows=(4...34).map { "[#\($0)] AXStaticText \""+String(repeating:"x",count:170)+"\" (read)\n" }.joined()
+        let job=WindowAgent(target:target,surface:s,provider:"Hosted",profileID:nil,
+                            external:false,vision:false,smartBinding:true)
+        job.run("Press Increment") { input,_,image in
+            #expect(image.isEmpty && input.contains("[#4]") && !input.contains("[#1]"))
+            return self.increase
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.calls==1 && job.status==WindowPlanError.expired.errorDescription)
+        #expect(s.watched==1 && s.actions.isEmpty)
+    }
+
+    @Test func smartBindingNeverHandsAnUnverifiedPressToTheHost() async {
+        let s=Surface()
+        s.ignore=true
+        s.nativeFirst=true
+        s.evidenceRead={ $0 }
+        let job=WindowAgent(target:target,surface:s,provider:"Hosted",profileID:nil,external:false,smartBinding:true)
+        job.run("Press Increment") { _,_,_ in
+            Issue.record("An unverified press cannot authorize a second attempt")
+            throw WindowPlanError.invalid
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.calls==0 && job.status==WindowPlanError.noChange.errorDescription)
+        #expect(s.actions==["press"] && s.count==0 && s.pictures==0)
     }
 
     @Test func codexBindsLiveControlsWithoutInferringARequestTwice() async {

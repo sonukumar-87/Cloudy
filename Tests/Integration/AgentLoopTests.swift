@@ -53,6 +53,8 @@ final class PlannerMemoryDefaults: UserDefaults {
     var moments:[ScreenMoment]=[]
     func discardMotion(){moments=[]}
     var workArea:CGRect?
+    var windowScreens:WindowScreens?
+    var displayID:UInt32=42
     var windowBounds:CGRect?
     var windowID=1
     var unchanged=false
@@ -61,7 +63,8 @@ final class PlannerMemoryDefaults: UserDefaults {
         frames += 1
         if !failedObservations.isEmpty { throw failedObservations.removeFirst() }
         beforeObservation?(self)
-        let r = CGRect(x:-1000,y:0,width:1000,height:800)
+        let screen=windowScreens?.displays.first(where:{$0.id==displayID})
+        let r = screen?.bounds ?? CGRect(x:-1000,y:0,width:1000,height:800)
         let lease = FocusLease(pid:89,window:windowID,bounds:windowBounds ?? r,focus:2)
         let revision=unchanged ? 1:frames
         let node = WindowText.Node(path:"1.2",role:role,label:fixedLabel ?? "\(label) \(revision)",state:state,bounds:.init(x:-960,y:10,width:60,height:50))
@@ -72,9 +75,10 @@ final class PlannerMemoryDefaults: UserDefaults {
         }
         let ax = WindowText(lease:lease,nodes:snapshotNodes ?? nodes,partial:false)
         let pixels=tickingClock ? frames:revision
-        return AgentFrame(space:PictureSpace(displayID:42,bounds:r,size:r.size),time:Double(frames),
+        return AgentFrame(space:PictureSpace(displayID:displayID,bounds:r,size:r.size),time:Double(frames),
                           image:missing ? Data() : Data([255,216,UInt8(truncatingIfNeeded:pixels),255,217]),
-                          ax:ax,app:app,pointer:.init(x:15,y:40),menuItems:catalog,menuComplete:completeMenu,workArea:workArea,bundleID:bundleID,recent:moments)
+                          ax:ax,app:app,pointer:.init(x:15,y:40),menuItems:catalog,menuComplete:completeMenu,
+                          workArea:workArea ?? screen?.area,windowScreens:windowScreens,bundleID:bundleID,recent:moments)
     }
     func validate(_ frame:AgentFrame) throws {
         if stale { throw AgentFailure.stale }
@@ -102,6 +106,17 @@ final class PlannerMemoryDefaults: UserDefaults {
 }
 
 @MainActor struct AgentLoopTests {
+    @Test func smartRouteOnlyTakesSmallStandaloneIntents() {
+        for goal in ["Open Safari","Launch Notes","Shortcut for Zoom In"] {
+            #expect(AgentRoute.smallIntent(goal))
+        }
+        for goal in ["Switch to that window","Open the highlighted account","Open Maps and then type London",
+                     "Open Notes if available","Open this","Open the selected picture","Open Notes or Safari",
+                     "Never launch Notes","Move the window to my other display","Play chess and win","Open it again"] {
+            #expect(!AgentRoute.smallIntent(goal))
+        }
+    }
+
     private func button(_ label:String="Indigo",role:String="AXButton",state:String="AXPress",
                         path:String="1.2",bounds:CGRect?=CGRect(x:-960,y:10,width:60,height:50))->WindowText.Node {
         .init(path:path,role:role,label:label,state:state,bounds:bounds)
@@ -237,6 +252,37 @@ final class PlannerMemoryDefaults: UserDefaults {
         }
     }
 
+    @Test func managedDictationCannotCompleteByReturningTheRequestedWords() async throws {
+        try await usingStore { store in
+            let profile=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:.onDevice)
+            for (goal,line,attempts) in [
+                ("Please type hello","[answer] hello",2),
+                ("Insert a line break","Done",2),
+                ("Paste my paragraph","[blocked] No target",1),
+                ("Replace the selection with 1","[already] Done",1),
+                ("Type an address","[ask] Where?",1)
+            ] {
+                let world=SimulatedDesktop()
+                var calls=0
+                let loop=AgentLoop(world:world,store:store,limit:4,route:profile) {_,_,emit in
+                    calls+=1
+                    emit("finish "+line+"\n",0)
+                    return nil
+                }
+                let result=try await loop.run(goal,spoken:false)
+                #expect(!result.completed)
+                #expect(calls==attempts)
+                #expect(world.performed.isEmpty)
+            }
+            let query=AgentLoop(world:SimulatedDesktop(),store:store,route:profile) {_,_,emit in
+                emit("Hello",0)
+                return nil
+            }
+            let answer=try await query.run("What should I type?",spoken:false)
+            #expect(answer.completed && answer.answer=="Hello")
+        }
+    }
+
     @Test func qwenLabelChoicesUseTextButVisualStepsKeepTheirImage() async throws {
         try await usingStore {store in
             for profile in [AgentProfile.onDevice,.community] {
@@ -286,6 +332,20 @@ final class PlannerMemoryDefaults: UserDefaults {
                 #expect(result.completed && result.calls==1 && dispatchFrames == [2])
             }
         }
+    }
+
+    @Test func smartLabelProposalAcceptsOnlyAnIndependentlyMatchedRow() async throws {
+        let world=SimulatedDesktop()
+        world.snapshotNodes=[button("Show Grid"),button("Show Details",path:"1.3")]
+        let frame=try await world.observe()
+        let choice=LocalDesktopPrompt(goal:"Click the Show Details button",frame:frame,context:"private",first:true)
+        #expect(choice.labelsOnly && !choice.input.contains("private"))
+        #expect(AgentLoop.smartPress("B",choice:choice,frame:frame) == "press #2\n")
+        for answer in ["A","C","NONE","B\npress #1","B or A","press #2"] {
+            #expect(AgentLoop.smartPress(answer,choice:choice,frame:frame)==nil)
+        }
+        let visual=LocalDesktopPrompt(goal:"Click the highlighted button",frame:frame,context:"",first:true)
+        #expect(AgentLoop.smartPress("B",choice:visual,frame:frame)==nil)
     }
 
     @Test func codexUsesOnlyLabelsForTheChoiceThenVerifiesVisually() async throws {

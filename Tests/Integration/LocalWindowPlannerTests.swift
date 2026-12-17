@@ -132,6 +132,51 @@ struct LocalWindowPlannerTests {
         #expect(throws:WindowWorkspace.Failure.blocked) {try free.resolve("A 123456")}
     }
 
+    @Test func explicitLiteralNeedsAnExactEmptyLiveFieldAndCompleteReadback() throws {
+        let request = #"Type "Blue River" into City"#
+        let row = #"[#1] AXTextArea "City" value="" (set)"#
+        let field=WindowReadback.Control(id:7,role:"AXTextArea",label:"City",value:"")
+        var view=WindowSample(image:Data(),text:row,size:.init(width:300,height:300),
+                              readback:.init(controls:[1:field],complete:true))
+        func bind(_ goal:String) -> String? {
+            LocalWindowPlanner.bindField(goal,to:view,exposed:view.text)
+        }
+        let choice=try #require(bind(request))
+        #expect(try WindowPlan.parse(choice).actions == [.set(1,"Blue River")])
+        #expect(bind(#"Type "Blue River" into City and send it"#)==nil)
+        #expect(bind("Type Blue River into City")==nil)
+        #expect(bind(#"Type "Blue River" into Other City"#)==nil)
+        #expect(LocalWindowPlanner.bindField(request,to:view,exposed:"OCR "+row)==nil)
+        view.readback.complete=false
+        #expect(bind(request)==nil)
+        view.readback.complete=true
+        view.readback.controls[1]?.value="Existing"
+        #expect(bind(request)==nil)
+        view.readback.controls[1]=field
+        view.readback.controls[1]?.enabled=false
+        #expect(bind(request)==nil)
+        view.readback.controls[1]=field
+        view.readback.controls[2]=field
+        view=WindowSample(image:Data(),text:row+"\n"+row.replacingOccurrences(of:"#1",with:"#2"),
+                          size:view.size,readback:view.readback)
+        #expect(bind(request)==nil)
+    }
+
+    @Test func soleEmptyChoiceCannotResolveADuplicateLiteralField() throws {
+        let city = #"[#7] AXTextField "City" value="" (set)"#
+        for goal in [#"Set City to "Blue River""#, #"Type "Blue River" into City"#] {
+            for sibling in [#"[#9] AXTextField "CITY" value="Old" (set)"#,
+                            #"[#9] AXTextArea "City" value="Old" (read)"#,
+                            #"[#9] AXTextField "city" (disabled)"#] {
+                let frame=try view(goal,city+"\n"+sibling)
+                let result=try plan(frame,"A")
+                #expect(result.finish == .blocked && result.actions.isEmpty)
+            }
+            let caption=try view(goal,city+"\n"+#"[#9] AXStaticText "City" (read)"#)
+            #expect(try plan(caption,"A").actions == [.set(7,"Blue River")])
+        }
+    }
+
     @Test @MainActor func quotedFieldChoiceStillRequiresTheRightLetterWithoutPixels() async throws {
         var rows=WindowWorkspaceRows<Int>()
         let fields=try rows.publish(["City","Name"].enumerated().map { i,title in

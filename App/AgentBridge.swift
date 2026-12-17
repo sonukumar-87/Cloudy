@@ -22,7 +22,7 @@ struct AgentBridgeRequest:Decodable,Sendable {
         case .act:
             guard Set(fields.keys)==["workspace","snapshot","actions"],request.arguments.snapshot != nil,
                   let actions=request.arguments.actions else {throw WindowPlanError.invalid}
-            try WindowPlan.check(actions)
+            try WindowPlan.checkWireShape(actions)
         }
         return request
     }

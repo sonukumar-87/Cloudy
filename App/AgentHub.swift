@@ -148,7 +148,8 @@ import Observation
             throw WindowPlanError.invalid
         }
         let route=try checkedRoute(using:id)
-        let job=try attach(target,name:route.title,profile:id,external:false,vision:route.vision,automatic:automatic)
+        let job=try attach(target,name:route.title,profile:id,external:false,vision:route.vision,
+                           automatic:automatic,smartBinding:route.smartHelper != nil)
         job.run(request) { text,instructions,image in
             try await route.runWindow(text,instructions:instructions,image:image)
         }
@@ -212,13 +213,14 @@ import Observation
     }
 
     private func attach(_ target:WindowWorkspace.Choice,name:String,profile:UUID?,external:Bool,vision:Bool,
-                        automatic:Bool=false) throws -> WindowAgent {
+                        automatic:Bool=false,smartBinding:Bool=false) throws -> WindowAgent {
         guard active(for:target)==nil else {throw WindowPlanError.inUse}
         guard running<4 else {throw WindowPlanError.capacity}
         let surface=factory(target)
         if restrictedMode {(surface as? WindowMenuSurface)?.excludeApplicationMenus()}
         let task=WindowAgent(target:target,surface:surface,provider:name,profileID:profile,external:external,
-                             automatic:automatic,vision:vision,limit:Int(Double(store.value("steps")) ?? 100))
+                             automatic:automatic,vision:vision,smartBinding:smartBinding,
+                             limit:Int(Double(store.value("steps")) ?? 100))
         activity.begin(task.id, external ? .shared : .window)
         task.pauseChanged={ [weak activity, id=task.id] paused in
             activity?.pauseWindow(id,paused:paused)

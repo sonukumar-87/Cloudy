@@ -46,6 +46,7 @@ import AssistantCore
             }.pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("agents.sections")
             if section == .models {
                 SetupProviderView(session:session,store:hub.store).padding(.vertical,9).modifier(SoftCard())
+                smartRoutingCard
                 DisclosureGroup("Advanced model settings") {modelCard}
                     .font(.body.weight(.medium))
             }
@@ -134,6 +135,65 @@ import AssistantCore
     }
 
     private var canManageModels: Bool { session.mayChangeDestination && hub.running == 0 }
+
+    private var smartPrimaryName: String {
+        guard let primary = hub.profiles.selected else { return "OpenAI · " + hub.store.value("agent") }
+        if primary == .codex { return "Codex · " + codexModelName }
+        return primary.name == primary.model ? primary.name : primary.name + " · " + primary.model
+    }
+
+    private var smartQwenInstalled: Bool {
+        let qwen = LocalModelServer.shared
+        return qwen.installed && !qwen.installation.installingQwen && !qwen.installation.qwenUnverified
+    }
+
+    private var smartRoutingCard: some View {
+        let profiles = hub.profiles
+        let primary = profiles.selected
+        let qwen = LocalModelServer.shared
+        let canEdit = !preview && canManageModels && hub.owner == hub.store.profile
+        let installed = smartQwenInstalled
+        let eligible = profiles.canUseSmartRouting && hub.codexAccess.allows(profiles.selectedID)
+        let enabled = Binding(get: { profiles.smartRouting }, set: { value in
+            guard !preview, canManageModels, hub.owner == hub.store.profile,
+                  !value || (primary == profiles.selected && smartQwenInstalled
+                             && hub.codexAccess.allows(profiles.selectedID)) else { return }
+            profiles.setSmartRouting(value)
+            if value, profiles.smartHelper(owner: hub.owner, primary: primary) == .onDevice,
+               qwen.canStart {
+                qwen.prewarm()
+            }
+        })
+        return VStack(alignment: .leading, spacing: 7) {
+            Toggle("Smart routing", isOn: enabled)
+                .toggleStyle(.switch).font(.headline)
+                .disabled(!canEdit || (!profiles.smartRouting && (!installed || !eligible)))
+                .accessibilityIdentifier("agents.smartRouting")
+            if !profiles.canUseSmartRouting {
+                hint(profiles.localOnly
+                     ? "Fully local is on. Smart routing is inactive."
+                     : "Smart routing needs a hosted main model that accepts images.")
+                hint("To pair built-in Qwen, choose ChatGPT plan (Codex), OpenAI API key or a hosted vision model above.")
+            } else {
+                Text("Qwen on this Mac + " + smartPrimaryName)
+                    .font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                hint("Qwen can handle short, standalone requests and read button labels on this Mac. Complex, uncertain or visual tasks go to your main model, which may receive screen images.")
+                hint("If Qwen isn’t ready, your main model may also handle small requests.")
+                hint(profiles.selected == .codex
+                     ? "Codex usage counts toward your ChatGPT plan limits."
+                     : "Your API provider may charge for requests and images.")
+                if !eligible { hint("Check your Codex sign-in above to use this pairing.") }
+            }
+            if qwen.installation.installingQwen {
+                hint(qwen.status)
+            } else if !installed || qwen.offersQwenRepair {
+                hint("Set up or repair Qwen under Fully local, then reselect your hosted model. Smart routing never downloads models.")
+            } else if profiles.smartRouting && eligible {
+                hint("Qwen · " + qwen.status)
+            }
+            if !canManageModels { hint("Finish active tasks and stop listening to change Smart routing.") }
+        }.padding(.vertical, 9).modifier(SoftCard())
+    }
 
     private var modelCard:some View {
         VStack(alignment:.leading,spacing:9) {
@@ -226,7 +286,7 @@ import AssistantCore
                     Text("Built-in only").tag(UUID?.none)
                     ForEach(hub.profiles.localHelpers) { entry in Text(entry.name).tag(Optional(entry.id)) }
                 }.disabled(!canManageModels).accessibilityIdentifier("agents.localHelper")
-                hint("The helper gets the short request only. Complex tasks and uncertain results go to your main model with screen context.")
+                hint("This helper receives only the short request. Smart routing takes priority while active.")
             }
             Button {edited=nil;editor=true} label: {Label("Add model",systemImage:"plus")}
                 .buttonStyle(SoftButton()).accessibilityIdentifier("agents.add")

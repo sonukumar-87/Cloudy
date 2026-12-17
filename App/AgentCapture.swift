@@ -70,6 +70,7 @@ struct AgentFrame:Sendable {
     var menuComplete=true
     var offeredMenus:[LiveMenu.Item] = []
     var workArea:CGRect?
+    var windowScreens:WindowScreens?
     var bundleID:String?
     var recent:[ScreenMoment]=[]
     var motionEnabled=false
@@ -85,7 +86,7 @@ struct AgentFrame:Sendable {
         func box(_ r:CGRect)->String {
             [r.minX,r.minY,r.width,r.height].map{String(format:"%.0f",$0)}.joined(separator:",")
         }
-        let matches=WindowPlacement.allCases.filter { placement in
+        let matches=WindowPlacement.layouts.filter { placement in
             guard let goal=WindowPlacement.target(placement,in:area,current:window) else {return false}
             return WindowPlacement.matches(window,target:goal)
         }.map(\.rawValue)
@@ -133,6 +134,18 @@ struct AgentFrame:Sendable {
               CGDisplayBounds(space.displayID) == space.bounds else { throw AgentFailure.stale }
         return found
     }
+    // Keep other screens out of normal observations. For a transfer only,
+    // retain display geometry, never the contents of another screen.
+    static func placementScreens(for goal:String,locked:Bool) -> WindowScreens? {
+        guard let words=NativeShortcut.words(goal),
+              AgentEvidence.explicitPlacement(words)?.changesDisplay==true else {return nil}
+        return WindowScreens.current(locked:locked)
+    }
+
+    private func validateScreens(_ frame:AgentFrame) throws {
+        if let screens=frame.windowScreens,
+           screens != WindowScreens.current(locked:settings.enabled("oneDisplay")) {throw AgentFailure.stale}
+    }
     static func foreground() throws -> NSRunningApplication {
         guard !IsSecureEventInputEnabled() else { throw AgentFailure.privateInput }
         return try checkedTarget(DesktopFocus.target())
@@ -178,6 +191,7 @@ struct AgentFrame:Sendable {
         guard CGPreflightScreenCaptureAccess(),AXIsProcessTrusted() else {throw AgentFailure.permissions}
         guard active.processIdentifier == pid, current == frame.ax.lease,CGDisplayIsActive(frame.space.displayID) != 0,
               CGDisplayBounds(frame.space.displayID) == frame.space.bounds else {throw AgentFailure.stale}
+        try validateScreens(frame)
     }
 
     func validate(_ frame:AgentFrame,focus:Bool = true) throws {
@@ -189,6 +203,7 @@ struct AgentFrame:Sendable {
         let current = try WindowReader.lease(pid:active.processIdentifier)
         guard current.sameWindow(as:frame.ax.lease), !focus || current.focus == frame.ax.lease.focus
         else { throw AgentFailure.stale }
+        try validateScreens(frame)
     }
     func prepare(after delay:Duration = .zero) {
         cancelPreparation()
@@ -285,6 +300,7 @@ struct AgentFrame:Sendable {
         lastTick = .now
         async let text = WindowReader.snapshot(pid:pid)
         let query=menuGoal
+        let windowScreens=Self.placementScreens(for:query,locked:settings.enabled("oneDisplay"))
         async let commands = LiveMenu.scan(pid:pid,goal:query)
         let limit=CreativeWorkspace.imageLimit(bundle:application.bundleIdentifier,goal:query)
         let shot = try await ScreenAttachment.frame(on:screen,longest:limit,
@@ -302,6 +318,7 @@ struct AgentFrame:Sendable {
         lastDisplay = shot.id
         return AgentFrame(space:space,time:shot.time,image:shot.jpeg,ax:snapshot,
                        app:application.localizedName ?? "Active application",pointer:pointer,
-                       menuItems:inventory.items,menuComplete:inventory.complete,workArea:area,bundleID:application.bundleIdentifier)
+                       menuItems:inventory.items,menuComplete:inventory.complete,workArea:area,
+                       windowScreens:windowScreens,bundleID:application.bundleIdentifier)
     }
 }

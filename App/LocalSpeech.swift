@@ -309,7 +309,12 @@ final class SpeechPipe:@unchecked Sendable {
         let cut:Int
         if final {
             kind = .final;cut=end
-        } else if end-from>=rate*21/2 {
+        } else if end-from>=rate*21/2 &&
+                    (signalEnd<=from || end-signalEnd<rate/10 || end-from>=rate*12) {
+            // If we're already in the end-of-speech pause, keep one complete
+            // utterance. A split here can turn a perfectly good full decode
+            // into a blank trailing fragment. Resume splitting on new speech
+            // or by 12 s, before the 14 s ring wraps. Never delay a final.
             // Split on a low-energy frame and join the text in memory. Never
             // dispatch a long utterance just because an inference chunk ended.
             // Leave at least 1.5 s, longer than the longest pause. A tiny
@@ -346,14 +351,23 @@ final class SpeechPipe:@unchecked Sendable {
         else if kind == .part {start=cut}
         process()
     }
-    /// If the local decoder returned nothing on a short spoken turn, give
-    /// the same complete cut one more acoustic framing. Preserve consonants
-    /// and both margins. Never use an earlier preview as a substitute.
+    /// Give a blank committed cut one different acoustic framing. Parakeet
+    /// can return words for the preview yet miss either side of a split.
+    /// Never substitute that preview, drop a piece or retry provisional text.
     private func retryPCM(_ item:Job) -> Data? {
-        guard item.kind == .final,item.range.count<=rate*5/2,
-              let clip=item.excerpt,clip.voicedSeconds>=0.24,
-              prefix.isEmpty,!missingPart else {return nil}
+        guard !item.kind.provisional,!missingPart,
+              item.range.count<=rate*16-rate/10-rate/4 else {return nil}
         let pcm=item.pcm
+        if item.kind == .final && prefix.isEmpty && item.range.count<=rate*5/2 {
+            guard let clip=item.excerpt,clip.voicedSeconds>=0.24 else {return nil}
+        } else {
+            // A long utterance's speaker excerpt can include earlier words.
+            // Check for voice in this piece itself before retrying silence.
+            let voiced=pcm.withUnsafeBytes { raw in
+                VoiceExcerpt(raw.bindMemory(to:Int16.self).map {Float(Int16(littleEndian:$0))/32768})
+            }
+            guard let voiced,voiced.voicedSeconds>=0.24 else {return nil}
+        }
         let peak=pcm.withUnsafeBytes { bytes in
             bytes.bindMemory(to:Int16.self).reduce(0) {max($0,abs(Int(Int16(littleEndian:$1))))}
         }

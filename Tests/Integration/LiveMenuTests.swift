@@ -13,6 +13,17 @@ struct LiveMenuTests {
               binding:.init(key,modifiers:mods),checked:checked,identity:identity,enabled:enabled)
     }
 
+    @Test func commandMenuMarksTheCorrectActionAfterReordering() {
+        let zoom=option("Zoom In",["View"],key:"=")
+        let other=option("Zoom Out",["View"],key:"-",index:3)
+        #expect(LiveMenu.render([zoom]).contains("⌘"))
+        let prompt=LiveMenu.render([other,zoom],actionsOnly:true,lastDelivered:zoom)
+        #expect(!prompt.contains("⌘"))
+        #expect(prompt.contains("menu #2 \"View › Zoom In\" [last action sent, check result]"))
+        let different=option("Zoom In",["View"],key:"=",pid:456)
+        #expect(!LiveMenu.render([different],actionsOnly:true,lastDelivered:zoom).contains("last action"))
+    }
+
     @Test func tabMenuUsesOnlyTheNamedEnabledItemInTheLiveBranch() {
         let tab=option("New Tab",["File"],key:"t")
         let previous=option("Select Previous Tab",["Tab"])

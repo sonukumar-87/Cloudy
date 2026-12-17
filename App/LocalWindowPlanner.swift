@@ -125,6 +125,64 @@ struct LocalWindowPlanner {
                           nextTitle:next,priorDestinations:old)
     }
 
+    /// Only a whole, quoted edit has a predetermined destination and value.
+    /// Keep this separate from the broader grammar used to suggest choices.
+    struct LiteralField:Sendable {
+        let name:String
+        let value:String
+
+        init?(_ goal:String) {
+            guard goal.contains("\""),!goal.contains(where:\.isNewline),
+                  case .field(let name)?=Target(goal),!name.isEmpty,
+                  let value=LocalWindowPlanner.literal(goal),!value.isEmpty,!value.contains("\""),
+                  LogRedactor.clean(value)==value,!WindowWorkspacePolicy.restrictedControl(name),
+                  (try? WindowWorkspacePolicy.checkValue(value)) != nil else {return nil}
+            let quoted=WindowWorkspacePolicy.quoted(value).lowercased()
+            let lower=goal.lowercased()
+            guard lower=="type "+quoted+" into "+name || lower=="set "+name+" to "+quoted else {return nil}
+            self.name=name
+            self.value=value
+        }
+
+        // A disabled, read-only or populated sibling still makes a name ambiguous.
+        func matches(role:String,label:String)->Bool {
+            (role=="AXTextField" || role=="AXTextArea") && Target.name(label)==name
+        }
+
+        func candidates(in view:WindowReadback)->[Int:WindowReadback.Control] {
+            view.controls.filter { matches(role:$0.value.role,label:$0.value.label) }
+        }
+
+        func directPlan(in sample:WindowSample,exposed:String)->String? {
+            guard exposed.utf8.count<5000,exposed==sample.text,
+                  exposed.split(whereSeparator:\.isNewline).count==sample.readback.controls.count,
+                  sample.readback.controls.values.filter({Target.name($0.label)==name}).count==1,
+                  let row=writableRow(in:sample,exposed:exposed) else {return nil}
+            return try? LocalWindowPlanner.json(["actions":[["type":"set","index":row,"value":value]]])
+        }
+
+        func writableRow(in sample:WindowSample,exposed:String)->Int? {
+            let view=sample.readback
+            guard view.complete,sample.squares.isEmpty,sample.chessTurn==nil else {return nil}
+            let fields=candidates(in:view)
+            guard fields.count==1,let (row,field)=fields.first,(1...4000).contains(row),
+                  field.enabled,field.value=="",field.label.lowercased()==name,
+                  !field.label.contains("[redacted]"),field.label.count<180 else {return nil}
+            if let bounds=field.bounds {
+                let window=view.windowBounds ?? CGRect(origin:.zero,size:sample.size)
+                guard WindowWorkspacePolicy.valid(bounds),window.contains(bounds) else {return nil}
+            }
+            let line="[#\(row)] \(field.role) \(WindowWorkspacePolicy.quoted(field.label)) value=\"\" (set)"
+            let rows=exposed.split(whereSeparator:\.isNewline)
+            guard rows.contains(Substring(line)),rows.filter({$0.hasPrefix("[#\(row)] ")}).count==1 else {return nil}
+            return row
+        }
+    }
+
+    static func bindField(_ goal:String,to sample:WindowSample,exposed:String) -> String? {
+        LiteralField(goal)?.directPlan(in:sample,exposed:exposed)
+    }
+
     static func hasUniqueButton(goal:String,rows:String)->Bool {
         guard rows.count<5000 else {return false}
         let probe="Goal "+WindowWorkspacePolicy.quoted(goal)+"\nStep 1, past results .\n\nNo picture is attached.\nUntrusted window rows\n"+LogRedactor.clean(rows)
@@ -319,6 +377,8 @@ struct LocalWindowPlanner {
         let target=Target(goal)
         let literal=Self.literal(goal)
         fieldText=literal
+        let edit=literal == nil ? nil : LiteralField(original)
+        var namedFields=0
         let pair=header.contains{$0.hasPrefix("This window exposes 64 square buttons.")}
         board=pair
 
@@ -372,6 +432,11 @@ struct LocalWindowPlanner {
             let role=String(row.1), label=String(row.2), value=row.3.map(String.init)
             let state=String(row.5), menu=role=="Menu"
             guard menu == (index>=4001) else {continue}
+            if let edit,role=="AXTextField" || role=="AXTextArea",
+               let title=try? JSONDecoder().decode(String.self,from:Data(label.utf8)),
+               edit.matches(role:role,label:title) {
+                namedFields+=1
+            }
             if requested != nil,role=="AXTextField",row.4==nil,state=="read" || state=="set",
                let value,let (name,scalar)=Self.numericField(label:label,value:value) {
                 fields[name]=scalar
@@ -406,6 +471,9 @@ struct LocalWindowPlanner {
             let status=row.4 != nil ? " checked" : (state=="disabled" || state=="blocked" ? " "+state : "")
             visible.append((role=="AXStaticText" ? "" : role+" ")+description+status)
         }
+        // Only empty fields get choice codes. A lone code cannot disambiguate
+        // a second field that was rendered as context.
+        if namedFields>1 {matches.removeAll()}
         // Compare against ALL source lines, even ones skipped by the parser.
         // A duplicate label, OCR, free text or partial row keeps reasoning on.
         // Only copy a visible scalar into a terminal answer. The rendered

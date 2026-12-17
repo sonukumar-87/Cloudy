@@ -10,6 +10,9 @@ struct LocalDesktopPrompt {
     let input:String
     let instructions:String
     private(set) var exactButtonRow:Int?
+    /// A direct editing request needs actual input. An answer that merely
+    /// repeats the requested text is never evidence that it was entered.
+    private(set) var expectsEdit=false
     // A unique, complete AX label can be selected by letter. Keep pixels for
     // descriptions that depend on position, appearance or a creative canvas.
     private(set) var labelsOnly=false
@@ -89,10 +92,12 @@ struct LocalDesktopPrompt {
             }
         }
         kind = .commands
+        expectsEdit = words.count > 1 && ["type","insert","replace","paste"].contains(lead)
+        let editHint = expectsEdit ? " This is an edit. In the intended focused editor output text and the literal characters, preserving spaces. If the target or selection is unclear, use finish [ask]. Never answer with the text itself." : ""
         instructions=Self.principles+"""
 
         You control a Mac. Output only the next command, using the visible state and the last result. Launch with openApp followed by the full app name. The camera app is Photo Booth. Arrange the window with window followed by left, right, center or fill. Use menu # followed by its number for an enabled menu, or press # followed by its number for a button. Otherwise move to a visible center with move X,Y then click on its own line. Use text followed by literal content only in a focused editor. Use scroll followed by a signed distance. For drawings use line X1,Y1,X2,Y2 #RRGGBB or circle X,Y,R #RRGGBB. Use inspect to refresh. Do not repeat previous actions. Keep the entire goal. Verify what changed. Only after success say finish [done] followed by the result. If already satisfied say finish [already] and describe it. For information say finish [answer] and answer. If unable say finish [blocked] and explain.
-        """
+        """+editHint
         let keys=workspace == nil ? "" : "\nUse press KEY for a single key. A chord is hold MODIFIER, press KEY, release on separate lines. Inspect after each shortcut."
         input=context+keys+"\nUser goal: "+String(reflecting:goal)
     }

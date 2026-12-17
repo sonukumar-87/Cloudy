@@ -59,6 +59,156 @@ struct AgentProfileTests {
         AgentProfiles(owner: id ?? owner, defaults: defaults, credentials: credentials)
     }
 
+    private func bundled(_ settings: SettingsStore) -> AgentProfiles {
+        let profiles = AgentProfiles(owner: settings.profile, defaults: defaults, credentials: credentials,
+                                     includesLocalModel: true)
+        profiles.speechSettings = settings
+        return profiles
+    }
+
+    @Test func smartRouteKeepsTheSelectedPlannerForVisualWorkAndChecksLocalPolicy() async throws {
+        let settings=SettingsStore(defaults:defaults)
+        let profiles=bundled(settings)
+        for entry in [AgentProfile.codex, nil] {
+            try #require(profiles.choose(entry,localOnly:false))
+            profiles.setSmartRouting(true)
+            let route=AgentRoute(store:settings,profiles:profiles,custom:entry)
+            #expect(route.smartHelper == .onDevice && route.localHelper==nil)
+            try route.checkDispatch()
+            let world=SimulatedDesktop()
+            let loop=AgentLoop(world:world,store:settings,limit:3,route:route) {_,trial,emit in
+                #expect(trial.model==route.model)
+                #expect(trial.image != nil)
+                #expect(trial.text.contains("Which item is highlighted"))
+                emit("finish [answer] Indigo\n",0)
+                return nil
+            }
+            let response=try await loop.run("Which item is highlighted?",spoken:false)
+            #expect(response.answer=="Indigo" && response.calls==1 && world.performed.isEmpty)
+            try #require(profiles.setLocalOnly(true))
+            #expect(throws:WindowPlanError.self) {try route.checkDispatch()}
+            #expect(profiles.smartHelper(owner:settings.profile,primary:entry)==nil)
+        }
+    }
+
+    @Test func smartRoutingRequiresOptInEvenWithAnExistingHelper() async throws {
+        let settings = SettingsStore(defaults: defaults)
+        let id = settings.profile
+        let profiles = bundled(settings)
+        let writes = defaults.writes
+        profiles.setSmartRouting(true)
+        #expect(!profiles.smartRouting && profiles.localOnly && profiles.selected == .onDevice)
+        #expect(defaults.writes == writes)
+        #expect(profiles.smartHelper(owner: id, primary: .onDevice) == nil)
+
+        // Simulate a previous release with a hosted primary and a separate
+        // request-only helper. No model server or credentials are needed.
+        try #require(profiles.choose(.codex, localOnly: false))
+        try await profiles.save(local, newKey: nil)
+        profiles.selectLocalHelper(local.id)
+        let key = "desktop.agent-profiles.v1." + id.uuidString
+        let data = try #require(defaults.records[key])
+        var record = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        record.removeValue(forKey: "smartRouting")
+        defaults.records[key] = try JSONSerialization.data(withJSONObject: record)
+
+        let upgraded = bundled(settings)
+        #expect(!upgraded.smartRouting && upgraded.selected == .codex && !upgraded.localOnly)
+        #expect(upgraded.helper(owner: id, primary: .codex) == local)
+        #expect(upgraded.smartHelper(owner: id, primary: .codex) == nil)
+        upgraded.setSmartRouting(true)
+        let restored = bundled(settings)
+        #expect(restored.smartRouting && restored.selected == .codex && !restored.localOnly)
+        #expect(restored.smartHelper(owner: id, primary: .codex) == .onDevice)
+        #expect(restored.helper(owner: id, primary: .codex) == local)
+        restored.selectLocalHelper(nil)
+        #expect(upgraded.smartHelper(owner: id, primary: .codex) == .onDevice)
+        #expect(upgraded.helper(owner: id, primary: .codex) == nil)
+        #expect(await credentials.calls == 0)
+    }
+
+    @Test func smartRoutingFollowsTheChosenHostedPrimaryAndLeavesSpeechAlone() async throws {
+        let settings = SettingsStore(defaults: defaults)
+        let id = settings.profile
+        let profiles = bundled(settings)
+        try #require(profiles.choose(nil, localOnly: false))
+        try #require(settings.set("speechInput", "GPT Live"))
+        try #require(settings.set("speechReply", "OpenAI"))
+        let revision = settings.revision
+        profiles.setSmartRouting(true)
+        let writes = defaults.writes
+        profiles.setSmartRouting(true)
+        #expect(defaults.writes == writes)
+        #expect(profiles.selected == nil && !profiles.localOnly && profiles.localHelperID == nil)
+        #expect(profiles.smartHelper(owner: id, primary: nil) == .onDevice)
+        #expect(profiles.smartHelper(owner: UUID(), primary: nil) == nil)
+        #expect(profiles.smartHelper(owner: id, primary: .codex) == nil)
+        let otherOwner = AgentProfiles(owner: UUID(), defaults: defaults, credentials: credentials,
+                                       includesLocalModel: true)
+        #expect(!otherOwner.smartRouting && otherOwner.localOnly)
+        let withoutQwen = open(id)
+        withoutQwen.setSmartRouting(true)
+        #expect(!withoutQwen.smartRouting && withoutQwen.smartHelper(owner: id, primary: nil) == nil)
+        #expect(defaults.writes == writes)
+
+        let other = bundled(settings)
+        try #require(other.choose(.codex, localOnly: false))
+        #expect(profiles.smartHelper(owner: id, primary: nil) == nil)
+        #expect(profiles.smartHelper(owner: id, primary: .codex) == .onDevice)
+        other.setSmartRouting(false)
+        #expect(profiles.smartHelper(owner: id, primary: .codex) == nil)
+        #expect(!bundled(settings).smartRouting && profiles.selected == .codex)
+        #expect(settings.revision == revision)
+        #expect(settings.value("speechInput") == "GPT Live" && settings.value("speechReply") == "OpenAI")
+        #expect(await credentials.calls == 0)
+    }
+
+    @Test func smartRoutingRejectsStaleLocalAndTextOnlyDestinations() async throws {
+        let settings = SettingsStore(defaults: defaults)
+        let id = settings.profile
+        let profiles = bundled(settings)
+        try #require(profiles.choose(.codex, localOnly: false))
+        let stale = bundled(settings)
+        try #require(profiles.choose(nil, localOnly: false))
+        stale.setSmartRouting(true)
+        #expect(!stale.smartRouting && stale.selected == nil)
+
+        profiles.setSmartRouting(true)
+        try #require(profiles.choose(.onDevice, localOnly: false))
+        #expect(profiles.smartHelper(owner: id, primary: .onDevice) == nil)
+        #expect(profiles.smartHelper(owner: id, primary: nil) == nil)
+        try #require(profiles.setLocalOnly(true))
+        let locked = bundled(settings)
+        #expect(locked.localOnly && locked.selected == .onDevice)
+        #expect(locked.smartHelper(owner: id, primary: .codex) == nil)
+        locked.setSmartRouting(false)
+        #expect(locked.localOnly && locked.selected == .onDevice && !locked.smartRouting)
+
+        // Seed hosted metadata directly so these policy tests never need keys.
+        struct Saved: Encodable {
+            let entries: [AgentProfile]
+            let selectedID: UUID
+            let smartRouting = true
+            let localOnly = false
+        }
+        let key = "desktop.agent-profiles.v1." + id.uuidString
+        func restore(_ entry: AgentProfile, selected: UUID) throws -> AgentProfiles {
+            defaults.records[key] = try JSONEncoder().encode(Saved(entries: [entry], selectedID: selected))
+            return bundled(settings)
+        }
+        let custom = try restore(hosted, selected: hosted.id)
+        #expect(custom.smartHelper(owner: id, primary: hosted) == .onDevice)
+        var edited = hosted
+        edited.model = "new-model"
+        #expect(custom.smartHelper(owner: id, primary: edited) == nil)
+        edited.vision = false
+        let textOnly = try restore(edited, selected: edited.id)
+        #expect(textOnly.smartHelper(owner: id, primary: edited) == nil)
+        let missing = try restore(hosted, selected: UUID())
+        #expect(!missing.smartRouting && missing.smartHelper(owner: id, primary: nil) == nil)
+        #expect(await credentials.calls == 0)
+    }
+
     @Test func noKeyInstallAndLegacyHostedSelectionStayOnDevice() async throws {
         let settings = SettingsStore(defaults: defaults)
         func launch()->AgentProfiles {
@@ -75,6 +225,7 @@ struct AgentProfileTests {
         legacy.select(hosted.id)
         let imported=launch()
         #expect(imported.selected == .onDevice && imported.available.first == .onDevice && imported.available.allSatisfy(\.runsLocally))
+        #expect(!imported.smartRouting && imported.smartHelper(owner: settings.profile, primary: hosted) == nil)
         imported.select(nil)
         imported.select(hosted.id)
         #expect(imported.selected == .onDevice)

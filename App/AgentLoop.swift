@@ -197,7 +197,7 @@ extension AgentJournal:AgentHistory {}
         // change the current task or a separate provider’s reasoning policy.
         chosenEffort = route == nil ? store.reasoning : route?.reasoning
         profile = route?.context ?? store.profile; model = route?.model ?? store.value("agent"); speed = route?.speed ?? store.value("speed")
-        self.preferLocal=preferLocal || store.enabled("localFast")
+        self.preferLocal=preferLocal || store.enabled("localFast") || route?.smartHelper != nil
         preferBindings=route != nil
         settings = "Cursor \(store.value("motion")). Symbolic shortcuts \(store.enabled("symbolic") ? "enabled" : "disabled"). Ink \(store.enabled("draw") ? "enabled" : "disabled"). Notes per task \(store.value("notes")), words per note \(store.value("words"))."
     }
@@ -230,6 +230,15 @@ extension AgentJournal:AgentHistory {}
 
     /// Buffer the whole provisional response. An otherwise valid first line
     /// followed by another command must never reach the streaming executor.
+    static func smartPress(_ answer:String,choice:LocalDesktopPrompt,frame:AgentFrame)->String? {
+        guard choice.kind == .choose,choice.labelsOnly,choice.exactButtonRow==nil else {return nil}
+        let line=choice.command(answer)
+        guard line.hasPrefix("press #"),
+              let batch=try? CommandParser.parse(line,size:frame.space.size,pointer:frame.pointer),
+              batch.count==1,AgentPolicy.decision(batch,frame:frame) == .ordinary else {return nil}
+        return line
+    }
+
     static func checkedProposal(_ reply:String,goal:String,frame:AgentFrame) -> String? {
         guard reply.utf8.count<=128 else {return nil}
         let line=reply.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -386,6 +395,9 @@ extension AgentJournal:AgentHistory {}
             history = nil
         }
         var prior:(lease:FocusLease, rows:Int)?
+        // Keep the previous binding in this invocation only. Mark it on the
+        // next matching menu without reusing a stale row number or logging it.
+        var previousMenu:(item:LiveMenu.Item,lease:FocusLease,version:Int)?
         var drew = checkpoint.drew
         var feedback = !checkpoint.hasProgress
             ? "Task started. No input posted."
@@ -394,6 +406,7 @@ extension AgentJournal:AgentHistory {}
         var operations:[String] = []
         var verifyRevision:Int?
         var tabBefore:BrowserTabState?
+        let explicitPlacement=NativeShortcut.words(request).flatMap(AgentEvidence.explicitPlacement)
         let namedRequest = (preferLocal || preferBindings) && unresolved==nil &&
             checkpoint.repeatingTarget==nil && checkpoint.interruptedContext==nil &&
             checkpoint.additions.isEmpty ? AgentEvidence.transfer(request):nil
@@ -439,13 +452,16 @@ extension AgentJournal:AgentHistory {}
             // Launch/selection warmups expire during idle periods. Overlap
             // transport startup with a permitted foreground observation only.
             // Injected worlds and local-only routes never launch a real CLI.
-            if verify == nil, world is AgentDesktop, let route, route.custom == .codex,
+            if verify == nil, explicitPlacement == nil, world is AgentDesktop, let route, route.custom == .codex,
                route.profiles.selected == .codex, !route.profiles.localOnly {
                 CodexPlanner.prewarm()
             }
             status("Reading display")
             do {
-                var frame = try await world.observeSettledWindow(check:check)
+                // A retry must not reinterpret "other" or shrink a new window.
+                var frame:AgentFrame
+                if explicitPlacement != nil {frame=try await world.observe()}
+                else {frame=try await world.observeSettledWindow(check:check)}
                 try check()
                 var finding=checkpoint.evidence?.observe(frame)
                 // Keep the same read-only retry for a delayed tab strip.
@@ -484,6 +500,10 @@ extension AgentJournal:AgentHistory {}
                         succeeded=true
                         MicTrace.shared.event("native_result_verified",steps)
                         return Result(answer:confirmed,steps:steps,calls:calls,drew:drew,operations:operations,verification:nil)
+                    }
+                    if verify==revision,checkpoint.evidence?.requiresPlacementReadback==true {
+                        return Result(answer:"I couldn’t verify the requested window size or position.",
+                                      steps:steps,calls:calls,drew:drew,operations:operations,verification:nil,outcome:.blocked)
                     }
                     // Reuse this observation for the model if the exact
                     // predicate wasn't satisfied. No dispatch retries here.
@@ -537,9 +557,15 @@ extension AgentJournal:AgentHistory {}
                         return Result(answer:answer,steps:steps,calls:calls,drew:drew,operations:operations,verification:nil,outcome:.answer)
                     }
                 }
+                let commandMenu=route?.custom == .codex && LiveMenu.shortcutTitle(goal)==nil &&
+                    !SpokenInstruction(goal).body.contains("shortcut")
+                let deliveredMenu=previousMenu.flatMap { prior in
+                    commandMenu && prior.version==version && prior.lease.sameWindow(as:frame.ax.lease) ? prior.item:nil
+                }
+                previousMenu=nil
                 let menuText=search != nil && frame.offeredMenus.isEmpty
                     ? "No matching command in this observation. Inspect the current UI."
-                    : LiveMenu.render(frame.offeredMenus)
+                    : LiveMenu.render(frame.offeredMenus,actionsOnly:commandMenu,lastDelivered:deliveredMenu)
                 let host = world.shortcutHost(for:frame)
                 let intent = NativeShortcut.request(remaining ?? goal)
                 let shortcut = intent?.plan(for:host)
@@ -567,6 +593,7 @@ extension AgentJournal:AgentHistory {}
                 if observingRevision != revision {frame.recent=[]}
                 let canUseMenu=intent==nil || (intent?.app==nil && intent?.action.needsObservation==false && host==nil)
                 let localCandidate:Int? = {
+                    if explicitPlacement != nil {return nil}
                     guard frame.menuComplete,preferLocal || preferBindings,!isRetry,revision==version,checkpoint.interruptedContext==nil,
                           checkpoint.additions.isEmpty else {return nil}
                     let pid=frame.ax.lease.pid
@@ -603,12 +630,12 @@ extension AgentJournal:AgentHistory {}
                 // Share eligibility between local routes so a rejected repeat
                 // or recovery cannot enter through the optional helper.
                 let proposalWords:[String]? = {
-                    guard route != nil,exactMenu==nil,steps==1,calls==0,!isRetry,
+                    guard route != nil || explicitPlacement != nil,exactMenu==nil,steps==1,calls==0,!isRetry,
                           version==0,unresolved==nil,!checkpoint.hasProgress,
                           checkpoint.repeatingTarget==nil,checkpoint.interruptedContext==nil,
                           checkpoint.additions.isEmpty,checkpoint.evidence==nil,!checkpoint.acted,
                           !checkpoint.partialGoal,!checkpoint.needsReadback,!checkpoint.drew,
-                          frame.recent.isEmpty,frame.ax.lease.window != 0,
+                          explicitPlacement != nil || (frame.recent.isEmpty && frame.ax.lease.window != 0),
                           let words=NativeShortcut.words(goal),words.count<=14 else {return nil}
                     return words
                 }()
@@ -619,19 +646,26 @@ extension AgentJournal:AgentHistory {}
                     if followUp && !words.contains("window") && !words.contains("tab") {return nil}
                     return AgentEvidence.placement(words,app:frame.app,direct:true)
                 }
-                // Resolve before serializing AX or constructing a local model
-                // request. Preserve the user's choice of a dedicated helper.
+                // Relative operations are authorized only by the complete
+                // request on the initial observation, never a model response.
                 let layoutPlan:String? = {
-                    guard let layout=directLayout,route?.localHelper==nil,let area=frame.workArea,
-                          frame.ax.lease.pid>0,let current=frame.ax.lease.bounds,
-                          let target=WindowPlacement.target(layout,in:area,current:current),
-                          let plan=Self.checkedProposal("window "+layout.rawValue,goal:goal,frame:frame)
-                    else {return nil}
-                    if WindowPlacement.matches(current,target:target) {
+                    guard let layout=directLayout,route?.localHelper==nil || layout.requiresExplicitWindow else {return nil}
+                    let resolved:WindowPlacement.Plan
+                    do {resolved=try layout.plan(in:frame)}
+                    catch let issue as WindowPlacement.Unavailable where layout.requiresExplicitWindow {
+                        let kind=issue == .ambiguous ? "ask":"blocked"
+                        return "finish [\(kind)] \(issue.rawValue)\n"
+                    } catch {return nil}
+                    guard let plan=Self.checkedProposal("window "+layout.rawValue,goal:goal,frame:frame),
+                          let current=frame.ax.lease.bounds else {return nil}
+                    if resolved.destination.id==frame.space.displayID,WindowPlacement.matches(current,target:resolved.target) {
                         return "finish [already] Window already in place.\n"
                     }
                     return plan
                 }()
+                // A failed authorization, repeat or stale checkpoint must not
+                // let the planner choose a different action or recipient.
+                if explicitPlacement != nil,version==0,layoutPlan==nil {throw AgentFailure.blocked}
                 let retryWithLow = compatibilityRetry
                 // Native menu selection cannot address AX rows. All element
                 // commands are still checked against this step's exact rendering.
@@ -671,7 +705,7 @@ extension AgentJournal:AgentHistory {}
                           frame.recent.isEmpty
                     else {return nil}
                     if let qwenPrompt {return qwenPrompt}
-                    guard route?.custom == .codex,steps==1,!isRetry,version==0,
+                    guard route?.custom == .codex || route?.smartHelper != nil,steps==1,!isRetry,version==0,
                           !checkpoint.hasProgress,!checkpoint.drew,LocalWindowPlanner.literalPunctuation(goal),
                           let verb=NativeShortcut.words(goal)?.first,
                           ["press","click","tap","select","choose"].contains(verb) else {return nil}
@@ -710,6 +744,22 @@ extension AgentJournal:AgentHistory {}
                     proposal=Self.checkedProposal("openApp "+name,goal:"open "+name,frame:frame)
                 } else if let button {
                     proposal=button
+                } else if let route,route.smartHelper != nil,let choice=buttonPrompt,
+                          choice.kind == .choose,choice.labelsOnly,choice.exactButtonRow==nil,
+                          checkpoint.repeatingTarget==nil,checkpoint.evidence==nil,!followUp,
+                          steps==1,!isRetry,version==0,maxCalls>0,
+                          AgentPolicy.decision([],frame:frame) == .ordinary,
+                          AgentPolicy.sensitive.isDisjoint(with:SpokenInstruction(goal).body) {
+                    let answer=try await route.smartReply(goal,choice:choice)
+                    try await awaitSilence()
+                    guard revision==version else {try world.settle();retrying=true;continue}
+                    try world.validate(frame)
+                    if answer != nil {calls+=1}
+                    // A failed or ambiguous local answer is never an action.
+                    // Use the selected planner with the current observation.
+                    if let answer,let line=Self.smartPress(answer,choice:choice,frame:frame) {
+                        proposal=line
+                    } else {proposal=nil}
                 } else if let words=proposalWords,let route,maxCalls>0,!AgentEvidence.hasMoreSteps(goal),
                    AgentPolicy.decision([],frame:frame) == .ordinary {
                     var reply:String?
@@ -744,6 +794,14 @@ extension AgentJournal:AgentHistory {}
                                 }
                             }
                         }
+                    }
+                    if reply==nil,inferredMenu==nil,!alreadyActive,route.smartHelper != nil,
+                       intent==nil,!followUp,AgentRoute.smallIntent(goal),
+                       let answer=try await route.smartReply(goal) {
+                        calls+=1
+                        let line=answer.trimmingCharacters(in:.whitespacesAndNewlines)
+                        let prefix=LiveMenu.shortcutTitle(goal)==nil ? "openApp " : "shortcut "
+                        if line.hasPrefix(prefix) {reply=line}
                     }
                     try await awaitSilence()
                     guard revision==version else {
@@ -998,6 +1056,11 @@ extension AgentJournal:AgentHistory {}
                             }
                             let nativeAction=command.options["menu"] != nil || command.options["window"] != nil
                             if nativeAction {
+                                if let raw=command.options["window"],let layout=WindowPlacement(rawValue:raw),
+                                   layout.requiresExplicitWindow {
+                                    guard layout==explicitPlacement,layout==directLayout,layoutPlan != nil,
+                                          proposal==layoutPlan,consumed==1 else {throw AgentFailure.blocked}
+                                }
                                 if changed || (!sent.isEmpty && alternative==nil) {
                                     results.append("Deferred native action until a fresh observation.")
                                     inspecting=true
@@ -1128,6 +1191,10 @@ extension AgentJournal:AgentHistory {}
                             let untrusted = command.options["menu"] != nil ||
                                 [.files,.history,.task,.activate,.dismiss].contains(command.kind)
                             let receipt = untrusted ? Self.quoted(detail.prefix(1200)) : String(detail.prefix(1200))
+                            if commandMenu,let id=command.options["menu"],
+                               let chosen=try? LiveMenu.select(id,in:frame.offeredMenus,pid:frame.ax.lease.pid) {
+                                previousMenu=(chosen,frame.ax.lease,version)
+                            }
                             results.append(prefix+" "+receipt)
                             var action = kind
                             if let placement=command.options["window"] {action+=" "+placement}
@@ -1200,9 +1267,13 @@ extension AgentJournal:AgentHistory {}
                         try world.validate(frame)
                         let claim=AgentConclusion(final)
                         let missingProof=checkpoint.needsReadback && checkpoint.evidence?.confirmedResult(in:frame)==nil
-                        let issue=claim.conflict(finding:finding,acted:checkpoint.acted,
-                                                 partial:checkpoint.partialGoal || wrongDestination,missingProof:missingProof)
-                        if let issue,!retrying,claim.kind == .done,!checkpoint.acted,checkpoint.uncertain.isEmpty {
+                        let unansweredEdit=localPrompt?.expectsEdit == true && !checkpoint.acted &&
+                            [.answer,.legacy,.already].contains(claim.kind)
+                        let issue=unansweredEdit ? "I couldn’t verify an edit. No input was sent." :
+                            claim.conflict(finding:finding,acted:checkpoint.acted,
+                                           partial:checkpoint.partialGoal || wrongDestination,missingProof:missingProof)
+                        if let issue,!retrying,claim.kind == .done || (unansweredEdit && claim.kind != .already),
+                           !checkpoint.acted,checkpoint.uncertain.isEmpty {
                             // One recovery for a claimed action with no input.
                             // No replay of a previously delivered command.
                             feedback=issue+" Use an available control to perform the request, or report what prevents it. If already satisfied, describe that state."
@@ -1263,6 +1334,7 @@ extension AgentJournal:AgentHistory {}
                     if let kind = pending?.kind,error is WindowReader.Failure || error is AgentFailure {
                         MicTrace.shared.incompleteAction(kind)
                     }
+                    if explicitPlacement != nil {throw error}
                     if let failure = error as? AgentFailure,![.invalid,.stale].contains(failure) {throw failure}
                     if let failure = error as? WindowReader.Failure,case .sensitive = failure {throw failure}
                     // A fresh frame cannot fix a rejected request or provider.
@@ -1312,7 +1384,7 @@ extension AgentJournal:AgentHistory {}
             } catch WindowReader.Failure.stale, AgentFailure.stale {
                 try check()
                 try world.settle()
-                if retrying { throw AgentFailure.stale }
+                if retrying || explicitPlacement != nil { throw AgentFailure.stale }
                 retrying = true
                 feedback = "Discarded a stale observation. Verify the image before acting."
                 trace.append("stale");event("observation stale")

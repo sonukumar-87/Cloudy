@@ -193,6 +193,18 @@ import AssistantCore
             try next.receive(reply(2,["account":["type":"apiKey"]]))
         }
     }
+    @Test func onlyDesktopCommandsNeedAFinalActionBatch() throws {
+        let desktop=CodexExchange.threadRequest(id:3,instructions:AgentLoop.instructions)
+        let ordinary=CodexExchange.threadRequest(id:4,instructions:"Return one letter")
+        let params=try #require(desktop["params"] as? [String:Any])
+        let other=try #require(ordinary["params"] as? [String:Any])
+        let directive=try #require(params["baseInstructions"] as? String)
+        #expect(directive.contains("SINGLE final answer") && directive.contains("standalone finish [verify]"))
+        #expect(params["developerInstructions"] as? String == AgentLoop.instructions)
+        #expect((other["baseInstructions"] as? String)?.contains("Cloudy command") == false)
+        #expect(other["developerInstructions"] as? String == "Return one letter")
+    }
+
     private func active(commands:Bool = false, model:String? = nil) throws -> CodexExchange {
         let input = TextTrial(model:"codex-default",text:"Fixture",speed:"Standard",effort:"low",
                               agentInstructions:AgentLoop.instructions)

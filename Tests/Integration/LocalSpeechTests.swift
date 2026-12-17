@@ -524,7 +524,8 @@ import Testing
         let decoder=LocalCaptionStream(decode:{pcm in
             guard pcm != nil else {return ""}
             let number=calls.withLock{$0+=1;return $0}
-            return number<=2 ? "":"Open Notes"
+            // The part and its one retry both fail. The next preview is also blank.
+            return number<=3 ? "":"Open Notes"
         })
         defer {decoder.stop()}
         var audio=CaptionAudio(),previews=[Int](),misses=[Int](),output=[String]()
@@ -543,8 +544,68 @@ import Testing
         #expect(previews==[audio.end])
         decoder.advance(&audio,signalEnd:audio.end,final:true)
         try await decoder.drain()
-        #expect(calls.withLock{$0}==3)
+        #expect(calls.withLock{$0}==4)
         #expect(misses==[audio.end] && output.isEmpty)
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"),
+          arguments:[false,true])
+    func retryBlankLongSpeechOncePerCommittedPiece(split:Bool) async throws {
+        let speech=try publicSpeech("1089-134691-0017")
+        let sizes=Mutex([Int]())
+        let stream=LocalCaptionStream(decode:{data in
+            guard let data else {return ""}
+            let n=sizes.withLock{$0.append(data.count);return $0.count}
+            if n%2==1 {return ""}
+            return n==2 ? "Find the document":"and zoom in"
+        })
+        defer {stream.stop()}
+        var audio=CaptionAudio()
+        var finals=[String](),empty=[Int]()
+        stream.output={line,final,_,_ in if final {finals.append(line)}}
+        stream.empty={empty.append($0)}
+        stream.prepare()
+        try await stream.drain()
+        audio.speech.begin(0)
+        stream.begin(0)
+        if split {
+            audio.append(Array(speech.prefix(168000)))
+            stream.advance(&audio,signalEnd:audio.end)
+            try await stream.drain()
+            #expect(finals.isEmpty && empty.isEmpty)
+        }
+        audio.append(Array(speech.prefix(64000)))
+        audio.speech.close(signalEnd:audio.end,through:audio.end)
+        stream.advance(&audio,signalEnd:audio.end,final:true)
+        try await stream.drain()
+        #expect(finals==[split ? "Find the document and zoom in":"Find the document"])
+        #expect(empty.isEmpty)
+        let calls=sizes.withLock{$0}
+        try #require(calls.count==(split ? 4:2))
+        for i in stride(from:0,to:calls.count,by:2) {
+            #expect(calls[i+1]==calls[i]+11200)
+        }
+    }
+
+    @Test func silentSplitNeverGainsASecondChanceFromPreviousWords() async throws {
+        let calls=Mutex(0)
+        let stream=LocalCaptionStream(decode:{pcm in
+            guard pcm != nil else {return ""}
+            return calls.withLock{$0+=1;return $0==1 ? "Earlier words":""}
+        })
+        defer {stream.stop()}
+        var audio=CaptionAudio(),finals=[String](),empty=[Int]()
+        stream.output={line,final,_,_ in if final {finals.append(line)}}
+        stream.empty={empty.append($0)}
+        stream.prepare()
+        try await stream.drain()
+        stream.begin(0)
+        audio.append(Array(repeating:0,count:168000))
+        stream.advance(&audio,signalEnd:audio.end)
+        try await stream.drain()
+        stream.advance(&audio,signalEnd:audio.end,final:true)
+        try await stream.drain()
+        #expect(calls.withLock{$0}==2 && finals.isEmpty && empty==[audio.end])
     }
 
     @Test @concurrent nonisolated func wrappedPCMIsBoundedAndFinalizedAudioIsInaccessible() async {
@@ -1045,7 +1106,9 @@ import Testing
         let decoder=LocalCaptionStream(decode:{pcm in
             if pcm != nil {
                 let n=calls.withLock{$0+=1;return $0}
-                if n==1 || n==4 {return ""}
+                // Withhold the first part and its retry on turn one, the
+                // last part and its retry on turn two. Both turns must fail.
+                if n==1 || n==2 || n==5 || n==6 {return ""}
             }
             return try await pipe.request(pcm)
         },shutdown:{pipe.stop()})
@@ -1063,11 +1126,53 @@ import Testing
             }
             decoder.advance(&audio,signalEnd:audio.end,final:true)
             try await decoder.drain()
-            #expect(calls.withLock{$0}==turn*2)
+            #expect(calls.withLock{$0}==[3,6,8][turn-1])
             #expect(audio.through==turn*speech.count)
         }
         #expect(misses==[speech.count,speech.count*2])
         #expect(cuts==[speech.count*3])
+    }
+
+    @Test(arguments:["end","resume","bound"])
+    func longTurnDoesNotSplitAnExistingEndPause(_ path:String) async throws {
+        let requests=Mutex([Int]())
+        let decoder=LocalCaptionStream(decode:{ pcm in
+            if let pcm {requests.withLock{$0.append(pcm.count/2)}}
+            return pcm == nil ? "" : "part"
+        },shutdown:{})
+        defer { decoder.stop() }
+        var audio=CaptionAudio(),finished=[Int]()
+        decoder.output={_,final,_,cut in if final {finished.append(cut)}}
+        decoder.prepare()
+        try await decoder.drain()
+        decoder.begin(0)
+        // Only sample lengths matter to this stub. No audio device or model.
+        let edge=16_000*10+4_800
+        audio.append(Array(repeating:0,count:16_000*10+8_000))
+        decoder.advance(&audio,signalEnd:edge)
+        try await decoder.drain()
+        // The whole span can still be previewed at 200 ms of quiet.
+        // No 7–9 second prefix may have been committed at this point.
+        let preview=requests.withLock{ values in
+            let lengths=values
+            values.removeAll()
+            return lengths
+        }
+        #expect(finished.isEmpty && preview == [audio.end])
+        switch path {
+        case "resume","bound":
+            audio.append(Array(repeating:0,count:path=="resume" ? 320:24_000))
+            decoder.advance(&audio,signalEnd:path=="resume" ? audio.end:edge)
+            try await decoder.drain()
+            #expect(requests.withLock{$0.count}==1 && finished.isEmpty)
+        default: audio.append(Array(repeating:0,count:1_520))
+        }
+        decoder.advance(&audio,signalEnd:path=="resume" ? audio.end:edge,final:true)
+        try await decoder.drain()
+        let chunks=requests.withLock{$0}
+        #expect(chunks.count==(path=="end" ? 1:2))
+        #expect(chunks.reduce(0,+)==audio.end)
+        #expect(finished==[audio.end])
     }
 
     @Test(arguments:[15_999,16_000])

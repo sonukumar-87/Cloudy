@@ -527,8 +527,16 @@ private enum BridgeFixtureError: Error {
             }
             let press: [String: Any] = ["type": "press", "index": 1]
             let unsupported: [String: Any] = ["type": "press", "index": 2]
+            // A syntactically valid duplicate must return a refusal with
+            // counts, not an ambiguous transport error or partial input.
+            let duplicate = try await guest.act(snapshot(), [press, unsupported, press], app: app)
+            #expect(duplicate.isError == true && duplicate.image == nil)
+            #expect(duplicate.receipt == .init(state: "refused", attempted: 0, acknowledged: 0,
+                                               requiresFreshObservation: true, retrySafe: false))
+            #expect(f.north.operations.isEmpty && f.south.operations.isEmpty)
+            let pending: [String: Any] = ["type": "wait", "text": "fixture only"]
             let initial = try await snapshot()
-            let partial = try await guest.act(initial, [press, unsupported, press], app: app)
+            let partial = try await guest.act(initial, [press, unsupported, pending], app: app)
             #expect(partial.isError == true && partial.image == nil)
             #expect(partial.text.contains("Partial result") && partial.text.contains("Observe again"))
             #expect(partial.receipt == .init(state: "partial", attempted: 2, acknowledged: 1,
@@ -543,7 +551,7 @@ private enum BridgeFixtureError: Error {
 
             f.north.unconfirmedPress = true
             let edit: [String: Any] = ["type": "set", "index": 2, "value": "fixture only"]
-            let unknown = try await guest.act(snapshot(), [edit, press, press], app: app)
+            let unknown = try await guest.act(snapshot(), [edit, press, pending], app: app)
             #expect(unknown.receipt == .init(state: "uncertain", attempted: 2, acknowledged: 1,
                                              requiresFreshObservation: true, retrySafe: false))
             #expect(unknown.text.contains("uncertain") && !unknown.text.contains("fixture only"))

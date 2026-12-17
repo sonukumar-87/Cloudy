@@ -79,6 +79,7 @@ final class AgentProfiles {
         var selectedID: UUID?
         var localHelperID: UUID?
         var localOnly: Bool?
+        var smartRouting: Bool?
     }
 
     private let owner: UUID
@@ -97,6 +98,7 @@ final class AgentProfiles {
     private(set) var selectedID: UUID?
     var selected: AgentProfile? { entries.first { $0.id == selectedID } }
     private(set) var localHelperID: UUID?
+    private(set) var smartRouting: Bool = false
     var localHelpers: [AgentProfile] { entries.filter(\.runsLocally) }
     var available: [AgentProfile] {localOnly ? localHelpers : entries}
     @ObservationIgnored private var unavailable: (entry: AgentProfile, until: ContinuousClock.Instant)?
@@ -169,6 +171,7 @@ final class AgentProfiles {
             localOnly=includesLocalModel
             selectedID = includesLocalModel ? AgentProfile.onDevice.id : nil
             localHelperID = nil
+            smartRouting = false
             entries = installed
             return
         }
@@ -180,6 +183,9 @@ final class AgentProfiles {
         entries.append(contentsOf:installed)
         localOnly=snapshot.localOnly ?? includesLocalModel
         selectedID = entries.first { $0.id == snapshot.selectedID }?.id
+        // A missing selection must not turn a saved pairing into consent
+        // for the default OpenAI provider. Older snapshots have no opt-in.
+        smartRouting = snapshot.smartRouting == true && includesLocalModel && selectedID == snapshot.selectedID
         if localOnly {selectOnDevice()}
         localHelperID = localHelpers.first { $0.id == snapshot.localHelperID }?.id
     }
@@ -187,7 +193,8 @@ final class AgentProfiles {
     private func persist() {
         if localOnly {selectOnDevice()}
         let snapshot = Snapshot(entries: entries.filter{!AgentProfile.reservedIDs.contains($0.id)}, selectedID: selectedID,
-                                localHelperID: localHelperID,localOnly:includesLocalModel ? localOnly:nil)
+                                localHelperID: localHelperID,localOnly:includesLocalModel ? localOnly:nil,
+                                smartRouting: includesLocalModel ? smartRouting : nil)
         if let data = try? JSONEncoder().encode(snapshot) {
             lastRead = data
             defaults.set(data, forKey: storageKey)
@@ -200,6 +207,32 @@ final class AgentProfiles {
         guard !localOnly || localHelpers.contains(where:{$0.id==id && $0.vision}) else {return}
         guard id != selectedID, id == nil || entries.contains(where: { $0.id == id }) else { return }
         _ = commitSelection(id, localOnly: localOnly)
+    }
+
+    /// Only the built-in Qwen may receive button labels. Keep the independent
+    /// request-only helper, selected primary and speech policy untouched.
+    var canUseSmartRouting: Bool {
+        guard !localOnly, entries.contains(.onDevice) else { return false }
+        guard let primary = selected else { return selectedID == nil }
+        return primary.vision && !primary.runsLocally && !updating.contains(primary.id)
+    }
+
+    func setSmartRouting(_ enabled: Bool) {
+        let previous = selected
+        reloadIfChanged()
+        guard enabled != smartRouting,
+              !enabled || (previous == selected && canUseSmartRouting) else { return }
+        smartRouting = enabled
+        persist()
+    }
+
+    /// Policy only. The route checks installation and runtime readiness
+    /// separately and can revalidate this pairing immediately before use.
+    func smartHelper(owner: UUID, primary: AgentProfile?) -> AgentProfile? {
+        guard owner == self.owner else { return nil }
+        reloadIfChanged()
+        guard smartRouting, canUseSmartRouting, selected == primary else { return nil }
+        return .onDevice
     }
 
     /// Separate, explicit consent. Adding a loopback model never enables routing.

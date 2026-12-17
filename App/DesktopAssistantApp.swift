@@ -155,6 +155,10 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             Task {exit(await WorkspaceSelfTest.boardCheck())}
             return
         }
+        if Array(CommandLine.arguments.dropFirst()) == ["--check-system-menus"] {
+            Task {exit(await LiveMenuSelfTest.checkSystemMenus())}
+            return
+        }
         if CommandLine.arguments.contains("--workspace-self-test") {
             Task {exit(await WorkspaceSelfTest.run())}
             return
@@ -169,6 +173,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         session.hub=hub
         if hub.profiles.selected == .codex {CodexPlanner.prewarm()}
         hub.profiles.selected?.runtime?.prewarm()
+        hub.profiles.smartHelper(owner:preferences.profile,primary:hub.profiles.selected)?.runtime?.prewarm()
         hub.profiles.localHelpers.first{$0.id==hub.profiles.localHelperID}?.runtime?.prewarm()
         Task(priority:.utility) {await LocalWindowIntent.shared.prepare()}
         hub.onChange = { [weak self,weak hub] in

@@ -35,6 +35,29 @@ import Testing
         #expect(!empty.confirms([.set(1,prefix+"\nwrong")],in:draft.readback))
     }
 
+    @Test func literalFieldProofRequiresOneOriginalLabelEvenWhenTheHandleSurvives() throws {
+        let edit=try #require(LocalWindowPlanner.LiteralField(#"Set City to "Blue  River""#))
+        var rows=Rows()
+        _=try rows.publish([node(7,"AXTextField","City",value:"")])
+        let before=rows.readback
+        let write:[WindowOperation]=[.set(1,"Blue  River")]
+        let filled=node(7,"AXTextField","City",value:"Blue  River")
+        _=try rows.publish([filled])
+        let after=rows.readback
+        #expect(after.controls[1]==nil && before.confirms(write,in:after,literalField:edit))
+        var clipped=after
+        clipped.complete=false
+        #expect(!before.confirms(write,in:clipped,literalField:edit))
+        _=try rows.publish([filled,node(8,"AXTextArea","CITY",value:"Existing",enabled:false)])
+        #expect(!before.confirms(write,in:rows.readback,literalField:edit))
+        _=try rows.publish([node(7,"AXTextField","Country",value:"Blue  River")])
+        // Ordinary row-addressed writes still use the existing handle/value rule.
+        #expect(before.confirms(write,in:rows.readback))
+        #expect(!before.confirms(write,in:rows.readback,literalField:edit))
+        _=try rows.publish([node(9,"AXTextField","City",value:"Blue  River")])
+        #expect(!before.confirms(write,in:rows.readback,literalField:edit))
+    }
+
     @Test func targetStateAndDirectionRequireTheSameObject() throws {
         var rows=Rows()
         _=try rows.publish([node(10,"AXCheckBox","Grid"),node(11,"AXScrollBar","Rows"),
@@ -169,6 +192,29 @@ import Testing
         _=try await batch.observe()
         #expect(!batch.needsEvidence && batch.receipt=="press delivered, window changed")
         #expect(s.presses==1)
+    }
+
+    @Test func duplicateRowsRejectTheEntirePlanBeforeItsFirstMutation() async throws {
+        let s=BackgroundDriveTests.Surface()
+        let batch=WindowBatch(surface:s)
+        defer {batch.close()}
+        let first=try await batch.observe()
+        for actions:[WindowOperation] in [
+            [.press(1),.press(1)], [.set(3,"one"),.set(3,"two")],
+            [.press(1),.set(3,"name"),.press(1),.wait("ready")],
+            [.scroll(2,true),.scroll(2,false)], [.press(1),.set(1,"name")]
+        ] {
+            await #expect(throws:WindowPlanError.invalid) {
+                try await batch.apply(actions,snapshot:first.id)
+            }
+            #expect(s.actions.isEmpty && batch.completed==0 && batch.current?.id==first.id)
+        }
+        let repeated = #"{"actions":[{"type":"press","index":1},{"type":"press","index":1}]}"#
+        #expect(throws:WindowPlanError.invalid) {try WindowPlan.parse(repeated)}
+        try WindowPlan.check([.set(3,"one"),.set(4,"one"),.wait("ready")])
+        let second=try await batch.apply([.press(1)],snapshot:first.id)
+        _=try await batch.apply([.press(1)],snapshot:second.id)
+        #expect(s.count==2 && batch.verifiedPressCount==2)
     }
 
     @Test func oneSuccessfulWriteAndAMatchingWaitCannotCoverAnIgnoredPress() async throws {

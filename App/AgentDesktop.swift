@@ -187,6 +187,7 @@ enum AgentPolicy {
             guard command.kind == .hotkey,let placement=WindowPlacement(rawValue:raw) else {throw AgentFailure.invalid}
             let result=try await placement.apply(to:frame,validate:{try self.validate(frame)},checkActivity:{
                 guard self.input === input,!self.interrupted else {throw AgentFailure.interrupted}
+                if placement.changesDisplay && self.settings.enabled("oneDisplay") {throw AgentFailure.stale}
             })
             MicTrace.shared.event("window_placement")
             return result

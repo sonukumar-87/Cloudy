@@ -399,7 +399,7 @@ import AssistantScreenText
                 for inset in [CGPoint(x:0,y:33),CGPoint(x:64,y:26),CGPoint(x:0,y:79)] {
                     let area=CGRect(x:origin.x+inset.x,y:origin.y+inset.y,width:size.width-inset.x,height:size.height-inset.y)
                     for initial in [area,area.insetBy(dx:203,dy:111),CGRect(x:area.midX-174,y:area.maxY-400,width:630,height:380)] {
-                        for mode in WindowPlacement.allCases {
+                        for mode in WindowPlacement.layouts {
                             var box=initial
                             var writes=0
                             let expected=try #require(WindowPlacement.target(mode,in:area,current:initial))

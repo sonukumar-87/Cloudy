@@ -12,6 +12,7 @@ import Accelerate
     let profiles:AgentProfiles
     let custom:AgentProfile?
     let localHelper:AgentProfile?
+    let smartHelper:AgentProfile?
     let model:String
     private let eligibleModel:Bool
     let speed:String
@@ -47,7 +48,8 @@ import Accelerate
         self.owner=store.profile
         self.profiles=profiles
         self.custom=custom
-        localHelper=profiles.helper(owner:store.profile,primary:custom)
+        smartHelper=profiles.smartHelper(owner:store.profile,primary:custom)
+        localHelper=smartHelper == nil ? profiles.helper(owner:store.profile,primary:custom) : nil
         let selected=custom?.model ?? store.value("agent")
         model=selected
         // Restored IDs can predate role checks. Custom servers own their model names.
@@ -68,18 +70,56 @@ import Accelerate
     /// Only the current request crosses this boundary. Never send the primary
     /// trial, history, screen pixels, app names from the scene or a bearer key.
     func localProposal(_ goal:String) async throws -> String? {
-        guard let entry=localHelper, entry.runsLocally,
-              let endpoint=try? CompatibleEndpoint(baseURL:entry.baseURL),endpoint.isLocal,
-              profiles.helper(owner:owner,primary:custom)==entry else {throw AgentFailure.cancelled}
+        guard let entry=localHelper else {throw AgentFailure.cancelled}
+        return try await propose(entry,goal,instructions:Self.helperInstructions,smart:false)
+    }
+
+    // The local helper never receives a screen, private task history, or a key.
+    // A small, independently checkable selection can use numbered labels.
+    // Skip cold launches entirely. The next eligible task can use the warm worker.
+    func smartReply(_ goal:String,choice:LocalDesktopPrompt? = nil) async throws -> String? {
+        guard let entry=smartHelper,entry == .onDevice,!profiles.coolingDown(entry),
+              let runtime=entry.runtime else {return nil}
+        try checkDispatch()
+        guard profiles.smartHelper(owner:owner,primary:custom)==entry else {throw AgentFailure.cancelled}
+        guard runtime.available else {runtime.prewarm();return nil}
+        if let choice {
+            guard choice.kind == .choose,choice.labelsOnly,choice.input.utf8.count<=1536 else {return nil}
+            return try await propose(entry,choice.input,instructions:choice.instructions,smart:true)
+        }
+        guard Self.smallIntent(goal) else {return nil}
+        return try await propose(entry,goal,instructions:Self.helperInstructions,smart:true)
+    }
+
+    // Eligibility for a text-only proposal, never authority to act. The proposed
+    // command must subsequently agree with the complete goal and observed host.
+    static func smallIntent(_ goal:String)->Bool {
+        guard let words=NativeShortcut.words(goal),(2...10).contains(words.count),
+              let lead=words.first,!AgentEvidence.hasMoreSteps(goal),!SpokenInstruction(goal).reported,
+              AgentPolicy.sensitive.isDisjoint(with:words),
+              Set(words).isDisjoint(with:["if","unless","except","not","never","don't","without","it",
+                  "that","this","these","those","screen","display","selected","visible","highlighted",
+                  "image","picture","profile","account","once","again","twice","or","while","when","&"]),
+              LogRedactor.clean(goal)==goal else {return false}
+        if words.contains("shortcut") {return LiveMenu.shortcutTitle(goal) != nil}
+        return ["open","launch","activate","focus","start","switch","bring"].contains(lead)
+    }
+
+    private func propose(_ entry:AgentProfile,_ goal:String,instructions:String,smart:Bool) async throws -> String? {
+        func current()->Bool {
+            let selected=smart ? profiles.smartHelper(owner:owner,primary:custom) : profiles.helper(owner:owner,primary:custom)
+            return selected==entry
+        }
+        guard entry.runsLocally,let endpoint=try? CompatibleEndpoint(baseURL:entry.baseURL),
+              endpoint.isLocal,current() else {throw AgentFailure.cancelled}
         try Task.checkCancellation()
         MicTrace.shared.event("local_model_dispatch")
         let answer:String?
         do {
-            // No discovery probe, speculative paid call or per-token timeout reset.
             answer = try await withThrowingTaskGroup(of:String.self) { group in
                 group.addTask {
-                    try await endpoint.stream(key:nil,model:entry.model,instructions:Self.helperInstructions,
-                                              input:goal,images:[]) { _ in try Task.checkCancellation() }
+                    try await endpoint.stream(key:nil,model:entry.model,instructions:instructions,
+                                              input:goal,images:[],localThinking:smart ? false:nil) { _ in try Task.checkCancellation() }
                 }
                 group.addTask {
                     try await Task.sleep(for:.milliseconds(450))
@@ -94,7 +134,7 @@ import Accelerate
             answer=nil
         }
         try Task.checkCancellation()
-        guard profiles.helper(owner:owner,primary:custom)==entry else {throw AgentFailure.cancelled}
+        guard current() else {throw AgentFailure.cancelled}
         return answer
     }
 

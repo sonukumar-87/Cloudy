@@ -153,6 +153,31 @@ private struct SetupNoCredentials: AgentCredentialStore {
         #expect(desktop.frames == 0 && desktop.performed.isEmpty)
     }
 
+    @Test func pinnedWindowCapturesSmartBindingOnlyForTheSelectedHostedRoute() throws {
+        let f = try Fixture(managed: true)
+        defer { f.hub.shutdown() }
+        f.hub.pinned = target
+        try #require(f.profiles.choose(.codex, localOnly: false))
+        // Stop synchronously before the first synthetic observation. Only
+        // the captured policy and the selected planner are under test here.
+        func check(_ id: UUID?, smart: Bool) throws {
+            let job = try f.hub.submit("Press Increment", to: target, using: id)
+            defer { job.stop() }
+            #expect(job.smartBinding == smart && job.profileID == id)
+            #expect(!job.external && !job.automatic && job.target == target)
+        }
+        try check(AgentProfile.codex.id, smart: false)
+        f.profiles.setSmartRouting(true)
+        try check(AgentProfile.codex.id, smart: true)
+        try check(nil, smart: false)
+        try #require(f.profiles.choose(nil, localOnly: false))
+        try check(nil, smart: true)
+        try #require(f.profiles.setLocalOnly(true))
+        try check(AgentProfile.onDevice.id, smart: false)
+        #expect(throws: WindowPlanError.localOnly) { try f.hub.submit("Read", to: target, using: nil) }
+        #expect(f.surface.reads == 0)
+    }
+
     @Test func changingModeRechecksAnExistingJobBeforeRedirection() throws {
         let f = try Fixture()
         defer { f.hub.shutdown() }

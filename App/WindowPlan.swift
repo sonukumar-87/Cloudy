@@ -75,7 +75,8 @@ struct WindowReadback: Sendable {
         return button.role=="AXButton" && button.enabled
     }
 
-    func confirms(_ actions:[WindowOperation], in next:Self, verifiedMenu:Int?=nil) -> Bool {
+    func confirms(_ actions:[WindowOperation], in next:Self, verifiedMenu:Int?=nil,
+                  literalField:LocalWindowPlanner.LiteralField?=nil) -> Bool {
         let presses=actions.filter { if case .press=$0 {return true};return false }
         // One observed change cannot substantiate two deliveries to a row.
         guard !actions.isEmpty, Set(actions.compactMap(\.controlIndex)).count==actions.count else {return false}
@@ -90,6 +91,14 @@ struct WindowReadback: Sendable {
             let after=next.controls.values.first { $0.id==before.id && $0.role==before.role }
             switch action {
             case .set(_,let value):
+                if let literalField {
+                    // An editor can reuse the same AX object for a different
+                    // property. Preserve its label as well as its identity.
+                    let original=literalField.candidates(in:self)
+                    guard complete,next.complete,before.value=="",value==literalField.value,
+                          original.count==1,original[index] != nil,
+                          after?.label==before.label,literalField.candidates(in:next).count==1 else {return false}
+                }
                 return (before.role=="AXTextField" || before.role=="AXTextArea") &&
                     before.value != nil && before.value != value && after?.value==value
             case .scroll(_,let down):
@@ -392,6 +401,18 @@ struct WindowPlan: Sendable, Equatable {
     }
 
     static func check(_ actions:[WindowOperation]) throws {
+        try checkWireShape(actions)
+        // One observation can prove only one mutation per control. Validate
+        // the entire plan before pacing can split it or a surface can act.
+        var seen=Set<Int>()
+        for operation in actions {
+            if let row=operation.controlIndex,!seen.insert(row).inserted {throw WindowPlanError.invalid}
+        }
+    }
+
+    // A well-formed but repeated operation is refused by the batch, where
+    // the bridge can report zero attempts instead of closing the socket.
+    static func checkWireShape(_ actions:[WindowOperation]) throws {
         guard (1...8).contains(actions.count) else {throw WindowPlanError.invalid}
         // A fresh observation is required once a wait has returned. No
         // indices from the earlier view can name controls in the new one.
@@ -416,7 +437,17 @@ struct WindowPlan: Sendable, Equatable {
     }
     /// Keep the bridge and context-free parser strict. Only the background
     /// planner has both the response and the numbered live control rows.
-    static func generated(_ raw:String,rows:String) throws -> Self {
+    static func generated(_ raw:String,rows:String,question:String?=nil) throws -> Self {
+        // A one-key answer has no actions. Only normalize it for an
+        // information request in the planner, never in the MCP parser.
+        if let question,let first=SpokenInstruction(question).body.first,
+           ["what","which","who","where","when","why","how"].contains(first),
+           !AgentEvidence.hasMoreSteps(question),raw.utf8.count<=16_384,
+           let object=try? JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any],
+           object.count==1,let answer=object["answer"] as? String {
+            let normal=try JSONSerialization.data(withJSONObject:["finish":"answer","message":answer])
+            return try parse(String(decoding:normal,as:UTF8.self))
+        }
         guard raw.contains("\\n") || raw.lowercased().contains("\\u000a") else {return try parse(raw)}
         let drafts=Set(rows.split(separator:"\n").compactMap { row -> Int? in
             guard row.hasPrefix("[#"),let end=row.firstIndex(of:"]"),
@@ -497,13 +528,14 @@ struct WindowActionReceipt:Encodable,Sendable {
         let transfer:WindowSample.Transfer?
         let verifiedMenu:Int?
         let waitFor:String?
+        let literalField:LocalWindowPlanner.LiteralField?
         var usePressEvidence=false
         func confirmed(in view:WindowSample)->Bool {
             if let transfer {return transfer.visible(in:view)}
             // A requested wait is an extra condition. It cannot substitute
             // for the effect of a press, write or scroll.
             if let waitFor,!view.matches(waitFor) {return false}
-            return before.confirms(actions,in:view.readback,verifiedMenu:verifiedMenu)
+            return before.confirms(actions,in:view.readback,verifiedMenu:verifiedMenu,literalField:literalField)
         }
         var delivered:String {actions.map{$0.label+" delivered"}.joined(separator:", ")}
     }
@@ -602,6 +634,7 @@ struct WindowActionReceipt:Encodable,Sendable {
         return now
     }
     func apply(_ actions:[WindowOperation],snapshot:UUID,exposedRows:Set<Int>?=nil,directPress:Bool=false,earlyRead:Bool=false,
+               literalField:LocalWindowPlanner.LiteralField?=nil,
                beforeAction:() async throws -> Void = {},valid:()->Bool = {true}) async throws -> View {
         func currentRevision() throws {
             try check()
@@ -617,6 +650,10 @@ struct WindowActionReceipt:Encodable,Sendable {
         if move && transfer == nil {throw WindowPlanError.invalid}
         let boardWait = !prior.sample.squares.isEmpty && actions == [.wait("board change")]
         let mutations=actions.filter {if case .wait=$0 {return false};return true}
+        if let literalField {
+            guard let row=literalField.writableRow(in:prior.sample,exposed:prior.sample.text),
+                  mutations == [.set(row,literalField.value)] else {throw WindowPlanError.expired}
+        }
         let wasPending=needsEvidence
         if let pending,!mutations.isEmpty {
             // The board has its own legal-move recovery path. Compare
@@ -639,7 +676,8 @@ struct WindowActionReceipt:Encodable,Sendable {
             if sent.count==mutations.count,case .wait(let target)=actions.last {waitFor=target}
             else {waitFor=nil}
             return Pending(before:prior.sample.readback,actions:sent,transfer:transfer,
-                           verifiedMenu:(surface as? WindowMenuSurface)?.verifiedMenu,waitFor:waitFor)
+                           verifiedMenu:(surface as? WindowMenuSurface)?.verifiedMenu,waitFor:waitFor,
+                           literalField:literalField)
         }
         func mutate(_ action:WindowOperation,_ operation:() async throws -> Void) async throws {
             let progress=WindowActionReceipt.current
@@ -670,6 +708,17 @@ struct WindowActionReceipt:Encodable,Sendable {
         for action in actions {
             try await beforeAction()
             try currentRevision()
+            if let literalField,case .set(let row,_)=action {
+                // The planner or a speech hold can outlive the original form.
+                // Recheck the whole field set without rebinding to a new row.
+                let fresh=try await sample().sample
+                // A caption can start during the additional observation.
+                try await beforeAction()
+                try currentRevision()
+                guard literalField.writableRow(in:fresh,exposed:fresh.text)==row,
+                      let old=prior.sample.readback.controls[row],let new=fresh.readback.controls[row],
+                      old.id==new.id,old.role==new.role,old.label==new.label else {throw WindowPlanError.expired}
+            }
             guard prior.date.duration(to:.now) < .seconds(45) else {throw WindowPlanError.expired}
             completed+=1
             switch action {
