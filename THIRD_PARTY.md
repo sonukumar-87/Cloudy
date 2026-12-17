@@ -14,6 +14,6 @@ The [Cloudy license](LICENSE) covers original code and technical documentation. 
 
 The repository excludes model weights, private recordings and account credentials. The website contains project artwork and a staged demonstration. Its video, previews, mascot, illustrations and other media fall outside the software license. Check the applicable rights before reusing them.
 
-## Design references
+## Inspiration
 
-Cloudy is an independent project inspired by [OpenAI Skydive](https://openai.com/index/meet-skydive/). We also studied [Freefall](https://github.com/walidboulanouar/freefall) and [DeskDive](https://github.com/lymvista/DeskDive) when comparing voice, timing and window control. The links identify references, separate from the adapted components above.
+Cloudy is an independent project inspired by Skydive.
