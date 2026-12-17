@@ -16,11 +16,11 @@
 
 ### What we measured
 
-On one M4 Pro, median Stockfish planning fell from **189 to 60 ms** in Faster and **267 to 140 ms** in Normal. This covers the move decision only. On 24 short speech clips, warm Parakeet took **79 ms** per clip at the median. Whisper large-v3-turbo took **488 ms** and made one fewer word error. Actual mic startup and time to first action vary. [Benchmark details](BENCHMARKS.md)
+On one M4 Pro, median Stockfish planning fell from **189 to 60 ms** in Faster and **267 to 140 ms** in Normal. This covers the move decision only. On 24 short speech clips, warm Parakeet took **79 ms** per clip at the median. Whisper large-v3-turbo took **488 ms** and made one fewer word error. Actual mic startup and time to first action vary. [Benchmark details](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/BENCHMARKS.md)
 
 ### Installing the preview
 
-Use the Apple silicon DMG on macOS 26 or later. Quit Cloudy before replacing it. This preview is ad hoc signed and unnotarized. Gatekeeper can block it. The login helper requires a signed source build. Optional recognition and planning models install separately. [Installation and source build](README.md#install-cloudy)
+Use the Apple silicon DMG on macOS 26 or later. Quit Cloudy before replacing it. Apple hasn’t verified this preview. macOS may block it. The login helper requires a signed source build. Optional recognition and planning models install separately. [Installation and source build](README.md#install-cloudy)
 
 ## [0.1.0 Preview 1](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.1)
 

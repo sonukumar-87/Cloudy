@@ -12,7 +12,8 @@
 <p align="center">
   <a href="#install-cloudy"><img alt="Apple silicon, macOS 26 or later" src="https://img.shields.io/badge/Apple_silicon-macOS_26%2B-abbcff?style=flat-square&amp;labelColor=25264f"></a>
   <a href="#choose-a-model"><img alt="Local AI, Codex or API" src="https://img.shields.io/badge/models-local_%C2%B7_Codex_%C2%B7_API-cbc3ff?style=flat-square&amp;labelColor=25264f"></a>
-  <a href="LICENSE"><img alt="Code licensed under MIT or Apache 2.0" src="https://img.shields.io/badge/code-MIT_or_Apache--2.0-ffbfd8?style=flat-square&amp;labelColor=25264f"></a>
+  <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/LICENSE-MIT"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-bae8d4?style=flat-square&amp;labelColor=25264f"></a>
+  <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/LICENSE-APACHE"><img alt="Apache License 2.0" src="https://img.shields.io/badge/license-Apache_2.0-ffbfd8?style=flat-square&amp;labelColor=25264f"></a>
 </p>
 
 <p align="center">
@@ -45,7 +46,7 @@
 **Apple silicon · macOS 26 or later** · [Download the DMG](https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.2/Cloudy-0.1.0-preview.2-arm64.dmg) · [Release notes][release] · [Checksum][checksum] · [Source][source]
 
 > [!IMPORTANT]
-> Preview 2 has an ad hoc signature and no Apple notarization. Gatekeeper blocked the test copy. If macOS blocks yours, see [Apple’s guidance](https://support.apple.com/en-us/102445) or [build and sign Cloudy yourself](#build-on-your-mac).
+> Apple hasn’t verified this preview. macOS blocked the test copy. If macOS blocks yours, see [Apple’s guidance](https://support.apple.com/en-us/102445) or [build and sign Cloudy yourself](#build-on-your-mac).
 
 1. Open the DMG. Drag **Cloudy** into **Applications**, eject the disk image and open the installed copy.
 2. Choose **Cloudy → Welcome and practice… → Practice → Try an example**. Click the cloud when it says **Reply ready**. This offline walkthrough needs no model or microphone.
@@ -58,8 +59,8 @@ Tap <kbd>Control</kbd> + <kbd>Space</kbd> to type, then press <kbd>Return</kbd>.
 <p align="center">
   <a href="https://cloudy-for-mac.netlify.app/#try-cloudy">
     <picture>
-      <source media="(prefers-reduced-motion: reduce)" srcset="docs/cloudy-split-bill.webp">
-      <img src="docs/cloudy-split-bill.gif" width="672" alt="Cloudy fills two spreadsheet formulas. A $54 grocery bill comes to $4.50 each for twelve friends.">
+      <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/sonukumar-87/Cloudy/v0.1.0-preview.2/docs/cloudy-split-bill.webp">
+      <img src="https://raw.githubusercontent.com/sonukumar-87/Cloudy/v0.1.0-preview.2/docs/cloudy-split-bill.gif" width="672" alt="Cloudy fills two spreadsheet formulas. A $54 grocery bill comes to $4.50 each for twelve friends.">
     </picture>
   </a><br>
   <sub>Native window demo with a scripted planner, sample data and edited timing. <a href="https://cloudy-for-mac.netlify.app/#try-cloudy">Try the example in your browser.</a></sub>
@@ -139,9 +140,9 @@ The [Preview 2 report][report] covers one M4 Pro Mac. Each test measures a diffe
 
 ### When does Cloudy need Codex?
 
-A menu shortcut can skip the model entirely. A visual question can take seconds. In a [six-task comparison](docs/codex-and-native.md) with the same Codex model, Cloudy Preview 1 and Freefall each chose all six correct targets. The first usable click arrived after a median **2.66 seconds** for Cloudy and **3.70 seconds** for Freefall. The sample is too small to rank the apps.
+A menu shortcut can skip the model entirely. A visual question can take seconds. In a [six-task comparison](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/docs/codex-and-native.md) with the same Codex model, Cloudy Preview 1 and Freefall each chose all six correct targets. The first usable click arrived after a median **2.66 seconds** for Cloudy and **3.70 seconds** for Freefall. The sample is too small to rank the apps.
 
-[Paired timings](benchmarks/codex-matched.csv) · [Background button tests in Preview 2](docs/codex-and-native.md#recheck-after-fixing-pause-and-resume) · [Repeat voice requests in Preview 2](BENCHMARKS.md#does-a-second-voice-request-reload-parakeet)
+[Paired timings](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/benchmarks/codex-matched.csv) · [Background button tests in Preview 2](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/docs/codex-and-native.md#recheck-after-fixing-pause-and-resume) · [Repeat voice requests in Preview 2](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/BENCHMARKS.md#does-a-second-voice-request-reload-parakeet)
 
 ## FAQ
 
@@ -225,9 +226,9 @@ Preview 2’s original code and technical documentation are available under [MIT
 [office]: CLOUDY.md#in-a-shared-office
 [commands]: CLOUDY.md#using-voice-for-several-tasks
 [build]: CLOUDY.md#build-from-a-source-copy
-[contribute]: CONTRIBUTING.md
-[mit]: LICENSE-MIT
-[apache]: LICENSE-APACHE
-[license]: LICENSE
-[third]: THIRD_PARTY.md
-[security]: SECURITY.md
+[contribute]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/CONTRIBUTING.md
+[mit]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/LICENSE-MIT
+[apache]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/LICENSE-APACHE
+[license]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/LICENSE
+[third]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/THIRD_PARTY.md
+[security]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/SECURITY.md

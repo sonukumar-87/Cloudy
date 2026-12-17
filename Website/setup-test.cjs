@@ -40,7 +40,7 @@ const sizes=[[320,568],[360,780],[390,844],[430,900],[568,320],[667,375],[744,11
     await page.locator('.footnote a[href="#cover"]').click();
     await page.waitForURL(start+'#cover');
     assert.equal(await href('.install-link'),'#get-cloudy');
-    assert.match(await page.locator('.primary + .install-link').innerText(),/Unnotarized preview/);
+    assert.match(await page.locator('.primary + .install-link').innerText(),/Open source/);
     await page.locator('.install-link').click();
     await page.waitForURL(start+'#get-cloudy');
     await page.evaluate(()=>document.fonts.ready);
@@ -50,7 +50,7 @@ const sizes=[[320,568],[360,780],[390,844],[430,900],[568,320],[667,375],[744,11
     assert.equal(await href('.setup-note a'),'https://support.apple.com/en-us/102445');
     assert.equal(await page.locator('.intro a[href$=".zip"],.setup a[href$=".zip"],.setup pre').count(),0);
     assert.match(await page.locator('.requirements').innerText(),/Apple silicon.*macOS 26 or later/);
-    assert.match(await page.locator('.setup-note').innerText(),/ad hoc signed.*unnotarized.*Gatekeeper rejected the app/i);
+    assert.match(await page.locator('.setup-note').innerText(),/Apple hasn’t verified.*macOS blocked it/i);
     const steps=await page.locator('.install-steps li').allInnerTexts();
     assert.equal(steps.length,3);
     assert.match(steps[0],/Open the disk image.*drag Cloudy into Applications/);
