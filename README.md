@@ -126,9 +126,9 @@ Based on OpenAI’s [Mac guide](https://help.openai.com/en/articles/20001745-usi
 
 Cloudy can read a menu shortcut without calling a model. Interpreting a picture takes longer. In six paired image tasks on the same Codex model, both Cloudy and Freefall returned clicks inside all six target rectangles. The median time to parse the first click command was **2.66 s in Cloudy** and **3.70 s in Freefall**. We stopped the clock before either app could check or deliver the click. Six examples cannot establish which app is faster overall.
 
-The development build also ran 14 jobs in real Mac test windows. Each had to press a named button twice and verify both results. All 14 finished without calling a model. Median time to the first acknowledgement was **344 ms** with two simultaneous windows and **396 ms** with four. These changes are newer than the preview DMG.
+In a separate test with live Mac windows, the development build found a named button, pressed it twice and verified both changes in all 14 jobs. The median first acknowledgement was **221 ms** for two simultaneous windows and **295 ms** for four. This path used Accessibility with no model calls or voice input. These changes are newer than the Preview 1 download.
 
-[Read the comparison and its limits](docs/codex-and-native.md) · [Paired requests](benchmarks/codex-matched.csv) · [Native windows](benchmarks/native-buttons.csv)
+[Read the comparison and its limits](docs/codex-and-native.md) · [Paired requests](benchmarks/codex-matched.csv) · [Native windows](benchmarks/native-resume.csv)
 
 ### Preview 1
 

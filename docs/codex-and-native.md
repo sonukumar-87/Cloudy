@@ -66,7 +66,20 @@ We selected the Codex profile with the planner disabled for these 12 simulated r
 
 For native runs we used a signed debug build and separate inactive macOS test windows. Each received an independent Accessibility batch and a separate MCP batch. Each job then requested two presses of its Increment button. The timer begins at job submission, after fixture startup. The first timestamp is the first acknowledgement. The second is the final in-job verification. An independent read then had to show the expected field and a count of four. We recorded three two-window runs and two four-window runs. We assigned a Codex or local profile ID directly and supplied a planner that would fail the test if called. Neither model was running for those jobs. Blender was rendering on the same Mac during this series.
 
-Three earlier launches stopped during setup. One log showed a window missing from the onscreen inventory. The other two reported a stale target without identifying the cause. We made the disposable windows available across Spaces and reran them. The app still requires a valid visible target. We also ran separate smoke and profiling checks before this series. Only the five named post-fix runs above use the same reviewed code. The preview DMG is unchanged.
+Three earlier launches stopped during setup. One log showed a window missing from the onscreen inventory. The other two reported a stale target without identifying the cause. We made the disposable windows available across Spaces and reran them. The app still requires a valid visible target. We also ran separate smoke and profiling checks before this series. The table contains all five runs of this first reviewed build. The preview DMG is unchanged.
+
+### Recheck after fixing pause and resume
+
+We repeated the same five runs after removing redundant command parsing and two internal timing probes. The updated agent keeps the last verified press and checks for stale controls after a pause. No inference was allowed in either series.
+
+| Inactive windows | Verified jobs | First acknowledgement, median (range) | Both presses verified, median (range) |
+| --- | ---: | ---: | ---: |
+| Two at once | 6/6 | **221 ms** (203–374) | 587.5 ms (516–770) |
+| Four at once | 8/8 | **294.5 ms** (267–309) | 739.5 ms (725–773) |
+
+[All 14 recheck timings](../benchmarks/native-resume.csv). Two runs saw pointer activity and still completed. The foreground app stayed in place. This tests the inactive-window driver. It does not demonstrate that foreground jobs keep control of a shared pointer. Load and scheduling varied during the two series, so timing differences cannot be attributed to any one change.
+
+We also interrupted synthetic two-button tasks before dispatch, during delivery, during readback and while the page changed. The earlier code failed nine of 24 checks by losing progress or using an old destination. All 24 checks passed after the fix. These interruption checks are separate from the timed window jobs.
 
 ## What this doesn’t test
 
