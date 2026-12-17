@@ -1,12 +1,12 @@
 <p align="center">
-  <a href="https://cloudy-for-mac.netlify.app/"><img src="App/Resources/CloudMark.png" alt="Cloudy, a smiling cloud with a blue pointer" width="104"></a>
+  <a href="https://cloudy-for-mac.netlify.app/"><img src="App/Resources/CloudMark.png" width="148" alt="Cloudy, a smiling lavender cloud with a blue cursor"></a>
 </p>
 
 <h1 align="center">Cloudy</h1>
 
 <p align="center">
-  <b>An open-source alternative to OpenAI Skydive for Mac.</b><br>
-  Ask by voice or text. Let Cloudy work in another window while you keep typing.
+  <strong>An open-source alternative to Skydive for Mac.</strong><br>
+  Speak or type a request. Cloudy can show you where to click or work in another window while you type.
 </p>
 
 <p align="center">
@@ -16,36 +16,32 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg"><b>Download for Mac (DMG)</b></a> &nbsp;·&nbsp;
-  <a href="CLOUDY.md">Guide</a> &nbsp;·&nbsp;
-  <a href="#cloudy-and-skydive">Compare with Skydive</a> &nbsp;·&nbsp;
-  <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp;
+  <a href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg"><strong>Download Preview 1 for Mac (DMG)</strong></a> ·
+  <a href="#install-cloudy">Install</a> ·
+  <a href="CLOUDY.md">User guide</a> ·
+  <a href="#cloudy-and-skydive">Compare</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#faq">FAQ</a>
+</p>
+
+<p align="center">
+  <a href="#how-it-works"><img src="Website/assets/cloudy-guide.webp" width="850" alt="Choose a model, say “Play chess while I work,” then keep editing a poster while Cloudy plays in Apple Chess."></a>
 </p>
 
 ## Install Cloudy
 
-**Preview 1** is in active development. It runs on Apple silicon on macOS 26 or later. [Release notes](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.1) · [SHA-256](https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg.sha256) · [Build from source](#build-on-your-mac)
+**Apple silicon · macOS 26 or later** · [Download the DMG](https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg) · [Release notes][release] · [Checksum][checksum] · [Source][source]
 
 > [!IMPORTANT]
-> This preview has an ad hoc signature and no Apple notarization. Gatekeeper rejected our test copy. If macOS blocks the app, see [Apple’s guidance](https://support.apple.com/en-us/102445) or [build it with your own signing identity](#build-on-your-mac).
+> Preview 1 has an ad hoc signature and no Apple notarization. Gatekeeper blocked the test copy. If macOS blocks yours, see [Apple’s guidance](https://support.apple.com/en-us/102445) or [build and sign Cloudy yourself](#build-on-your-mac).
 
-1. [Download the DMG](https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg). Open it, drag **Cloudy** into **Applications**, eject the disk image and open the installed copy.
-2. Choose **Welcome → Practice → Try an example**. You can try the interface without a microphone or model.
-3. Pick a [model](#choose-a-model), review **Permissions** and check **Shortcuts**. Keep Cloudy open to use the shortcut in this preview.
-
-[![Choose a model, speak a task, then keep working in another window.](Website/assets/cloudy-guide.webp)](https://cloudy-for-mac.netlify.app/#how-it-works)
+1. Open the DMG. Drag **Cloudy** into **Applications**, eject the disk image and open the installed copy.
+2. Choose **Cloudy → Welcome and practice… → Practice → Try an example**. Click the cloud when it says **Reply ready**. This offline walkthrough needs no model or microphone.
+3. In **Welcome**, [choose a model](#choose-a-model), review **Permissions** and check **Shortcuts**. Keep Cloudy open for shortcuts to work.
 
 ## How it works
 
-Hold <kbd>Control</kbd> + <kbd>Space</kbd> to speak. Release to submit, or tap the shortcut to type. If macOS already uses that shortcut, check **Welcome → Shortcuts** for the active combination.
-
-| Try saying | What happens |
-| --- | --- |
-| “Where do I change the font?” | In **Guide**, Cloudy points to the control. You do the clicking. |
-| “Open a new tab.” | With Chrome in front, Cloudy uses its New Tab menu item or shortcut and checks the tab strip when available. |
-| “Explain this number.” | Cloudy can mark up the screen while leaving the document untouched. |
-| “Play chess while I work.” | Start a standard game against the computer in Apple Chess with English labels and [Stockfish](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/docs/local-setup.md). Say “Go faster” to shorten the search or “After this, open Notes” to queue a follow-up. |
+Tap <kbd>Control</kbd> + <kbd>Space</kbd> to type, then press <kbd>Return</kbd>. To speak, hold the shortcut, wait for the mic indicator and release when you finish. If another app uses that shortcut, check **Welcome → Shortcuts**.
 
 <p align="center">
   <a href="https://cloudy-for-mac.netlify.app/#try-cloudy">
@@ -57,176 +53,169 @@ Hold <kbd>Control</kbd> + <kbd>Space</kbd> to speak. Release to submit, or tap t
   <sub>Native window demo with a scripted planner, sample data and edited timing. <a href="https://cloudy-for-mac.netlify.app/#try-cloudy">Try the example in your browser.</a></sub>
 </p>
 
-**To stop**, choose **Stop** from the Cloudy menu or press <kbd>Esc</kbd> twice within one second with Input Monitoring enabled.
+| Welcome → Work mode | Try this | What happens |
+| --- | --- | --- |
+| **Guide** | “Where do I change the font?” | Cloudy points. You click. |
+| **Automatic** | “Open a new tab.” | With Chrome in front, Cloudy looks up the shortcut and checks the tab strip when available. |
+| **Private** | “When is this invoice due?” | Choose the invoice window. Cloudy can see and use only that window. |
+| **Background** | “Play chess while I work.” | Install [Stockfish][local]. Start a standard game against the computer in Apple Chess with English labels, then switch to your work. |
+
+**To stop all tasks**, choose **Stop** in the Cloudy menu. With Input Monitoring enabled, you can also press <kbd>Esc</kbd> twice within one second. Stopping won’t undo completed actions.
 
 ### Background agents
 
-Keep writing while Cloudy works in up to **four supported apps**. Each target needs a separate app process and a visible, unminimized window on the current desktop. Two tabs in the same browser process share a slot. Ordinary foreground actions can pause when you take over.
+Cloudy can work in up to **four supported apps** at once, one job per app process. Keep windows open and unminimized on the current desktop. Two tabs in one browser process share a slot.
 
-In **Settings → Agents → Background**, pick a window and a model with vision. For voice control, choose **Use with main bar** before **Run task**. Work in another app and manage running jobs under **Window tasks**. [Work modes](CLOUDY.md#choose-a-work-mode) · [Chess example](https://raw.githubusercontent.com/sonukumar-87/Cloudy/v0.1.0-preview.1/docs/work-while-you-play.gif)
-
-### Connect an MCP client
-
-Choose **Automatic** or **Background**. In **Settings → Agents → MCP**, pick a window and select **Connect MCP… → Create session**. Use Python 3.9 or later from the selected Apple Command Line Tools or Xcode. Copy the configuration into a trusted client. It can read the shared window and act on its controls. Disconnect when finished.
-
-[Set up one or several windows](CLOUDY.md#connect-an-mcp-client) · [MCP tools and requirements](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/tools/WindowMCP/README.md)
+Pick a window in **Settings → Agents → Background**. For voice control, choose a model that accepts images and select **Use with main bar** before **Run task**. [Manage window tasks][background]
 
 ## Choose a model
 
-| Option | What you need |
-| --- | --- |
-| **Fully local** | In **Welcome → Model**, download [Qwen3.5 0.8B and Stockfish](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/docs/local-setup.md) once (1.05 GB). Use on-device speech to work offline without an API key. |
-| **ChatGPT plan** | Sign in to the [Codex CLI](https://developers.openai.com/codex/cli/) with ChatGPT. Choose **Welcome → Model → Check again → ChatGPT plan**. Finish active tasks and stop listening to change **Settings → General → Codex model**. Choose **Account default** if a saved model is unavailable. |
-| **Local server** | Use an OpenAI-compatible server such as Ollama, LM Studio or llama.cpp. Choose **Fetch models** and check image support. |
-| **API key** | In **Agents → Models**, choose **OpenAI API key → Use for main bar** or **Other providers → Add model…**. Allow hosted providers if prompted. Provider charges can apply. |
-
-<details>
-<summary><b>See the model picker and voice settings</b></summary>
+In **Welcome → Model**, check the **Main bar** line to see which model is active.
 
 <p align="center">
-  <a href="Website/assets/cloudy-settings.webp"><img src="Website/assets/cloudy-settings.webp" width="560" alt="Cloudy settings with the cloud mascot and model selector"></a>
+  <a href="Website/assets/cloudy-settings.webp"><img src="Website/assets/cloudy-settings.webp" width="444" alt="Cloudy settings showing ChatGPT plan, OpenAI API key, Other providers and Fully local, with Fully local selected"></a>
+  <br><sub>Model picker in Settings. Some labels differ in Preview 1.</sub>
 </p>
 
-| Task | On this Mac | Hosted |
-| --- | --- | --- |
-| Listen | Apple Speech or optional [Parakeet v3](CLOUDY.md#choose-how-cloudy-listens). With **Listen with** set to **Automatic**, English uses installed Parakeet. | **GPT Live · API** can stream speech to OpenAI with separate consent and billing. |
-| Speak | Turn on **Speak brief replies** and choose **System voice**. | [Hosted speech settings](CLOUDY.md#hearing-cloudys-replies) are separate from the planner. |
+| Option | How to start |
+| --- | --- |
+| **Fully local** | [Download Qwen and Stockfish][local] (1.05 GB). Qwen3.5 0.8B handles requests. Stockfish plays chess. No subscription or key needed. |
+| **ChatGPT plan** | Sign in to the [Codex CLI](https://developers.openai.com/codex/cli/) with ChatGPT. Click **Check again**, choose **ChatGPT plan** and look for **Codex in use**. Plan limits apply. |
+| **Existing local server** | Start Ollama, LM Studio or llama.cpp. Choose **Fully local → Add a local model…**. Use **Fetch models** and [check image support](Website/assets/add-model.png). |
+| **API key** | Choose **OpenAI API key → Use for main bar** or **Other providers → Add model…**. Check the [provider][providers] before entering a key. Charges can apply. |
 
-Codex sign-in covers planning through that CLI. Speech API calls are billed separately.
+### Live voice and replies
 
-[Model setup](CLOUDY.md#models-and-local-inference) · [Planning tests](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/BENCHMARKS.md#model-selection-and-local-speech) · [Local speech](CLOUDY.md#choose-how-cloudy-listens)
+In **Settings → Voice**, set **Listen with** to **Automatic**. Cloudy uses [Parakeet v3][speech] for English if installed, and Apple Speech otherwise. For spoken answers, enable **Speak brief replies** and choose **System voice**.
 
-</details>
+**Voice options marked API cost extra**, even with a ChatGPT plan. They require separate consent and an OpenAI API key. Check both **Listen with** and **Reply voice** when switching models.
 
 ## What leaves your Mac
 
-* For **offline use**, combine built-in Qwen, on-device recognition and a system voice. The initial downloads need internet access. Websites and connected apps still use their own services.
-* A **hosted planner** can receive your request and relevant screen context. **Private** limits that context to one window. Speech recognition and replies have separate provider settings.
-* A **custom server** or MCP client can forward the information it receives. Only connect software you trust.
+- **Offline use.** After setup, use built-in Qwen with **Local only**, on-device recognition and System voice. Websites and connected apps can still use the internet.
+- **Screen.** A hosted model can receive your request, an image of the active display and text from the focused window. **Guide** can read the display too. Pick **Private** to share one window. [Screen access][screen]
+- **Voice.** **GPT Live · API** sends speech to OpenAI before speaker filtering, so nearby voices can be included. **GPT Realtime · API** sends brief reply text. [Voice settings][speech]
+- **Task history.** Cloudy saves an encrypted journal by default. Turn off **Save task history** before a new foreground task to keep its journal in memory. Earlier entries remain. [Storage and limits][storage]
 
-[Screen context](CLOUDY.md#what-the-agent-sees) · [Speech and speaker matching](CLOUDY.md#in-a-shared-office) · [Task history](CLOUDY.md#storage-and-limits) · [Security](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/SECURITY.md)
+## Connect an MCP client
+
+Connect an AI tool through the Model Context Protocol (MCP) to let it work in a window you choose.
+
+In **Automatic** or **Background**, go to **Settings → Agents → MCP**. Pick a window and choose **Connect MCP… → Create session**. A connected client can read the window, operate its controls and forward what it sees. Share the configuration only with a trusted client, then disconnect when finished.
+
+[Connect one or more windows][mcp] · [Window tools and requirements](tools/WindowMCP/README.md)
 
 ## Cloudy and Skydive
 
-Both let you speak or type, ask where a control is and request an action. In Cloudy you can also run a local model, connect an MCP client and send separate tasks to different apps.
+Both take spoken and typed requests. Cloudy lets you choose the model, run a task locally and connect an MCP client to a single window.
 
-| What matters to you | Cloudy | OpenAI Skydive |
+| | Cloudy Preview 1 | OpenAI Skydive |
 | --- | --- | --- |
-| **Run without a model account** | Choose Fully local and download Qwen. Use on-device speech or type offline. | Available through the ChatGPT Mac app on eligible plans. |
-| **Choose the model** | Pick a local model, an available Codex model or a compatible API provider. | OpenAI manages the service. Its setup guide lists no local model or bring-your-own-key option. |
-| **Choose what to share** | Private mode takes context from one selected window. The built-in Qwen model runs on your Mac. A custom server can forward requests. | OpenAI describes a live desktop video feed during use. Its documentation says the app’s video and audio are not retained. |
-| **Keep working** | Up to four supported background windows in separate app processes. Foreground actions can still pause when you take over. | Moving your pointer or typing can pause a task. Some actions may continue. |
-| **Extend it** | Build the Swift source, inspect tests, or share a selected window with a trusted MCP client. | Skydive ships as a ChatGPT feature. The public setup guide describes use in the Mac app. |
+| Getting started | Download Qwen, use a ChatGPT plan through Codex or connect a compatible provider. | OpenAI offers Skydive in the ChatGPT Mac app on eligible plans. |
+| Screen access | Choose the active display or limit access to one window with Private. | OpenAI describes a live desktop video feed during use. |
+| While you type | Taking over can pause desktop control. A separate window job can continue. | Moving the pointer or typing can pause a task. Some actions may continue. |
 
-Based on OpenAI’s [Mac guide](https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac) and [launch article](https://openai.com/index/meet-skydive/), checked December 17, 2026. This is an independent project. We haven’t run a head-to-head speed test against Skydive.
+Based on OpenAI’s [Mac guide][skydive-guide] and [launch article][skydive]. Cloudy is independent of OpenAI. There’s no head-to-head speed test.
 
 ## Benchmarks
 
-### Where the wait comes from
+The [Preview 1 report][report] covers one M4 Pro Mac. Each test measures a different part of the task.
 
-Cloudy can read a menu shortcut without calling a model. Interpreting a picture takes longer. In six paired image tasks on the same Codex model, both Cloudy and Freefall returned clicks inside all six target rectangles. The median time to parse the first click command was **2.66 s in Cloudy** and **3.70 s in Freefall**. We stopped the clock before either app could check or deliver the click. Six examples cannot establish which app is faster overall.
+- **Chrome tabs.** Cloudy took a median **104 ms** from final text to a verified change across [15 tab operations][tabs] in a signed debug build. The shortcut skipped the model. The timer excluded speech recognition.
+- **Four windows.** [11 of 12 signed debug runs][windows] finished. One timed out waiting for a test window to open.
+- **Reading accuracy.** On [24 written questions][reading], local Qwen answered **13 correctly** with reasoning off and **20** with a 256-token reasoning budget. Check calculations against the original numbers.
 
-In a separate test with live Mac windows, the development build found a named button, pressed it twice and verified both changes in all 14 jobs. The median first acknowledgement was **221 ms** for two simultaneous windows and **295 ms** for four. This path used Accessibility with no model calls or voice input. These changes are newer than the Preview 1 download.
+### When does Cloudy need Codex?
 
-[Read the comparison and its limits](docs/codex-and-native.md) · [Paired requests](benchmarks/codex-matched.csv) · [Native windows](benchmarks/native-resume.csv)
+A menu shortcut can skip the model entirely. A visual question can take seconds. In a [six-task comparison](docs/codex-and-native.md) with the same Codex model, Cloudy Preview 1 and Freefall each chose all six correct targets. The first usable click arrived after a median **2.66 seconds** for Cloudy and **3.70 seconds** for Freefall. The sample is too small to rank the apps.
 
-### Preview 1
-
-On one M4 Pro Mac, Cloudy took a median **104 ms** from a final text command to a verified Chrome tab change across [15 native operations](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/benchmarks/chrome-tab.csv). That shortcut skips model planning.
-
-In a simulated window, each Preview 1 planner received a written request to press Next and then Finish. Both planners were already warm. The timer excludes startup and speech recognition.
-
-| Planner | First accepted press | Verified finish |
-| --- | ---: | ---: |
-| [Local Qwen](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/benchmarks/turns-local-recheck.csv), median of five launches | 75 ms | 415 ms |
-| [Codex with GPT-6.1 Terra](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/benchmarks/turns-terra.csv), one run | 2,054 ms | 5,730 ms |
-
-Speed depends on the task. In [24 reading questions](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/BENCHMARKS.md#what-does-a-faster-answer-cost), local Qwen got 13 right with reasoning off and 20 right with a 256-token reasoning budget.
-
-[Before and after](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/BENCHMARKS.md) · [Four-window tests](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/BENCHMARKS.md#four-windows-one-foreground-app) · [How to reproduce](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/BENCHMARKS.md#reproduce-on-a-development-mac)
+[Paired timings](benchmarks/codex-matched.csv) · [Background button tests in the development build](docs/codex-and-native.md#recheck-after-fixing-pause-and-resume) · [Changes under review](https://github.com/sonukumar-87/Cloudy/pull/1)
 
 ## FAQ
 
 <details>
-<summary><b>Why does macOS flag the download?</b></summary>
+<summary><b>Which permissions do I need?</b></summary>
 
-This early preview lacks a Developer ID signature and Apple notarization. A [checksum](https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg.sha256) can confirm the download matches the published file. It cannot establish the developer’s identity or replace Apple’s verification. See the [installation notes](#install-cloudy).
-
-</details>
-
-<details>
-<summary><b>Can I use Cloudy without a subscription?</b></summary>
-
-Yes. Choose Fully local and download Qwen. The first download needs a connection. Local use requires disk space and compute on your Mac. Websites, hosted providers and remote tools have their own network requirements.
+For desktop control, review Screen Recording, Accessibility, pointer and keyboard control, and Input Monitoring in **Welcome → Permissions**. Allow Microphone in **Welcome → Voice** if you want to speak. You can type instead.
 
 </details>
 
 <details>
-<summary><b>Which permissions do I need? Can I share just one window?</b></summary>
+<summary><b>Why can’t I switch models?</b></summary>
 
-Foreground actions use Screen Recording, Accessibility, permission to send pointer and keyboard input, and Input Monitoring. For live voice, also allow Microphone. Enable the permissions you plan to use, then choose **Private** to restrict screen context to one window. Guide can still read the active display. For a private conversation, check the speech provider too.
-
-</details>
-
-<details>
-<summary><b>Can I keep using my mouse? How do I stop everything?</b></summary>
-
-Use Background for supported jobs in other apps. Ordinary foreground control can pause when you interact. Choose **Stop** from the Cloudy menu or, with Input Monitoring available, press <kbd>Esc</kbd> twice within one second to stop all tasks.
+Finish running tasks and stop listening. Open **Settings → Agents → Models**. For a different Codex model, select **ChatGPT plan**, then open **Settings → General → Codex model**. Try **Account default** if a saved choice is unavailable.
 
 </details>
 
 <details>
-<summary><b>Why did Cloudy miss part of a sentence?</b></summary>
+<summary><b>The level bars move. Why didn’t Cloudy act?</b></summary>
 
-Check the input device, watch the level indicator and try holding the shortcut for the whole request. In a noisy room, review [speaker matching](CLOUDY.md#in-a-shared-office). Matching can reject your voice or accept another speaker. Our public speech samples do not predict accuracy in your room.
+Stop listening, wait for the bar to be idle and open **Cloudy → Recent Activity…**. Check your input device and preferred language. Hold the shortcut through the whole request. [Speaker matching][office] can miss your voice or accept someone else’s.
+
+</details>
+
+<details>
+<summary><b>Can I pause a task or queue the next one?</b></summary>
+
+Say “Hold on” to pause and “Continue” to resume. Say “After this, open Notes” to queue a follow-up. [More voice commands][commands]
 
 </details>
 
 ## Build on your Mac
 
 <details>
-<summary><b>Developer setup and source build</b></summary>
+<summary><b>Build Preview 1 from the tagged source</b></summary>
 
-**Apple silicon · macOS 26 or later · Apple Command Line Tools · Swift 6.2 or later · Python 3.9 or later**
+Use Apple silicon, macOS 26 or later, Apple Command Line Tools, Swift 6.2 or later and Python 3.9 or later. Clone the tag or extract the [source ZIP][source]. From the project folder, fetch the speaker model from Hugging Face and verify the project.
 
-1. Clone the source for this preview or open Terminal in the unzipped [source folder](https://github.com/sonukumar-87/Cloudy/archive/refs/tags/v0.1.0-preview.1.zip).
+```sh
+git clone --branch v0.1.0-preview.1 https://github.com/sonukumar-87/Cloudy.git
+cd Cloudy
+python3 -IB tools/fetch_speaker_model.py --fetch
+python3 -IB tools/verify_project.py
+```
 
-   ```sh
-   git clone --branch v0.1.0-preview.1 https://github.com/sonukumar-87/Cloudy.git
-   cd Cloudy
-   ```
+Create `Configuration/Team.local.xcconfig` with `DEVELOPMENT_TEAM = YOUR_TEAM_ID`. Use your ten-character team ID and one matching Apple Development signing identity.
 
-2. Fetch the [speaker-matching model](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/App/Resources/VoiceMatch/Attribution.txt) from Hugging Face and check the project.
+```sh
+tools/build-app --release
+open Build/Cloudy.app
+```
 
-   ```sh
-   python3 -IB tools/fetch_speaker_model.py --fetch
-   python3 -IB tools/verify_project.py
-   ```
-
-3. Create `Configuration/Team.local.xcconfig` and add `DEVELOPMENT_TEAM = YOUR_TEAM_ID` with your ten-character Apple team ID. Both the app and helper use this local file. The Terminal build expects one valid Apple Development signing identity.
-
-   ```sh
-   tools/build-app --release
-   open Build/Cloudy.app
-   ```
-
-Keep this developer build in the project for local downloads. To package the ad hoc preview, run `tools/package-preview` after step 2. It writes the DMG and its checksum to `.build/Distribution`.
+Keep this build in the project for local downloads. For Xcode, use the same team file and run the **DesktopAssistant** scheme. [Source setup and checks][build] · [Contributing][contribute]
 
 </details>
 
-<details>
-<summary><b>Using Xcode or checking the build without a signing identity?</b></summary>
+## Project and license
 
-After steps 1 and 2, set your team in the same local file. Open `DesktopAssistant.xcodeproj` and run the **DesktopAssistant** scheme. Cloudy generates its Xcode project, so saving team selections in the project itself can break the next source check. For managed local downloads, use the Terminal build and keep the `LocalModels` and `LocalSpeech` folders beside `Build/Cloudy.app`.
+Built by [Sonu Kumar](https://www.linkedin.com/in/sonu-k-99a860354/). Inspired by [Skydive][skydive], [OpenSkydive](https://github.com/Mars-CRM-Agent/OpenSkydive), [Freefall](https://github.com/walidboulanouar/freefall) and [DeskDive](https://github.com/lymvista/DeskDive).
 
-To compile without signing, run `tools/build-app --unsigned --release`. Use a signed build for desktop permissions.
+Preview 1’s original code and technical documentation are available under [MIT][mit] or [Apache 2.0][apache], at your choice. The [license][license] excludes the Cloudy brand, mascot, screenshots and artwork. [Third-party terms][third] apply separately.
 
-</details>
+[Report a bug](https://github.com/sonukumar-87/Cloudy/issues) · [Report a security or privacy concern privately][security] · [Website](https://cloudy-for-mac.netlify.app/)
 
-## Project
-
-Built by [Sonu Kumar](https://www.linkedin.com/in/sonu-k-99a860354/). Inspired by [OpenAI Skydive](https://openai.com/index/meet-skydive/), [OpenSkydive](https://github.com/Mars-CRM-Agent/OpenSkydive), [Freefall](https://github.com/walidboulanouar/freefall) and [DeskDive](https://github.com/lymvista/DeskDive).
-
-Original code and technical documentation are available under [MIT](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/LICENSE-MIT) or [Apache 2.0](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/LICENSE-APACHE), at your choice. Read the [license scope](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/LICENSE) for artwork and the [third-party credits](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/THIRD_PARTY.md) for adapted code, models and fonts.
-
-[Contributing](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/CONTRIBUTING.md) · [Report a bug](https://github.com/sonukumar-87/Cloudy/issues) · [Security and privacy](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/SECURITY.md) · [Website](https://cloudy-for-mac.netlify.app/)
+[release]: https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.1
+[checksum]: https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.1/Cloudy-0.1.0-preview.1-arm64.dmg.sha256
+[source]: https://github.com/sonukumar-87/Cloudy/archive/refs/tags/v0.1.0-preview.1.zip
+[background]: CLOUDY.md#work-while-cloudy-works
+[local]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/docs/local-setup.md
+[providers]: CLOUDY.md#other-providers
+[speech]: CLOUDY.md#choose-how-cloudy-listens
+[screen]: CLOUDY.md#what-the-agent-sees
+[storage]: CLOUDY.md#storage-and-limits
+[mcp]: CLOUDY.md#connect-an-mcp-client
+[skydive-guide]: https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac
+[skydive]: https://openai.com/index/meet-skydive/
+[report]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/BENCHMARKS.md
+[tabs]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/benchmarks/chrome-tab.csv
+[windows]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/benchmarks/background-recheck.csv
+[reading]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/BENCHMARKS.md#what-does-a-faster-answer-cost
+[office]: CLOUDY.md#in-a-shared-office
+[commands]: CLOUDY.md#using-voice-for-several-tasks
+[build]: CLOUDY.md#build-from-a-source-copy
+[contribute]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/CONTRIBUTING.md
+[mit]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/LICENSE-MIT
+[apache]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/LICENSE-APACHE
+[license]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/LICENSE
+[third]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/THIRD_PARTY.md
+[security]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/SECURITY.md
