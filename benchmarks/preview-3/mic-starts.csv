@@ -1,0 +1,5 @@
+attempt,listening_ms,recognizer_ready_ms,first_input_ms,source
+earlier,11331,1933,,voice processing
+first,1315,1315,1497,direct
+restart 1,209,209,572,direct
+restart 2,260,653,361,direct

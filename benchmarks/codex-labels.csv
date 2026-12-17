@@ -1,0 +1,10 @@
+model,case,prewarm_lead,first_text_ms,total_ms,correct
+gpt-6-luna,Properties,400ms,3014,3084,true
+gpt-6.2-sol,Properties,400ms,3879,3915,true
+gpt-6.1-terra,Properties,400ms,3156,3241,true
+gpt-6.2-sol,Guides,400ms,3283,3315,true
+gpt-6.1-terra,Guides,400ms,3266,3313,true
+gpt-6-luna,Guides,400ms,3297,3335,true
+gpt-6.1-terra,Comments,400ms,3095,3155,true
+gpt-6-luna,Comments,400ms,5091,5091,true
+gpt-6.2-sol,Comments,400ms,3343,3401,true

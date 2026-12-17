@@ -1,0 +1,13 @@
+run,load,guard,mcp_grouped,planners_requested,started_ms,ready_check_ms,ax_four,mcp_four,menu_checked,foreground,pointer_activity,community_accept_ms,community_verified_ms,qwen_accept_ms,qwen_verified_ms,result
+mixed-1,debug compile,allow unrelated switches,False,2,6956,,False,False,False,,,,,,,FAIL launch ready
+mixed-2,debug compile,allow unrelated switches,True,2,4853,2073,True,True,True,unchanged,True,442,953,525,1075,pass
+mixed-3,debug compile,allow unrelated switches,False,0,4755,2489,True,True,True,unchanged,False,,,,,pass
+mixed-4,debug compile,allow unrelated switches,True,0,5220,2010,True,True,True,unchanged,True,,,,,pass
+strict-1,standalone,fixed,False,2,3483,1689,True,True,True,unchanged,False,406,829,473,941,pass
+strict-2,standalone,fixed,True,2,3315,1318,True,True,True,unchanged,False,428,930,477,1004,pass
+strict-3,standalone,fixed,False,0,3178,1362,True,True,True,unchanged,False,,,,,pass
+strict-4,standalone,fixed,True,0,4743,1820,True,True,True,unchanged,True,,,,,pass
+stress-1,release test build,allow unrelated switches,False,2,5354,1505,True,True,True,unchanged,True,503,1185,545,1123,pass
+stress-2,release test build,allow unrelated switches,True,2,3496,1277,True,True,True,unchanged,False,530,1121,576,1276,pass
+stress-3,release test build,allow unrelated switches,False,0,3690,1370,True,True,True,unchanged,True,,,,,pass
+stress-4,release test build,allow unrelated switches,True,0,5986,1739,True,True,True,unchanged,True,,,,,pass

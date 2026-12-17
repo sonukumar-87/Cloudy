@@ -1,0 +1,49 @@
+app,goal,budget_ms,elapsed_ms,items,complete,timed_out,matched,shortcut
+Calculator,Basic,85,115,0,false,true,false,false
+Calculator,Scientific,85,80,6,true,false,true,true
+Calculator,Programmer,85,47,6,true,false,true,true
+Calculator,Show History,85,61,6,true,false,false,false
+Calculator,Basic,240,54,6,true,false,true,true
+Calculator,Scientific,240,48,6,true,false,true,true
+Calculator,Programmer,240,49,6,true,false,true,true
+Calculator,Show History,240,46,6,true,false,false,false
+Calculator,Basic,800,45,6,true,false,true,true
+Calculator,Scientific,800,42,6,true,false,true,true
+Calculator,Programmer,800,41,6,true,false,true,true
+Calculator,Show History,800,47,6,true,false,false,false
+Freeform,New Board,85,29,0,false,true,false,false
+Freeform,Zoom In,85,98,0,false,true,false,false
+Freeform,Zoom Out,85,30,0,false,true,false,false
+Freeform,Actual Size,85,86,2,false,true,false,false
+Freeform,New Board,240,241,3,false,true,true,true
+Freeform,Zoom In,240,241,3,false,true,false,false
+Freeform,Zoom Out,240,241,3,false,true,false,false
+Freeform,Actual Size,240,241,3,false,true,false,false
+Freeform,New Board,800,386,11,false,true,true,true
+Freeform,Zoom In,800,462,11,true,false,false,false
+Freeform,Zoom Out,800,573,11,true,false,false,false
+Freeform,Actual Size,800,295,11,true,false,false,false
+Notes,New Note,85,31,0,false,true,false,false
+Notes,Zoom In,85,87,2,false,true,false,false
+Notes,Zoom Out,85,88,5,false,true,false,false
+Notes,Make Text Smaller,85,88,6,false,true,false,false
+Notes,New Note,240,142,9,true,false,true,true
+Notes,Zoom In,240,138,9,true,false,false,false
+Notes,Zoom Out,240,144,9,true,false,false,false
+Notes,Make Text Smaller,240,179,9,true,false,false,false
+Notes,New Note,800,144,9,true,false,true,true
+Notes,Zoom In,800,107,9,true,false,false,false
+Notes,Zoom Out,800,143,9,true,false,false,false
+Notes,Make Text Smaller,800,125,9,true,false,false,false
+TextEdit,New,85,87,0,false,true,false,false
+TextEdit,Bigger,85,86,5,false,true,false,false
+TextEdit,Smaller,85,87,5,false,true,false,false
+TextEdit,Zoom In,85,87,4,false,true,false,false
+TextEdit,New,240,243,8,false,true,true,true
+TextEdit,Bigger,240,242,9,false,true,false,false
+TextEdit,Smaller,240,243,9,false,true,false,false
+TextEdit,Zoom In,240,222,10,true,false,false,false
+TextEdit,New,800,186,10,true,false,true,true
+TextEdit,Bigger,800,232,10,true,false,false,false
+TextEdit,Smaller,800,299,10,true,false,false,false
+TextEdit,Zoom In,800,245,10,true,false,false,false

@@ -1,0 +1,13 @@
+provider,scenario,trial,pass,first_ms,total_ms,calls
+qwen,color,1,true,1177,1185,1
+qwen,color,2,true,15,23,1
+qwen,color,3,true,15,22,1
+qwen,largest,1,true,-1,1815,1
+qwen,sum,1,true,-1,1802,1
+qwen,wizard,1,true,71,393,3
+codex,color,1,true,3464,3524,1
+codex,color,2,true,2119,2128,1
+codex,color,3,true,2318,2372,1
+codex,largest,1,true,-1,2179,1
+codex,sum,1,true,-1,1948,1
+codex,wizard,1,true,3365,8141,3

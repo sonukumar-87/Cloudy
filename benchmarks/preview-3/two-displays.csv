@@ -1,0 +1,15 @@
+step,request,route,command,elapsed_ms,placement_ms,writes,width,height,scale,max_edge_error_pt,model_calls,observations,checks_passed
+1,Put this window on the left half of the screen,composer,left,116.034,103.136,2,1720,1410,1,0,0,2,true
+2,Move this window to the right half,composer,right,57.766,54.187,1,1720,1410,1,0,0,2,true
+3,Maximize this window,composer,fill,117.412,105.433,2,3440,1410,1,0,0,2,true
+4,Make this window smaller,composer,shrink,111.501,104.599,2,2752,1128,1,0,0,2,true
+5,Snap this window to the top left quarter,composer,top-left,124.551,114.895,2,1720,705,1,0,0,2,true
+6,Move this window to the other display,composer,other-display,339.329,281.747,1,1720,705,2,0,0,2,true
+7,Put this window on the left half of the screen,composer,left,292.232,277.312,3,864,1084,2,0,0,2,true
+8,Move this window to the right half,composer,right,133.621,115.434,1,864,1084,2,0,0,2,true
+9,Maximize this window,composer,fill,504.956,482.195,2,1728,1084,2,0,0,2,true
+10,Make this window smaller,composer,shrink,208.183,197.327,2,1382,867,2,0,0,2,true
+11,Snap this window to the top left quarter,composer,top-left,304.156,286.845,2,864,542,2,0,0,2,true
+12,Move this window back to the main display,composer,main-display,266.293,236.719,1,864,542,1,0,0,2,true
+13,Move this window back to the main display,composer-already,,6.372,,0,864,542,1,0,0,1,true
+14,Make it smaller,ambiguous-loop-only,,9.532,,0,864,542,1,0,0,1,true

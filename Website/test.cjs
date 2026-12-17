@@ -298,13 +298,13 @@ async function checkStory(page) {
     assert.equal(await href('nav .film-link'), '#four-moves');
     assert.equal(await page.getByRole('link', {name:'Watch film, Four Moves, 50 seconds'}).count(), 1);
     assert.equal(await href('nav a[aria-label*="LinkedIn"]'), 'https://www.linkedin.com/in/sonu-k-99a860354/');
-    const dmg = repo + '/releases/download/v0.1.0-preview.2/Cloudy-0.1.0-preview.2-arm64.dmg';
+    const dmg = repo + '/releases/download/v0.1.0-preview.3/Cloudy-0.1.0-preview.3-arm64.dmg';
     assert.equal(await href('.primary'), dmg);
     assert.equal(await href('.install-link'), '#get-cloudy');
     assert.equal(await href('.setup .dmg'), dmg);
     assert.equal(await href('.source'), repo);
-    assert.equal(await href('.setup .developer a'), repo + '/tree/v0.1.0-preview.2#build-on-your-mac');
-    assert.equal(await href('.footnote a[target]'), repo + '/blob/v0.1.0-preview.2/CLOUDY.md');
+    assert.equal(await href('.setup .developer a'), repo + '/tree/v0.1.0-preview.3#build-on-your-mac');
+    assert.equal(await href('.footnote a[target]'), repo + '/blob/v0.1.0-preview.3/CLOUDY.md');
     assert.equal(await href('.settings-frame'), 'assets/cloudy-settings.webp');
     assert.equal(await page.locator('.settings img').getAttribute('src'), 'assets/cloudy-settings.webp');
     assert(await page.locator('.settings img').getAttribute('alt'));

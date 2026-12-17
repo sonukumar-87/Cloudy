@@ -1,5 +1,13 @@
 # Cloudy local setup
 
+## Using the Mac preview
+
+In the [DMG preview](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.3), go to **Welcome → Model → Fully local**. Select **Download Qwen and Stockfish · 1.05 GB**. The exact button depends on what’s already present. The installer verifies the downloaded files and stores them under `~/Library/Application Support/Cloudy/LocalModels`. You can move Cloudy from the disk image into Applications without keeping a project folder. The two downloads use a little over 1 GB and need extra room during installation. Leave Cloudy open until the download finishes.
+
+For an offline check, pick **Qwen3.5 0.8B · On this Mac**, leave **Local only** on and choose on-device speech. Open a sample document and ask Cloudy in Guide mode where to change the font. Voice recognition, the planner and spoken replies have separate settings. [Choosing a speech recognizer](../CLOUDY.md#choose-how-cloudy-listens)
+
+## Using the developer build
+
 Run these from the project root on an Apple silicon Mac with Python 3.9 or later. The installer uses the standard library. No provider account, API key or administrator access is needed.
 
 ```sh
@@ -30,15 +38,25 @@ The [installer](../tools/setup-local-models) verifies byte counts and SHA-256 be
 
 Rerun the same `--download` command to repair missing or mismatched files. Each component is staged inside `Build/LocalModels` and verified before installation. A new directory is renamed into place. Repairs replace individual managed files and can overwrite local edits. Interrupted downloads restart from scratch. Unrelated files, old partial transfers and cache contents are ignored. The repository contains only the installer and text templates for these components.
 
-[Cloudy’s local server manager](../App/LocalModelServer.swift) looks beside the app in `Build`. The launcher requires Metal and `/usr/bin/sandbox-exec`. It runs `cloudy-qwen` offline on `127.0.0.1:18473` and denies outbound connections. Other local processes can use that port without authentication. The offline file check cannot test port availability, macOS execution permissions beyond executable bits, or model responses.
+[Cloudy’s local server manager](../App/LocalModelServer.swift) uses Application Support for the preview and the adjacent `Build` directory for the Terminal build. The launcher requires Metal and `/usr/bin/sandbox-exec`. It runs `cloudy-qwen` offline on `127.0.0.1:18473` and denies outbound connections. Other local processes can use that port without authentication. The offline file check cannot test port availability, macOS execution permissions beyond executable bits, or model responses.
+
+### Can I keep Qwen for easy steps and use Codex for visual tasks?
+
+Yes. After setup, choose a hosted main model and enable [Smart routing](../CLOUDY.md#smart-routing) in **Settings → Agents → Models**. A hosted step may send window text or images. For local-only work, leave **Local only** on.
+
+### Which engine runs Qwen?
+
+The [built-in launcher](../tools/local-models/start) starts llama.cpp’s `llama-server`. Both Qwen variants request the Apple GPU through Metal (`--device MTL0 --gpu-layers all`) and turn on Flash Attention (`--flash-attn on`). You don’t need to install a separate inference app. An existing local server is a different option in Settings.
+
+Qwen plans the task. [Speech recognition](../CLOUDY.md#choose-how-cloudy-listens) turns your words into text. Changing the Qwen model won’t change how Cloudy hears you.
 
 ## Choosing a model in Cloudy
 
-On this project build, Settings → Agents → Models includes a download button for the base model, runtime and Stockfish when missing. It runs the installer above. The same package can be set up with `tools/setup-local-models --download --with-stockfish`. Keep the app in the project’s Build directory. This flow depends on its adjacent tools and data and has not been validated as a standalone distribution.
+Both builds offer the base model, runtime and Stockfish in **Settings → Agents → Models**. The [preview installer](../App/PackagedModelInstaller.swift) reads a manifest bundled with Cloudy. The developer build runs the Python installer above and uses its own project files. Keep that app in the project’s Build directory.
 
 ### Optional community version
 
-Install the base runtime first. Quit Cloudy, then run these commands in the project root.
+The optional community installer only targets the developer build. Install the base runtime first. Quit Cloudy, then run these commands in the project root.
 
 ```sh
 tools/setup-local-variant --download

@@ -1,0 +1,5 @@
+condition,process,preparation_ms,first_content_ms,complete_ms
+direct,1,0,4186.14,4213.51
+direct,2,0,1907.68,1923.26
+prepared,1,1328.81,255.80,284.34
+prepared,2,2864.70,210.64,227.13

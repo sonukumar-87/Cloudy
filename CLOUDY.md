@@ -4,7 +4,7 @@ Open Cloudy after following the [install guide](README.md#install-cloudy). The b
 
 ## First launch
 
-**Using the DMG?** The [Apple silicon preview](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.1) runs on macOS 26 or later. Drag Cloudy into Applications, eject the image and open that copy. The app has an ad hoc signature. It has no Developer ID signature or Apple notarization. Gatekeeper rejected the preview in our assessment. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or use the developer build below. Keep Cloudy open for global shortcuts. Only the developer build includes the optional login helper.
+**Using the DMG?** The [Apple silicon preview](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.3) runs on macOS 26 or later. Drag Cloudy into Applications, eject the image and open that copy. Apple hasn’t verified this preview. macOS blocked it in our install check. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or use the developer build below. Keep Cloudy open for global shortcuts. Only the developer build includes the optional login helper.
 
 Open **Cloudy → Welcome and practice…**. To preview the interface without a model or microphone, choose **Practice → Try an example**. For real requests, choose **Model** and check the **Main bar** line to see which planner is active. To change it later, finish active jobs, stop listening and open **Settings → Agents → Models**.
 
@@ -23,6 +23,18 @@ If Codex shows signed out, sign in with ChatGPT through Codex or run `codex logi
 
 **Desktop permissions.** For foreground control, even when typing, review **Welcome → Permissions**. Allow **Screen recording**, **Accessibility**, **Control the pointer and keyboard** and **Input monitoring**. macOS groups pointer and keyboard control under Accessibility. Live voice also requires **Microphone** under **Welcome → Voice**. Revisit these checks in **Settings → Permissions**.
 
+## Smart routing
+
+1. Install built-in Qwen in **Settings → Agents → Models → Fully local**. If it is already installed, keep that copy.
+2. Choose a hosted main model for harder tasks. Use your signed-in ChatGPT plan through Codex, the OpenAI API, or another hosted model with image support.
+3. Turn on **Smart routing** in **Models** between tasks. Each profile has its own switch. Your main planner and voice settings stay selected.
+
+Cloudy checks for an exact shortcut, window command or control first. A request like `Type "Check tickets" into Body` can run and verify locally in a background window with a single matching empty field. A warm Qwen can handle a short launch request, a shortcut question or a choice among named controls. A choice must match what Cloudy can verify on the Mac.
+
+If Qwen is still starting, times out or gives an uncertain answer, the selected main planner can take over. Visual questions, multi-step changes and confirmation of some actions may send your request, screenshots and window text to that provider. Smart routing does not start downloads, select a different hosted model or switch a Codex subscription to a paid API. API usage depends on the provider you selected. An explicitly configured request-only helper yields to built-in Qwen while Smart routing is active.
+
+For offline work, enable **Local only**. Use on-device speech input and replies too. Smart routing stays inactive while this setting is on.
+
 ## Choose a work mode
 
 Stop listening and finish active tasks, then open **Welcome → Work mode** or **Settings → General → How Cloudy helps**.
@@ -34,17 +46,17 @@ Stop listening and finish active tasks, then open **Welcome → Work mode** or *
 
 Tap your open shortcut to show the composer. Hold for at least 200 ms, wait for the microphone indicator, speak and release to submit. Control Space is the preferred shortcut. Check **Welcome → Shortcuts** for the binding registered on this Mac. If another app owns it, try Control Shift Space. For a longer conversation, click the mic. Press Escape twice within one second to stop Cloudy’s tasks, including background jobs and MCP sessions. Global detection requires macOS keyboard monitoring permission.
 
-[Planner and desktop benchmark](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/BENCHMARKS.md) · [Setup details](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/docs/local-setup.md)
+[Planner and desktop benchmark](BENCHMARKS.md) · [Setup details](docs/local-setup.md)
 
 ## Using voice for several tasks
 
-If the level bars move but no task starts, stop listening and wait for the main bar to be idle. Then open **Cloudy → Recent Activity…**. Cloudy hides this menu item during live listening and active desktop work. Voice entries can show **No clear words**, **Voice didn’t match**, **Voices overlapped** or **Not sure it was for me**. They contain status and counts for this session and omit your words and screenshots.
+If the level bars move but no task starts, stop listening and wait for the main bar to be idle. Then open **Cloudy → Recent Activity…**. Cloudy hides this menu item during live listening and active desktop work. Voice entries can show **No clear words**, **Voice didn’t match**, **Voice match uncertain** or **Not sure it was for me**. They contain status and counts for this session and omit your words and screenshots.
 
 1. Tap the mic once and look for the moving level bars. If you pause after “Cloudy, click”, finish the request with a target like “the blue button”. Cloudy now tracks each phrase by where it starts and ends in the microphone stream. A delayed caption for an earlier phrase should leave the next phrase active. Speak normally. Cloudy uses one recognition source per turn. A partial caption can hold an action while you finish speaking. Only a final caption starts a task. A later server transcript cannot cancel or restart that task.
 2. “Open Notes and…” keeps the sentence open. “And win the match” can update a running goal. Say “After this, open Notes” to save the next task quietly. One task controls the desktop at a time. Independent window agents can keep working in other apps.
 3. “Go faster” or “Slow down” adjusts the current task’s input pacing and the guidance on the next model step. It keeps the selected service tier. “Close it and open Chrome” interrupts the current goal, resolves “it” from the earlier app and the fresh screen, and runs ahead of explicit later tasks. A fresh direct voice request also takes priority when a task is paused or has made progress, even before the current batch finishes. To wait, say “After this, open Notes”. Rapid requests received before work starts keep their order.
 4. “Stop” cancels the current task. “Stop everything” clears pending work too. “Stop listening” ends the voice session. Say “Hold on” to pause and “Continue” to resume from the saved goal and recent actions.
-5. Click the cloud for microphone and current task controls. You can change the device there or in **Settings → Voice → Microphone**. Automatic prefers the built-in input. Cloudy requests echo cancellation and uses direct input if the engine cannot enable it. After listening stops, Cloudy removes its audio tap and can reuse a stopped engine for up to 90 seconds on the same input and output.
+5. Click the cloud for microphone and current task controls. You can change the device there or in **Settings → Voice → Microphone**. Automatic prefers the built-in input. The mic panel shows **Echo cancellation on** or **Direct input**. Stopping removes the recording tap. Cloudy closes direct input when you stop. A stopped echo-cancelled built-in engine can be reused until the Mac sleeps, the audio route changes, or Cloudy quits.
 6. Open the cloud during a session to see which microphone and voice mode are in use. The **Require “Cloudy”** switch also lives here.
 
 ### Choose how Cloudy listens
@@ -53,11 +65,12 @@ Open **Settings → Voice → Listen with** while the mic is off. Voice recognit
 
 * **Automatic** uses installed Parakeet when **Preferred language** is English. Otherwise it uses Apple Speech. **Mac language** follows your Mac’s current locale.
 * **Parakeet v3** runs locally and recognizes English and 24 other European languages without a fixed language setting. It does not support Hindi. A 400 ms audio buffer preserves soft words before speech detection.
+* **Faster starts.** After you grant microphone access, showing the bar or hovering over the mic can prepare local speech models. Recording starts only when you ask. With local recognition and spoken replies off, the built-in mic uses direct input unless an echo-cancelled input is already ready. Direct input can pick up more background sound. Spoken replies, GPT Live and external mics still request echo cancellation and may take longer to start. Parakeet can keep one decoder ready for up to a minute. The mic stops at release. Every hold starts a fresh caption stream. The emergency stop (press **Esc** twice with Input Monitoring on), hiding or quitting Cloudy, and changing the recognizer clear the idle worker. Cancelled or failed recordings are never returned to standby.
 * **Apple Speech** uses speech or dictation models installed in macOS. Check the language shown under **Preferred language**. If the requested language is unavailable, Cloudy can fall back to installed English. Choose another installed language or install the one you want in macOS before going offline.
 * **GPT Live · API** streams detected speech, potentially including other people, to OpenAI before speaker filtering. It requires confirmation and a separately billed OpenAI API key. Private mode limits screen sharing only. **Local only** disables hosted speech.
 * **Recorded clip · API** switches the mic to individual recordings. It is available when hosted access is enabled and the main bar uses a planner other than Codex. Tapping the mic again or releasing the held shortcut sends the recording to OpenAI for billed transcription and can submit the task. Press Escape to discard the recording.
 
-**Optional local transcription.** You can skip this if you use Apple Speech. To add [Parakeet](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/tools/local-speech/NOTICE.md) to the DMG copy, install Python 3.12 and `uv` first. Run these commands after moving Cloudy to Applications. The first downloads the runtime and model to `~/Library/Application Support/Cloudy/LocalSpeech`. The second checks the installation. Reopen Cloudy after it passes.
+**Optional local transcription.** You can skip this if you use Apple Speech. To add [Parakeet](tools/local-speech/NOTICE.md) to the DMG copy, install Python 3.12 and `uv` first. Run these commands after moving Cloudy to Applications. The first downloads the runtime and model to `~/Library/Application Support/Cloudy/LocalSpeech`. The second checks the installation. Reopen Cloudy after it passes.
 
 ```sh
 python3 -IB /Applications/Cloudy.app/Contents/Resources/setup-local-speech --download
@@ -77,13 +90,17 @@ A complete short command can end after 295 ms of quiet. Dictation, an unfinished
 
 **If the mic seems quiet**, watch the level bars as you speak. If they stay flat, check the input device and the input level in macOS Sound settings. If the bars move and no words appear, stop listening and check **Settings → Voice → Listen with**. For **Automatic** or **Apple Speech**, also check **Preferred language**. The input level alone cannot tell who spoke.
 
-If a final caption fails the speaker check, Cloudy can show “Voice didn’t match” or “Voices overlapped”. An empty turn can show “Didn’t catch that”. A stalled live input gets a reconnect attempt on the same device. A deliberate pause in speech should leave the session listening.
+If you see **Voice match uncertain**, Cloudy couldn’t confidently match the whole request to one speaker. This can happen when your tone changes, even if you’re alone. Move closer to the microphone and try again as soon as the bar says **Listening**. You only need to say “Cloudy” if **Require “Cloudy” before requests** is on.
+
+**Voice didn’t match** means the speaker check failed. **Didn’t catch that** means Cloudy got no clear words. If input stalls, Cloudy tries to reconnect to the same microphone.
 
 If Cloudy shows **Missed part. Repeat the request.**, say the whole request again. You can start with “Cloudy” right away. When Cloudy asks a question, a missed answer leaves the question open for another try. You can switch between typing, holding the shortcut and hands-free voice. Say “Cancel” to clear the pending action.
 
 For a long instruction in a noisy room, hold the shortcut until you finish. A hold tells Cloudy you are speaking to it. If you saved a voice, the speaker check still applies. Select **Guest for one session** to let another person try it without replacing your saved voice.
 
 ### Finish a long request
+
+If Parakeet returns an empty result for part of a long request, Cloudy retries the same piece locally once with a short quiet margin. The retry needs speech in that piece. If a piece is still missing, repeat the request. Cloudy will not join fragments across the missing words.
 
 With hands-free Parakeet, **Finish** can appear after an accepted caption has been active for about two seconds. Click it once when you finish speaking, especially in a room with steady background sound. Cloudy drains the last audio and checks the final words. Listening stays on for the next request. If the final is empty, repeat the request. Cloudy does not run a partial caption as if it were complete.
 
@@ -99,9 +116,15 @@ For either **GPT Live · API** or **GPT Realtime · API**, confirm **Use paid AP
 
 For the best separation, stop listening, open **Settings → Voice → Learn my voice** and read the three lines in a quiet spot using your normal microphone. Tap **Start reading** before each line and wait for **Speak now**. Each reading ends in five seconds. A short or inconsistent reading can be repeated. Choose **Save my voice** to keep a single numerical voice reference in this Mac’s Keychain for this profile. The setup never submits a task, saves audio or sends a sample to an online service. **Cancel** discards unfinished setup. **Forget my voice** deletes the saved reference.
 
+If you often whisper, keep your normal profile and choose **Settings → Voice → Learn my whisper**. Tap **Start reading** for each phrase. Wait for **Whisper now**, then whisper at your usual distance from the mic. Select **Save my whisper** after all three. Cloudy compares a request with your usual voice first. If that fails, it can try your whisper reference on this Mac. **Forget whisper** removes just that reference. **Forget my voice** removes both.
+
+A moving level bar means the mic is receiving sound. **Voice didn’t match** means Cloudy couldn’t match the speaker. **No clear words** means it had no usable transcript. Changing the transcription model alone cannot fix a speaker mismatch.
+
 If someone else is using this Mac, choose **Settings → Voice → Guest for one session** after saving your voice. Or open the cloud between tasks and enable **Guest for this session**. The first clear guest instruction sets the temporary reference. Stopping listening restores the saved reference. A speaker change clears the short conversation context.
 
-Without setup, Cloudy uses the first clear, complete instruction long enough to compare as its reference for that microphone session. Someone else can be first. End and restart listening if the wrong voice was picked. Changing devices clears a temporary reference. A saved reference remains available.
+Without setup, Cloudy uses the first clear, complete instruction long enough to compare as its reference for that microphone session. Someone else can be first. End and restart listening if the wrong voice was picked.
+
+After another clear request from the same speaker, Cloudy can use both voice samples to check a change in tone. It keeps only the comparison values in memory for that microphone session. Both ends of the next request and the whole request must match both samples for this to work. Changing devices clears the temporary values. A saved voice remains available.
 
 Voice matching and intent are separate. A local language check can ignore questions or remarks addressed to a colleague. It works best in English. If two people could say the same command, turn on **Require “Cloudy” before requests** and say “Cloudy, open the new tab.” This also helps when you’re giving another person instructions. You can still say “Stop listening” to turn the mic off. The filter can miss short phrases and cannot reliably separate voices speaking over one another. It is unsuitable for authentication.
 
@@ -130,9 +153,9 @@ The screen agent can request a new menu search if a command is missing. Search o
 
 Open **Settings → Agents → Models → Fully local**. Expand **Advanced model settings** on the Models tab to see the **Local only** switch and **Main bar** picker. Cloudy starts the selected built-in model automatically. A missing or stalled local model produces a setup message or error. There is no paid fallback.
 
-1. Click **Download Qwen and Stockfish · 1.05 GB** on a fresh setup. If one component is already installed, the button offers only the missing one. The download requires internet access. The DMG copy keeps the files in `~/Library/Application Support/Cloudy/LocalModels`. For the Terminal build, keep `Build/LocalModels` beside the app. The [local setup guide](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/docs/local-setup.md) also covers verification and the optional second model.
+1. Click **Download Qwen and Stockfish · 1.05 GB** on a fresh setup. If one component is already installed, the button offers only the missing one. The download requires internet access. The DMG copy keeps the files in `~/Library/Application Support/Cloudy/LocalModels`. For the Terminal build, keep `Build/LocalModels` beside the app. The [local setup guide](docs/local-setup.md) also covers verification and the optional second model.
 2. Stop listening and finish running tasks before switching **Main bar**. **Qwen3.5 0.8B · On this Mac** is the default. The optional **Qwen3.5 0.8B · Uncensored** community model has a separate installer for developer builds. Both take text and images and use 8-bit weights. The switch changes planning. Parakeet or Apple Speech handles local voice recognition. Stockfish handles supported Apple Chess games.
-3. To try the built-in model offline, confirm **Qwen3.5 0.8B · On this Mac** and **Local only**. In **Guide**, open a sample document and type “Where do I change the font?” Check the answer against the app. A menu shortcut alone can succeed without calling the model. Websites and connected apps may still need internet access. See [measured results and limits](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/BENCHMARKS.md).
+3. To try the built-in model offline, confirm **Qwen3.5 0.8B · On this Mac** and **Local only**. In **Guide**, open a sample document and type “Where do I change the font?” Check the answer against the app. A menu shortcut alone can succeed without calling the model. Websites and connected apps may still need internet access. See [measured results and limits](BENCHMARKS.md).
 4. Turning off **Local only** allows hosted providers and keeps the current local planner selected. Choose the planner you want and confirm the **Main bar** line before sending a request.
 
 ### If the local model will not start
@@ -174,9 +197,9 @@ Use **Automatic** or **Background** under **Settings → General → How Cloudy 
 
 **To use several apps from one client**, create a session for each. Select **Connect 2 windows to one client…** (the number reflects your active shares), review the windows and choose **Copy combined configuration**. You can still use separate configurations instead. Only the sessions in the copied configuration are connected. Stop one at any time without stopping the others. Quitting a shared app frees its slot. Opening it again requires a new share and a fresh configuration.
 
-The [single-window adapter](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/tools/cloudy-mcp) uses Python 3.9 or later. With Node 20 or newer in a supported location, the combined configuration runs the [bundled official SDK](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/tools/WindowMCP/server.mjs) and uses one tool list. Without Node, Cloudy includes independent Python entries in the same configuration. The apps do not need a separate HTTP service or an npm installation. Both adapters communicate over standard input and output.
+The [single-window adapter](tools/cloudy-mcp) uses Python 3.9 or later. With Node 20 or newer in a supported location, the combined configuration runs the [bundled official SDK](tools/WindowMCP/server.mjs) and uses one tool list. Without Node, Cloudy includes independent Python entries in the same configuration. The apps do not need a separate HTTP service or an npm installation. Both adapters communicate over standard input and output.
 
-The client calls **observe** to read a snapshot and **act** with the returned identifier and up to eight actions. In the combined SDK configuration, choose the same **app** on both calls. Each snapshot is specific to one window and expires after 45 seconds, another observation or use. Stop, app exit or the ten-minute session limit ends access. Requests to different apps can run in parallel. A second request for the same app waits for the first to finish in that client. Cancelling a waiting request removes it. A command already sent to an app can still take effect. See [actions and examples](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/tools/WindowMCP/README.md) and [third-party notices](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/tools/WindowMCP/CloudyWindowNotices.txt).
+The client calls **observe** to read a snapshot and **act** with the returned identifier and up to eight actions. In the combined SDK configuration, choose the same **app** on both calls. Each snapshot is specific to one window and expires after 45 seconds, another observation or use. Stop, app exit or the ten-minute session limit ends access. Requests to different apps can run in parallel. A second request for the same app waits for the first to finish in that client. Cancelling a waiting request removes it. A command already sent to an app can still take effect. See [actions and examples](tools/WindowMCP/README.md) and [third-party notices](tools/WindowMCP/CloudyWindowNotices.txt).
 
 **If an action fails**, read the response before trying again. A refusal means no change was acknowledged. A partial result means at least one action was acknowledged before the batch failed. An uncertain result means the app may already have acted. Call **observe** again and check what actually changed. Replay only the remaining work. Clients can read the state and available counts in `_meta.cloudyAction`. Wait steps do not count as changes.
 
@@ -206,6 +229,9 @@ Open **Settings → General → Advanced model settings** to adjust task limits 
 
 | Request | Expected behavior |
 |---|---|
+| “Move this window to the other display” | Move and center the active window when there is exactly one other extended display. If you restrict Cloudy to one display, turn that setting off before asking. |
+| “Move this window back to the main display” | Use the primary display. If the window is already there, leave it alone. |
+| “Make this window smaller” | Reduce width and height to 80% and keep the center where possible. Apps can impose minimum sizes. Say “window” to distinguish this from making text smaller. |
 | “Open webcam” | Launch Photo Booth. Camera permission belongs to the camera app. |
 | “Open Notes and write a shopping list” | Open Notes, create a new note, enter the list and check it on screen. |
 | “Play chess and win” | With [Stockfish and a supported Apple Chess game](#work-while-cloudy-works), continue from the current position and check each turn. A win is not guaranteed. |
