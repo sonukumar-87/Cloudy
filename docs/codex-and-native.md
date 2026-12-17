@@ -34,11 +34,13 @@ The click timer stops at the first parsable click. The full turn must contain on
 
 ## Which commands skip planning?
 
+The revised shortcuts and button sequences below were tested on the [development branch](https://github.com/sonukumar-87/Cloudy/pull/1). Preview 1 predates these changes.
+
 Freefall [checks for a routine command](https://github.com/walidboulanouar/freefall/blob/8fc22dd0255aebf05d1aa777dd2920ebdcdd472a/src/freefall/server/session.py#L1108-L1120) before asking a model. Its [Codex adapter](https://github.com/walidboulanouar/freefall/blob/8fc22dd0255aebf05d1aa777dd2920ebdcdd472a/src/freefall/providers/chatgpt.py#L741-L943) keeps a local app-server warm and can return commands through a tool during the turn. [Cloudy’s adapter](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.1/App/CodexPlanner.swift) also reuses workers. It starts a new read-only thread per request. In the foreground it can accept a complete command line while the turn is still running. Background operations are validated as a batch.
 
 Both implementations received the same English requests and target app names. Cloudy received synthetic menus. Freefall’s instant matcher received its usual platform, app, pointer, geometry and optional scroll history, followed by its offline safety check. We scored what each could prepare immediately. A deferred prompt can still succeed after a screen read or a model turn.
 
-| Standalone commands with a matching immediate plan | Before changes (Preview 1 shortcut logic) | Updated Cloudy source | Freefall 0.3.0 |
+| Standalone commands with a matching immediate plan | Before changes (Preview 1 shortcut logic) | Cloudy development build | Freefall 0.3.0 |
 | --- | ---: | ---: | ---: |
 | Browser | 13/17 | 15/17 | 11/17 |
 | Writing | 2/11 | 2/11 | 3/11 |
@@ -79,7 +81,7 @@ We repeated the same five runs after removing redundant command parsing and two 
 
 [All 14 recheck timings](../benchmarks/native-resume.csv). Two runs saw pointer activity and still completed. The foreground app stayed in place. This tests the inactive-window driver. It does not demonstrate that foreground jobs keep control of a shared pointer. Load and scheduling varied during the two series, so timing differences cannot be attributed to any one change.
 
-We also interrupted synthetic two-button tasks before dispatch, during delivery, during readback and while the page changed. The earlier code failed nine of 24 checks by losing progress or using an old destination. All 24 checks passed after the fix. These interruption checks are separate from the timed window jobs.
+We also interrupted synthetic two-button tasks before dispatch, during delivery, during readback and while the page changed. The earlier code failed nine of 24 checks by losing progress or using an old destination. All 24 checks passed after the fix. A separate set of 10 checks caught four more failures when loading rolled back or a button returned late. After Cloudy started checking the page counter and keeping track of the old button during pauses, all 10 passed. These interruption checks are separate from the timed window jobs.
 
 ## What this doesn’t test
 

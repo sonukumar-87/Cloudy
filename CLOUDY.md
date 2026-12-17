@@ -115,7 +115,7 @@ Cloudy prefers the active app’s current keyboard equivalents automatically. A 
 
 | Ask Cloudy | What to expect |
 |---|---|
-| “Open the new tab” | In Chrome, Cloudy looks for the current New Tab binding. On a standard setup it sends ⌘T and checks the tab strip when available. |
+| “Open the new tab” | Make Chrome the active browser. Cloudy invokes New Tab through the menu or shortcut and checks the tab strip when available. |
 | “Next tab” or “Previous tab” | Use the browser’s shortcut, normally ⇧⌘] or ⇧⌘[. |
 | “Choose Group from the Arrange menu” | Find that enabled command in the current app, check its key assignment again and use it once. |
 | “What is the keyboard shortcut for Orbit?” | If the focused app exposes a unique command and shortcut, read them back without pressing anything. |
@@ -210,7 +210,7 @@ Open **Settings → General → Advanced model settings** to adjust task limits 
 | “Open Notes and write a shopping list” | Open Notes, create a new note, enter the list and check it on screen. |
 | “Play chess and win” | With [Stockfish and a supported Apple Chess game](#work-while-cloudy-works), continue from the current position and check each turn. A win is not guaranteed. |
 | “Draw a star” | A model-generated path appears on the display. Dismiss clears the overlay. |
-| “Open a new tab in Chrome” | In Automatic, use Chrome’s shortcut when it is in front. With one eligible inactive Chrome window, Cloudy can use its menu in the background. |
+| “Open a new tab in Chrome” | In Automatic, Cloudy uses the menu or shortcut when Chrome is in front. With one eligible inactive Chrome window, Cloudy can use its menu in the background. |
 | “Underline the selected words” | In an editor that supports formatting, use its underline command. |
 | “Underline that heading on screen without editing” | Draw a line over the display. |
 | “Open Chrome and switch to my River profile” | Inspect visible profile choices, select the exact existing match and check the updated window. An ambiguous or unavailable profile should leave you in control. |
