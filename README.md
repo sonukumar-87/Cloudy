@@ -12,8 +12,8 @@
 <p align="center">
   <a href="#install-cloudy"><img alt="Apple silicon, macOS 26 or later" src="https://img.shields.io/badge/Apple_silicon-macOS_26%2B-abbcff?style=flat-square&amp;labelColor=25264f"></a>
   <a href="#choose-a-model"><img alt="Local AI, Codex or API" src="https://img.shields.io/badge/models-local_%C2%B7_Codex_%C2%B7_API-cbc3ff?style=flat-square&amp;labelColor=25264f"></a>
-  <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/LICENSE-MIT"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-bae8d4?style=flat-square&amp;labelColor=25264f"></a>
-  <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/LICENSE-APACHE"><img alt="Apache License 2.0" src="https://img.shields.io/badge/license-Apache_2.0-ffbfd8?style=flat-square&amp;labelColor=25264f"></a>
+  <img alt="MIT License" src="https://img.shields.io/badge/license-MIT-bae8d4?style=flat-square&amp;labelColor=25264f">
+  <img alt="Apache License 2.0" src="https://img.shields.io/badge/license-Apache_2.0-ffbfd8?style=flat-square&amp;labelColor=25264f">
 </p>
 
 <p align="center">
@@ -43,7 +43,23 @@
 
 **Move a window between screens.** Try “Move this window to the other display”, “Make this window smaller” or “Move this window back to the main display”. Cloudy checks where the window landed.
 
-**Check the result.** For a simple request like `Type "Check tickets" into Body`, a background agent can fill a single matching empty field and verify the value locally. [What's fixed and what still needs work](CHANGELOG.md)
+**Check the result.** For a request like `Type "Check tickets" into Body`, a background agent can fill a single matching empty field and verify it locally. Cloudy flags replies that only repeat requested text. It rejects duplicate writes in a background batch and tells MCP clients when zero actions ran.
+
+**Keep a long request together.** Cloudy prepares the speech decoder as you approach the mic. It avoids a second split during a pause and retries a blank section once. It asks you to repeat any section it still cannot hear.
+
+**Know the limits.** Direct input can pick up nearby voices. Busy apps may not expose the controls Cloudy needs. Check calculations and formatting, especially with a small local model. This preview is ad hoc signed. macOS blocked our test copy.
+
+### What Preview 3 fixed
+
+| What you might have noticed | What changed |
+| --- | --- |
+| The mic took a long time to start | On-device recognition can start with direct input while spoken replies are off. Cloudy reuses a prepared echo path when available. |
+| A breath split a long request twice | Cloudy keeps the end of the current pause together. It retries a blank section once with quiet padding. |
+| A simple request needed a hosted round trip | Smart routing can use a local button or field directly. A warm local Qwen can handle some short requests. |
+| Cloudy repeated a command | Codex now receives numbered menus and the last command Cloudy delivered. |
+| A window went to the wrong display | Cloudy checks the final frame and leaves a window alone if it is already on the requested display. |
+| A background edit looked done without typing | Cloudy checks the value in one named empty field. It reports an unconfirmed edit when a reply merely echoes the text. |
+| A batch targeted one field twice | Cloudy rejects that batch before delivery. An MCP client sees that zero actions ran. |
 
 ## Install Cloudy
 
@@ -138,24 +154,35 @@ Based on OpenAI’s [Mac guide][skydive-guide] and [launch article][skydive]. Cl
 
 ## Benchmarks
 
-[**90 minutes on one Mac**](benchmarks/preview-3/README.md) · [Timings by task][report] · [Settings and startup chart](docs/cloudy-setup.png)
+### Preview 3 · 90 minutes on one Mac
 
-We tested two displays, background windows, chess, repeated speech and everyday edits. On the same 11 harder app tasks, the local setup finished **3** and Codex CLI with `gpt-6.1-terra` finished **10**. The Codex comparison was shorter than the continuous local run. [Compare speed, accuracy and individual misses](benchmarks/preview-3/README.md#qwen-and-codex-on-the-same-requests).
+![Preview 3 settings, microphone starts and planner timings on an M4 Pro](docs/cloudy-setup.png)
 
-<details>
-<summary>Earlier benchmarks from Preview 2</summary>
+**Which setup should I try?** For offline work, choose Fully local with Qwen3.5 0.8B and Parakeet v3. For the mic timings above we used the built-in microphone with spoken replies off. For harder tasks, we got the best completion rate with Codex CLI and GPT-6.1 Terra at Low effort. Hosted planning can send screen data to your provider.
 
-- **Chrome tabs.** Cloudy took a median **104 ms** from final text to a verified change across [15 tab operations][tabs] in a signed debug build. The shortcut skipped the model. The timer excluded speech recognition.
-- **Four windows.** [11 of 12 signed debug runs][windows] finished. One timed out waiting for a test window to open.
-- **Reading accuracy.** On [24 written questions][reading], local Qwen answered **13 correctly** with reasoning off and **20** with a 256-token reasoning budget. Check calculations against the original numbers.
+| What we checked | What happened |
+| --- | --- |
+| Continuous local run | 90 minutes 11 seconds, 205 rounds without relaunching. Qwen answered 351 of 410 repeats across eight questions correctly. |
+| Harder tasks on test controls | Local Qwen finished 3/11. Codex with Terra finished 10/11. Smart routing finished 10/11 with Terra and 8/11 with Luna. Both hosted models missed the calculator. |
+| Windows | All 12 two-display moves and resizes passed. One background menu check failed at minute 75 and passed on repeat. |
+| Recorded voices | 312/320 clips produced a caption in separate sessions per reader. With speaker focus on, only 21/320 did when readers alternated. A caption can contain mistakes. |
+| Release checks | 1,244 passed, one skipped. All 22 MCP checks passed. Three speech tests failed during builds and passed when repeated separately. |
 
-</details>
+These results come from one M4 Pro. Microphone startup ends at first audio. Task times exclude speech. The hosted comparison was shorter than the continuous local run. Fast failures count toward the median.
 
-### When does Cloudy need Codex?
+### Another hour · development tests
 
-A menu shortcut can skip the model entirely. A visual question can take seconds. In a [six-task comparison](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/docs/codex-and-native.md) with the same Codex model, Cloudy Preview 1 and Freefall each chose all six correct targets. The first usable click arrived after a median **2.66 seconds** for Cloudy and **3.70 seconds** for Freefall. The sample is too small to rank the apps.
+![Twenty common and unusual requests with Terra and Qwen, plus two edit retests and 104 window checks](benchmarks/hour-2/results.png)
 
-[Paired timings](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/benchmarks/codex-matched.csv) · [Background button tests in Preview 2](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/docs/codex-and-native.md#recheck-after-fixing-pause-and-resume) · [Repeat voice requests in Preview 2](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/BENCHMARKS.md#does-a-second-voice-request-reload-parakeet)
+**The same 20 requests.** Terra finished **20/20** at a median **4.15 s**. Local Qwen finished **8/20** at **1.66 s**. Four field edits in each run skipped inference. Qwen missed typing, formatting, zoom and two multi-sentence questions. We tested isolated controls with real model replies.
+
+**Fixes awaiting release.** Cloudy now checks the selection before replacing it, preserves accents and spaces, and reads back formatting before toggling again. It checks zoom direction and can recognize a question after a sentence of context. Background tasks reject a duplicate write, a renamed field and changes during a read-only request.
+
+**What we retested.** Two focused edit sets passed 16/16 each with richer editor feedback. Background checks improved from 100/104 to 104/104. Local Qwen still missed the cost split and overnight shift. These fixes are in the development branch. The Preview 3 DMG has not changed.
+
+**An hour of repeated actions.** Cloudy passed 864/892 control checks. The same seven cases missed at each of four checkpoints. Six needed a planner that was deliberately unavailable and one stopped after the first calculator press. All 684 mixed checks passed and no keys stayed down. This run included scripted inputs. Separate two-window and four-window tests passed, including one with pointer movement and app switching.
+
+The task tables, timings and offline verification scripts are in `benchmarks/preview-3` and `benchmarks/hour-2`.
 
 ## FAQ
 
@@ -214,9 +241,249 @@ Keep this build in the project for local downloads. For Xcode, use the same team
 
 ## Project and license
 
-Built by [Sonu Kumar](https://www.linkedin.com/in/sonu-k-99a860354/). Inspired by [Skydive][skydive], [OpenSkydive](https://github.com/Mars-CRM-Agent/OpenSkydive), [Freefall](https://github.com/walidboulanouar/freefall) and [DeskDive](https://github.com/lymvista/DeskDive).
+Built by [Sonu Kumar](https://www.linkedin.com/in/sonu-k-99a860354/). Inspired by Skydive.
 
-Preview 3’s original code and technical documentation are available under [MIT][mit] or [Apache 2.0][apache], at your choice. The [license][license] excludes the Cloudy brand, mascot, screenshots and artwork. [Third-party terms][third] apply separately.
+**MIT OR Apache-2.0** · Copyright © 2026 Sonu Kumar
+
+Choose either license for Cloudy’s original software and technical documentation. The Cloudy name, mascot, artwork, screenshots, demo film, music and recordings are outside this grant. Third-party components keep their own terms and notices in `THIRD_PARTY.md`.
+
+<details>
+<summary><strong>MIT License</strong> · Read the full text here</summary>
+
+```text
+MIT License
+
+Copyright (c) 2026 Sonu Kumar
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+</details>
+
+<details>
+<summary><strong>Apache License, Version 2.0</strong> · Read the full text here</summary>
+
+```text
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright [yyyy] [name of copyright owner]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+```
+
+</details>
 
 [Report a bug](https://github.com/sonukumar-87/Cloudy/issues) · [Report a security or privacy concern privately][security] · [Website](https://cloudy-for-mac.netlify.app/)
 
@@ -232,16 +499,8 @@ Preview 3’s original code and technical documentation are available under [MIT
 [mcp]: CLOUDY.md#connect-an-mcp-client
 [skydive-guide]: https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac
 [skydive]: https://openai.com/index/meet-skydive/
-[report]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/BENCHMARKS.md
-[tabs]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/benchmarks/chrome-tab.csv
-[windows]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/benchmarks/background-recheck.csv
-[reading]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/BENCHMARKS.md#what-does-a-faster-answer-cost
 [office]: CLOUDY.md#in-a-shared-office
 [commands]: CLOUDY.md#using-voice-for-several-tasks
 [build]: CLOUDY.md#build-from-a-source-copy
 [contribute]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/CONTRIBUTING.md
-[mit]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/LICENSE-MIT
-[apache]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/LICENSE-APACHE
-[license]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/LICENSE
-[third]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/THIRD_PARTY.md
 [security]: https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/SECURITY.md
