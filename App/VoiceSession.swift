@@ -928,6 +928,7 @@ struct SpeechLevels {
         pump = Task { [weak self] in
             var lastPacket = ContinuousClock.now, lastSignal = lastPacket
             var nextLevel = lastPacket, peak = 0.0, packetCount = 0
+            var firstInput=true
             while !Task.isCancelled {
                 do {try await Task.sleep(for:.milliseconds(20))} catch {return}
                 guard let self,!done,!Task.isCancelled,caption === decoder else {return}
@@ -942,6 +943,10 @@ struct SpeechLevels {
                     if recovering {suspendInput()}
                     else {abort("Microphone stopped sending audio. Check Sound input.")}
                     return
+                }
+                if firstInput,!batch.isEmpty {
+                    firstInput=false
+                    MicTrace.shared.event("input_first_packet")
                 }
                 for block in batch {
                     lastPacket = .now

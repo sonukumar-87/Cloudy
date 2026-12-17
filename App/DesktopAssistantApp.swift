@@ -101,6 +101,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     private var activationObserver:Any?
     private var permissionFrame: NSRect?
     private var sleepObserver:NSObjectProtocol?
+    private var wakeObserver:NSObjectProtocol?
 
     static func main() {
         #if CLOUDY_PREVIEW
@@ -183,6 +184,14 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             MainActor.assumeIsolated {
                 self?.session.stopAll()
                 VoiceRecorder.discardStoppedEngine()
+            }
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName:NSWorkspace.didWakeNotification,object:nil,queue:.main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self,self.shortcuts.panel.isVisible,!NSApp.isHidden else {return}
+                self.session.prepareVoiceInput(self.preferences)
             }
         }
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -305,14 +314,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         rememberForeground()
         windows["welcome"]?.close()
         shortcuts.panel.show(settings: preferences, controller: shortcuts, sent: time, session: session)
-        guard session.mayChangeVoiceInput, !session.usesHostedVoice(preferences),
-              AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return}
-        VoiceRecorder.prepareStoppedInput()
-        Task(priority:.utility) {try? await VoiceEncoder.shared.prime()}
-        Task(priority:.utility) {await SpeechAudience.shared.prepare()}
-        if !session.usesLiveAPI(preferences), LocalSpeechEngine.current(LiveSpeechLocale.preferred()) == .parakeet {
-            SpeechStandby.shared.prewarm()
-        }
+        session.prepareVoiceInput(preferences)
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         reveal()
@@ -334,6 +336,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         LocalModelServer.variant.stop()
         session.hub?.shutdown()
         if let sleepObserver {NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)}
+        if let wakeObserver {NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)}
         if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
         session.stop()
         CodexPlanner.discardIdle()

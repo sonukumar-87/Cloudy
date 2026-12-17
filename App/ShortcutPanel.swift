@@ -455,6 +455,7 @@ private struct ComposerSurface: View {
                     .accessibilityIdentifier("composer.menu")
                     .accessibilityValue(session.optionsOpen ? "Expanded" : "Collapsed")
                 icon("Voice input",symbol:"mic.fill") { session.voice(preferences) }
+                    .onHover {over in if over {session.prepareVoiceInput(preferences)}}
                     .disabled(session.preparingVoice).accessibilityIdentifier("mic")
                 }.frame(width:82,alignment:.trailing)
                     .animation(reduced ? nil : .smooth(duration:0.15),value:session.draft.isEmpty)

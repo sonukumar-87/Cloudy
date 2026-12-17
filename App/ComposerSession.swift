@@ -447,7 +447,8 @@ import Observation
             guard let self,let input,!Task.isCancelled,handsFree === input else {return}
             defer {if handsFree === input {switchingInput = false}}
             do {
-                let next = try await VoiceRecorder.open(live:true,preferred:uid,reconnecting:reconnect)
+                let next = try await VoiceRecorder.open(live:true,preferred:uid,reconnecting:reconnect,
+                    allowDirect:recordingAllowsDirectInput)
                 guard !Task.isCancelled,handsFree === input,autoAsk else {
                     _ = next.finish(keep:false)
                     return
@@ -3444,6 +3445,30 @@ import Observation
         if recordingHostedRequest {finishVoice(store,ask:true)}
     }
 
+    @ObservationIgnored private var recordingAllowsDirectInput=false
+    static func permitsDirectStart(clip:Bool,hosted:Bool,spokenReplies:Bool)->Bool {
+        !clip && !hosted && !spokenReplies
+    }
+
+    // No microphone tap or network request. A hover can refresh a decoder
+    // that expired while the composer was left visible.
+    func prepareVoiceInput(_ store:SettingsStore) {
+        guard mayChangeVoiceInput,!usesHostedVoice(store),
+              AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return}
+        let hosted=usesLiveAPI(store)
+        VoiceRecorder.prepareStoppedInput(allowDirect:Self.permitsDirectStart(clip:false,hosted:hosted,
+            spokenReplies:store.enabled("spokenStatus")))
+        primeVoiceModels()
+        if !hosted,LocalSpeechEngine.current(LiveSpeechLocale.preferred()) == .parakeet {
+            SpeechStandby.shared.prewarm()
+        }
+    }
+    private func primeVoiceModels() {
+        // Each actor also initializes lazily on first use. No speech is
+        // accepted before the saved reference is loaded and checked.
+        Task(priority:.utility) {try? await VoiceEncoder.shared.prime()}
+        Task(priority:.utility) {await SpeechAudience.shared.prepare()}
+    }
     func voice(_ preferences: SettingsStore, clip explicitClip:Bool = false) {
         if !explicitClip,recordingHostedRequest {stopVoiceRecording(preferences);return}
         if autoAsk || preparingVoice { stop(); return }
@@ -3544,16 +3569,14 @@ import Observation
                 }):nil
                 let preparingCaption:VoiceCaption? = clip ? nil : VoiceCaption(locale:LiveSpeechLocale.preferred(),hosted:cloud)
                 if !waiting,let preparingCaption {prepareOpeningCaption(preparingCaption)}
+                if !clip {primeVoiceModels()}
                 let focus:Task<VoiceReference?,Error>?=clip ? nil : Task {
-                    async let prime:Void=VoiceEncoder.shared.prime()
-                    async let audience:Void=SpeechAudience.shared.prepare()
-                    let saved=try await VoiceReferenceStore.shared.load(profile)
-                    _=try await (prime,audience)
-                    return saved
+                    try await VoiceReferenceStore.shared.load(profile)
                 }
                 defer {releaseOpeningCaption(preparingCaption);focus?.cancel()}
                 let uid = UserDefaults.standard.string(forKey:MicrophoneRoute.preference) ?? ""
-                let recorder = try await VoiceRecorder.open(live:!clip,preferred:uid)
+                let direct=Self.permitsDirectStart(clip:clip,hosted:liveAPI,spokenReplies:preferences.enabled("spokenStatus"))
+                let recorder = try await VoiceRecorder.open(live:!clip,preferred:uid,allowDirect:direct)
                 let liveSample=recorder.liveSample
                 guard generation==id,!Task.isCancelled,canRecord(),profile==preferences.profile else {
                     _=recorder.finish(keep:false)
@@ -3612,6 +3635,7 @@ import Observation
                     return
                 }
                 activeClip=clip ? consent : nil
+                recordingAllowsDirectInput=direct
                 preparingVoice = false
                 inputTitle = recorder.inputTitle
                 echoEnabled = recorder.echoEnabled

@@ -2,16 +2,38 @@ import AssistantCore
 import AppKit
 import SwiftUI
 import AVFAudio
+import AudioToolbox
 import AVFoundation
 #if CLOUDY_RUST_AUDIO
 import CloudyPCM
 #endif
 
 /// Cloudy's two original, short sine chimes, synthesized in memory.
-@MainActor final class LocalMedia {
+final class LocalMedia: @unchecked Sendable {
     static let shared = LocalMedia()
-    private var player:AVAudioPlayer?
+    // AVAudioPlayer can wait for the output device. Keep both initialization
+    // and playback off the UI and microphone lanes. Never play a late cue.
+    private let output=DispatchQueue(label:"Cloudy.chimes",qos:.userInitiated)
+    private let lock=NSLock()
+    private var generation:UInt64=0
+    private var players=[Bool:AVAudioPlayer]()
     func cue(starting:Bool) {
+        let id=lock.withLock {generation &+= 1;return generation}
+        let deadline=ContinuousClock.now.advanced(by:.milliseconds(280))
+        output.async { [self] in
+            guard lock.withLock({id==generation}),ContinuousClock.now<deadline else {return}
+            players[!starting]?.stop()
+            if players[starting]==nil {
+                players[starting]=try? AVAudioPlayer(data:Self.chime(starting:starting))
+            }
+            guard let player=players[starting] else {return}
+            player.currentTime=0
+            player.prepareToPlay()
+            guard lock.withLock({id==generation}),ContinuousClock.now<deadline else {return}
+            player.play()
+        }
+    }
+    static func chime(starting:Bool)->Data {
         let sampleRate = 24000
         let frames = 3840
         var bytes = Data("RIFF".utf8)
@@ -29,8 +51,7 @@ import CloudyPCM
             let envelope = pow(sin(Double.pi*Double(i%(frames/2))/Double(frames/2)),2)
             word(Int16(3200*envelope*sin(2*Double.pi*f*t)))
         }
-        player = try? AVAudioPlayer(data:bytes)
-        player?.play()
+        return bytes
     }
 }
 
@@ -192,10 +213,14 @@ final class VoiceSample: @unchecked Sendable {
                 if peak > best { best = peak; input = channels[ch] }
             }
         }
+        appendMono(input,frames:Int(buffer.frameLength))
+    }
+    func appendMono(_ input:UnsafePointer<Float>,frames:Int) {
+        guard frames>0 else {return}
         let ready = lock.withLock {
             guard !ended else { return false }
-            let n = min(Int(buffer.frameLength), max(0, Int(rate) * (rolling ? 3 : 45) - pcm.count))
-            if rolling && n < Int(buffer.frameLength) { overrun = true }
+            let n = min(frames, max(0, Int(rate) * (rolling ? 3 : 45) - pcm.count))
+            if rolling && n < frames { overrun = true }
             #if CLOUDY_RUST_AUDIO
             // Optional native kernel. Account for the existing unsent prefix.
             let base=pcm.count
@@ -254,9 +279,67 @@ final class VoiceSample: @unchecked Sendable {
     }
 }
 
-/// One stopped, tap-free device configuration. The serial hardware lane
-/// exclusively owns this slot. A change to either side of the echo path
-/// requires a fresh engine. Stored values have no sample or transcript.
+/// Input-only Core Audio queue. macOS does format conversion into one
+/// 16 kHz channel. A hardware sample-rate change cannot invalidate an
+/// AVAudioEngine tap here. Only the hardware lane owns and disposes the queue.
+private final class DirectMicrophone {
+    static let rate:UInt32=16_000
+    private var queue:AudioQueueRef?
+    private let delivery=DispatchQueue(label:"Cloudy.microphone.frames",qos:.userInitiated)
+    private static func check(_ status:OSStatus)throws {
+        guard status==noErr else {
+            MicTrace.shared.event("direct_input_error",Int(status))
+            throw ComposerFailure.paused
+        }
+    }
+    func start(_ sample:VoiceSample,target:MicrophoneRoute)throws {
+        guard target.id != 0,target.builtIn,!target.uid.isEmpty else {throw ComposerFailure.paused}
+        var format=AudioStreamBasicDescription(mSampleRate:Double(Self.rate),mFormatID:kAudioFormatLinearPCM,
+            mFormatFlags:kAudioFormatFlagsNativeFloatPacked,mBytesPerPacket:4,mFramesPerPacket:1,
+            mBytesPerFrame:4,mChannelsPerFrame:1,mBitsPerChannel:32,mReserved:0)
+        var result:AudioQueueRef?
+        try Self.check(AudioQueueNewInputWithDispatchQueue(&result,&format,0,delivery) { q,buffer,_,_,_ in
+            let size=buffer.pointee.mAudioDataByteSize
+            if size>0,size<=buffer.pointee.mAudioDataBytesCapacity {
+                let bytes=buffer.pointee.mAudioData.assumingMemoryBound(to:Float.self)
+                sample.appendMono(bytes,frames:Int(size)/MemoryLayout<Float>.stride)
+            }
+            AudioQueueEnqueueBuffer(q,buffer,0,nil)
+        })
+        guard let q=result else {throw ComposerFailure.paused}
+        var started=false
+        defer {if !started {AudioQueueDispose(q,true)}}
+        try Task.checkCancellation()
+        // Bind this queue to the chosen mic without changing the system default.
+        let uid=target.uid as CFString
+        try withExtendedLifetime(uid) {
+            var device=Unmanaged.passUnretained(uid)
+            try Self.check(AudioQueueSetProperty(q,kAudioQueueProperty_CurrentDevice,&device,UInt32(MemoryLayout.size(ofValue:device))))
+        }
+        MicTrace.shared.event("direct_input_bound")
+        for _ in 0..<4 {
+            var buffer:AudioQueueBufferRef?
+            try Self.check(AudioQueueAllocateBuffer(q,Self.rate/50*4,&buffer))
+            guard let buffer else {throw ComposerFailure.paused}
+            try Self.check(AudioQueueEnqueueBuffer(q,buffer,0,nil))
+        }
+        try Task.checkCancellation()
+        guard AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {throw ComposerFailure.paused}
+        MicTrace.shared.event("input_starting")
+        try Self.check(AudioQueueStart(q,nil))
+        started=true
+        queue=q
+    }
+    func stop() {
+        guard let queue else {return}
+        self.queue=nil
+        AudioQueueDispose(queue,true)
+    }
+    deinit {stop()}
+}
+
+/// One stopped, tap-free configuration. A change to either side of the
+/// echo path requires a fresh engine. There is no sample or transcript.
 struct VoiceRouteKey:Equatable,Sendable {
     let input:UInt32
     let uid:String
@@ -267,72 +350,104 @@ struct VoiceRouteKey:Equatable,Sendable {
     }
 }
 final class StoppedInputSlot<Value>: @unchecked Sendable {
-    private var item:(key:VoiceRouteKey,value:Value,expires:ContinuousClock.Instant)?
+    private var item:(key:VoiceRouteKey,value:Value,expires:ContinuousClock.Instant?)?
     private let lifetime:Duration
     init(lifetime:Duration = .seconds(90)) { self.lifetime=lifetime }
     func contains(_ route:VoiceRouteKey,at now:ContinuousClock.Instant = .now)->Bool {
         lock.withLock {
             guard let item else {return false}
-            return item.key==route && item.expires>now
+            return item.key==route && (item.expires.map{$0>now} ?? true)
         }
     }
     private let lock=NSLock()
-    func put(_ value:Value,for key:VoiceRouteKey,at now:ContinuousClock.Instant = .now) {
-        lock.withLock {item=(key,value,now.advanced(by:lifetime))}
+    func put(_ value:Value,for key:VoiceRouteKey,untilSleep:Bool=false,at now:ContinuousClock.Instant = .now) {
+        lock.withLock {item=(key,value,untilSleep ? nil : now.advanced(by:lifetime))}
+    }
+    // Drop a stale route on the setup lane. Destroying a voice-processing
+    // unit can take time, so release the old value outside the mutex.
+    func needsPreparation(for key:VoiceRouteKey,at now:ContinuousClock.Instant = .now)->Bool {
+        var stale:Value?
+        defer {withExtendedLifetime(stale) {}}
+        return lock.withLock {
+            if let item,item.key==key,item.expires.map({$0>now}) ?? true {return false}
+            stale=item?.value
+            item=nil
+            return true
+        }
+    }
+    // A late preparation must never replace a returned, tested engine or
+    // repopulate the cache after a sleep cancellation.
+    @discardableResult func offerPrepared(_ value:Value,for key:VoiceRouteKey) -> Bool {
+        lock.withLock {
+            guard !Task.isCancelled,item==nil else {return false}
+            item=(key,value,nil)
+            return true
+        }
     }
     func take(_ route:VoiceRouteKey?,at now:ContinuousClock.Instant = .now)->Value? {
         lock.withLock {
             defer {item=nil}
-            guard let item,item.key==route,item.expires>now else {return nil}
+            guard let item,item.key==route,item.expires.map({$0>now}) ?? true else {return nil}
             return item.value
         }
     }
     func expire(at now:ContinuousClock.Instant = .now) {
-        lock.withLock {if let item,item.expires<=now {self.item=nil}}
+        lock.withLock {if let end=item?.expires,end<=now {item=nil}}
     }
 }
 
 /// Tap callbacks access only the locked sample. The owner seals it before
 /// releasing the engine to the audio worker, even when switching devices.
 final class VoiceRecorder: @unchecked Sendable {
-    @MainActor private static let hardware = AudioHardwareLane()
+    @MainActor private static let hardware=AudioHardwareLane()
+    @MainActor private static var preparation:Task<Void,Error>?
     static let standbyTime:Duration = .seconds(15*60)
     private static let stopped=StoppedInputSlot<AVAudioEngine>(lifetime:standbyTime)
-    @MainActor private static var preparing=false
     @MainActor private static var opening=0
     @MainActor private static weak var activeRecorder:VoiceRecorder?
-    @MainActor static func prepareStoppedInput() {
-        guard !preparing,opening==0,activeRecorder?.sample==nil,
+    @MainActor static func prepareStoppedInput(allowDirect:Bool) {
+        // Voice processing creates an aggregate system device. Even an unused
+        // graph can change the format of an input opening on a different queue.
+        guard !allowDirect,preparation==nil,opening==0,activeRecorder?.sample==nil,
               AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return}
-        preparing=true
         let uid=UserDefaults.standard.string(forKey:MicrophoneRoute.preference) ?? ""
         let job=hardware.run {
             let target=MicrophoneRoute.preferred(uid)
             // Never touch an external headset's Bluetooth routing ahead of a request.
             guard target.id != 0,target.builtIn,uid.isEmpty || target.uid==uid else {return}
             let key=VoiceRouteKey.current(target)
-            guard !stopped.contains(key),AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return}
-            _=stopped.take(nil)
+            try Task.checkCancellation()
+            guard stopped.needsPreparation(for:key),AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return}
+            try Task.checkCancellation()
             let setup=VoiceRecorder(engine:AVAudioEngine())
-            try setup.configureEcho(target)
+            try setup.configureEcho(target,trace:false)
             guard !setup.engine.isRunning,setup.engine.inputNode.isVoiceProcessingEnabled,
                   AVCaptureDevice.authorizationStatus(for:.audio) == .authorized,
+                  (UserDefaults.standard.string(forKey:MicrophoneRoute.preference) ?? "")==uid,
                   key==VoiceRouteKey.current(target) else {return}
-            park(setup.engine,for:key)
+            stopped.offerPrepared(setup.engine,for:key)
         }
-        Task { _=await job.result; preparing=false }
+        preparation=job
+        Task {
+            _=await job.result
+            if preparation==job {preparation=nil}
+        }
     }
-    private static func park(_ engine:AVAudioEngine,for key:VoiceRouteKey) {
-        stopped.put(engine,for:key)
+    private static func park(_ engine:AVAudioEngine,for key:VoiceRouteKey,builtIn:Bool) {
+        stopped.put(engine,for:key,untilSleep:builtIn)
+        guard !builtIn else {return}
         Task { @MainActor in
             try? await Task.sleep(for:standbyTime)
             _ = hardware.run {stopped.expire()}
         }
     }
-    private var engine:AVAudioEngine
+    private lazy var engine=AVAudioEngine()
+    private var directInput:DirectMicrophone?
     private var configured:VoiceRouteKey?
-    private init(engine:AVAudioEngine) {self.engine=engine}
+    private init(engine:AVAudioEngine?=nil) {if let engine {self.engine=engine}}
     @MainActor static func discardStoppedEngine() {
+        preparation?.cancel()
+        preparation=nil
         _ = hardware.run { _ = stopped.take(nil) }
     }
     private(set) var inputTitle = "Default microphone"
@@ -341,17 +456,32 @@ final class VoiceRecorder: @unchecked Sendable {
     var level: Double { sample?.level ?? 0 }
     var liveSample: VoiceSample? { sample }
     private(set) var echoEnabled = false
-    @MainActor static func open(live:Bool,preferred:String,reconnecting:Bool=false) async throws -> VoiceRecorder {
+    private var builtIn=false
+
+    enum StartMode:Equatable {
+        case reuse, echo, direct
+        static func choose(live:Bool,prepared:Bool,builtIn:Bool,allowDirect:Bool)->Self {
+            if !live {return .direct}
+            if prepared {return .reuse}
+            return builtIn && allowDirect ? .direct : .echo
+        }
+    }
+    @MainActor static func open(live:Bool,preferred:String,reconnecting:Bool=false,
+                                allowDirect:Bool=false) async throws -> VoiceRecorder {
         opening+=1
         defer {opening-=1}
+        try Task.checkCancellation()
         let worker = hardware.run {
+            if live {MicTrace.shared.event("input_dequeued")}
             let target = live ? MicrophoneRoute.preferred(preferred) : MicrophoneRoute(MicrophoneRoute.defaultID)
             if reconnecting && target.uid != preferred {throw ComposerFailure.paused}
             if live {MicTrace.shared.event("input_selected")}
             let route = live ? VoiceRouteKey.current(target) : nil
-            let parked=stopped.take(reconnecting ? nil:route)
-            let recorder = VoiceRecorder(engine:parked ?? AVAudioEngine())
-            if parked != nil {
+            let parked=live ? stopped.take(reconnecting ? nil:route) : nil
+            let mode=StartMode.choose(live:live,prepared:parked != nil,builtIn:target.builtIn,allowDirect:allowDirect)
+            let recorder = VoiceRecorder(engine:parked)
+            recorder.builtIn=target.builtIn
+            if mode == .reuse {
                 do {
                     try Task.checkCancellation()
                     guard !recorder.engine.isRunning else {throw ComposerFailure.paused}
@@ -368,10 +498,10 @@ final class VoiceRecorder: @unchecked Sendable {
                     try Task.checkCancellation()
                     MicTrace.shared.event("input_rebuild")
                     recorder.engine=AVAudioEngine()
-                    try recorder.start(live:true,target:target)
+                    try recorder.start(live:true,target:target,direct:target.builtIn && allowDirect)
                 }
             } else {
-                try recorder.start(live:live,target:target)
+                try recorder.start(live:live,target:target,direct:mode == .direct)
             }
             if recorder.echoEnabled {recorder.configured=route}
             if reconnecting && recorder.selectedDevice != preferred {
@@ -401,15 +531,15 @@ final class VoiceRecorder: @unchecked Sendable {
     }
     // This configures only the stopped audio graph. No tap or buffer
     // exists until the user asks to listen and open() calls beginCapture.
-    private func configureEcho(_ target:MicrophoneRoute) throws {
+    private func configureEcho(_ target:MicrophoneRoute,trace:Bool=true) throws {
         guard target.id != 0 else {throw ComposerFailure.paused}
         let node = engine.inputNode
-        MicTrace.shared.event("input_node_ready")
+        if trace {MicTrace.shared.event("input_node_ready")}
         if target.id != MicrophoneRoute.defaultID {try choose(target)}
-        MicTrace.shared.event("input_bound")
+        if trace {MicTrace.shared.event("input_bound")}
         try Task.checkCancellation()
         try node.setVoiceProcessingEnabled(true)
-        MicTrace.shared.event("processing_ready")
+        if trace {MicTrace.shared.event("processing_ready")}
         try Task.checkCancellation()
         if target.id != MicrophoneRoute.defaultID && MicrophoneRoute.active(node,requested:target).id != target.id {
             try choose(target)
@@ -423,9 +553,20 @@ final class VoiceRecorder: @unchecked Sendable {
             node.voiceProcessingOtherAudioDuckingConfiguration = duck
         }
     }
-    private func start(live:Bool,target:MicrophoneRoute) throws {
+    private func start(live:Bool,target:MicrophoneRoute,direct:Bool) throws {
         try Task.checkCancellation()
-        if live {
+        if live && direct {
+            MicTrace.shared.event("input_direct_start")
+            let input=DirectMicrophone()
+            let clip=VoiceSample(rate:DirectMicrophone.rate)
+            try input.start(clip,target:target)
+            directInput=input
+            sample=clip
+            inputTitle=target.title
+            selectedDevice=target.uid
+            MicTrace.shared.route(target.id,category:target.type,hz:Int(DirectMicrophone.rate),channels:1,echo:false,muted:false)
+            return
+        } else if live {
             do {
                 try configureEcho(target)
                 try beginCapture(live:true,target:target)
@@ -447,8 +588,17 @@ final class VoiceRecorder: @unchecked Sendable {
               format.commonFormat == .pcmFormatFloat32, !format.isInterleaved else { throw ComposerFailure.paused }
         try Task.checkCancellation()
         let clip = VoiceSample(rate: UInt32(format.sampleRate),processed:input.isVoiceProcessingEnabled)
-        input.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.receiver(clip))
+        // Let the engine pick its current native format. Pinning a stale
+        // format across a route change raises an Objective-C exception.
+        input.installTap(onBus:0,bufferSize:1024,format:nil,block:Self.receiver(clip))
+        let actual=input.outputFormat(forBus:0)
+        guard actual.sampleRate==format.sampleRate,actual.channelCount>0,
+              actual.commonFormat == .pcmFormatFloat32,!actual.isInterleaved else {
+            input.removeTap(onBus:0)
+            throw ComposerFailure.paused
+        }
         sample = clip
+        if live {MicTrace.shared.event("input_starting")}
         do {try engine.start()} catch {abortStart();throw error}
         if live {
             let route = MicrophoneRoute.active(input,requested:target)
@@ -468,6 +618,11 @@ final class VoiceRecorder: @unchecked Sendable {
         { buffer, _ in sample.append(buffer) }
     }
     private func stopHardware() {
+        if let directInput {
+            directInput.stop()
+            self.directInput=nil
+            return
+        }
         engine.stop()
         engine.inputNode.removeTap(onBus:0)
     }
@@ -487,7 +642,7 @@ final class VoiceRecorder: @unchecked Sendable {
             guard let key,!engine.isRunning,
                   AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {return}
             engine.reset()
-            Self.park(engine,for:key)
+            Self.park(engine,for:key,builtIn:builtIn)
         }
         return keep ? clip.wav() : nil
     }

@@ -924,7 +924,89 @@ import AssistantControl
             #expect(session.queuedSpeech == ["Cloudy, click the blue button","Click Save","Cloudy click on the first link"])
         }
     }
-    @Test func preparedInputSurvivesATypicalBreakAndExpiresWithoutMovingTheDeadline() {
+    @Test func preferEchoButAllowLocalSilentBuiltInToStartImmediately() {
+        typealias Mode=VoiceRecorder.StartMode
+        for clip in [true,false] {
+            for hosted in [true,false] {
+                for spoken in [true,false] {
+                    let fast=ComposerSession.permitsDirectStart(clip:clip,hosted:hosted,spokenReplies:spoken)
+                    #expect(fast == (!clip && !hosted && !spoken))
+                    #expect(Mode.choose(live:true,prepared:true,builtIn:true,allowDirect:fast) == .reuse)
+                    #expect(Mode.choose(live:true,prepared:false,builtIn:false,allowDirect:fast) == .echo)
+                    #expect(Mode.choose(live:true,prepared:false,builtIn:true,allowDirect:fast) == (fast ? .direct : .echo))
+                }
+            }
+        }
+        #expect(Mode.choose(live:false,prepared:true,builtIn:true,allowDirect:false) == .direct)
+    }
+
+    @Test func builtInEchoSurvivesLongIdleUntilSleepOrRouteChange() {
+        let slot=StoppedInputSlot<Int>(lifetime:VoiceRecorder.standbyTime)
+        let key=VoiceRouteKey(input:8,uid:"fixture",systemInput:8,output:2)
+        let newOutput=VoiceRouteKey(input:8,uid:"fixture",systemInput:8,output:4)
+        let later=ContinuousClock.now.advanced(by:.seconds(2*60*60))
+        #expect(slot.needsPreparation(for:key))
+        #expect(slot.offerPrepared(1,for:key))
+        slot.expire(at:later)
+        #expect(!slot.needsPreparation(for:key,at:later))
+        #expect(slot.take(key,at:later)==1)
+        slot.put(2,for:key,untilSleep:true)
+        #expect(!slot.offerPrepared(3,for:key))
+        #expect(slot.take(key,at:later)==2)
+        slot.put(4,for:key,untilSleep:true)
+        #expect(slot.needsPreparation(for:newOutput))
+        #expect(slot.offerPrepared(5,for:newOutput))
+        #expect(slot.take(nil)==nil)
+        #expect(slot.take(newOutput)==nil)
+    }
+
+    @Test func directInputDeliversFreshMonoFramesWithoutLeakingPastStop() throws {
+        let mic=VoiceSample(rate:16000)
+        let frame=Array(repeating:Float(0.25),count:320)
+        func push() {frame.withUnsafeBufferPointer {mic.appendMono($0.baseAddress!,frames:$0.count)}}
+        push()
+        #expect(mic.beginListening()==20)
+        #expect(mic.nextBlock()==nil)
+        push()
+        let packet=try #require(mic.nextBlock())
+        #expect(packet.0.count==640)
+        #expect(packet.1==16000)
+        #expect(VoiceSession.rms(packet.0)>0.24)
+        mic.finishInput(discard:true)
+        push()
+        #expect(mic.nextBlock()==nil)
+        #expect(mic.level==0)
+    }
+
+    @Test func sleepDuringEchoPreparationCannotPublishAStaleEngine() async throws {
+        let lane=AudioHardwareLane(),slot=StoppedInputSlot<Int>()
+        let key=VoiceRouteKey(input:8,uid:"fixture",systemInput:8,output:2)
+        let (events,signal)=AsyncStream<Void>.makeStream()
+        let gate=DispatchSemaphore(value:0)
+        let job=lane.run {
+            signal.finish()
+            _=gate.wait(timeout:.now()+4)
+            return slot.offerPrepared(1,for:key)
+        }
+        for await _ in events {}
+        job.cancel()
+        _=slot.take(nil)
+        gate.signal()
+        let accepted=try await job.value
+        #expect(!accepted)
+        #expect(slot.offerPrepared(2,for:key))
+        #expect(slot.take(key)==2)
+    }
+
+    @Test func startAndStopUseDifferentShortCues() {
+        let start=LocalMedia.chime(starting:true)
+        let stop=LocalMedia.chime(starting:false)
+        #expect(start != stop)
+        #expect(start.count==44+2*3840)
+        #expect(stop.count==start.count)
+    }
+
+    @Test func externalPreparedInputSurvivesATypicalBreakAndExpiresWithoutMovingTheDeadline() {
         let slot=StoppedInputSlot<Int>(lifetime:VoiceRecorder.standbyTime)
         let now=ContinuousClock.now
         let key=VoiceRouteKey(input:8,uid:"fixture",systemInput:8,output:2)
