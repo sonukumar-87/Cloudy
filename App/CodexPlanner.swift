@@ -701,10 +701,19 @@ struct CodexPipe {
     }
 
     mutating func line() -> Data? {
-        guard let end = buffer[(buffer.startIndex + scanned)...].firstIndex(of:10) else {
+        guard scanned < buffer.count else {return nil}
+        // Image echoes can span megabytes. Search only newly read bytes,
+        // then translate the byte offset back to the current Data slice.
+        let offset: Int? = buffer.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress,
+                  let lf = memchr(base.advanced(by:scanned), 10, bytes.count - scanned) else {return nil}
+            return base.distance(to: UnsafeRawPointer(lf))
+        }
+        guard let offset else {
             scanned = buffer.count
             return nil
         }
+        let end = buffer.startIndex + offset
         let line = buffer[..<end]
         buffer = buffer[(end + 1)...]
         if buffer.isEmpty {buffer = Data()}

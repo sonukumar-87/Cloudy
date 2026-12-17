@@ -662,6 +662,37 @@ import AssistantCore
         #expect(made == 3)
     }
 
+    @Test func pipeFindsLFInSlicedAndCompactedFragments() throws {
+        let pipe = Pipe()
+        defer { try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close() }
+        let reader = pipe.fileHandleForReading.fileDescriptor
+        var wire = CodexPipe()
+        func append(_ bytes: Data) throws {
+            let target = wire.buffer.count + bytes.count
+            try pipe.fileHandleForWriting.write(contentsOf:bytes)
+            while wire.buffer.count < target {
+                try #require(try wire.read(from:reader,limit:1024) == true)
+            }
+        }
+
+        #expect(wire.line() == nil)
+        let prefix = Data(repeating:65,count:127)
+        try append(prefix + Data("\n\ncafé".utf8))
+        #expect(wire.line() == prefix)
+        #expect(wire.line() == Data())
+        #expect(wire.buffer.startIndex > 0)
+        #expect(wire.line() == nil)
+        #expect(wire.line() == nil)
+        try append(Data("\r\nnext".utf8))
+        #expect(wire.line() == Data("café\r".utf8))
+        #expect(wire.line() == nil)
+        wire.compact()
+        try append(Data("\nlast\n".utf8))
+        #expect(wire.line() == Data("next".utf8))
+        #expect(wire.line() == Data("last".utf8))
+        #expect(wire.line() == nil && wire.buffer.isEmpty)
+    }
+
     @Test @concurrent nonisolated func nonblockingPipeCarriesFragmentedLinesAndBackpressureWithoutNetwork() async throws {
         let pipe = Pipe()
         defer { try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close() }
