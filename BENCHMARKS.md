@@ -1,5 +1,11 @@
 # Cloudy benchmarks
 
+## Extra hour · 18 December 2026
+
+![Same tasks, two planners](benchmarks/hour-2/results.png)
+
+[How the 20 tasks, continuous control run and separate retests were scored](benchmarks/hour-2/README.md). The development fixes came after Preview 3. The original comparisons include failed attempts.
+
 ## Preview 3 · 18 December 2026
 
 [Read the 90-minute report and check the raw results](benchmarks/preview-3/README.md) · [Settings and timings](docs/cloudy-setup.png) · [Changes in this release](CHANGELOG.md)

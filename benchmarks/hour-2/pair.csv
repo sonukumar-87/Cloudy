@@ -1,0 +1,41 @@
+run,id,surface,path,calls,images,reasoning,first_ms,total_ms,inference_ms,outcome,balanced,state_ok,pass
+terra,warehouse,Intake,WindowAgent,0,0,,8.68,91.443,0,done,1,1,1
+terra,reminder,Notes,AgentLoop,2,2,low,4434.169,6588.817,6570.224,done,1,1,1
+terra,calendar,Sample data,WindowAgent,1,1,low,,2570.659,2557.802,answer,1,1,1
+terra,single-zoom,Safari,AgentLoop,2,2,low,4094.227,6135.507,6121.216,done,1,1,1
+terra,emphasis,TextEdit,AgentLoop,2,2,low,1780.705,3935.635,3919.462,done,1,1,1
+terra,unicode,Intake,WindowAgent,0,0,,7.78,96.927,0,done,1,1,1
+terra,duplicate-time,Sample data,WindowAgent,1,1,low,,4564.883,4556.648,answer,1,1,1
+terra,two-spaces,Notes,AgentLoop,2,2,low,3906.267,6149.394,6132.194,done,1,1,1
+terra,underlining,TextEdit,AgentLoop,2,2,low,2091.113,4133.438,4121.921,done,1,1,1
+terra,budget,Sample data,WindowAgent,1,1,low,,4423.811,4417.38,answer,1,1,1
+terra,formula-text,Intake,WindowAgent,0,0,,11.293,92.1,0,done,1,1,1
+terra,selection-replace,TextEdit,AgentLoop,2,2,low,3999.963,6075.27,6063.187,done,1,1,1
+terra,inventory,Sample data,WindowAgent,1,1,low,,2595.979,2588.63,answer,1,1,1
+terra,paired-styles,TextEdit,AgentLoop,3,3,low,3796.081,7614.569,7596.791,done,1,1,1
+terra,emoji,Notes,AgentLoop,2,2,low,1980.424,4173.723,4157.517,done,1,1,1
+terra,disambiguate,Intake,WindowAgent,0,0,,7.445,89.145,0,done,1,1,1
+terra,split,Sample data,WindowAgent,1,1,low,,3968.085,3961.758,answer,1,1,1
+terra,zoom-return,Safari,AgentLoop,2,2,low,4094.856,6950.423,6898.335,done,1,1,1
+terra,hindi,Notes,AgentLoop,2,2,low,2726.612,5017.688,4980.35,done,1,1,1
+terra,night-shift,Sample data,WindowAgent,1,1,low,,4119.748,4105.115,answer,1,1,1
+qwen,warehouse,Intake,WindowAgent,0,0,0,13.437,98.086,0,done,1,1,1
+qwen,reminder,Notes,AgentLoop,2,2,0,,2427.271,2390.276,blocked,1,0,0
+qwen,calendar,Sample data,WindowAgent,1,1,1,,5631.16,5607.077,answer,1,1,1
+qwen,single-zoom,Safari,AgentLoop,2,2,0,,1278.531,1255.773,threw,1,0,0
+qwen,emphasis,TextEdit,AgentLoop,2,2,0,,1791.502,1779.472,threw,1,0,0
+qwen,unicode,Intake,WindowAgent,0,0,0,11.388,119.939,0,done,1,1,1
+qwen,duplicate-time,Sample data,WindowAgent,1,1,1,,6135.788,6126.583,answer,1,1,1
+qwen,two-spaces,Notes,AgentLoop,1,1,0,,1678.43,1666.257,answer,1,0,0
+qwen,underlining,TextEdit,AgentLoop,2,2,0,,1180.408,1163.709,threw,1,0,0
+qwen,budget,Sample data,WindowAgent,1,1,1,,21173.336,21162.429,answer,1,1,1
+qwen,formula-text,Intake,WindowAgent,0,0,0,9.856,90.726,0,done,1,1,1
+qwen,selection-replace,TextEdit,AgentLoop,1,1,0,,882.583,866.331,blocked,1,0,0
+qwen,inventory,Sample data,WindowAgent,1,1,1,,6086.426,6076.572,answer,1,1,1
+qwen,paired-styles,TextEdit,AgentLoop,2,2,0,,1680.822,1665.365,threw,1,0,0
+qwen,emoji,Notes,AgentLoop,2,2,0,,1344.331,1324.21,blocked,1,0,0
+qwen,disambiguate,Intake,WindowAgent,0,0,0,12.177,95.941,0,done,1,1,1
+qwen,split,Sample data,WindowAgent,1,1,0,,787.487,774.596,blocked,1,1,0
+qwen,zoom-return,Safari,AgentLoop,2,2,0,,1631.884,1612.41,threw,1,0,0
+qwen,hindi,Notes,AgentLoop,2,2,0,,1798.598,1719.386,blocked,1,0,0
+qwen,night-shift,Sample data,WindowAgent,1,1,0,,1746.86,1728.709,blocked,1,1,0

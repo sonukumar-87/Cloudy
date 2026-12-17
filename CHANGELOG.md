@@ -1,5 +1,34 @@
 # Cloudy releases
 
+## Unreleased · 18 December 2026
+
+The following changes are in development. The Preview 3 download below is unchanged.
+
+### Typing and formatting
+
+* Preserve repeated spaces, case, accents and the original Unicode spelling when the local model copies a literal. A partial answer after a second colon or the second “with” no longer counts as the whole replacement.
+* Match a named source word to the actual selection. Check that the editor, selection and text still match immediately before editing.
+* Verify the new text and caret before reporting success. A stale observation retries the read without granting permission to type again.
+* Read the selected range’s font traits and underline state. Skip styles already present and check the same range after each change. Stop on missing proof.
+* Rebind the menu between bold and italic so a menu reorder cannot redirect the second action.
+
+### Windows, zoom and questions
+
+* Match an echoed menu title to the current numbered command. Reject stale or mismatched titles.
+* Distinguish a single zoom step from a repeat. Check that the requested direction matches the live menu and give the local verifier the earlier percentage when it is unambiguous.
+* Recognize a question after an introductory sentence. A question alone cannot authorize a button press, scroll or field change.
+* Skip a write already reflected in the same field. Reject a second delivery or a renamed field as evidence of the original operation.
+* Require evidence before calling a requested edit complete. The four background cases that first failed now pass alongside the other 100 checks.
+
+### Test results and remaining problems
+
+![Matched tasks and follow-up checks](benchmarks/hour-2/results.png)
+
+* The additional hour lasted 60 minutes and 2.757 seconds. Cloudy passed 864 of 892 control checks including scripted operations. The same six unavailable-planner requests and one unverified calculator press missed at each checkpoint.
+* With the original test build, Terra completed 20 of 20 tasks and local Qwen completed 8. Four field edits per setup bypassed inference. The two later edit sets passed 16 of 16 each with better editor feedback. They were different tests.
+* Qwen still missed a travel-cost split and an overnight shift. The text-only run included an incomplete response after 33 seconds. Check calculations before relying on them.
+* The non-speech run had 1,209 passes and one skipped still-image check. All 58 speech tests passed with prerecorded clips in isolation after a sandboxed attempt reported 18 issues. All 22 MCP checks passed.
+
 ## [0.1.0 Preview 3](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.3) · 18 December 2026
 
 ### Microphone and long requests
@@ -24,7 +53,9 @@
 
 ### Evidence and limits
 
-[90-minute run and raw tables](benchmarks/preview-3/README.md) · [Settings graphic](docs/cloudy-setup.png) · [Setup](docs/local-setup.md)
+![Preview 3 settings and timings](docs/cloudy-setup.png)
+
+The continuous run lasted 90 minutes and 11 seconds. On one M4 Pro, Cloudy completed 205 rounds without restarting and answered 351 of 410 repeated questions correctly. Eight questions were reused. Hosted tests ran separately.
 
 * The regression run passed 1,244 checks. One check requiring a user-selected still was skipped. All 22 MCP adapter and group checks passed.
 * First microphone packets arrived after 1.497, 0.572 and 0.361 s on one M4 Pro Mac. Repeated speech tests used public recordings. Real voice-to-action latency remains unmeasured.
