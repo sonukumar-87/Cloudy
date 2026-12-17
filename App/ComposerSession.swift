@@ -32,6 +32,16 @@ import Observation
     private(set) var pageIndex = 0
     private(set) var pages:[String] = []
     private(set) var drawing = false
+    private var pausedDrawing:UUID?
+    // Rendering is the only effect of a drawing. Hold the current result
+    // until Resume instead of billing for a second generation.
+    private func waitForDrawing(_ id:UUID) async throws {
+        while generation==id,pausedDrawing==id {
+            try await Task.sleep(for:.milliseconds(50))
+        }
+        try Task.checkCancellation()
+        guard generation==id else {throw CancellationError()}
+    }
     var showingOutput:Bool { onScreen || (display != nil && !actionSummary.isEmpty && !busy) }
     func removeInk() {
         displayInk.hide()
@@ -807,6 +817,10 @@ import Observation
     /// A lifecycle command is never a new desktop request. A manual task in
     /// Settings must be pinned before the main bar can speak for its owner.
     private func resumeSpokenTask(_ store:SettingsStore) {
+        if drawing,mode == .acting {
+            if pausedDrawing==generation {pausedDrawing=nil;notice="Drawing";signalControl("Resuming")}
+            return
+        }
         if findingWindow==generation {windowPaused=false;signalControl("Resuming");return}
         if pausedRequest != nil {resumeControl(store);return}
         if agentActive || mode == .acting || handoff != nil {return}
@@ -896,6 +910,12 @@ import Observation
         case .clear:cancelCurrent(store,clear:true);return
         case .cancel:cancelSpokenTask(instruction,store:store);return
         case .pause:
+            if drawing,mode == .acting {
+                pausedDrawing=generation
+                notice="Drawing paused · say Resume or Cancel"
+                signalControl("Paused")
+                return
+            }
             if findingWindow==generation {windowPaused=true;signalControl("Paused");return}
             if !agentActive,pausedRequest==nil,let job=hub?.controlledTask {job.setPaused(true);signalControl("Paused");return}
             if agentActive {pauseControl(reason:"Paused",source:.voice)}
@@ -2442,7 +2462,12 @@ import Observation
         case .window(let turn):
             _=continueWindow(turn,store:store,repeatLast:true)
         case .foreground(let turn):
-            guard savedProgress==nil,matches(turn,store:store) else {requestTarget(store);return}
+            guard savedProgress==nil else {requestTarget(store);return}
+            let valid:Bool
+            if case .drawing = turn.action {
+                valid = matchesDrawing(turn,store:store)
+            } else {valid = matches(turn,store:store)}
+            guard valid else {requestTarget(store);return}
             switch turn.action {
             case .instant(let command):
                 draft=turn.goal
@@ -2451,7 +2476,6 @@ import Observation
                 if !pendingQuestion,unresolvedGoal==nil {draft=turn.goal}
                 startAgent(store,start:start,repeating:turn)
             case .drawing(let scene):
-                guard display != nil,store.enabled("localFast") else {requestTarget(store);return}
                 draft=turn.goal
                 drawBasic(scene,store:store,target:turn.target)
             }
@@ -2761,9 +2785,13 @@ import Observation
             instant(quick,store:preferences,start:start)
             return
         }
-        if preferences.enabled("localFast") && autoAsk && savedProgress == nil,display != nil,
-           let intent=InkIntent.parse(draft),case let .basic(shape,color)=intent {
-            drawBasic(.basic(shape,color),store:preferences,target:recipient())
+        if case .foreground(let turn)? = prior,case .drawing(let scene) = turn.action,
+           InkIntent.addsToDrawing(draft),matchesDrawing(turn,store:preferences) {
+            generateDrawing(solid:false,store:preferences,base:scene,previous:turn)
+            return
+        }
+        if mayDrawStandalone(preferences),let intent=InkIntent.standalone(draft) {
+            localDrawing(intent,preferences:preferences)
             return
         }
         if preferences.enabled("localFast") && !autoAsk && savedProgress?.interruptedContext == nil {
@@ -2778,16 +2806,7 @@ import Observation
                     draft = ""; clearTray(); cue(.done)
                     resumeConversation(preferences)
                     return
-                case let .basic(shape,color):
-                    draft = ""; notice = ""; timing = ""
-                    let drawingID=UUID()
-                    activity.begin(drawingID,.drawing)
-                    paint(.basic(shape,color),preferences:preferences)
-                    activity.finish(drawingID,.finished)
-                    cue(.done)
-                    resumeConversation(preferences)
-                    return
-                case .face,.cube:
+                case .face:
                     localDrawing(intent,preferences:preferences)
                     return
                 case let .words(words):
@@ -3110,22 +3129,154 @@ import Observation
         }
     }
 
-    private func drawBasic(_ scene:InkScene,store preferences:SettingsStore,target:Recipient?) {
+    private func mayDrawStandalone(_ store:SettingsStore)->Bool {
+        store.value("workMode") == "Foreground" && hub?.pinned == nil &&
+        (hub == nil || hub?.owner == store.profile) && savedProgress == nil &&
+        !pendingQuestion && unresolvedGoal == nil
+    }
+
+    // Display ink never targets an app control. Bind repeats to the front
+    // process without asking Accessibility for a window or a focused element.
+    private func drawingRecipient()->Recipient? {
+        if injectedWorld != nil {return recipient()}
+        guard let pid=hub?.foregroundPID(),pid>0 else {return nil}
+        return .runner(pid)
+    }
+
+    private func drawBasic(_ scene:InkScene,store preferences:SettingsStore,target:Recipient?,generated:UUID?=nil) {
         let request=draft
-        draft="";notice="";timing=""
-        let drawingID=UUID()
-        activity.begin(drawingID,.drawing)
+        let drawingID=generated ?? UUID(),calls=generated == nil ? 0:1
+        if generated == nil {activity.begin(drawingID,.drawing)}
+        draft="";notice="";timing="";connectionIssue=nil
+        drawing=false
+        mode = .draft
         paint(scene,preferences:preferences)
-        activity.finish(drawingID,.finished)
+        activity.finish(drawingID,.finished,calls:calls)
         pendingQuestion=false
         unresolvedGoal=nil
-        onTaskEnd(true,0,0)
-        cue(.done)
-        lastSpokenRequest=request
-        rememberForeground(request,.drawing(scene),from:target,store:preferences)
+        if voiceTask {lastSpokenRequest=request}
+        if let target {
+            lastRequest = .foreground(ForegroundTurn(goal:request,action:.drawing(scene),target:target,
+                context:hub?.route.context ?? preferences.profile,finished:conversationNow()))
+        }
         remember(request,"Drawn on screen")
+        onTaskEnd(true,0,calls)
+        cue(.done)
+        relayout()
         resumeConversation(preferences)
     }
+
+    private func matchesDrawing(_ turn:ForegroundTurn,store:SettingsStore)->Bool {
+        mayDrawStandalone(store) && turn.context == (hub?.route.context ?? store.profile) &&
+        turn.finished.duration(to:conversationNow()) < Self.followUpPeriod && turn.target == drawingRecipient()
+    }
+
+    private func generateDrawing(solid:Bool,store:SettingsStore,base:InkScene?=nil,previous:ForegroundTurn?=nil) {
+        let id=UUID(),request=draft,profile=store.profile,owner=hub,route=hub?.route
+        let injected=injectedWorld != nil,target=drawingRecipient(),screen=display
+        generation=id
+        activity.begin(id,.drawing)
+        timeTask(id,store)
+        if let base {paint(base,preferences:store)}
+        drawing=true
+        expanded=false
+        notice="Drawing";answer="";timing="";connectionIssue=nil
+        mode = .acting
+        cue(.working)
+        relayout()
+        work=Task { [weak self] in
+            guard let self,generation==id,!Task.isCancelled else {return}
+            var calls=0
+            do {
+                @MainActor func checkScope() throws {
+                    try Task.checkCancellation()
+                    if let previous,!self.matchesDrawing(previous,store:store) {throw WindowPlanError.expired}
+                    guard self.generation==id,self.hub===owner,self.display===screen,
+                          store.profile==profile,self.mayDrawStandalone(store),
+                          self.draft==request,owner?.profiles.selectedID==route?.custom?.id,
+                          owner?.profiles.selected==route?.custom,
+                          route?.custom != nil || route == nil || store.value("agent")==route?.model,
+                          injected || self.canRecord() else {throw WindowPlanError.revised}
+                    try route?.checkDispatch()
+                }
+                try await waitForDrawing(id)
+                try checkScope()
+                var prompt=request
+                if let base,let previous {
+                    prompt="""
+                    Existing drawing requested as \(String(reflecting:previous.goal)). Geometry in the same 0...1000 square:
+                    \(base.drawingGeometry)
+                    Return only the additional marks for this edit. The existing marks stay in place.
+                    \(request)
+                    """
+                }
+                let trial=TextTrial(model:route?.model ?? store.value("agent"),text:prompt,
+                    speed:route?.speed ?? store.value("speed"),effort:route?.windowEffort ?? store.reasoning,
+                    drawing:solid ? .solid:.diagram,
+                    agentInstructions:route?.custom == nil ? nil:InkDocument.instructions(solid:solid))
+                // Buffer a single document. No partial text or invalid output
+                // can reach the command parser, a preview or a visual retry.
+                var body=""
+                var oversized=false
+                let collect:Delta = { part,_ in
+                    guard !oversized,body.utf8.count+part.utf8.count <= InkDocument.byteLimit else {
+                        oversized=true
+                        return
+                    }
+                    body+=part
+                }
+                if injected {
+                    calls=1
+                    _=try await respond(route?.context ?? profile,trial,collect)
+                } else if let route,route.custom != nil {
+                    // The adapter owns local vs paid accounting and the
+                    // subscription route. Never fall back to the API.
+                    calls=1
+                    body=try await route.compatible(trial,delta:nil)
+                } else {
+                    guard let route else {throw WindowPlanError.localOnly}
+                    let vault=CredentialVault(profile:route.owner)
+                    let state=await vault.state()
+                    try checkScope()
+                    switch state {
+                    case .empty:throw CredentialIssue.missing
+                    case .locked:throw CredentialIssue.locked
+                    case .unavailable:throw CredentialIssue.unavailable
+                    case .present:break
+                    }
+                    try AgentBudget.shared.reserve()
+                    calls=1
+                    MicTrace.shared.event("model_dispatch")
+                    // One reserved call covers exactly one network attempt.
+                    _=try await vault.trial(trial,allowRetry:false,delta:collect)
+                }
+                try await waitForDrawing(id)
+                try checkScope()
+                guard !oversized else {throw InkDecodingError.malformed}
+                let overlay=try InkDocument.decode(body,solid:solid,standalone:true)
+                let scene=try base?.adding(overlay) ?? overlay
+                cancelTimer()
+                drawBasic(scene,store:store,target:target,generated:id)
+            } catch {
+                guard generation==id,!Task.isCancelled else {return}
+                cancelTimer()
+                drawing=false
+                mode = .draft
+                let limited=(error as? AgentFailure) == .limit
+                if limited {calls=0}
+                activity.finish(id,.failed,calls:calls)
+                releaseFailedDraft(request)
+                if limited {notice="Call limit reached"}
+                else if (error as? WindowPlanError) == .revised {notice="Drawing cancelled because the request or destination changed."}
+                else {notice=(error as? LocalizedError)?.errorDescription ?? "Drawing unavailable."}
+                onTaskEnd(false,0,calls)
+                cue(.error("Drawing unavailable"))
+                relayout()
+                resumeConversation(store)
+            }
+        }
+    }
+
     private func paint(_ scene:InkScene,preferences:SettingsStore) {
         answer = scene.summary
         guard let display,canRecord() else { return }
@@ -3133,6 +3284,21 @@ import Observation
         displayInk.show(scene,on:display,animated:preferences.enabled("motionFX"))
     }
     private func localDrawing(_ intent:InkIntent,preferences:SettingsStore) {
+        if intent != .face {refreshContext(hub?.route.context ?? preferences.profile)}
+        switch intent {
+        case .basic(let shape,let color):
+            drawBasic(.basic(shape,color),store:preferences,target:drawingRecipient())
+            return
+        case .cube:
+            drawBasic(InkScene(marks:SolidInk.cube(),summary:"Wireframe cube",isotropic:true),
+                      store:preferences,target:drawingRecipient())
+            return
+        case .sketch,.solid(false):
+            generateDrawing(solid:intent == .solid(false),store:preferences)
+            return
+        case .face:break
+        default:return
+        }
         let id = UUID(), text = draft
         generation = id
         notice = "Drawing"; answer = ""; timing = ""; drawing = true
@@ -3143,14 +3309,10 @@ import Observation
         work = Task { [weak self] in
             guard let self,!Task.isCancelled,generation == id else { return }
             do {
-                let scene:InkScene
-                if intent == .cube {
-                    scene = InkScene(marks:SolidInk.cube(),summary:"Wireframe cube",isotropic:true)
-                } else {
-                    let snapshot = try await capture(display)
-                    try Task.checkCancellation()
-                    scene = try await FaceInk.render(text,jpeg:snapshot)
-                }
+                let snapshot = try await capture(display)
+                try Task.checkCancellation()
+                let scene = try await FaceInk.render(text,jpeg:snapshot)
+                try await waitForDrawing(id)
                 guard generation == id,!Task.isCancelled else { return }
                 draft = ""; notice = ""; mode = .draft; drawing = false
                 paint(scene,preferences:preferences)

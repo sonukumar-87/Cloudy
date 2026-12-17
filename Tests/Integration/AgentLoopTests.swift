@@ -896,7 +896,7 @@ final class PlannerMemoryDefaults: UserDefaults {
     @Test func defaultTypedAndVoiceNonLocalRequestsAlwaysObserve() async {
         await usingStore { store in
             #expect(!store.enabled("localFast"))
-            for source in ["open webcam and label the view","draw a star","open Chrome and switch to my River profile",
+            for source in ["open webcam and label the view","draw a star next to the selected text","open Chrome and switch to my River profile",
                            "Open Chrome and search NASA satellite photos then explain the first photo","Read the next page"] {
                 for voice in [false,true] {
                     let world = SimulatedDesktop()
