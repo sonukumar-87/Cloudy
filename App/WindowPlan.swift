@@ -66,6 +66,15 @@ struct WindowReadback: Sendable {
     var checked=Set<String>()
     var windowBounds:CGRect?
 
+    // Compare the full typed value on this snapshot's recipient. A previously
+    // written string, a row number from another view or rendered text can’t
+    // establish that a proposed write would be redundant.
+    func alreadySet(_ action:WindowOperation) -> Bool {
+        guard case .set(let row,let value)=action,let field=controls[row],
+              field.role=="AXTextField" || field.role=="AXTextArea" else {return false}
+        return field.value==value
+    }
+
     // Only an independently verified shortcut can dispense with a fresh
     // menu checkmark. Acknowledgement alone never proves its effect.
     func canVerifyWithoutMenu(_ actions:[WindowOperation],verifiedMenu:Int?) -> Bool {
@@ -91,16 +100,17 @@ struct WindowReadback: Sendable {
             let after=next.controls.values.first { $0.id==before.id && $0.role==before.role }
             switch action {
             case .set(_,let value):
+                // An editor can reuse the same AX object for a different
+                // property. Row numbers may change, the property must not.
+                guard let after,after.label==before.label else {return false}
                 if let literalField {
-                    // An editor can reuse the same AX object for a different
-                    // property. Preserve its label as well as its identity.
                     let original=literalField.candidates(in:self)
                     guard complete,next.complete,before.value=="",value==literalField.value,
                           original.count==1,original[index] != nil,
-                          after?.label==before.label,literalField.candidates(in:next).count==1 else {return false}
+                          literalField.candidates(in:next).count==1 else {return false}
                 }
                 return (before.role=="AXTextField" || before.role=="AXTextArea") &&
-                    before.value != nil && before.value != value && after?.value==value
+                    before.value != nil && before.value != value && after.value==value
             case .scroll(_,let down):
                 guard before.role=="AXScrollBar",let old=before.number,let new=after?.number else {return false}
                 return down ? new>old : new<old
@@ -299,9 +309,13 @@ struct WindowSample: Sendable {
 
 enum WindowPlanError: LocalizedError, Equatable {
     case timeout, capacity
+    case alreadySet, unconfirmedEdit, readOnly
     case invalid, expired, inUse, limit, noChange, unknown, missing, localOnly, foregroundVision, unsupported, revised
     var errorDescription:String? {
         switch self {
+        case .alreadySet: "That field already has this value. I didn’t write it again."
+        case .unconfirmedEdit: "I couldn’t verify the requested value in the original field."
+        case .readOnly: "I stopped because the proposed action would change the window while answering a question."
         case .revised: "Task updated. Checking the window again."
         case .invalid: "I couldn’t read a window action. Check the model or adjust the task."
         case .expired: "This view changed. Observe the window again before acting."
@@ -668,6 +682,9 @@ struct WindowActionReceipt:Encodable,Sendable {
         current=nil
         defer {busy=false}
         try WindowPlan.checkExposure(actions,rows:exposedRows)
+        // Also protect explicit batch clients. Check the complete proposal
+        // before its first dispatch, even if the redundant write is last.
+        guard !mutations.contains(where:prior.sample.readback.alreadySet) else {throw WindowPlanError.alreadySet}
         var result:View?
         var receipts=[String]()
         var delivered=[WindowOperation]()

@@ -51,8 +51,8 @@ import Testing
         _=try rows.publish([filled,node(8,"AXTextArea","CITY",value:"Existing",enabled:false)])
         #expect(!before.confirms(write,in:rows.readback,literalField:edit))
         _=try rows.publish([node(7,"AXTextField","Country",value:"Blue  River")])
-        // Ordinary row-addressed writes still use the existing handle/value rule.
-        #expect(before.confirms(write,in:rows.readback))
+        // A reused editor must not verify an ordinary planner write either.
+        #expect(!before.confirms(write,in:rows.readback))
         #expect(!before.confirms(write,in:rows.readback,literalField:edit))
         _=try rows.publish([node(9,"AXTextField","City",value:"Blue  River")])
         #expect(!before.confirms(write,in:rows.readback,literalField:edit))

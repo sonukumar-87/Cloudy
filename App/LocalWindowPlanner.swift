@@ -10,6 +10,26 @@ struct LocalWindowPlanner {
     private let choices:[String:Choice]
     private let matchingCodes:[String]?
     private let question:Bool
+
+    /// A short description can come before the question, especially in
+    /// speech. Keep commands and quoted document contents out of this test.
+    static func asksForInformation(_ raw:String)->Bool {
+        let quoted=SpeechPhrase.quotedRanges(raw)
+        let plain=quoted.isEmpty ? raw:String(raw.indices.map{quoted.contains($0) ? " ":raw[$0]})
+        let starts:Set<String>=["what","which","where","when","why","who","how","is","are","was","were",
+                                "does","did","read","describe","summarize","summarise","explain","list"]
+        func asks(_ words:[String])->Bool {
+            starts.contains(words.first ?? "") || words.starts(with:["tell","me"]) ||
+                words.starts(with:["do","you"]) || words.starts(with:["can","i"])
+        }
+        let words=SpokenInstruction(plain).body
+        if asks(words) {return true}
+        guard let first=words.first,!["press","click","tap","select","choose","scroll","enter","type",
+            "write","put","fill","set","change","open","switch","turn","go","replace","insert","paste"].contains(first)
+        else {return false}
+        let clauses=plain.split(whereSeparator:{".!?;:".contains($0) || $0.isNewline})
+        return clauses.dropFirst().contains { asks(SpokenInstruction(String($0)).body) }
+    }
     private let fieldReading:String?
     var localThinking:Bool {question && fieldReading == nil}
     private let board:Bool
@@ -346,10 +366,7 @@ struct LocalWindowPlanner {
             (latest.contains("window changed") || latest.hasSuffix(" verified"))
         // Classify the full request before splitting a button sequence. A
         // later "then press" cannot turn a leading read into an action.
-        let words=original.lowercased().split(whereSeparator: {!$0.isLetter})
-        let readOnly=words.first.map {
-            ["what","which","who","where","when","why","how","describe","summarize","explain","read"].contains($0)
-        } == true || original.firstMatch(of:#/(?i)\btell me\b/#) != nil
+        let readOnly=Self.asksForInformation(original)
         question=readOnly
         // Only advance an explicit press sequence on clean press receipts.
         // Never treat a wait, a failed step or a previous goal as a press.

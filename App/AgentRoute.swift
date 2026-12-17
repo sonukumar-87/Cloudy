@@ -84,7 +84,8 @@ import Accelerate
         guard profiles.smartHelper(owner:owner,primary:custom)==entry else {throw AgentFailure.cancelled}
         guard runtime.available else {runtime.prewarm();return nil}
         if let choice {
-            guard choice.kind == .choose,choice.labelsOnly,choice.input.utf8.count<=1536 else {return nil}
+            guard choice.kind == .choose || choice.kind == .editor,
+                  choice.labelsOnly,choice.input.utf8.count<=1536 else {return nil}
             return try await propose(entry,choice.input,instructions:choice.instructions,smart:true)
         }
         guard Self.smallIntent(goal) else {return nil}
@@ -268,6 +269,32 @@ actor LocalWindowIntent {
         return .application(name:name,bundleID:id)
     }
 
+    private static let larger:Set<String>=["enlarge","bigger","larger","magnify","increase","in"]
+    private static let smaller:Set<String>=["shrink","smaller","reduce","decrease","out"]
+
+    /// Opposite directions can have nearly identical embedding scores.
+    /// A unit change is unambiguous only when both the scope and axis are
+    /// explicit. Multiple steps, targets, percentages and corrections stay
+    /// with the planner.
+    static func singlePageStep(_ words:[String])->NativeShortcut? {
+        guard (3...12).contains(words.count),
+              let first=words.first,["zoom","make","enlarge","magnify","shrink","reduce","increase","decrease"].contains(first),
+              let last=words.last,["level","step","increment","notch"].contains(last) else {return nil}
+        var core=words.dropLast()
+        if core.last=="zoom" {core=core.dropLast()}
+        if core.suffix(2).elementsEqual(["a","single"]) {core=core.dropLast(2)}
+        else if core.last=="one" || core.last=="1" {core=core.dropLast()}
+        else {return nil}
+        if core.last=="by" {core=core.dropLast()}
+        let terms=Set(core)
+        let scope:Set<String>=["page","webpage","zoom","magnification"]
+        let joiners:Set<String>=["make","the","this","current","web","browser","of","on","my"]
+        let axis=terms.intersection(larger.union(smaller))
+        guard axis.count==1,!scope.isDisjoint(with:terms),terms.isSubset(of:scope.union(axis).union(joiners)),
+              terms.contains("zoom") || terms.isDisjoint(with:["in","out"]) else {return nil}
+        return axis.isDisjoint(with:larger) ? .zoomOut:.zoomIn
+    }
+
     func propose(_ words:[String], menus:Bool) -> Proposal? {
         guard (2...14).contains(words.count),words.allSatisfy({$0.allSatisfy{$0.isLetter || $0.isNumber || $0=="-"}}),
               Set(words).isDisjoint(with:["no","not","never","dont","without","except","instead","unless",
@@ -288,8 +315,7 @@ actor LocalWindowIntent {
         // scope independently, and never infer an edit from similarity.
         let page:Set<String>=["page","webpage","view","zoom","magnification"]
         let modifiers:Set<String>=["make","the","a","this","current","web","browser","of","on","to","my","it","size"]
-        let bigger:Set<String>=["enlarge","bigger","larger","magnify","increase","in"]
-        let smaller:Set<String>=["shrink","smaller","reduce","decrease","out"]
+        let bigger=Self.larger,smaller=Self.smaller
         let zoom=terms.isSubset(of:page.union(modifiers).union(bigger).union(smaller)) && !terms.isDisjoint(with:page)
         guard lookup || zoom else {return nil}
         prepare()

@@ -1,5 +1,7 @@
 import Foundation
-import ApplicationServices
+import CoreText
+// AXTextAttributedString publishes its constant keys as mutable C globals.
+@preconcurrency import ApplicationServices
 
 /// AX elements never cross the reader's executor. A lease contains only scalar
 /// identity/geometry and a transient, non-reversible identity for this process.
@@ -16,6 +18,48 @@ public struct FocusLease: Equatable, Sendable {
     }
 }
 public struct WindowText:Sendable {
+    /// A trait is known only when every run in the selection agrees.
+    public struct Styles:Equatable,Sendable {
+        public let bold,italic,underline:Bool?
+        public init(bold:Bool?,italic:Bool?,underline:Bool?) {
+            self.bold = bold
+            self.italic = italic
+            self.underline = underline
+        }
+    }
+    /// Exact, transient readback. Never use the shortened display label for edits.
+    public struct Editor:Sendable,Equatable {
+        public let value:String
+        public let selection:NSRange
+        public let styles:Styles?
+        public init?(value:String,selection:NSRange,styles:Styles? = nil) {
+            guard value.utf8.count <= 4096 else {return nil}
+            let count = value.utf16.count
+            guard selection.location >= 0,selection.location <= count,
+                  selection.length >= 0,selection.length <= count - selection.location,
+                  Range(selection,in:value) != nil else {return nil}
+            // Some Foundation versions accept a zero-length NSRange in the
+            // middle of a surrogate pair. Require whole graphemes on both ends.
+            if selection.location != count {
+                var offset=0,start=false,end=false
+                for character in value {
+                    if offset==selection.location {start=true}
+                    if offset==NSMaxRange(selection) {end=true;break}
+                    if offset>NSMaxRange(selection) {return nil}
+                    offset+=character.utf16.count
+                }
+                guard start,end || NSMaxRange(selection)==count else {return nil}
+            }
+            self.value = value
+            self.selection = selection
+            self.styles = styles
+        }
+        // Formatting can change independently of the text and selection.
+        public static func == (lhs:Self,rhs:Self) -> Bool {
+            // Canonically equivalent spellings can have different AX offsets.
+            lhs.selection == rhs.selection && lhs.value.utf8.elementsEqual(rhs.value.utf8)
+        }
+    }
     public struct Node:Sendable {
         public let path:String
         public let role:String
@@ -23,8 +67,10 @@ public struct WindowText:Sendable {
         public let state:String
         public let bounds:CGRect?
         let localID:UInt?
-        public init(path:String,role:String,label:String,state:String,bounds:CGRect?,localID:UInt? = nil) {
+        public let editor:Editor?
+        public init(path:String,role:String,label:String,state:String,bounds:CGRect?,localID:UInt? = nil,editor:Editor? = nil) {
             self.localID = localID
+            self.editor = editor
             self.path = path; self.role = role; self.label = label; self.state = state; self.bounds = bounds
         }
     }
@@ -86,6 +132,64 @@ public struct WindowText:Sendable {
         return diff.isEmpty ? "unchanged" : diff.prefix(64).joined(separator:" ")
     }
 }
+
+extension WindowText.Styles {
+    private static let fontKey = NSAttributedString.Key(kAXFontTextAttribute.takeUnretainedValue() as String)
+    private static let underlineKey = NSAttributedString.Key(kAXUnderlineTextAttribute.takeUnretainedValue() as String)
+    private static let nameKey = kAXFontNameKey.takeUnretainedValue() as String
+    private static let sizeKey = kAXFontSizeKey.takeUnretainedValue() as String
+
+    // Core Text can match a family or display name when the requested face is
+    // missing. Accept only an exact PostScript match with explicit traits.
+    private static func fontTraits(_ attribute:Any?) -> CTFontSymbolicTraits? {
+        guard let font = attribute as? NSDictionary,
+              let name = font[nameKey] as? String,!name.isEmpty,!name.hasPrefix("."),
+              let size = font[sizeKey] as? NSNumber,CFGetTypeID(size) == CFNumberGetTypeID(),
+              size.doubleValue.isFinite,size.doubleValue > 0 else {return nil}
+        let request = CTFontDescriptorCreateWithAttributes([
+            kCTFontNameAttribute as String:name,kCTFontSizeAttribute as String:size,
+            kCTFontDownloadableAttribute as String:false
+        ] as CFDictionary)
+        guard let face = CTFontDescriptorCreateMatchingFontDescriptor(request,NSSet(object:kCTFontNameAttribute) as CFSet),
+              let resolved = CTFontDescriptorCopyAttribute(face,kCTFontNameAttribute) as? String,
+              resolved.utf8.elementsEqual(name.utf8),
+              let traits = CTFontDescriptorCopyAttribute(face,kCTFontTraitsAttribute) as? NSDictionary,
+              let flags = traits[kCTFontSymbolicTrait as String] as? NSNumber else {return nil}
+        return CTFontSymbolicTraits(rawValue:flags.uint32Value)
+    }
+    private static func underlineStyle(_ attribute:Any?) -> Bool? {
+        guard let number = attribute as? NSNumber,CFGetTypeID(number) == CFNumberGetTypeID(),
+              let raw = UInt32(exactly:number),let style = AXUnderlineStyle(rawValue:raw) else {return nil}
+        switch style {
+        case .none:return false
+        case .single,.thick,.double:return true
+        @unknown default:return nil
+        }
+    }
+    static func proof(for editor:WindowText.Editor,role:String,read:(NSRange)->NSAttributedString?) -> Self? {
+        guard role == "AXTextArea",(1...256).contains(editor.selection.length),
+              let range = Range(editor.selection,in:editor.value),
+              let text = read(editor.selection),text.length == editor.selection.length,
+              text.string.utf8.elementsEqual(editor.value[range].utf8) else {return nil}
+        var result:Self?
+        text.enumerateAttributes(in:NSRange(location:0,length:text.length)) { attributes,_,stop in
+            let traits = fontTraits(attributes[fontKey])
+            let run = Self(bold:traits?.contains(.traitBold),italic:traits?.contains(.traitItalic),
+                           underline:underlineStyle(attributes[underlineKey]))
+            if let prior = result {
+                result = Self(bold:prior.bold == run.bold ? prior.bold:nil,
+                              italic:prior.italic == run.italic ? prior.italic:nil,
+                              underline:prior.underline == run.underline ? prior.underline:nil)
+            } else {result = run}
+            if result?.bold == nil,result?.italic == nil,result?.underline == nil {
+                result = nil
+                stop.pointee = true
+            }
+        }
+        return result
+    }
+}
+
 public enum WindowReader {
     public enum Failure:LocalizedError {
         case access, sensitive, stale
@@ -197,6 +301,51 @@ public enum WindowReader {
         let current = try target(lease.pid).0
         return current.sameWindow(as:lease) && node.localID == UInt(bitPattern:current.focus)
     }
+    private static func editable(_ node:AXUIElement,role:String,enabled:Any) -> Bool {
+        guard role == "AXTextArea" || role == "AXTextField",enabled as? Bool == true else {return false}
+        for key in [kAXSelectedTextAttribute,kAXValueAttribute] {
+            var writable:DarwinBoolean = false
+            if AXUIElementIsAttributeSettable(node,key as CFString,&writable) == .success,writable.boolValue {return true}
+        }
+        return false
+    }
+    private static func readEditor(_ value:Any,selection:Any) -> WindowText.Editor? {
+        guard let text = (value as? String) ?? (value as? NSAttributedString)?.string,
+              CFGetTypeID(selection as CFTypeRef) == AXValueGetTypeID() else {return nil}
+        let range = selection as! AXValue
+        var span = CFRange(location:0,length:0)
+        guard AXValueGetType(range) == .cfRange,AXValueGetValue(range,.cfRange,&span) else {return nil}
+        return WindowText.Editor(value:text,selection:NSRange(location:span.location,length:span.length))
+    }
+    private static func selectionStyles(_ editor:WindowText.Editor,on node:AXUIElement,role:String) -> WindowText.Styles? {
+        WindowText.Styles.proof(for:editor,role:role) { selection in
+            var span = CFRange(location:selection.location,length:selection.length)
+            var result:CFTypeRef?
+            guard !Task.isCancelled,let parameter = AXValueCreate(.cfRange,&span),
+                  AXUIElementCopyParameterizedAttributeValue(node,kAXAttributedStringForRangeParameterizedAttribute as CFString,
+                                                            parameter,&result) == .success else {return nil}
+            return result as? NSAttributedString
+        }
+    }
+    public static func matchesEditor(_ editor:WindowText.Editor,lease:FocusLease) throws -> Bool {
+        try Task.checkCancellation()
+        let (current,_,focus) = try target(lease.pid)
+        guard current == lease,let focus else {return false}
+        let fields = values(focus,identity+["AXEnabled","AXFocused"])
+        guard !protected(fields),let role = fields[0] as? String,fields[4] as? Bool == true,
+              editable(focus,role:role,enabled:fields[3]) else {return false}
+        let content = values(focus,["AXValue","AXSelectedTextRange"])
+        guard !content.isEmpty,readEditor(content[0],selection:content[1]) == editor else {return false}
+        if let expected = editor.styles {
+            guard selectionStyles(editor,on:focus,role:role) == expected else {return false}
+            // A range query addresses fixed offsets even if the selection moved.
+            let latest = values(focus,["AXValue","AXSelectedTextRange"])
+            guard !latest.isEmpty,readEditor(latest[0],selection:latest[1]) == editor else {return false}
+        }
+        try Task.checkCancellation()
+        let (latest,_,stillFocused) = try target(lease.pid)
+        return latest == lease && stillFocused.map{CFEqual(focus,$0)} == true
+    }
     public static func snapshot(pid:pid_t) async throws -> WindowText {
         let worker = Task.detached(priority:.userInitiated) { try collect(pid) }
         return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
@@ -233,10 +382,18 @@ public enum WindowReader {
                 if !rendered.isEmpty && !details.contains(rendered) { details.append(rendered) }
             }
             add(info[0]); add(info[1])
+            var editor:WindowText.Editor?
             if ["AXStaticText","AXCheckBox","AXSlider","AXRadioButton","AXPopUpButton","AXHeading","AXLink"].contains(role)
                 || (focused && ["AXTextArea","AXTextField","AXComboBox"].contains(role)) {
-                let value = values(node,["AXValue","AXSelectedText"])
+                let captureEditor = focused && editable(node,role:role,enabled:info[2])
+                let value = values(node,captureEditor ? ["AXValue","AXSelectedText","AXSelectedTextRange"] : ["AXValue","AXSelectedText"])
                 if !value.isEmpty { add(value[0]); if focused { add(value[1]) } }
+                if value.count == 3,let plain = readEditor(value[0],selection:value[2]) {
+                    editor = plain
+                    if let styles = selectionStyles(plain,on:node,role:role) {
+                        editor = WindowText.Editor(value:plain.value,selection:plain.selection,styles:styles)
+                    }
+                }
             }
             var states:[String] = []
             if focused { states.append("focused") }
@@ -250,7 +407,7 @@ public enum WindowReader {
                 }
             }
             if !details.isEmpty || !states.isEmpty || !["AXGroup","AXStaticText","AXUnknown","AXLayoutArea"].contains(role) {
-                rows.append(.init(path:path,role:role,label:details.joined(separator:" · "),state:states.joined(separator:","),bounds:frame(info[4],info[5]),localID:CFHash(node)))
+                rows.append(.init(path:path,role:role,label:details.joined(separator:" · "),state:states.joined(separator:","),bounds:frame(info[4],info[5]),localID:CFHash(node),editor:editor))
             }
             guard depth < 16, work.count < 400, role != "AXStaticText" else { continue }
             var count:CFIndex = 0

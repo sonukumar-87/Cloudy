@@ -252,6 +252,237 @@ final class PlannerMemoryDefaults: UserDefaults {
         }
     }
 
+    private static func document(_ text:String,_ selection:NSRange,role:String="AXTextArea")->WindowText.Node {
+        WindowText.Node(path:"focus",role:role,label:"Document",state:"focused",
+            bounds:.init(x:-960,y:10,width:600,height:400),editor:.init(value:text,selection:selection))
+    }
+
+    @Test func editorEvidencePreservesUTF16AndIsAbsentFromScreenRows() async throws {
+        let family="👩🏽‍💻"
+        for i in 1..<family.utf16.count {
+            #expect(WindowText.Editor(value:family,selection:.init(location:i,length:0))==nil)
+            #expect(WindowText.Editor(value:family,selection:.init(location:0,length:i))==nil)
+        }
+        #expect(WindowText.Editor(value:family,selection:.init(location:0,length:family.utf16.count)) != nil)
+        #expect(WindowText.Editor(value:family,selection:.init(location:family.utf16.count,length:0)) != nil)
+        #expect(WindowText.Editor(value:"x",selection:.init(location:0,length:Int.max))==nil)
+        #expect(WindowText.Editor(value:"x",selection:.init(location:NSNotFound,length:1))==nil)
+        #expect(WindowText.Editor(value:"x",selection:.init(location:-1,length:0))==nil)
+        #expect(WindowText.Editor(value:String(repeating:"x",count:4097),selection:.init(location:0,length:0))==nil)
+        let caret=NSRange(location:0,length:0)
+        #expect(WindowText.Editor(value:"é",selection:caret) != WindowText.Editor(value:"e\u{301}",selection:caret))
+        let world=SimulatedDesktop()
+        world.snapshotNodes=[Self.document("transient editor value",caret)]
+        let frame=try await world.observe()
+        #expect(!frame.text.contains("transient editor value"))
+    }
+
+    @Test(arguments:["typed","voice","unchanged","different","wrongWindow","wrongCaret","lostFocus","slow","staleRead","staleValidation","exactProof"])
+    func oneLocalEditChecksTheExactFieldOnce(_ variant:String) async throws {
+        try await usingStore { store in
+            let world=SimulatedDesktop()
+            world.bundleID=NativeShortcut.Host.notes.rawValue
+            let prefix="☁️ tomorrow at "
+            let goal="Type exactly: Café  10"
+            let after=prefix+"Café  10."
+            let initial=Self.document(prefix+".",NSRange(location:prefix.utf16.count,length:0))
+            let final=Self.document(after,NSRange(location:after.utf16.count-1,length:0))
+            world.snapshotNodes=[initial]
+            if variant=="staleRead" {world.afterCommand={_,desktop in desktop.failedObservations=[.stale]}}
+            if variant=="exactProof" {world.unchanged=true}
+            world.beforeObservation={ desktop in
+                guard desktop.frames>1 else {return}
+                if variant=="staleValidation" {desktop.stale=desktop.frames==2}
+                switch variant {
+                case "slow" where desktop.frames==2,"unchanged":return
+                case "lostFocus":desktop.snapshotNodes=[]
+                case "wrongWindow":desktop.windowID+=1;desktop.snapshotNodes=[final]
+                case "wrongCaret":desktop.snapshotNodes=[Self.document(after,.init(location:0,length:0))]
+                case "different":desktop.snapshotNodes=[Self.document(after+"!",.init(location:after.utf16.count-1,length:0))]
+                default:desktop.snapshotNodes=[final]
+                }
+            }
+            let profile=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:.onDevice)
+            var calls=0
+            let loop=AgentLoop(world:world,store:store,limit:3,route:profile) {_,input,emit in
+                calls+=1
+                #expect(input.orderedImages.isEmpty && !input.text.contains("tomorrow"))
+                emit("Ca",0)
+                emit("fé 10",1)
+                return nil
+            }
+            let result=try await loop.run(goal,spoken:variant=="voice")
+            #expect(calls==1 && world.performed.map(\.text)==["Café  10"])
+            #expect(result.completed == ["typed","voice","slow","staleRead","staleValidation","exactProof"].contains(variant))
+            if variant=="exactProof" {#expect(world.frames==2)}
+            if variant.hasPrefix("stale") {#expect(world.frames==3)}
+        }
+    }
+
+    @Test func localEditorBindsOnlyAnExplicitValueAndTarget() async throws {
+        let world=SimulatedDesktop()
+        world.bundleID=NativeShortcut.Host.textEdit.rawValue
+        let span=NSRange(location:4,length:6)
+        world.snapshotNodes=[Self.document("Day Monday",span)]
+        let frame=try await world.observe()
+        let goal="Replace only the selection with शुक्रवार."
+        let edit=try #require(LocalTextEdit(goal:goal,frame:frame))
+        #expect(edit.payload("शुक्रवार")=="शुक्रवार")
+        #expect(edit.payload("Friday")==nil)
+        #expect(LocalTextEdit(goal:"Replace the selected word \"Tuesday\" with Friday",frame:frame)==nil)
+        let named=try #require(LocalTextEdit(goal:"Replace the selected word “Monday” with Friday",frame:frame))
+        #expect(named.payload("Friday")=="Friday")
+        let drink=try #require(LocalTextEdit(goal:"Replace the selection with tea with milk",frame:frame))
+        #expect(drink.payload("milk")==nil)
+        #expect(drink.payload("tea with milk")=="tea with milk")
+        #expect(edit.payload("finish [answer] शुक्रवार")==nil)
+        #expect(edit.payload("text शुक्रवार\npress return")==nil)
+        #expect(LocalTextEdit(goal:"Type something",frame:frame)==nil)
+        for goal in ["What should I type?","Replace the selection with tea then send it","Replace one with two"] {
+            #expect(LocalTextEdit(goal:goal,frame:frame)==nil)
+        }
+        world.snapshotNodes=[Self.document("",.init(location:0,length:0),role:"AXSearchField")]
+        let search=try await world.observe()
+        #expect(LocalTextEdit(goal:"Type tea",frame:search)==nil)
+        world.snapshotNodes=[Self.document("",.init(location:0,length:0))]
+        let empty=try await world.observe()
+        let type=try #require(LocalTextEdit(goal:"Type the words Leave by noon",frame:empty))
+        #expect(type.payload("leave by noon")=="Leave by noon")
+        #expect(type.payload("noon")==nil)
+        let status=try #require(LocalTextEdit(goal:"Type exactly: Status: Ready",frame:empty))
+        #expect(status.payload("Ready")==nil)
+        #expect(status.payload("Status: Ready")=="Status: Ready")
+        #expect(type.payload("text Leave by noon")==nil)
+        let exact=try #require(LocalTextEdit(goal:"Type exactly: Cafe\u{301}   11",frame:empty))
+        #expect(exact.payload("Cafe 11")?.utf8.elementsEqual("Cafe\u{301}   11".utf8)==true)
+        let amount=try #require(LocalTextEdit(goal:"Type exactly: €20 + €12",frame:empty))
+        #expect(amount.payload("€20 + €12")=="€20 + €12")
+        let icon=try #require(LocalTextEdit(goal:"Type a single blue heart emoji",frame:empty))
+        #expect(icon.payload("💚")=="💙")
+        #expect(icon.payload("💙\npress return")==nil)
+        world.bundleID=NativeShortcut.Host.chrome.rawValue
+        let browser=try await world.observe()
+        #expect(LocalTextEdit(goal:"Type tea",frame:browser)==nil)
+    }
+
+    @Test(arguments:["both","changeText","mixed","already","firstOnly","unchanged","droppedSelection","otherWindow"])
+    func styleChangesObserveTheSameSpanAndRebindMenus(_ scenario:String) async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            world.host = .textEdit
+            world.bundleID=NativeShortcut.Host.textEdit.rawValue
+            let menus=[LiveMenu.Item(pid:89,indices:[3,1],path:["Format","Bold"],binding:.init("b",modifiers:0),
+                                     checked:false,identity:41,enabled:true),
+                       LiveMenu.Item(pid:89,indices:[3,2],path:["Format","Italic"],binding:.init("i",modifiers:0),
+                                     checked:false,identity:42,enabled:true)]
+            world.beforeObservation={desktop in
+                let sent=desktop.dispatchedMenus.map(\.label)
+                let acted = !sent.isEmpty
+                desktop.catalog=acted ? Array(menus.reversed()) : menus
+                let isBold = scenario=="already" || scenario=="firstOnly" || (sent.contains("Bold") && scenario != "unchanged")
+                let isItalic = scenario=="already" || sent.contains("Italic")
+                let attr=WindowText.Styles(bold:isBold,italic:scenario=="mixed" ? nil:isItalic,underline:false)
+                if acted && scenario=="otherWindow" {desktop.windowID=8}
+                let selection=NSRange(location:0,length:acted && scenario=="droppedSelection" ? 0:3)
+                let text=acted && scenario=="changeText" ? "dog":"cat"
+                desktop.snapshotNodes=[WindowText.Node(path:"focus",role:"AXTextArea",label:"Editor",state:"focused",
+                    bounds:.init(x:-940,y:14,width:500,height:200),editor:.init(value:text,selection:selection,styles:attr))]
+            }
+            var calls=0
+            let route=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:.onDevice)
+            let loop=AgentLoop(world:world,store:store,limit:4,preferLocal:true,route:route) {_,_,emit in
+                calls+=1
+                emit("finish [ask] Which part?",0)
+                return nil
+            }
+            let result=try await loop.run("Make the selected words bold and italic.",spoken:true)
+            #expect(calls == (scenario=="mixed" ? 1:0))
+            let sent=world.dispatchedMenus.map(\.label)
+            switch scenario {
+            case "both":#expect(sent==["Bold","Italic"] && result.completed)
+            case "firstOnly":#expect(sent==["Italic"] && result.completed)
+            case "already":#expect(sent.isEmpty && result.outcome == .already)
+            case "mixed":#expect(sent.isEmpty && !result.completed)
+            default:#expect(sent==["Bold"] && !result.completed)
+            }
+        }
+    }
+
+    @Test func oneScaleReadingBelongsToOneControl() async throws {
+        let world=SimulatedDesktop()
+        world.fixedLabel="Zoom 100%"
+        let original=try await world.observe()
+        let reading=try #require(LocalDesktopPrompt.ScaleReading(original))
+        world.fixedLabel="Zoom 90%"
+        let smaller=try await world.observe()
+        #expect(reading.difference(smaller).contains("100%. Now: 90%"))
+        world.fixedLabel="Zoom 90% Battery 56%"
+        let ambiguous=try await world.observe()
+        #expect(reading.difference(ambiguous).isEmpty)
+        world.role="AXTextField"
+        world.fixedLabel="80%"
+        let stale=try await world.observe()
+        #expect(reading.difference(stale).isEmpty)
+    }
+
+    @Test func unitMagnificationRespectsDirectionAndScope() {
+        let cases:[(String,NativeShortcut?)]=[
+            ("Enlarge this page one level",.zoomIn),("Could you magnify the page a single step?",.zoomIn),
+            ("Zoom the page out by a single level",.zoomOut),("Reduce the page by one zoom level",.zoomOut),
+            ("Zoom in 1 notch",.zoomIn),("Shrink this window one level",nil),
+            ("Do not zoom out one step",nil),("Zoom out two steps",nil),
+            ("Zoom in and out one step",nil),("Zoom in on the image one level",nil),
+            ("Zoom the page by one step",nil),("Reduce the budget one level",nil)
+        ]
+        for (goal,expected) in cases {
+            #expect(NativeShortcut.words(goal).flatMap(LocalWindowIntent.singlePageStep)==expected)
+        }
+    }
+
+    @Test func selectionScopeNeverExtendsToOtherText() async throws {
+        let world=SimulatedDesktop()
+        world.bundleID=NativeShortcut.Host.textEdit.rawValue
+        world.snapshotNodes=[WindowText.Node(path:"focus",role:"AXTextArea",label:"Editor",state:"focused",
+            bounds:.init(x:-940,y:14,width:500,height:200),
+            editor:.init(value:"cat and dog",selection:NSRange(location:0,length:3),
+                         styles:.init(bold:false,italic:false,underline:false)))]
+        let frame=try await world.observe()
+        #expect(SelectionFormat(goal:"Underline the selected text, leaving the rest alone.",frame:frame)?.pending == .underline)
+        #expect(SelectionFormat(goal:"Make the selection italic and leave everything else unchanged.",frame:frame)?.pending == .italic)
+        #expect(SelectionFormat(goal:"Make the selection italic and leave the rest bold.",frame:frame)==nil)
+        #expect(SelectionFormat(goal:"Underline every word except the selection.",frame:frame)==nil)
+    }
+
+    @Test(arguments:["YES","NO","menu #1","YES\nmenu #1"])
+    func singleMenuReadbackCannotReplayAToggle(_ reply:String) async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            world.host = .safari
+            world.bundleID=NativeShortcut.Host.safari.rawValue
+            world.catalog=[.init(pid:89,indices:[2,1],path:["View","Zoom In"],binding:.init("=",modifiers:0),checked:false,identity:21,enabled:true)]
+            let profile=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:.onDevice)
+            var calls=0
+            let loop=AgentLoop(world:world,store:store,limit:3,route:profile) {_,input,emit in
+                calls+=1
+                if calls==1 {emit(#"menu #1 "View › Zoom In""#,0)}
+                else {
+                    #expect(input.text.contains("Applied once"))
+                    emit(reply,0)
+                }
+                return nil
+            }
+            let goal=reply=="menu #1" ? "Enlarge this page 1 level":"Enlarge this page one level"
+            let result=try await loop.run(goal,spoken:false)
+            #expect(world.dispatchedMenus.count==1 && calls==2)
+            #expect(result.completed == (reply=="YES"))
+        }
+        #expect(!LocalDesktopPrompt.mayRepeatMenu("Zoom in 1 level"))
+        #expect(!LocalDesktopPrompt.mayRepeatMenu("Zoom in 1 more time"))
+        #expect(LocalDesktopPrompt.mayRepeatMenu("Zoom in 2 levels"))
+        #expect(LocalDesktopPrompt.mayRepeatMenu("Zoom in twice"))
+        #expect(LocalDesktopPrompt.mayRepeatMenu("Zoom in and then zoom out"))
+    }
+
     @Test func managedDictationCannotCompleteByReturningTheRequestedWords() async throws {
         try await usingStore { store in
             let profile=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:.onDevice)

@@ -397,7 +397,7 @@ extension AgentJournal:AgentHistory {}
         var prior:(lease:FocusLease, rows:Int)?
         // Keep the previous binding in this invocation only. Mark it on the
         // next matching menu without reusing a stale row number or logging it.
-        var previousMenu:(item:LiveMenu.Item,lease:FocusLease,version:Int)?
+        var previousMenu:(item:LiveMenu.Item,lease:FocusLease,version:Int,scale:LocalDesktopPrompt.ScaleReading?)?
         var drew = checkpoint.drew
         var feedback = !checkpoint.hasProgress
             ? "Task started. No input posted."
@@ -406,6 +406,8 @@ extension AgentJournal:AgentHistory {}
         var operations:[String] = []
         var verifyRevision:Int?
         var tabBefore:BrowserTabState?
+        var pendingEdit:(target:LocalTextEdit,literal:String)?
+        var pendingStyle:SelectionFormat?
         let explicitPlacement=NativeShortcut.words(request).flatMap(AgentEvidence.explicitPlacement)
         let namedRequest = (preferLocal || preferBindings) && unresolved==nil &&
             checkpoint.repeatingTarget==nil && checkpoint.interruptedContext==nil &&
@@ -418,7 +420,10 @@ extension AgentJournal:AgentHistory {}
             let observingRevision=revision
             let isRetry = retrying || compatibilityRetry
             let verify=verifyRevision
-            let before=tabBefore,afterLaunch=launched
+            let before=tabBefore,afterLaunch=launched,submittedEdit=pendingEdit
+            let submittedStyle=pendingStyle
+            pendingStyle=nil
+            pendingEdit=nil
             verifyRevision=nil
             tabBefore=nil
             launched=false
@@ -474,8 +479,14 @@ extension AgentJournal:AgentHistory {}
                         tabVerified=true
                         break
                     }
+                    if verify==revision {
+                        if let edit=submittedEdit,edit.target.confirmed(edit.literal,in:frame) {break}
+                        if let style=submittedStyle,style.result(in:frame) != .unverified {break}
+                    }
                     let waitingForMark = verify == revision && checkpoint.evidence?.awaitingMark(in:frame) == true
-                    guard pass==0,finding == .unchanged || finding == .placementMissed || waitingForMark else {break}
+                    let waitingForText=verify==revision && submittedEdit.map{!$0.target.confirmed($0.literal,in:frame)}==true
+                    let waitingForStyle=verify==revision && submittedStyle?.result(in:frame) == .unverified
+                    guard pass==0,finding == .unchanged || finding == .placementMissed || waitingForMark || waitingForText || waitingForStyle else {break}
                     try await Task.sleep(for:.milliseconds(85))
                     try check()
                     frame=try await world.observeSettledWindow(check:check)
@@ -490,11 +501,36 @@ extension AgentJournal:AgentHistory {}
                 guard frame.image.starts(with:[0xff,0xd8]), frame.image.count > 4,
                       frame.image.suffix(2) == Data([0xff,0xd9]), !frame.space.size.equalTo(.zero)
                 else { throw AgentFailure.noImage }
+                var continueStyle=false
                 if let verify {
                     try await awaitSilence()
+                    if let submittedStyle,verify==revision {
+                        try world.validate(frame)
+                        switch submittedStyle.result(in:frame) {
+                        case .finished:
+                            try history?.finish(true)
+                            succeeded=true
+                            return Result(answer:"Selection formatted.",steps:steps,calls:calls,drew:drew,operations:operations,verification:nil)
+                        case .unverified:
+                            return Result(answer:"I couldn’t confirm the formatting. I stopped before toggling it again.",
+                                          steps:steps,calls:calls,drew:drew,operations:operations,verification:nil,outcome:.blocked)
+                        case .next: continueStyle=true
+                        }
+                    }
+                    if let submittedEdit,verify==revision {
+                        try world.validate(frame)
+                        guard submittedEdit.target.confirmed(submittedEdit.literal,in:frame) else {
+                            return Result(answer:"I couldn’t verify the text. I haven’t typed it again.",
+                                          steps:steps,calls:calls,drew:drew,operations:operations,verification:nil,outcome:.blocked)
+                        }
+                        try history?.finish(true)
+                        succeeded=true
+                        MicTrace.shared.event("native_edit_verified",steps)
+                        return Result(answer:"Text entered.",steps:steps,calls:calls,drew:drew,operations:operations,verification:nil)
+                    }
                     let outcome = before == nil ? checkpoint.evidence?.confirmedResult(in:frame)
                         : (tabVerified ? "New tab opened" : nil)
-                    if verify==revision,let confirmed=outcome {
+                    if !continueStyle,verify==revision,let confirmed=outcome {
                         try world.validate(frame)
                         try history?.finish(true)
                         succeeded=true
@@ -557,11 +593,12 @@ extension AgentJournal:AgentHistory {}
                         return Result(answer:answer,steps:steps,calls:calls,drew:drew,operations:operations,verification:nil,outcome:.answer)
                     }
                 }
-                let commandMenu=route?.custom == .codex && LiveMenu.shortcutTitle(goal)==nil &&
+                let commandMenu=(route?.custom == .codex || route?.custom?.managedQwen==true) && LiveMenu.shortcutTitle(goal)==nil &&
                     !SpokenInstruction(goal).body.contains("shortcut")
                 let deliveredMenu=previousMenu.flatMap { prior in
                     commandMenu && prior.version==version && prior.lease.sameWindow(as:frame.ax.lease) ? prior.item:nil
                 }
+                let priorScale=deliveredMenu != nil ? previousMenu?.scale:nil
                 previousMenu=nil
                 let menuText=search != nil && frame.offeredMenus.isEmpty
                     ? "No matching command in this observation. Inspect the current UI."
@@ -617,13 +654,43 @@ extension AgentJournal:AgentHistory {}
                         return number
                     }
                     guard transfer==nil,steps==1,!checkpoint.hasProgress,canUseMenu else {return nil}
+                    if preferLocal,version==0,observingRevision==version,unresolved==nil,
+                       checkpoint.repeatingTarget==nil,!checkpoint.drew,!checkpoint.acted,
+                       let host,host.browser,frame.bundleID==host.rawValue,
+                       AgentPolicy.decision([],frame:frame) == .ordinary,
+                       !SpokenInstruction(goal).reported,
+                       let words=NativeShortcut.words(goal),let direction=LocalWindowIntent.singlePageStep(words),
+                       let i=LiveMenu.index(of:direction,in:frame.menuItems,pid:pid),
+                       LiveMenu.index(of:direction == .zoomIn ? .zoomOut:.zoomIn,in:frame.menuItems,pid:pid) != nil {
+                        let item=frame.menuItems[i]
+                        guard item.path.first=="View",item.path.count==2,!item.checked,item.binding != nil,
+                              LiveMenu.unambiguous(item,in:frame.menuItems,complete:true),
+                              let row=frame.offeredMenus.firstIndex(of:item) else {return nil}
+                        return row+1
+                    }
                     if let intent,let i=LiveMenu.index(of:intent.action,in:frame.menuItems,pid:pid),
                        !frame.menuItems[i].checked,let n=frame.offeredMenus.firstIndex(of:frame.menuItems[i]) {
                         return n+1
                     }
                     return LiveMenu.direct(goal,catalog:frame.menuItems,offered:frame.offeredMenus,pid:pid,app:frame.app)
                 }()
-                let exactMenu=localCandidate.flatMap { n in
+                let style:SelectionFormat? = {
+                    guard preferLocal,version==0,observingRevision==version,!isRetry,calls==0,unresolved==nil,
+                          checkpoint.repeatingTarget==nil,checkpoint.interruptedContext==nil,checkpoint.additions.isEmpty,
+                          continueStyle || (steps==1 && !checkpoint.hasProgress && !checkpoint.acted && !checkpoint.drew),
+                          AgentPolicy.decision([],frame:frame) == .ordinary else {return nil}
+                    return SelectionFormat(goal:goal,frame:frame)
+                }()
+                let styleMenu=style?.menu(in:frame)
+                if continueStyle,styleMenu==nil {throw AgentFailure.stale}
+                if let style,style.pending==nil {
+                    try world.validate(frame)
+                    try history?.finish(true)
+                    succeeded=true
+                    return Result(answer:"The selection already has that formatting.",steps:steps,calls:calls,drew:drew,
+                                  operations:operations,verification:nil,outcome:.already)
+                }
+                let exactMenu=styleMenu ?? localCandidate.flatMap { n in
                     let item=frame.offeredMenus[n-1]
                     return !item.needsEditorContext && (preferLocal || item.keyLabel != nil) ? n:nil
                 }
@@ -688,17 +755,22 @@ extension AgentJournal:AgentHistory {}
                     """
                     qwenPrompt=LocalDesktopPrompt(goal:goal,frame:frame,context:context,
                                                   first:steps==1 && !isRetry && !checkpoint.hasProgress && version==0,
-                                                  snapshot:snapshot)
+                                                  snapshot:snapshot,deliveredMenu:deliveredMenu,priorScale:priorScale,
+                                                  changed:finding == .changed,
+                                                  canEdit:calls==0 && version==observingRevision && unresolved==nil &&
+                                                    checkpoint.repeatingTarget==nil && checkpoint.interruptedContext==nil &&
+                                                    checkpoint.additions.isEmpty && frame.recent.isEmpty)
                 } else {qwenPrompt=nil}
                 let requestedEffort = retryWithLow ? "low" : retrying ? "high" : effort
                 compatibilityRetry = false
                 try world.validate(frame)
                 status("Thinking")
                 let proposal:String?
+                var activeEdit=qwenPrompt?.edit
                 var inferredMenu:Int?
                 var verificationGoal=goal
                 // Resolve the current AX rows once for either a direct press or a letter choice.
-                let buttonPrompt:LocalDesktopPrompt? = {
+                let helperPrompt:LocalDesktopPrompt? = {
                     guard needsContext,calls==0,revision==version,observingRevision==version,unresolved==nil,
                           checkpoint.additions.isEmpty,checkpoint.interruptedContext==nil,
                           !checkpoint.acted,!checkpoint.needsReadback,!checkpoint.partialGoal,
@@ -706,14 +778,19 @@ extension AgentJournal:AgentHistory {}
                     else {return nil}
                     if let qwenPrompt {return qwenPrompt}
                     guard route?.custom == .codex || route?.smartHelper != nil,steps==1,!isRetry,version==0,
-                          !checkpoint.hasProgress,!checkpoint.drew,LocalWindowPlanner.literalPunctuation(goal),
+                          !checkpoint.hasProgress,!checkpoint.drew else {return nil}
+                    if route?.smartHelper != nil,checkpoint.repeatingTarget==nil,checkpoint.evidence==nil,!followUp,
+                       LocalTextEdit(goal:goal,frame:frame) != nil {
+                        return LocalDesktopPrompt(goal:goal,frame:frame,context:"",first:true,canEdit:true)
+                    }
+                    guard LocalWindowPlanner.literalPunctuation(goal),
                           let verb=NativeShortcut.words(goal)?.first,
                           ["press","click","tap","select","choose"].contains(verb) else {return nil}
                     return LocalDesktopPrompt(goal:goal,frame:frame,context:"",first:true,snapshot:snapshot)
                 }()
                 // A direct press replaces only the model's choice, never the outcome.
                 let button:String? = {
-                    guard let row=buttonPrompt?.exactButtonRow else {return nil}
+                    guard let row=helperPrompt?.exactButtonRow else {return nil}
                     let line="press #\(row)\n"
                     guard let batch=try? CommandParser.parse(line,size:space.size,pointer:frame.pointer),
                           AgentPolicy.decision(batch,frame:frame) == .ordinary else {return nil}
@@ -722,7 +799,7 @@ extension AgentJournal:AgentHistory {}
                 // Never turn a rejected direct press into a second authorization path.
                 // Codex keeps its visual prompt unless a literal choice is fully grounded.
                 let localPrompt:LocalDesktopPrompt?
-                if route?.custom == .codex,let choice=buttonPrompt,choice.exactButtonRow==nil,
+                if route?.custom == .codex,let choice=helperPrompt,choice.exactButtonRow==nil,
                    choice.kind == .choose,choice.labelsOnly,checkpoint.repeatingTarget==nil,
                    checkpoint.evidence==nil,AgentPolicy.decision([],frame:frame) == .ordinary,
                    AgentPolicy.sensitive.isDisjoint(with:SpokenInstruction(goal).body) {
@@ -744,8 +821,9 @@ extension AgentJournal:AgentHistory {}
                     proposal=Self.checkedProposal("openApp "+name,goal:"open "+name,frame:frame)
                 } else if let button {
                     proposal=button
-                } else if let route,route.smartHelper != nil,let choice=buttonPrompt,
-                          choice.kind == .choose,choice.labelsOnly,choice.exactButtonRow==nil,
+                } else if let route,route.smartHelper != nil,let choice=helperPrompt,
+                          choice.kind == .choose || choice.kind == .editor,
+                          choice.labelsOnly,choice.exactButtonRow==nil,
                           checkpoint.repeatingTarget==nil,checkpoint.evidence==nil,!followUp,
                           steps==1,!isRetry,version==0,maxCalls>0,
                           AgentPolicy.decision([],frame:frame) == .ordinary,
@@ -757,7 +835,11 @@ extension AgentJournal:AgentHistory {}
                     if answer != nil {calls+=1}
                     // A failed or ambiguous local answer is never an action.
                     // Use the selected planner with the current observation.
-                    if let answer,let line=Self.smartPress(answer,choice:choice,frame:frame) {
+                    if let answer,let edit=choice.edit,
+                       let literal=edit.payload(answer.trimmingCharacters(in:.whitespacesAndNewlines)) {
+                        activeEdit=edit
+                        proposal="text "+literal+"\n"
+                    } else if let answer,let line=Self.smartPress(answer,choice:choice,frame:frame) {
                         proposal=line
                     } else {proposal=nil}
                 } else if let words=proposalWords,let route,maxCalls>0,!AgentEvidence.hasMoreSteps(goal),
@@ -915,7 +997,7 @@ extension AgentJournal:AgentHistory {}
                     retirePlan=nil
                     producer.cancel()
                 }
-                var parser = CommandStream(repairFormatting:true)
+                var parser = CommandStream(repairFormatting:true,menuPaths:frame.offeredMenus.map(\.route))
                 var chord=LiveMenu.Chord()
                 var pendingGesture = [DesktopCommand]()
                 var deferredEdit = false
@@ -1091,6 +1173,15 @@ extension AgentJournal:AgentHistory {}
                                 inspecting=true
                                 break
                             }
+                            if !changed,route?.custom?.managedQwen==true,let deliveredMenu,
+                               let raw=command.options["menu"],
+                               let selected=try? LiveMenu.select(raw,in:frame.offeredMenus,pid:frame.ax.lease.pid),
+                               selected.path==deliveredMenu.path,
+                               !LocalDesktopPrompt.mayRepeatMenu(goal) {
+                                final="[blocked] I used that menu once but couldn’t verify the result."
+                                inspecting=true
+                                break
+                            }
                             switch AgentPolicy.decision([command],frame:frame,pointer:position) {
                             case .blocked:throw AgentFailure.blocked
                             case .review:
@@ -1138,6 +1229,12 @@ extension AgentJournal:AgentHistory {}
                                 }
                                 pendingAttempt=attempt
                                 if let attempt {checkpoint.uncertain.insert(attempt)}
+                                if let style,styleMenu != nil,world is AgentDesktop {
+                                    guard try WindowReader.matchesEditor(style.editor,lease:style.lease) else {throw AgentFailure.stale}
+                                }
+                                if let target=activeEdit,command.kind == .text,world is AgentDesktop {
+                                    guard try WindowReader.matchesEditor(target.before,lease:target.lease) else {throw AgentFailure.stale}
+                                }
                                 detail = try await world.execute(command,on:frame)
                                 let unconfirmed=detail.contains("unconfirmed")
                                 if let attempt,!unconfirmed {
@@ -1193,7 +1290,8 @@ extension AgentJournal:AgentHistory {}
                             let receipt = untrusted ? Self.quoted(detail.prefix(1200)) : String(detail.prefix(1200))
                             if commandMenu,let id=command.options["menu"],
                                let chosen=try? LiveMenu.select(id,in:frame.offeredMenus,pid:frame.ax.lease.pid) {
-                                previousMenu=(chosen,frame.ax.lease,version)
+                                let compareScale=route?.custom?.managedQwen==true && ["Zoom In","Zoom Out"].contains(chosen.label)
+                                previousMenu=(chosen,frame.ax.lease,version,compareScale ? LocalDesktopPrompt.ScaleReading(frame):nil)
                             }
                             results.append(prefix+" "+receipt)
                             var action = kind
@@ -1242,6 +1340,10 @@ extension AgentJournal:AgentHistory {}
                             continue
                         }
                         results.append("The user clarified the ongoing goal. Use the next image to continue.")
+                    } else if changed,sent.count==1,let edit=activeEdit,let command=lastEffect,command.kind == .text {
+                        pendingEdit=(edit,command.text)
+                        verifyRevision=version
+                        checkpoint.needsReadback=true
                     } else if changed,sent.count==1,let evidence=checkpoint.evidence,let command=lastEffect,
                               command.options["window"] != nil || command.options["menu"] != nil || command.options["openApp"] != nil {
                         let requested = Self.requestsReadback(prefixForCheck,in:frame)
@@ -1251,6 +1353,7 @@ extension AgentJournal:AgentHistory {}
                             checkpoint.interruptedContext==nil && !checkpoint.needsReadback && !checkpoint.drew
                         if requested && evidence.coversGoal(verificationGoal,command:command,frame:frame,localMenu:directMenu) {
                             verifyRevision=version
+                            if styleMenu != nil {pendingStyle=style}
                             if let initialTabs,initialTabs.pid==frame.ax.lease.pid,initialTabs.window==frame.ax.lease.window {
                                 tabBefore=initialTabs
                             }
@@ -1385,6 +1488,14 @@ extension AgentJournal:AgentHistory {}
                 try check()
                 try world.settle()
                 if retrying || explicitPlacement != nil { throw AgentFailure.stale }
+                // A stale read is not permission to dispatch the edit again.
+                if let verify,verify==revision,verifyRevision==nil {
+                    verifyRevision=verify
+                    pendingEdit=submittedEdit
+                    pendingStyle=submittedStyle
+                    tabBefore=before
+                    launched=afterLaunch
+                }
                 retrying = true
                 feedback = "Discarded a stale observation. Verify the image before acting."
                 trace.append("stale");event("observation stale")

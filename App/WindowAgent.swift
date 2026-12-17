@@ -13,6 +13,85 @@ extension WindowWorkspace:WindowSurface {
     }
 }
 
+/// Constraints on a planner reply. These never choose a row or construct an
+/// action. Only the user's instruction can grant permission to change a window.
+private struct WindowGoal {
+    let readOnly:Bool
+    let edit:Edit?
+
+    init(_ request:String, in view:WindowReadback) {
+        let words=SpokenInstruction(request).body
+        let quotes=SpeechPhrase.quotedRanges(request)
+        let outside=quotes.isEmpty ? request : String(request.indices.map { quotes.contains($0) ? " " : request[$0] })
+        // A question mark alone says nothing about permission to act.
+        // SpokenInstruction already strips requests such as “Can you ...”.
+        let question=LocalWindowPlanner.asksForInformation(request)
+        let anotherAction=outside.firstMatch(of:
+            #/(?i)(?:\b(?:and|then|also|afterwards)\b|[?;,\n])\s*(?:then\s+)?(?:please\s+)?(?:(?:can|could|will|would)\s+you\s+)?(?:press|click|tap|select|choose|scroll|enter|type|write|put|fill|set|change|open|switch|turn|go)\b/#) != nil
+        readOnly=question && !anotherAction
+        edit=question || anotherAction || AgentEvidence.hasMoreSteps(outside) ? nil :
+            Edit(request,verb:words.first ?? "",in:view)
+    }
+
+    /// A single named field can prove an already satisfied request. Bind
+    /// its identity at the start of the goal, independently of planner steps.
+    struct Edit {
+        let id:Int?
+        let role:String
+        let label:String
+        let value:String
+
+        init?(_ request:String,verb:String,in view:WindowReadback) {
+            guard ["set","fill","type","put","enter","write","change"].contains(verb) else {return nil}
+            let name:String
+            let content:String
+            if let literal=LocalWindowPlanner.LiteralField(request) {
+                name=literal.name
+                content=literal.value
+            } else {
+                let text=request.trimmingCharacters(in:.whitespacesAndNewlines)
+                    .replacingOccurrences(of:#"(?i)(?:\s+(?:please|instead|once))?[.?!]?$"#,
+                                          with:"",options:.regularExpression)
+                let destination:Substring
+                let payload:Substring
+                if let m=text.firstMatch(of:#/(?i)\b(?:type|put|enter|write)\s+(.+)\s+in(?:to)?\s+(.+)$/#) {
+                    payload=m.1
+                    destination=m.2
+                } else if let m=text.firstMatch(of:#/(?i)\b(?:set|fill|change)\s+(.+?)\s+(?:to|with)\s+(.+)$/#) {
+                    destination=m.1
+                    payload=m.2
+                } else {return nil}
+                name=destination.lowercased()
+                    .replacingOccurrences(of:#"^the\s+(?:(?:empty|blank)\s+)?|^(?:empty|blank)\s+|\s+(?:text\s+)?field$"#,
+                                          with:"",options:.regularExpression)
+                    .trimmingCharacters(in:CharacterSet(charactersIn:" \"“”"))
+                content=payload.trimmingCharacters(in:.whitespaces)
+                    .trimmingCharacters(in:CharacterSet(charactersIn:"\"“”"))
+            }
+            guard !name.isEmpty,!content.isEmpty else {return nil}
+            let fields=Self.fields(named:name,in:view)
+            guard let field=fields.first else {return nil}
+            // A later disappearance cannot disambiguate the original request.
+            id=view.complete && fields.count==1 ? field.id:nil
+            role=field.role
+            label=field.label
+            value=content
+        }
+
+        private static func fields(named name:String,in view:WindowReadback) -> [WindowReadback.Control] {
+            view.controls.values.filter {
+                ($0.role=="AXTextField" || $0.role=="AXTextArea") && $0.label.lowercased()==name
+            }
+        }
+
+        func satisfied(in view:WindowReadback) -> Bool {
+            let fields=Self.fields(named:label.lowercased(),in:view)
+            guard let id,view.complete,fields.count==1,let field=fields.first else {return false}
+            return field.id==id && field.role==role && field.label==label && field.value==value
+        }
+    }
+}
+
 /// A single agent owns exactly one session. No cross-task journal, global
 /// focus state, input simulation or observer follows the user's front app.
 @MainActor @Observable final class WindowAgent:Identifiable {
@@ -265,6 +344,11 @@ extension WindowWorkspace:WindowSurface {
                 try await Task.sleep(for:.milliseconds(350))
             }
         }
+        func goalForWindow(_ view:WindowBatch.View) -> WindowGoal {
+            let text=automatic ? WindowDispatch.scopedGoal(request,for:target):request
+            return WindowGoal(text,in:view.sample.readback)
+        }
+        var intent=goalForWindow(state)
         var parseRetried=false
         // A missing destination can reappear after a wait, scroll, or pause
         // in the fallback planner. Keep the original veto through those reads.
@@ -287,7 +371,8 @@ extension WindowWorkspace:WindowSurface {
                 // press. Resuming must never offer that press to a planner
                 // again. An explicit redirect starts a separate goal.
                 if pendingFinalPress {throw WindowWorkspace.Failure.uncertain}
-                if redirected {
+                let newGoal=redirected
+                if newGoal {
                     try batch.beginNewGoal()
                     previousPress=nil
                     handoff=nil
@@ -298,6 +383,7 @@ extension WindowWorkspace:WindowSurface {
                 staleRefreshes=0
                 batch.lookForButton(handoff?.press.nextTitle ?? remainingTitle ?? (steps==0 ? initialTitles?.first:nil))
                 state=try await batch.observe()
+                if newGoal {intent=goalForWindow(state)}
                 feedback="User updated or resumed the task. Inspect the new state before continuing. Do not replay prior actions. "+batch.receipt
                 parseRetried=false
                 continue
@@ -492,9 +578,11 @@ extension WindowWorkspace:WindowSurface {
                     return
                 }
             }
+            let evidence=state.sample.readback
             if let outcome=plan.finish {
-                if batch.needsEvidence,outcome == .done || outcome == .answer {
-                    throw WindowPlanError.noChange
+                if outcome == .done || outcome == .answer {
+                    guard !batch.needsEvidence else {throw WindowPlanError.noChange}
+                    if let edit=intent.edit,!edit.satisfied(in:evidence) {throw WindowPlanError.unconfirmedEdit}
                 }
                 steps+=1
                 conclusion=outcome
@@ -503,9 +591,25 @@ extension WindowWorkspace:WindowSurface {
             }
             // Check the full proposal before slower pacing can discard its suffix.
             if menu==nil {try WindowPlan.checkExposure(plan.actions,rows:visible?.ids)}
+            if intent.readOnly,plan.actions.contains(where:{$0.controlIndex != nil}) {
+                throw WindowPlanError.readOnly
+            }
+            // A planner can repeat a confirmed write in a new batch. Preserve
+            // independent work and trailing waits, but never count the skipped
+            // write as a delivery or use it to clear pending evidence.
+            let needed=batch.needsEvidence ? plan.actions:plan.actions.filter { !evidence.alreadySet($0) }
+            if needed.isEmpty {
+                guard let edit=intent.edit,edit.satisfied(in:evidence),
+                      plan.actions.count==1,case .set(let row,_)=plan.actions[0],
+                      evidence.controls[row]?.id==edit.id else {throw WindowPlanError.alreadySet}
+                steps+=1
+                conclusion = .done
+                finish(true,"Already set.")
+                return
+            }
             // A hosted fallback may be a visual or multi-step plan. Only a
             // locally bound write can terminate that route on field proof.
-            let managedWrite=managed && plan.actions.contains(where:{if case .set=$0 {return true};return false})
+            let managedWrite=managed && needed.contains(where:{if case .set=$0 {return true};return false})
             let literalWrite=field != nil || managedWrite ? literal:nil
             if let literalWrite {
                 // A menu or OCR row may have kept the edit on the planner path.
@@ -527,8 +631,8 @@ extension WindowWorkspace:WindowSurface {
             let directPress=field==nil && bound?.isLast != false && direct.flatMap({try? WindowPlan.parse($0)})==plan
             pendingFinalPress=lastPress || directPress || literalWrite != nil
             // Keep a trailing wait with its mutation, even at slow pace.
-            let split=pace == .slower && !move && plan.actions.filter({$0.controlIndex != nil}).count>1
-            let actions=split ? Array(plan.actions.prefix(1)) : plan.actions
+            let split=pace == .slower && !move && needed.filter({$0.controlIndex != nil}).count>1
+            let actions=split ? Array(needed.prefix(1)) : needed
             if let bound,!bound.isLast {
                 handoff=(bound,batch.verifiedPressCount+1,steps+1)
             }

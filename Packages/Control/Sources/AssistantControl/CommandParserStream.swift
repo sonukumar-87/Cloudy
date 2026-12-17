@@ -25,12 +25,18 @@ public struct CommandStream {
     private var closed = false
 
     private let repairFormatting:Bool
-    public init(repairFormatting:Bool = false) {self.repairFormatting = repairFormatting}
+    // Only the frame owner can supply these names. Never infer them from
+    // the model response or strip arbitrary trailing words from a command.
+    private let menuPaths:[String]
+    public init(repairFormatting:Bool = false,menuPaths:[String] = []) {
+        self.repairFormatting=repairFormatting
+        self.menuPaths=menuPaths
+    }
 
     /// Only repair unambiguous presentation mistakes on complete lines.
     /// Preserve literal payloads and patches. The normal parser still
     /// validates every repaired command, element number and coordinate.
-    private static func repaired(_ source:String) -> String {
+    private func repaired(_ source:String) -> String {
         let trimmed = source.trimmingCharacters(in:.whitespaces)
         if trimmed.isEmpty || ["```","```text","```plaintext"].contains(trimmed) {return ""}
         let raw = source.drop(while:{$0.isWhitespace})
@@ -46,6 +52,16 @@ public struct CommandStream {
         if verb=="window" {args=args.lowercased().replacingOccurrences(of:" ",with:"-")}
         if ["press","focus","type","menu"].contains(verb),args.hasPrefix("# ") {
             args = "#" + args.dropFirst(2).drop(while:{$0.isWhitespace})
+        }
+        // Some planners copy the quoted path printed after a menu number.
+        // Compare exact bytes, including quoting. A stale path, a second
+        // command or an explanation must still fail the ordinary parser.
+        if verb=="menu",args.first=="#",let space=args.firstIndex(of:" "),
+           let n=Int(args[args.index(after:args.startIndex)..<space]),
+           (1...16).contains(n),menuPaths.indices.contains(n-1),
+           !menuPaths[n-1].isEmpty,
+           args.utf8.elementsEqual(("#\(n) "+String(reflecting:menuPaths[n-1])).utf8) {
+            args="#\(n)"
         }
         if verb == "type",args.hasPrefix("#"),let sep = args.firstIndex(of:" ") {
             // A leading combining mark can share a grapheme with the opening quote.
@@ -183,7 +199,7 @@ public struct CommandStream {
     private mutating func endLine() throws {
         var value = String(decoding: current, as: UTF8.self)
         if repairFormatting && !inPatch {
-            value = Self.repaired(value)
+            value = repaired(value)
             if value.isEmpty {
                 if !current.isEmpty {starts.removeLast()}
                 current.removeAll(keepingCapacity:true)
