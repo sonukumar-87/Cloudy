@@ -4,6 +4,19 @@
 
 **How long until the first click?** In a simulated two-step task, local Qwen took a median **75 ms** to press Next. We launched the app five times and warmed the planner before timing each task. In an earlier separate Codex check, GPT-6.1 Terra took **2,054 ms** in one run. Both reached Finish. These timings start with the task in hand. They exclude speaking and transcription.
 
+## When does a screenshot help?
+
+We asked two local models to pick one of three labeled buttons. For example, “Click the Show Details button” had one exact match alongside Show Grid and Show Rulers. Each model received the same labels and instructions twice, once with a matching 1024 × 640 JPEG and once without it.
+
+| Qwen3.5 0.8B, Q8_0 | Labels + JPEG, median | Labels only, median | Correct with JPEG | Correct with labels only |
+| --- | ---: | ---: | ---: | ---: |
+| Standard | 346.7 ms | 39.9 ms | 10/11 | 11/11 |
+| Community | 372.9 ms | 41.8 ms | 10/11 | 11/11 |
+
+We rotated the answer position and alternated which input came first. We excluded one warm-up pair per model. The [44 individual results](benchmarks/qwen-labels.csv) measure the local HTTP request through the end of the response stream on llama.cpp b13368 with Metal, temperature zero and thinking disabled. The fixtures were synthetic. These times exclude speech recognition, screen capture, app launch, action execution and verification.
+
+This small comparison isolates the cost of attaching an image. It says little about tasks that need vision. Cloudy can omit images from a local decision when one complete accessibility label resolves the target. The foreground path can still capture a frame locally to check state. A request to open Chrome and search for a specific phrase can skip both capture and planning by handing a search URL directly to Chrome. The search provider still receives the query.
+
 ## From a request to an action
 
 There are two different waits in these numbers. The **2,054 ms** above came from a single earlier Codex run with three calls. In the development build, a request such as “press Next, then press Finish” can use the buttons that macOS exposes. Cloudy checks each result before pressing the next button. A picture puzzle still needs a model.
