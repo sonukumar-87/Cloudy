@@ -667,6 +667,10 @@ struct DictationTurn {
     private var state:State = .cold
     private var finishingHeld=false
     private var attached=false
+    #if DEBUG || CLOUDY_ACOUSTIC_CHECK
+    // A prewarmed decoder can signal ready synchronously during attach.
+    var listeningReady:Bool {attached && state == .ready}
+    #endif
     private func becameReady() {
         guard state == .preparing else {return}
         state = .ready

@@ -75,7 +75,7 @@ import AssistantCore
     }
     private let speaker=AVSpeechSynthesizer()
     private var current:Cue?
-    private var heard=false,ready=false,ended=false
+    private var heard=false,ended=false
     private var game:WindowAgent?
     private var verified=0
     private let trace=MicTrace.shared
@@ -159,7 +159,6 @@ import AssistantCore
         let live=composer.checkLiveTasks(sample,store:store,decoder:decoder) { [weak self] in self?.accept($0) == true }
         defer {live.stop()}
         live.checkingInput=true
-        live.onReady={ [weak self] in self?.ready=true }
         let normalMeter=live.meter
         live.meter={ [weak panel] rms in normalMeter(rms);panel?.read(rms) }
         func tick() async throws {
@@ -168,7 +167,7 @@ import AssistantCore
             if !composer.autoAsk {throw VoiceFlowIssue.input}
         }
         let start=ContinuousClock.now.advanced(by:.seconds(20))
-        while !ready {
+        while !decoder.listeningReady {
             guard ContinuousClock.now<start else {return "Speech recognizer failed to start."}
             try await tick()
         }

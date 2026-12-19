@@ -12,6 +12,23 @@ import Testing
 // concurrent input, cancellation and back-to-back turns inside tests remain.
 @Suite(.serialized)
 @MainActor struct LocalSpeechTests {
+    #if DEBUG || CLOUDY_ACOUSTIC_CHECK
+    @Test func acousticProbeSeesWarmAndColdReadinessAfterAttaching() async throws {
+        for warm in [false,true] {
+            let worker=LocalCaptionStream(decode:{_ in ""})
+            let caption=VoiceCaption(engine:.parakeet,injected:worker)
+            let session=VoiceSession()
+            if warm {caption.prepare();try await worker.drain()}
+            #expect(!caption.listeningReady)
+            session.attachDecoder(caption)
+            if warm {#expect(caption.listeningReady)}
+            try await worker.drain()
+            #expect(caption.listeningReady)
+            session.stop()
+            #expect(!caption.listeningReady)
+        }
+    }
+    #endif
     nonisolated private static var root:URL {URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()}
 
     // Drive Apple result delivery on the sample clock without starting a
