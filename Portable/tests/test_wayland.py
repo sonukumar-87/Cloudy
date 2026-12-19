@@ -238,6 +238,48 @@ class PublicTests(unittest.TestCase):
             task.kill.assert_not_called()
             self.run.assert_not_called()
 
+    def test_plain_stop_event_keeps_the_independent_helper_timeout(self):
+        stop = threading.Event()
+        with patch.object(subprocess, "Popen") as spawn, \
+                patch.object(wl.time, "monotonic", side_effect=[0, 0, 0, wl._TIMEOUT]):
+            task = spawn.return_value
+            task.poll.return_value = None
+            task.communicate.side_effect = [subprocess.TimeoutExpired("window", .1), (b"", None)]
+            with self.assertRaisesRegex(RuntimeError, "^portal-timeout$"):
+                wl.capture_window(stop)
+            spawn.assert_called_once()
+            task.kill.assert_called_once_with()
+            self.assertEqual(task.communicate.call_count, 2)
+        self.assertNotIn(stop, wl._pending)
+        self.run.assert_not_called()
+
+    def test_stop_or_deadline_during_final_validation_discards_completed_frame(self):
+        for reason in ("portal-cancelled-or-denied", "portal-timeout"):
+            stop = threading.Event()
+            token = Mock(event=stop, deadline=5, is_set=stop.is_set)
+            validate = wl._valid_png
+
+            def validate_then_stop(data):
+                valid = validate(data)
+                if reason == "portal-timeout":
+                    clock.return_value = token.deadline
+                else:
+                    stop.set()
+                return valid
+
+            with self.subTest(reason=reason), patch.object(subprocess, "Popen") as spawn, \
+                    patch.object(wl.time, "monotonic", return_value=1) as clock, \
+                    patch.object(wl, "_valid_png", side_effect=validate_then_stop):
+                task = spawn.return_value
+                task.returncode = task.poll.return_value = 0
+                task.communicate.return_value = (_PNG, None)
+                with self.assertRaisesRegex(RuntimeError, "^" + reason + "$"):
+                    wl.capture_window(token)
+                spawn.assert_called_once()
+                task.kill.assert_not_called()
+                self.assertNotIn(stop, wl._pending)
+        self.run.assert_not_called()
+
     def test_errors_are_sanitized_and_never_retried(self):
         for code, reason in ((20, "portal-dependencies-unavailable"), (22, "portal-cancelled-or-denied"),
                              (23, "single-window-required"), (-1, "portal-capture-failed")):

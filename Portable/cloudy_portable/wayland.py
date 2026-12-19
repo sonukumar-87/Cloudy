@@ -78,11 +78,10 @@ def wait_for_picker(stop):
         _pickers.wait_for(lambda: stop not in _pending, timeout=0.5)
 
 
-def _one_window(command, cancel, **options):
+def _one_window(command, cancel, until, **options):
     """Reap our own portal helper promptly when Stop is pressed, even inside the picker."""
     if cancel.is_set():
         raise RuntimeError("portal-cancelled-or-denied")
-    until = min(time.monotonic() + _TIMEOUT, cancel.deadline)
     if time.monotonic() >= until:
         raise RuntimeError("portal-timeout")
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -137,7 +136,13 @@ def capture_window(cancel=None) -> bytes:
             with _pickers:
                 _pending.append(stop)
             try:
-                result = _one_window(command, cancel, **options)
+                # Plain stop events have no task deadline. The independent
+                # helper limit still applies, including final frame validation.
+                until = time.monotonic() + _TIMEOUT
+                deadline = getattr(cancel, "deadline", None)
+                if deadline is not None:
+                    until = min(until, deadline)
+                result = _one_window(command, cancel, until, **options)
             finally:
                 with _pickers:
                     _pending.remove(stop)
@@ -155,6 +160,12 @@ def capture_window(cancel=None) -> bytes:
         raise RuntimeError(_ERRORS.get(result.returncode, "portal-capture-failed"))
     if not _valid_png(result.stdout):
         raise RuntimeError("portal-frame-unavailable")
+    # Verification can process up to 32 MiB after the helper has exited.
+    if cancel is not None:
+        if cancel.is_set():
+            raise RuntimeError("portal-cancelled-or-denied")
+        if time.monotonic() >= until:
+            raise RuntimeError("portal-timeout")
     return result.stdout
 
 

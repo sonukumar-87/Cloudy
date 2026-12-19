@@ -119,7 +119,7 @@ def _owner(node):
 
 def _inventory(api):
     active = []
-    registered = False
+    registered = waiting_for_frame = False
     candidates = []
     desktop = api.Registry.getDesktop(0)
     for app in _children(desktop, 256):
@@ -133,6 +133,10 @@ def _inventory(api):
                 active.append((app, window))
             if editor:
                 frames.append((window, has))
+        # AT-SPI can publish an application before its first frame. A
+        # different ready editor doesn't settle the pending title or PID.
+        if editor and not frames:
+            waiting_for_frame = True
         # One top-level frame only. Never guess through a dialog or popup.
         registered |= bool(frames)
         if len(frames) == 1:
@@ -141,7 +145,7 @@ def _inventory(api):
                     and has(api.STATE_ENABLED) and has(api.STATE_SENSITIVE)
                     and not has(api.STATE_ACTIVE) and not has(api.STATE_FOCUSED)):
                 candidates.append((app, window, editor))
-    return active, candidates, registered
+    return active, candidates, registered and not waiting_for_frame
 
 
 def _controller_active():
@@ -284,8 +288,8 @@ def targets() -> list[tuple[object, str]]:
             with _native:
                 api = _api()
                 inventory = _inventory(api)
-                active, _, registered = inventory
-                if attempt == 3 or len(active) > 1 or (active and registered):
+                active, _, ready = inventory
+                if attempt == 3 or len(active) > 1 or (active and ready):
                     windows = _windows(api, inventory)
                     break
             time.sleep(0.1)
@@ -314,17 +318,27 @@ def targets() -> list[tuple[object, str]]:
     raise RuntimeError("background-unavailable")
 
 
-def _locate(api, pin, *, written=False):
+def _matches_label(label, label_hash, written):
+    if _digest(label) == label_hash:
+        return True
+    # GTK editors may prepend a modified indicator on the first edit.
+    editor, title = label.split(" — ", 1)
+    return written and title.startswith("*") and _digest(editor + " — " + title[1:]) == label_hash
+
+
+def _read_pinned(api, pin, *, written=False):
     refs, label_hash, _ = pin
-    for label, current in _windows(api, _inventory(api), target=refs[0]).items():
-        if _same(refs, current):
-            # GTK editors may prepend a modified indicator on the first edit.
-            original = label
-            if written:
-                editor, title = label.split(" — ", 1)
-                original = editor + " — " + title.removeprefix("*")
-            if _digest(label) == label_hash or _digest(original) == label_hash:
-                return current[2]
+    app, frame, doc, _ = refs
+    for label, current in _windows(api, _inventory(api), target=app).items():
+        if _same(refs, current) and _matches_label(label, label_hash, written):
+            # The registry walk sampled the title before it walked the document.
+            # Recheck it and focus after the remote read, including on readback.
+            value = _read(doc)
+            editor = _EDITORS.get((app.name or "").lower())
+            title = frame.name
+            if editor and title and _matches_label(f"{editor} — {title}", label_hash, written):
+                _check_inactive(api, frame, doc)
+                return value
     raise RuntimeError
 
 
@@ -348,7 +362,7 @@ def append(token, text: str) -> None:
         pin = _pins.get(token)
         if pin is None:
             raise RuntimeError("background-changed")
-        (_, frame, _, pid), _, original_digest = pin
+        (_, frame, doc, pid), _, original_digest = pin
         if pid in _busy or len(_busy) >= _MAX_JOBS:
             raise RuntimeError("background-busy")
         _busy.add(pid)
@@ -357,16 +371,19 @@ def append(token, text: str) -> None:
     try:
         with _native_for(token):
             api = _api()
-            doc = _locate(api, pin)
-            before = _read(doc)
+            before = _read_pinned(api, pin)
         if _digest(before) != original_digest or len(before) + len(text) > _MAX_DOCUMENT:
             raise RuntimeError
         with _native_for(token):
             editable = doc.queryEditableText()
             _check_inactive(api, frame, doc)
-            if editable is None or _read(doc) != before or _locate(api, pin) is not doc:
+            if editable is None or _read(doc) != before:
                 raise RuntimeError
-            _check_inactive(api, frame, doc)
+            _require_pending(token)
+            # A tab switch, selection or concurrent edit can arrive during the
+            # final desktop-wide check. Confirm the exact buffer and EOF again.
+            if _read_pinned(api, pin) != before:
+                raise RuntimeError
             # Offsets are characters. GTK's insertion length is UTF-8 bytes.
             _require_pending(token)
             reason = "background-unverified"
@@ -377,8 +394,7 @@ def append(token, text: str) -> None:
         # waiting for the original editor's accessibility tree to catch up.
         for attempt in range(5):
             with _native_for(token):
-                observed = _read(_locate(api, pin, written=True))
-                _check_inactive(api, frame, doc)
+                observed = _read_pinned(api, pin, written=True)
             _require_pending(token)
             if observed == before + text:
                 return

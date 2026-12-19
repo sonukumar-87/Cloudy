@@ -311,6 +311,39 @@ class BackgroundTests(unittest.TestCase):
         pause.assert_called_once()
         self.assertEqual(self.doc.reads, 0)
 
+    def test_first_scan_waits_for_each_registered_editor_to_publish_its_frame(self):
+        second = self.add_editor(102, "Other.txt")
+        partial = Node("DESKTOP", self.other, self.app, Node("APPLICATION", name="gedit"))
+        self.api.Registry.getDesktop = Mock(side_effect=[partial, self.desktop])
+
+        def between_scans(delay):
+            self.assertFalse(bg._native.locked())
+            self.assertEqual((self.doc.reads, second.reads), (0, 0))
+
+        with patch.object(bg.time, "sleep", side_effect=between_scans) as pause:
+            rows = bg.targets()
+        pause.assert_called_once_with(0.1)
+        self.assertEqual([bg.process_key(token) for token, _ in rows], [101, 102])
+        self.assertEqual((self.doc.reads, second.reads), (1, 1))
+
+    def test_late_frame_with_duplicate_title_cannot_offer_the_first_editor(self):
+        duplicate = self.add_editor(102, "Sample.TXT")
+        partial = Node("DESKTOP", self.other, self.app, Node("APPLICATION", name="gedit"))
+        self.api.Registry.getDesktop = Mock(side_effect=[partial, self.desktop])
+        with self.assertRaisesRegex(RuntimeError, "^background-unavailable$"):
+            bg.targets()
+        self.assertEqual((self.doc.reads, duplicate.reads), (0, 0))
+
+    def test_windowless_peer_cannot_block_a_ready_editor_past_the_existing_budget(self):
+        self.desktop.children.append(Node("APPLICATION", name="gedit"))
+        with patch.object(bg.time, "sleep") as pause:
+            self.pick()
+            self.assertEqual(pause.call_count, 3)
+            self.desktop.children[-1].name = "Other"
+            pause.reset_mock()
+            self.pick()
+            pause.assert_not_called()
+
     def test_duplicate_instance_labels_exclude_only_the_ambiguous_pins(self):
         other = self.add_editor(102, "Unique.txt")
         first, second = [token for token, _ in bg.targets()]
@@ -427,6 +460,64 @@ class BackgroundTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
             bg.append(token, "x")
         self.assertEqual(self.doc.inserts, [])
+
+    def test_final_registry_walk_cannot_turn_an_append_into_a_middle_insert(self):
+        for change, replacement in (("value", "αβnew"), ("value", "γδ"), ("selection", 1)):
+            with self.subTest(change=change, replacement=replacement):
+                token = self.pick()
+                calls = 0
+
+                def desktop(_):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:  # The desktop-wide recheck can take several bus round trips.
+                        setattr(self.doc, change, replacement)
+                    return self.desktop
+
+                with patch.object(self.api.Registry, "getDesktop", desktop), \
+                        patch.object(self.doc, change, getattr(self.doc, change)), \
+                        self.assertRaisesRegex(RuntimeError, "^background-changed$"):
+                    bg.append(token, "!")
+                self.assertFalse(self.doc.inserts)
+                with self.assertRaises(ValueError):
+                    bg.process_key(token)
+
+    def test_title_change_during_document_walk_blocks_only_that_pinned_editor(self):
+        other = self.add_editor(102, "Other.txt")
+        first, second = [token for token, _ in bg.targets()]
+        owner = self.doc.get_process_id
+        lookups = 0
+
+        def renamed():
+            nonlocal lookups
+            lookups += 1
+            if lookups == 2:
+                self.frame.name = "Switched.txt"
+            return owner()
+
+        with patch.object(self.doc, "get_process_id", renamed):
+            with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
+                bg.append(first, "never")
+            bg.append(second, "ok")
+        self.assertFalse(self.doc.inserts)
+        self.assertEqual(other.value, "αβok")
+
+    def test_title_change_during_readback_cannot_confirm_or_replay_an_edit(self):
+        token = self.pick()
+        read = self.doc.getText
+
+        def renamed(*args):
+            value = read(*args)
+            if self.doc.inserts:
+                self.frame.name = "Switched.txt"
+            return value
+
+        with patch.object(self.doc, "getText", renamed), \
+                self.assertRaisesRegex(RuntimeError, "^background-unverified$"):
+            bg.append(token, "!")
+        self.assertEqual(self.doc.inserts, [(2, "!", 1)])
+        with self.assertRaises(ValueError):
+            bg.process_key(token)
 
     def test_exact_unicode_append_once_with_no_implicit_separator(self):
         token = self.pick()
