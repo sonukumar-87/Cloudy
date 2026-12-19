@@ -48,6 +48,8 @@ Ubuntu 24.04 with X11 is the tested Linux target. Wayland supports app and link 
 2. **Add a local planner if needed.** Start [Ollama](https://ollama.com/download) and install a local model, for example with `ollama pull qwen3-vl:2b`. Choose **Set up → Planner → Ollama → Use Ollama**. Select **Find models** and choose the installed ID. On Wayland, select **Guide only** first. This uses Ollama directly. Smart routing is available only on Mac.
 3. **Add local speech if needed.** The standalone apps bundle optional speech libraries. Choose **Set up → Listening → Download / verify Parakeet** for the separate model download of about 670 MB. With Cloudy in front and continuous listening off, hold **F8**, speak and release to submit. **System** replies use an installed Windows voice or `espeak-ng` on Linux. Linux audio may need `libportaudio2`.
 
+On **Windows**, the **Download page** and **Ollama docs** buttons work only if Cloudy recognizes your default HTTPS browser as Chrome, Edge or Firefox. If either button fails, enter the address Cloudy shows in any browser. For [website and search requests](../Portable/README.md#open-a-website-or-search-the-web), you can name a supported browser directly, for example **Open example.org in Edge**.
+
 [Windows and Linux setup](../Portable/README.md) covers microphone selection, local model folders, provider configuration and running the source with Python 3.12.
 
 ## Using the Mac preview

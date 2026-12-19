@@ -123,7 +123,11 @@ Window placement uses the desktop directly and skips the planner and screenshots
 
 ## Open a website or search the web
 
-Try **Open Chrome and search NASA satellite photos**, **Visit example.org in Firefox**, or **Search YouTube for lunar eclipses**. Cloudy sends a single HTTPS address to the requested browser, even on Wayland. Without a browser name, the system chooses. **Reload this tab** and **Reopen the last tab** need a focused browser on Windows or X11.
+Try **Open Chrome and search NASA satellite photos**, **Visit example.org in Firefox**, or **Search YouTube for lunar eclipses**. Cloudy sends a single HTTPS address to the requested browser, even on Wayland. If you omit the browser name, Cloudy asks for your system’s default HTTPS browser.
+
+**On Windows**, Cloudy can open links and searches only in a [recognized installation of Chrome, Edge or Firefox](docs/windows.md#adapter-contract). If Cloudy can’t verify your default browser, it stops without opening another one. You can name a supported browser in the request, such as **Open example.org in Edge**, without changing your default.
+
+**Reload this tab** and **Reopen the last tab** need a focused browser on Windows or X11.
 
 These direct commands skip the planner and screen capture. The browser contacts the site, and Google or YouTube receives your search. **Guide only** shows the destination host without opening it. A browser accepting a request does not confirm that the page loaded. The browser may keep its own history. If you include another task or refer to the contents of an app, the whole request may need your selected planner.
 

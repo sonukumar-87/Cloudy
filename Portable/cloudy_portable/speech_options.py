@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import importlib.util
 import os
+import sys
 
 from .openai_speech import MODELS, VOICES, valid_key_format
+from .voice import PARAKEET_SETUP, bundled_repair
 
 
 VOICE_SETUP_PENDING = "Finish or cancel the Parakeet download in Set up first."
@@ -56,7 +58,9 @@ def _setup_needed(*, live: bool) -> str:
     if not _has_transport():
         missing.append('"websocket-client>=1.9,<2"')
     if missing:
-        steps.append("Run python -m pip install " + " ".join(missing))
+        repair = bundled_repair()
+        steps.append(f"Speech libraries missing. {repair}" if repair else
+                     "Run python -m pip install " + " ".join(missing))
     return " ".join(steps)
 
 
@@ -121,7 +125,8 @@ class VoiceOptions:
         inputs.pack(fill="x")
         label(inputs, "Speech input", font=app.bold, color=_BLUE)
         self.local = radio(inputs, "Parakeet v3 · Recommended", self.live, False)
-        label(inputs, "Recognize speech locally. Open Set up → Listening for the packages and model.")
+        setup = PARAKEET_SETUP if getattr(sys, "frozen", False) else "Set up → Listening for the packages and model"
+        label(inputs, f"Recognize speech locally. Open {setup}.")
         self.hosted = radio(inputs, "GPT Live · OpenAI API", self.live, True)
         label(inputs, "This paid option streams microphone audio to OpenAI while listening, "
                       "even in Guide only and with any planner, including Native.")

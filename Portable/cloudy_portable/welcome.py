@@ -91,7 +91,10 @@ def _speech_check(*, verified=False):
     except Exception:
         return "Couldn’t check Parakeet files. Typing is still available."
     missing = [name for name in _PACKAGES if report.get(name) != "present"]
-    packages = "Check " + ", ".join(missing) if missing else "Packages found"
+    if repair := voice.bundled_repair():
+        packages = f"Speech libraries missing. {repair}" if missing else "Speech libraries found"
+    else:
+        packages = "Check " + ", ".join(missing) if missing else "Packages found"
     model = {"present (unchecked)": "Model verified" if verified else "Model found, unverified",
              "missing": "Model missing",
              "incomplete": "Model incomplete"}.get(report.get("model"), "Model unavailable")
@@ -215,11 +218,17 @@ class Welcome:
         self.voice_options.pack(side="right")
         line(listening, "We recommend Parakeet v3 for local input. OpenAI bills separately for optional "
                         "GPT Live input (streamed mic audio) and GPT Voice replies (brief status text).")
-        line(listening, "For Parakeet, run this in Cloudy’s folder and Python environment. "
-                        "Linux may need PortAudio. See docs/voice.md.", app.small, _MUTED)
-        self.command = tk.StringVar(win, "python -m pip install -r requirements-optional.txt")
-        ttk.Entry(listening, textvariable=self.command, state="readonly", font=fit(app.normal)).pack(
-            fill="x", pady=(0, 6))
+        if getattr(sys, "frozen", False):
+            line(listening, "Cloudy includes the speech libraries. Choose Download / verify Parakeet "
+                            "below to get the model.", app.small, _MUTED)
+            if sys.platform.startswith("linux"):
+                line(listening, "Linux audio may need PortAudio (libportaudio2 on Ubuntu).", app.small, _MUTED)
+        else:
+            line(listening, "For Parakeet, run this in Cloudy’s folder and Python environment. "
+                            "Linux may need PortAudio. See docs/voice.md.", app.small, _MUTED)
+            self.command = tk.StringVar(win, "python -m pip install -r requirements-optional.txt")
+            ttk.Entry(listening, textvariable=self.command, state="readonly", font=fit(app.normal)).pack(
+                fill="x", pady=(0, 6))
         self.health = line(listening, "", app.small, _MUTED, height=2)
         line(listening, "Download / verify fetches missing or damaged files from Hugging Face "
                         "(about 670 MB on first use). It won’t start the mic.", app.small, _MUTED)
@@ -477,8 +486,11 @@ class Welcome:
             if self.ollama_docs is not None:
                 self.ollama_docs.configure(state="normal")
             if not token.is_set() and self.provider.get() == "Ollama":
+                failure = ("Couldn’t open the browser. Cloudy supports Chrome, Edge or Firefox "
+                           "as the Windows default." if sys.platform == "win32"
+                           else "Couldn’t open the browser.")
                 self.planner_note.configure(text=self.planner_hint if value else
-                                            f"Couldn’t open the browser. Visit {self._link_url}")
+                                            f"{failure} Visit {self._link_url}")
             return
         if token is None or token is not self.token:
             return
@@ -499,8 +511,11 @@ class Welcome:
         self.health.configure(text=_speech_check(verified=value == "verified"))
         if value == "verified":
             self.progress.configure(maximum=1, value=1)
-            self.note.configure(text="Parakeet files verified. Check the packages above. "
-                                "Choose local input in Voice options to use Parakeet.")
+            if getattr(sys, "frozen", False):
+                self.note.configure(text="Parakeet files verified. Choose Parakeet in Voice options for local input.")
+            else:
+                self.note.configure(text="Parakeet files verified. Check the packages above. "
+                                    "Choose local input in Voice options to use Parakeet.")
         else:
             self.progress.configure(maximum=1, value=0)
             self.note.configure(text="Download cancelled. Choose Download / verify to try again."
