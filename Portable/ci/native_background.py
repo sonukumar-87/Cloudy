@@ -162,6 +162,13 @@ class LinuxParallelBackground(unittest.TestCase):
                        env=env, check=True, timeout=60, stdin=subprocess.DEVNULL)
 
 
+def _gtk_bounds(index):
+    # Keep the foreground and four editors apart on the hosted 1280x900
+    # Xvfb display, with room for Openbox decorations around each client.
+    row, column = divmod(index, 3)
+    return 40 + 300 * column, 90 + 240 * row, 260, 140
+
+
 def _gtk_window(pipe, index):
     """One real GtkTextView per process. A separate non-editor holds focus."""
     _gate("linux")
@@ -177,8 +184,9 @@ def _gtk_window(pipe, index):
     from gi.repository import Atk, Gtk
     window = Gtk.Window(title=f"Fixture {index}")
     Atk.get_root().set_name(name)
-    window.set_default_size(260, 140)
-    window.move(40 + 300 * index, 90)
+    x, y, width, height = _gtk_bounds(index)
+    window.set_default_size(width, height)
+    window.move(x, y)
     if controller:
         window.add(Gtk.Label(label="Foreground"))
     else:
@@ -209,7 +217,8 @@ def _gtk_window(pipe, index):
             ready = True
             pipe.send("ready")
         if pipe.poll():
-            valid = pipe.recv() == "verify" and not lost and window.is_active() == controller
+            valid = (pipe.recv() == "verify" and not lost and window.get_mapped()
+                     and window.is_active() == controller)
             if not controller:
                 actual = buffer.get_text(*buffer.get_bounds(), True)
                 valid = valid and actual == f"Prefix {index} only {index}"
@@ -225,7 +234,7 @@ def _gtk_window(pipe, index):
         window.destroy()
 
 
-def _linux_pair():
+def _linux_group():
     _gate("linux")
     if not os.getenv("DBUS_SESSION_BUS_ADDRESS"):
         raise RuntimeError("Missing private session bus")
@@ -239,7 +248,10 @@ def _linux_pair():
     address, = session.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress",
                                  None, None, Gio.DBusCallFlags.NONE, 5000, None).unpack()
     os.environ["AT_SPI_BUS_ADDRESS"] = address
+    _exercise_gtk(linux, bg)
 
+
+def _exercise_gtk(linux, bg):
     with ExitStack() as stack:
         front, control = stack.enter_context(_child(_gtk_window, 0))
         if _receive(control, lambda: None) != "ready":
@@ -255,37 +267,51 @@ def _linux_pair():
                 raise AssertionError("X11 foreground or keyboard focus changed")
 
         check()
-        pipes, expected = [], {}
-        for index in (1, 2):
-            child, pipe = stack.enter_context(_child(_gtk_window, index))
+        # Spawn every editor before waiting for registration. Each has its
+        # own GTK main loop, PID, buffer and independent activation history.
+        editors = [stack.enter_context(_child(_gtk_window, index)) for index in range(1, 5)]
+        expected = {}
+        for index, (child, pipe) in enumerate(editors, 1):
             if _receive(pipe, check) != "ready":
                 raise RuntimeError("Editor unavailable")
-            pipes.append(pipe)
             expected[f"Fixture — Fixture {index}"] = child.pid, f" only {index}"
+
+        def check_group():
+            check()
+            if any(not child.is_alive() or child.pid == front.pid for child, _ in editors):
+                raise AssertionError("GTK editor process unavailable")
 
         @contextmanager
         def admitted(pids):
-            # AT-SPI calls share a bus. Hold it only until both workers have
+            # AT-SPI calls share a bus. Hold it only until all four workers have
             # reserved their distinct PIDs, then let the real inserts proceed.
             def verify():
                 until = time.monotonic() + 5
                 while time.monotonic() < until:
-                    check()
                     with bg._lock:
-                        if bg._busy == pids:
-                            return
+                        ready = bg._busy == pids
+                    check_group()
+                    if ready:
+                        return
                     time.sleep(0.01)
                 raise AssertionError("Expected concurrent editor reservations")
 
             with bg._native:
-                yield verify
+                try:
+                    yield verify
+                except Exception:
+                    # Revoke pending pins before releasing workers on a failed
+                    # focus, process or reservation check.
+                    for token, _ in rows:
+                        bg.cancel_pending(token)
+                    raise
 
         # Only the disposable GTK app name is eligible on this private bus.
         # Keep the real registry, process IDs, document checks and readback.
         with patch.dict(bg._EDITORS, {"cloudy-ci-editor": "Fixture"}, clear=True):
             until = time.monotonic() + 10
             while True:
-                check()
+                check_group()
                 try:
                     rows = bg.targets()
                 except RuntimeError:
@@ -293,10 +319,10 @@ def _linux_pair():
                 if len(rows) == len(expected):
                     break
                 if time.monotonic() >= until:
-                    raise RuntimeError("AT-SPI did not expose both inactive editors")
+                    raise RuntimeError("AT-SPI did not expose four inactive editors")
                 time.sleep(0.1)
-            _parallel(bg, rows, expected, check, admitted=admitted)
-        for pipe in pipes:
+            _parallel(bg, rows, expected, check_group, admitted=admitted)
+        for _, pipe in editors:
             pipe.send("verify")
             if _receive(pipe, check) is not True:
                 raise AssertionError("GTK editor text or activation changed")
@@ -307,4 +333,4 @@ def _linux_pair():
 
 
 if __name__ == "__main__":
-    _linux_pair()
+    _linux_group()

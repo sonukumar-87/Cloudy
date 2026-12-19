@@ -3,8 +3,9 @@
 Cloudy supports local X11 controls with an EWMH window manager. Wayland
 supports GIO app and HTTPS launches and an optional read-only Guide snapshot.
 The foreground adapter uses Python 3.10+ and loads system libraries through
-`ctypes` when called. Optional background editing uses the desktop's Python
-AT-SPI bindings. Import and construction do no desktop work.
+`ctypes` when called. Optional background editing uses Python AT-SPI
+bindings and the desktop accessibility bus. Import and construction do no
+desktop work.
 
 | Capability | Runtime requirement |
 | --- | --- |
@@ -112,16 +113,20 @@ does not replay requests or try to recover by operating a different window.
 **Preview 5** supports [one append at a time](../README.md#try-background).
 The [group controls in source after Preview 5](../README.md#run-several-edits-together)
 let you prepare up to four typed edits, one per editor process. For example,
-try one document in gedit and another in Mousepad. Keep both windows visible
-behind Cloudy with no text selected. Background editing is unavailable on Wayland.
+try one document in gedit and another in Mousepad. Instances of the same editor
+can qualify if each has its own process, a single window and a distinct title.
+Opening another tab or window in the same process does not add a slot. Keep
+the editors visible behind Cloudy with no text selected. Background editing
+is unavailable on Wayland.
 
 Use `cloudy_portable.linux_background` only after the user explicitly opens
 the background editor picker. The foreground adapter and Wayland launch and
-Guide paths do not invoke it. It needs the system **pyatspi** module
-(often packaged as `python3-pyatspi`), PyGObject with the Atspi 2.0 typelib,
-a running accessibility bus and an editor exposing AT-SPI Text and EditableText.
-Use an interpreter that can import those system bindings. The module never
-enables accessibility, starts an editor or requests a permission change.
+Guide paths do not invoke it. It needs a running accessibility bus and an
+editor exposing AT-SPI Text and EditableText. For source runs, use Python
+with **pyatspi** (often packaged as `python3-pyatspi`), PyGObject and the
+Atspi 2.0 typelib. The Linux desktop build after Preview 5 bundles the Python
+bindings and typelibs. The module never enables accessibility, starts an
+editor or requests a permission change.
 
 In the current source, keep each opaque token from `targets()` paired with
 its display label for local selection and review. Keep titles out of model
@@ -336,8 +341,18 @@ The fixture blocks app launches, uses no clipboard and opens no other window.
 Normal offline discovery skips native tests without opt-in. The hosted
 `ci/native.py` checks include `LinuxSmoke` and `GuiLifecycleSmoke`. The
 lifecycle test uses a memory-only editor with real Tk controls.
-`LinuxParallelBackground` uses two disposable GTK editor processes on a
-private D-Bus session. It checks that both jobs reserve distinct processes
-at the same time, each document gets its own text and a separate foreground
-window keeps focus. The fixture substitutes the editor name. It does not
-verify installed gedit, Xed or Mousepad versions or a Wayland compositor.
+
+On hosted Ubuntu, `LinuxParallelBackground` runs the source adapter with
+the distribution's Python on Xvfb and a private D-Bus session. It starts
+four disposable GTK 3 editor processes and a fifth process that holds
+foreground focus. Each picker entry must match its child PID. All four
+jobs must reserve their processes together before the shared AT-SPI bus
+is released. The fixture checks X11 keyboard focus and GTK activation,
+and each editor verifies its original text plus exactly its own suffix.
+Only the fixture's application name is allowed. This tests independent
+jobs with serialized AT-SPI calls. It does not exercise installed gedit,
+Xed or Mousepad versions or a Wayland compositor.
+
+The separate package check opens the extracted Linux app on an isolated
+X11 display and verifies bundled GTK and AT-SPI dependencies and access to
+the accessibility registry root. It does not enumerate or edit documents.
