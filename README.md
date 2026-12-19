@@ -35,7 +35,7 @@
   <a href="https://cloudy-for-mac.netlify.app/#four-moves"><img src="Website/assets/cloudy-guide.webp" width="850" alt="Choose a model, say “Play chess while I work,” then keep editing a poster while Cloudy plays in Apple Chess."></a>
 </p>
 
-**Trying Cloudy on Windows or Linux?** The [portable source preview](Portable/README.md) has a Python window, optional local voice and tray controls. Switch between Act, Guide and a limited Background mode for text editors. Hold **F8** in the window for one voice command after local speech setup. Try **Move this window to the next display** or **Put Chrome on the left** on Windows or X11. Both work without screenshots or a model. **Open Chrome and search NASA satellite photos** goes directly to the browser. Google receives the search. OpenRouter joins Ollama, Codex and OpenAI in the planner menu. Start with a local command. Set up a planner only if you need one. The Mac installer and benchmarks below cover macOS only.
+**Trying Cloudy on Windows or Linux?** The [portable source preview](Portable/README.md) has a Python window, optional local voice and tray controls. Switch between Act, Guide and a limited Background mode for text editors. Hold **F8** in the window for one voice command after local speech setup. On Windows or X11, **Move Chrome to the left monitor** changes screens. **Put Chrome on the left half** tiles the window. Both work without screenshots or a model. **Open Chrome and search NASA satellite photos** goes directly to the browser. Google receives the search. OpenRouter joins Ollama, Codex and OpenAI in the planner menu. Start with a local command. Set up a planner only if you need one. The Mac installer and benchmarks below cover macOS only.
 
 ## In the Mac development build
 

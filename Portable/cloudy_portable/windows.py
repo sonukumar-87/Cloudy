@@ -15,6 +15,8 @@ from contextlib import ExitStack, contextmanager
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
+from . import display_target
+
 
 # Windows uses LLP64. Fixed-width fields also let the ABI tests run on Unix.
 _D, _I, _W = C.c_uint32, C.c_int32, C.c_uint16
@@ -159,7 +161,7 @@ _PACKAGES = {
 _CAPABILITIES = ("active", "launch", "open_web", "shortcut", "type_text", "click", "scroll",
                  "bounds", "arrange")
 _LAYOUTS = ("left", "right", "maximize", "restore", "center",
-            "next_display", "previous_display", "main_display")
+            "next_display", "previous_display", "main_display", "other_display", *display_target.DIRECTIONAL)
 _LOCK = threading.RLock()
 
 
@@ -705,10 +707,19 @@ class _Win32:
             if source == destination:
                 self._arrange_guard(target, displays, frame)
                 return
+        elif layout == "other_display":
+            _require(len(displays) == 2, "other display requires exactly two displays")
+            destination = next(d for d in displays if d != source)
         elif layout in ("next_display", "previous_display"):
             _require(len(displays) > 1, "another display required")
             step = 1 if layout == "next_display" else -1
             destination = displays[(displays.index(source) + step) % len(displays)]
+        elif layout in display_target.DIRECTIONAL:
+            # Taskbars affect placement, not which monitors are neighbors.
+            index = display_target.directional_index(
+                [d.screen for d in displays], displays.index(source), layout)
+            _require(index is not None, "no unambiguous display in that direction")
+            destination = displays[index]
 
         # Resolve the destination only once, before restoring a maximized window.
         maximized = bool(self.zoomed(hwnd))

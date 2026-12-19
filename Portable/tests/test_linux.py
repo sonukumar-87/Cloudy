@@ -12,11 +12,12 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 
-# Load this single file in isolated mode, independently of package initialization.
+# Load a fresh adapter, keeping its package context for the shared display selector.
 _path = Path(__file__).resolve().parents[1] / "cloudy_portable" / "linux.py"
-_spec = importlib.util.spec_from_file_location("_cloudy_linux_test", _path)
+_spec = importlib.util.spec_from_file_location("cloudy_portable._cloudy_linux_test", _path)
 linux = importlib.util.module_from_spec(_spec)
-with patch.object(ct, "CDLL", side_effect=AssertionError("native I/O on import")):
+with patch.object(sys, "path", [str(_path.parents[1]), *sys.path]), \
+        patch.object(ct, "CDLL", side_effect=AssertionError("native I/O on import")):
     _spec.loader.exec_module(linux)
     linux.Desktop()
 
@@ -68,6 +69,9 @@ class SessionTests(unittest.TestCase):
                            lambda: desktop.shortcut("enter")):
                     with self.assertRaisesRegex(RuntimeError, "wayland"):
                         op()
+                for layout in ("left_display", "right_display", "above_display", "below_display", "other_display"):
+                    with self.assertRaisesRegex(RuntimeError, "wayland"):
+                        desktop.arrange(layout, expected="editor")
                 with self.assertRaises(ValueError):
                     desktop.launch("editor --other")
                 desktop.launch("terminal")
@@ -723,6 +727,8 @@ class ManagedX(FakeX):
         self.send.side_effect = self.accept
 
     def _reply(self, name, *args):
+        if name == "get_geometry" and args == (self.root,):
+            return struct.pack("=8xI4xHH12x", self.root, *self.size)
         if name == "intern_atom":
             assert args[0] == 1
             return struct.pack("=8xI20x", self.atoms[args[2].decode()])
@@ -845,8 +851,167 @@ class ArrangeTests(unittest.TestCase):
         self.assertEqual(self.x.rect[0], 1309)
         self.assertEqual(self.x.send.call_count, 5)
 
+    def test_other_display_round_trip_ignores_randr_order_and_primary(self):
+        def reorder():
+            self.x.rows.reverse()
+            return self.x.rows
+
+        with patch.object(self.x, "monitors", side_effect=reorder):
+            self.arrange("other_display")
+            self.assertEqual(self.x.rect, (1160, 364, 500, 400))
+            self.arrange("other_display")
+            self.assertEqual(self.x.rect, (200, 364, 500, 400))
+        self.assertEqual(self.x.send.call_count, 2)
+
+    def test_other_display_uses_restored_frame_before_moving_and_remaximizing(self):
+        self.x.rows = [((0, 540, 1920, 540), False), ((0, 0, 1920, 540), False)]
+        self.x.rect = (0, 30, 1920, 510)
+        self.x.props[201] = [202, 203]
+        self.x.props[209] = [0, 0, 0, 0]
+
+        def restore_frame(*args):
+            self.x.accept(*args)
+            if self.x.send.call_count == 1:
+                self.x.rect = (100, 80, 500, 400)
+                self.x.props[209] = [3, 4, 22, 3]
+            return 17
+
+        self.x.send.side_effect = restore_frame
+        self.arrange("other_display")
+        self.assertEqual(self.x.rect, (709, 619, 500, 400))
+        self.assertEqual(self.x.props[201], [202, 203])
+        self.assertEqual(self.x.send.call_count, 3)
+
+    def test_other_display_requires_two_and_unique_source_before_restore(self):
+        self.x.props[201] = [202, 203]
+        before = self.x.rect
+        source = ((0, 0, 960, 1080), False)
+        others = [((960, y, 960, 360), y == 0) for y in (0, 360, 720)]
+        for rows in ([], [source], [source, *others[:2]], [source, *others], [source, source]):
+            with self.subTest(rows=rows), patch.object(linux._WindowManager, "work_area") as placement:
+                self.x.rows = rows
+                with self.assertRaises(RuntimeError):
+                    self.arrange("other_display")
+                placement.assert_not_called()
+                self.x.send.assert_not_called()
+                self.assertEqual(self.x.rect, before)
+                self.assertEqual(self.x.props[201], [202, 203])
+
+    def test_other_display_detects_geometry_drift_before_restore_or_move(self):
+        # Change one part of the layout between RandR reads, keeping the
+        # foreground and focus IDs stable throughout.
+        def snapshots(x, change):
+            yield x.rows
+            if change == "screen":
+                x.size = (1920, 1040)
+            elif change == "monitor":
+                x.rows[0] = ((901, 0, 1019, 1024), True)
+            elif change == "work area":
+                x.props[208][-1] = 990
+            elif change == "window":
+                x.rect = (180, 110, 500, 400)
+            elif change == "decoration":
+                x.props[209] = [3, 4, 24, 3]
+            yield x.rows
+
+        for change in ("screen", "monitor", "work area", "window", "decoration"):
+            x = ManagedX()
+            if change == "monitor":
+                x.props[201] = [202, 203]
+            with self.subTest(change=change), patch.object(linux, "_X11", return_value=x), \
+                    patch.object(x, "monitors", side_effect=snapshots(x, change)):
+                with self.assertRaisesRegex(RuntimeError, "arrange-unverified"):
+                    self.arrange("other_display")
+                x.send.assert_not_called()
+
+    def test_hotplug_during_maximized_transfer_stops_without_retry(self):
+        for after in (1, 2, 3):  # restore, move, remaximize
+            x = ManagedX()
+            x.props[201] = [202, 203]
+
+            def unplug(*args):
+                x.accept(*args)
+                if x.send.call_count == after:
+                    x.rows.pop()
+                return 17
+
+            x.send.side_effect = unplug
+            with self.subTest(after=after), patch.object(linux, "_X11", return_value=x):
+                with self.assertRaisesRegex(RuntimeError, "arrange-unverified"):
+                    self.arrange("other_display")
+                self.assertEqual(x.send.call_count, after)
+
+    def test_directional_moves_across_three_displays_do_not_wrap(self):
+        # RandR reports the rightmost monitor first. The primary is not the
+        # immediate neighbor of the leftmost window.
+        self.x.rows = [((1200, 0, 720, 1080), True), ((0, 0, 600, 1080), False),
+                       ((600, 0, 600, 1080), False)]
+        for layout, x in (("right_display", 649), ("right_display", 1309),
+                          ("left_display", 649), ("left_display", 49)):
+            with self.subTest(layout=layout, x=x):
+                self.arrange(layout)
+                self.assertEqual(self.x.rect, (x, 364, 500, 400))
+                if x in (49, 1309):
+                    with self.assertRaisesRegex(RuntimeError, "no-directional-display"):
+                        self.arrange(layout)
+                    self.assertEqual(self.x.rect, (x, 364, 500, 400))
+        self.assertEqual(self.x.send.call_count, 4)
+
+    def test_vertical_moves_preserve_maximize_and_use_destination_work_area(self):
+        # The middle monitor sorts first by x. Only the top has a panel.
+        self.x.size = (1920, 1620)
+        self.x.props[208] = [0, 0, 1920, 1620, 0, 30, 1920, 1590]
+        self.x.rows = [((0, 540, 1920, 540), False), ((160, 0, 1600, 540), True),
+                       ((80, 1080, 1760, 540), False)]
+        self.x.rect = (500, 70, 500, 400)
+        self.x.props[201] = [202, 203]
+        for layout, y in (("below_display", 619), ("below_display", 1159),
+                          ("above_display", 619), ("above_display", 94)):
+            with self.subTest(layout=layout):
+                self.arrange(layout)
+                self.assertEqual(self.x.rect, (709, y, 500, 400))
+                self.assertEqual(self.x.props[201], [202, 203])
+        self.assertEqual(self.x.send.call_count, 12)
+
+    def test_unresolved_direction_never_restores_or_moves(self):
+        self.x.props[201] = [202, 203]
+        before = self.x.rect
+        source = ((0, 0, 960, 1080), False)
+        split = [((960, 0, 960, 540), True), ((960, 540, 960, 540), False)]
+        for rows, layout, reason in (
+            ([], "right_display", "monitors-unavailable"),
+            ([source], "below_display", "no-directional-display"),
+            (self.x.rows, "above_display", "no-directional-display"),
+            ([source, *split], "right_display", "no-directional-display"),
+            ([source, source, *split], "right_display", "ambiguous-display"),
+        ):
+            with self.subTest(rows=rows, layout=layout):
+                self.x.rows = rows
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    self.arrange(layout)
+                self.assertEqual(self.x.rect, before)
+                self.assertEqual(self.x.props[201], [202, 203])
+                self.x.send.assert_not_called()
+
+    def test_directional_focus_loss_after_move_blocks_remaximize(self):
+        self.x.props[201] = [202, 203]
+        before = self.x.rect
+
+        def lose_focus_on_move(*args):
+            self.x.accept(*args)
+            if self.x.rect != before:
+                self.x.focus += 1
+            return 17
+
+        self.x.send.side_effect = lose_focus_on_move
+        with self.assertRaisesRegex(RuntimeError, "target-changed"):
+            self.arrange("right_display")
+        self.assertEqual(self.x.send.call_count, 2)
+        self.assertEqual(self.x.props[201], [])
+
     def test_unsupported_or_unpinned_never_sent(self):
-        for layout, expected in (("left", ""), ("left", "terminal"), ("custom", "editor"), (None, "browser")):
+        for layout, expected in (("left", ""), ("left", "terminal"), ("custom", "editor"), (None, "browser"),
+                                 ("left_display", ""), ("display_2", "browser")):
             with self.assertRaises(ValueError):
                 self.desktop.arrange(layout, expected=expected)
         with self.assertRaisesRegex(RuntimeError, "wrong-app"):

@@ -279,6 +279,54 @@ class DispatchTests(unittest.TestCase):
         self.grab.assert_not_called()
         self.planner.next.assert_not_called()
 
+    def test_display_moves_bypass_visual_planner_setup_and_capture(self):
+        planner = Mock(spec_set=["prepare", "next"])
+        for destination, layout in (("left display", "left_display"), ("screen on the right", "right_display"),
+                                    ("monitor above", "above_display"), ("display below", "below_display"),
+                                    ("other monitor", "other_display")):
+            with self.subTest(destination=destination):
+                self.desktop.reset_mock()
+                result = self.dispatch(f"Move Chrome to the {destination}", visual=True, planner=planner)
+                self.check_result(result, "sent", actions=1)
+                self.assertEqual(self.effects(), [call.arrange(layout, expected="chrome")])
+        self.assertFalse(planner.mock_calls)
+        self.grab.assert_not_called()
+
+    def test_display_guide_describes_other_without_inspecting_or_moving_windows(self):
+        result = self.dispatch("Move Chrome to the display on the left then move it to the other monitor",
+                               guide=True, visual=True)
+        self.check_result(result, "guide")
+        self.assertIn("display on the left", result.text)
+        self.assertIn("other display", result.text)
+        self.assertIn("exactly two displays", result.text)
+        self.assertNotIn("next display", result.text)
+        self.assertFalse(self.desktop.method_calls)
+        self.planner.next.assert_not_called()
+        self.grab.assert_not_called()
+
+    def test_display_move_rejects_wrong_foreground_app_before_dispatch(self):
+        self.desktop.active.return_value = "firefox"
+        for destination in ("monitor above", "other screen"):
+            with self.subTest(destination=destination):
+                result = self.dispatch(f"Move the Chrome window to the {destination} then save", visual=True)
+                self.check_result(result, "changed")
+                self.assertEqual(self.effects(), [])
+        self.planner.next.assert_not_called()
+        self.grab.assert_not_called()
+
+    def test_failed_display_move_stops_chain_without_fallback_or_replay(self):
+        for destination, layout in (("other monitor", "other_display"), ("screen below", "below_display")):
+            with self.subTest(destination=destination):
+                self.desktop.reset_mock()
+                self.desktop.arrange.side_effect = [None, RuntimeError("private display details")]
+                result = self.dispatch(f"Center Chrome then move it to the {destination} then save", visual=True)
+                self.check_result(result, "changed", actions=1)
+                self.assertEqual(self.effects(), [call.arrange("center", expected="chrome"),
+                                                  call.arrange(layout, expected="chrome")])
+                self.assertNotIn("private display details", result.text)
+        self.planner.next.assert_not_called()
+        self.grab.assert_not_called()
+
     def test_window_grammar_requires_an_explicit_subject_and_layout(self):
         for phrase, layout in (("put it on the right", "right"), ("center this window", "center"),
                                ("maximise the window", "maximize"), ("restore it", "restore"),

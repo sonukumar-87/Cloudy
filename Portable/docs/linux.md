@@ -82,6 +82,8 @@ activation, key presses, mouse input or shell commands. Wayland reports
 | `center` | Center the restored window, shrinking it only if needed to fit. |
 | `maximize`, `restore` | Add or remove both maximization flags. The window manager owns the restored size. |
 | `next_display`, `previous_display` | Move to the next or previous monitor ordered by root x then y, wrapping at the ends. |
+| `other_display` | Move to the only other display. Requires exactly two active monitors. |
+| `left_display`, `right_display`, `above_display`, `below_display` | Move in that physical direction without wrapping. Ignore diagonal-only and corner-only neighbors. Prefer the closest edge, then the largest shared span, then the best center alignment. A tie leaves the window untouched. |
 | `main_display` | Move to the explicitly designated RandR primary monitor. |
 
 Monitor moves center the window in the destination work area and reapply full

@@ -60,14 +60,30 @@ LAYOUTS = {
     "restore": "Restore the window",
     "center": "Center the window",
     "main_display": "Move the window to the main display",
+    "other_display": "Move the window to the other display (requires exactly two displays)",
     "next_display": "Move the window to the next display",
     "previous_display": "Move the window to the previous display",
+    "left_display": "Move the window to the display on the left",
+    "right_display": "Move the window to the display on the right",
+    "above_display": "Move the window to the display above",
+    "below_display": "Move the window to the display below",
 }
 _PLACEMENT_VERBS = {"snap", "move", "put", "place", "tile", "send", "resize"}
 _DIRECT_LAYOUT = {"center": "center", "centre": "center", "maximize": "maximize",
                   "maximise": "maximize", "restore": "restore"}
+_DISPLAY_NOUNS = {"display", "monitor", "screen"}
 _DISPLAY = {"main": "main_display", "primary": "main_display", "next": "next_display",
-            "other": "next_display", "previous": "previous_display"}
+            "other": "other_display", "previous": "previous_display"}
+_DISPLAY_PREFIX = {
+    "left": "left_display", "right": "right_display",
+    "above": "above_display", "upper": "above_display",
+    "below": "below_display", "lower": "below_display",
+}
+_DISPLAY_SUFFIX = {
+    "on the left": "left_display", "to the left": "left_display",
+    "on the right": "right_display", "to the right": "right_display",
+    "above": "above_display", "below": "below_display",
+}
 _WINDOW = {"it", "this", "window", "this window", "the window", "current window",
            "active window", "the current window", "the active window"}
 
@@ -108,7 +124,7 @@ def _window_action(s: str) -> Action | None:
         return None
     # Longest recipient wins. "Move left" alone could mean the caret or a game.
     words = rest.split()
-    for n in range(min(len(words), 4), 0, -1):
+    for n in range(len(words), 0, -1):
         subject = " ".join(words[:n])
         named = subject.removeprefix("the ").removesuffix(" window")
         if subject in _WINDOW:
@@ -120,21 +136,29 @@ def _window_action(s: str) -> Action | None:
         tail = " ".join(words[n:])
         if verb in _DIRECT_LAYOUT:
             return Action("window", _DIRECT_LAYOUT[verb], target) if not tail else None
-        for prefix in ("to ", "onto ", "on ", "in "):
-            if tail.startswith(prefix):
-                tail = tail[len(prefix):]
-                break
+        first, _, destination = tail.partition(" ")
+        has_preposition = first in {"to", "onto", "on", "in"}
+        if has_preposition:
+            tail = destination
         tail = tail.removeprefix("the ")
         direction, _, suffix = tail.partition(" ")
         if direction in {"left", "right"} and suffix in {
             "", "half", "side", "half of the screen", "side of the screen",
-            "half of the display", "side of the display",
+            "half of the display", "side of the display", "half of the monitor", "side of the monitor",
         }:
             return Action("window", direction, target)
-        if direction in _DISPLAY and suffix in {"display", "monitor", "screen"}:
+        if direction in _DISPLAY and suffix in _DISPLAY_NOUNS:
             return Action("window", _DISPLAY[direction], target)
         if tail in ("center", "centre", "middle", "center of the screen", "centre of the screen"):
             return Action("window", "center", target)
+        # "Move this monitor to the left" names the monitor itself. Require
+        # "move this to ..." or an explicit window/app before a relative display.
+        if subject == "this" and not has_preposition:
+            return None
+        if direction in _DISPLAY_PREFIX and suffix in _DISPLAY_NOUNS:
+            return Action("window", _DISPLAY_PREFIX[direction], target)
+        if direction in _DISPLAY_NOUNS and suffix in _DISPLAY_SUFFIX:
+            return Action("window", _DISPLAY_SUFFIX[suffix], target)
         return None
     return None
 

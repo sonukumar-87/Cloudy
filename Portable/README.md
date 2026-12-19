@@ -103,6 +103,10 @@ On Windows or X11, put the target window in front, then open Cloudy. Start with 
 | Center it | Center the active window. |
 | Maximize the window, then restore it | Request two native changes in sequence. |
 | Move it to the next display | Use the next monitor. Previous and main display also work. |
+| Move Chrome to the left monitor | Move the whole window to a physical neighbor. Right, above and below also work. |
+| Send it to the other screen | Move to the one other monitor when exactly two displays are available. |
+
+**Left half** tiles a window. **Left monitor** moves it to the nearest screen that shares part of its vertical span. Directional moves never wrap. If two monitors are equally good candidates, Cloudy leaves the window in place.
 
 These commands run locally, even with a visual planner selected. If the app changes, the layout is unsupported or the desktop cannot confirm the new position, Cloudy stops. Check the position before retrying. Wayland supports a preview in Guide only.
 

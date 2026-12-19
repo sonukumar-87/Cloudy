@@ -2,7 +2,6 @@
 
 import ctypes as C
 from contextlib import contextmanager
-import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -13,16 +12,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 
-# -I excludes the checkout from sys.path. Load only the adapter under test.
-_path = Path(__file__).resolve().parents[1] / "cloudy_portable" / "windows.py"
-_spec = importlib.util.spec_from_file_location("_windows_backend", _path)
-w = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(w)
-
-# Use the real planner-free command path for the handoff tests. All native
-# exports and launchers below are fakes, even when this runs on Windows.
-sys.path.insert(0, str(_path.parents[1]))
+# Load the adapter with its shared display selector under isolated Python.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 try:
+    from cloudy_portable import windows as w
     from cloudy_portable.engine import Engine
 finally:
     sys.path.pop(0)
@@ -1115,6 +1108,156 @@ class Arrangement(unittest.TestCase):
         self.arrange("main_display")
         self.assertEqual(self.rect, (320, 260, 560, 420))
 
+    def test_other_display_moves_both_ways_even_when_screens_only_touch_at_a_corner(self):
+        self.screens = {
+            self.primary: self.screens[self.primary],
+            5: ((-600, -900, 0, 0), (-560, -900, 0, -40)),
+        }
+        self.arrange("other_display")
+        self.assertEqual(self.rect, (-560, -680, 560, 420))
+        self.arrange("other_display")
+        self.assertEqual(self.rect, (320, 260, 560, 420))
+        self.assertEqual(self.api.position_window.call_count, 2)
+        self.api.system_command.assert_not_called()
+
+    def test_other_display_requires_exactly_two_before_restore_or_placement(self):
+        single = {self.primary: self.screens[self.primary]}
+        four = {**self.screens, 4: ((0, -800, 1201, 0),) * 2}
+        before = self.rect
+        for screens in (single, self.screens, four):
+            self.screens = screens
+            for zoomed in (False, True):
+                with self.subTest(count=len(screens), maximized=zoomed):
+                    self.maximized = zoomed
+                    with patch.object(w, "_placement", side_effect=AssertionError("unexpected placement")):
+                        with self.assertRaisesRegex(RuntimeError, "exactly two displays"):
+                            self.arrange("other_display")
+                    self.assertEqual((self.rect, self.maximized), (before, zoomed))
+        self.api.system_command.assert_not_called()
+        self.api.position_window.assert_not_called()
+
+    def test_other_display_uses_maximized_source_when_restore_crosses_monitors(self):
+        del self.screens[1]
+        self.maximized = True
+        self.rect = (0, 40, 1201, 860)
+
+        def command(*args):
+            if args[2] == 0xF120:
+                self.rect = (1300, 100, 400, 320)  # Restore already lands on the other screen.
+            return self.command(*args)
+
+        self.api.system_command.side_effect = command
+        self.arrange("other_display")
+        self.assertEqual(self.rect, (1321, 190, 400, 320))
+        self.assertTrue(self.maximized)
+        self.assertEqual([c.args[2] for c in self.api.system_command.call_args_list], [0xF120, 0xF030])
+        self.api.position_window.assert_called_once()
+
+    def test_other_display_rejects_tied_source_and_revalidates_before_mutation(self):
+        three = self.api.displays()
+        del self.screens[3]
+        self.rect = (-100, 100, 200, 100)
+        self.maximized = True
+        with self.assertRaisesRegex(RuntimeError, "ambiguous window display"):
+            self.arrange("other_display")
+        self.rect = (100, 120, 700, 420)
+        two = self.api.displays()
+        for zoomed in (False, True):
+            self.maximized = zoomed
+            with self.subTest(maximized=zoomed), patch.object(self.api, "displays", side_effect=[two, three]):
+                with self.assertRaisesRegex(RuntimeError, "display layout changed"):
+                    self.arrange("other_display")
+        self.api.system_command.assert_not_called()
+        self.api.position_window.assert_not_called()
+
+    def test_horizontal_display_moves_use_screen_geometry_then_destination_work_area(self):
+        with patch.object(w.display_target, "directional_index",
+                          wraps=w.display_target.directional_index) as choose:
+            self.arrange("left_display")
+        choose.assert_called_once_with([(-1000, -100, 1000, 900), (0, 0, 1201, 900),
+                                        (1201, -200, 600, 1100)], 1, "left_display")
+        self.assertEqual(self.rect, (-850, 120, 700, 420))
+        self.arrange("right_display")
+        self.assertEqual(self.rect, (250, 260, 700, 420))
+        self.arrange("right_display")
+        self.assertEqual(self.rect, (1241, 140, 560, 420))
+        self.api.system_command.assert_not_called()
+
+    def test_directional_request_moves_then_tiles_and_missing_neighbor_stops_chain(self):
+        runner = Engine(self.desktop, settle=0)
+        result = runner.run("Move this window to the right monitor then tile it on the left")
+        self.assertEqual((result.outcome, result.actions, result.captures, result.calls), ("sent", 2, 0, 0))
+        self.assertEqual(self.rect, (1241, -200, 280, 1100))
+        self.api.position_window.reset_mock()
+        result = runner.run("Move it to the display on the right then save")
+        self.assertEqual((result.outcome, result.actions), ("changed", 0))
+        self.api.position_window.assert_not_called()
+        self.api.system_command.assert_not_called()
+
+    def test_vertical_display_moves_ignore_horizontal_sort_order(self):
+        # The bottom display sorts first by x, the top one last.
+        self.screens = {
+            1: ((40, -800, 1241, 0), (40, -800, 1241, -40)),
+            self.primary: self.screens[self.primary],
+            3: ((-100, 900, 1101, 1600), (-100, 936, 1101, 1600)),
+        }
+        self.arrange("above_display")
+        self.assertEqual(self.rect, (290, -630, 700, 420))
+        self.arrange("below_display")
+        self.assertEqual(self.rect, (250, 260, 700, 420))
+        self.arrange("below_display")
+        self.assertEqual(self.rect, (150, 1058, 700, 420))
+        self.api.system_command.assert_not_called()
+
+    def test_direction_is_resolved_before_restore_even_when_normal_frame_is_elsewhere(self):
+        self.maximized = True
+        self.rect = (0, 40, 1201, 860)
+
+        def command(*args):
+            if args[2] == 0xF120:
+                self.rect = (-850, 120, 700, 420)
+            return self.command(*args)
+
+        self.api.system_command.side_effect = command
+        self.arrange("right_display")
+        self.assertTrue(self.maximized)
+        self.assertEqual(self.rect, (1241, 140, 560, 420))
+        self.assertEqual([c.args[2] for c in self.api.system_command.call_args_list], [0xF120, 0xF030])
+        self.api.position_window.assert_called_once()
+
+    def test_missing_or_tied_direction_never_wraps_or_restores(self):
+        self.maximized = True
+        for layout, frame in (("left_display", (-1000, -100, 1000, 860)),
+                              ("right_display", (1241, -200, 560, 1100))):
+            with self.subTest(layout=layout):
+                self.rect = frame
+                with self.assertRaisesRegex(RuntimeError, "no unambiguous display"):
+                    self.arrange(layout)
+                self.assertEqual(self.rect, frame)
+        self.rect = (0, 40, 1201, 860)
+        self.screens = {self.primary: self.screens[self.primary]}
+        with self.assertRaisesRegex(RuntimeError, "no unambiguous display"):
+            self.arrange("above_display")
+        # Two equally aligned neighbors. The primary's taskbar must not break the tie.
+        self.screens[1] = ((1201, 0, 1801, 450),) * 2
+        self.screens[3] = ((1201, 450, 1801, 900),) * 2
+        with self.assertRaisesRegex(RuntimeError, "no unambiguous display"):
+            self.arrange("right_display")
+        self.assertTrue(self.maximized)
+        self.assertEqual(self.rect, (0, 40, 1201, 860))
+        self.api.position_window.assert_not_called()
+        self.api.system_command.assert_not_called()
+
+    def test_directional_move_rechecks_display_layout_before_restore(self):
+        self.maximized = True
+        original = self.api.displays()
+        del self.screens[3]
+        with patch.object(self.api, "displays", side_effect=[original, self.api.displays()]):
+            with self.assertRaisesRegex(RuntimeError, "display layout changed"):
+                self.arrange("right_display")
+        self.api.position_window.assert_not_called()
+        self.api.system_command.assert_not_called()
+
     def test_zoom_restore_and_move_maximized(self):
         self.arrange("maximize")
         self.arrange("maximize")
@@ -1130,7 +1273,7 @@ class Arrangement(unittest.TestCase):
 
     def test_rejects_invalid_targets_layout_and_unsafe_window(self):
         for layout, expected in [("left", ""), ("left", "terminal"), ("left", "cloudy"),
-                                 ("minimize", "notes"), (None, "notes")]:
+                                 ("minimize", "notes"), ("display_2", "notes"), (None, "notes")]:
             with self.assertRaises(ValueError):
                 self.desktop.arrange(layout, expected=expected)
         with self.assertRaises(RuntimeError):

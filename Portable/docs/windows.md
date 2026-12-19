@@ -60,6 +60,8 @@ Call `desktop.arrange("left", expected="notes")` with a nonempty expected app sl
 | `center` | Center the current normal size, shrinking it only as needed to fit. |
 | `maximize`, `restore` | Request the corresponding native window state. Restoring an already normal window is a no-op. There is no history of earlier tile positions. |
 | `next_display`, `previous_display` | Cycle by monitor left edge, then top edge, wrapping at either end. A second monitor is required. |
+| `other_display` | Move to the only other display. Requires exactly two active monitors. |
+| `left_display`, `right_display`, `above_display`, `below_display` | Move in that physical direction without wrapping. Ignore diagonal-only and corner-only neighbors. Prefer the closest edge, then the largest shared span, then the best center alignment. A tie leaves the window untouched. |
 | `main_display` | Move to the primary monitor. Leave the window untouched if already there. |
 
 The display with the largest visible frame overlap determines the source. A transfer centers the window on the destination and clamps its size to fit. A maximized window is restored before placement and maximized again after a display transfer. Tiling and centering leave it in the normal state.

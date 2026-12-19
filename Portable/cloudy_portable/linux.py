@@ -12,6 +12,8 @@ from contextlib import ExitStack, contextmanager
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
+from . import display_target
+
 
 # GIO desktop IDs, in preference order. No command line or document arguments.
 _APPS = {
@@ -72,7 +74,8 @@ _SPECIAL = {0xFF08: "BackSpace", 0xFF09: "Tab", 0xFF0D: "Return", 0xFF1B: "Escap
             0xFF51: "Left", 0xFF52: "Up", 0xFF53: "Right", 0xFF54: "Down", 0xFFFF: "Delete"}
 _CAPABILITIES = ("session", "active", "identity", "bounds", "launch", "shortcut", "type_text",
                  "click", "scroll", "arrange")
-_TRANSFERS = frozenset(("next_display", "previous_display", "main_display"))
+_CYCLIC = frozenset(("next_display", "previous_display"))
+_TRANSFERS = _CYCLIC | {"main_display", "other_display"} | display_target.DIRECTIONAL
 _LAYOUTS = _TRANSFERS | {"left", "right", "maximize", "restore", "center"}
 
 
@@ -559,7 +562,8 @@ def _intersection(a, b):
 
 
 def _destination(rows, bounds, layout):
-    rows = sorted(rows)
+    if layout in _CYCLIC:
+        rows = sorted(rows)
     areas = []
     for rect, _ in rows:
         _, _, w, h = _intersection(rect, bounds)
@@ -573,7 +577,16 @@ def _destination(rows, bounds, layout):
         if len(primary) != 1:
             raise _Unavailable("no-primary-display")
         dest = primary[0]
-    elif layout in _TRANSFERS:
+    elif layout == "other_display":
+        if len(rows) != 2:
+            raise _Unavailable("no-other-display" if len(rows) < 2 else "ambiguous-display")
+        dest = 1 - current
+    elif layout in display_target.DIRECTIONAL:
+        # Resolve physical neighbors before any restore or move. Never wrap.
+        dest = display_target.directional_index([rect for rect, _ in rows], current, layout)
+        if dest is None:
+            raise _Unavailable("no-directional-display")
+    elif layout in _CYCLIC:
         if len(rows) < 2:
             raise _Unavailable("no-other-display")
         dest = (current + (1 if layout == "next_display" else -1)) % len(rows)
@@ -662,20 +675,46 @@ class _WindowManager:
             return
 
         mover = self.require("_NET_MOVERESIZE_WINDOW")
-        rows = self.x.monitors()
+        rows = sorted(self.x.monitors())
         if not rows and layout in _TRANSFERS:
             raise _Unavailable("monitors-unavailable")
         monitor, same = _destination(rows or [(root, True)], bounds, layout)
+
+        def check_displays():
+            # RandR can reorder records. Compare geometry and primary flags,
+            # and reread the root size because XCB's setup size is a snapshot.
+            current = sorted(self.x.monitors())
+            screen = self.x._reply("get_geometry", self.x.root)
+            if current != rows or struct.unpack_from("=HH", screen, 16) != root[2:]:
+                raise _Unavailable("arrange-unverified")
+
         if layout in _TRANSFERS and same:
+            check_displays()
             if self.x.bounds(window) != bounds or self.state(window) != state:
                 raise _Unavailable("arrange-unverified")
             return
-        x, y, width, height = self.work_area(_intersection(root, monitor))
+        region = _intersection(root, monitor)
+        area = self.work_area(region)
         edges = self.extents(window)
+
+        def check_layout():
+            check_displays()
+            if self.work_area(region) != area:
+                raise _Unavailable("arrange-unverified")
+
+        def check_source(expected_state):
+            check_layout()
+            if (self.state(window) != expected_state or self.extents(window) != edges
+                    or self.x.bounds(window) != bounds):
+                raise _Unavailable("arrange-unverified")
+
         if state:
+            check_source(state)
             self.maximize(pinned, False)
+            # Restoring can legitimately change both size and decoration.
             bounds = self.x.bounds(window)
             edges = self.extents(window)
+        x, y, width, height = area
         left, right, top, bottom = edges
         if layout in ("left", "right"):
             half = width // 2
@@ -705,11 +744,14 @@ class _WindowManager:
 
         # NorthWestGravity positions the outer corner. Sizes are client pixels.
         if bounds != (x + left, y + top, width, height):
+            check_source(set())
             self.request(pinned, mover, (1 | (15 << 8) | (1 << 12), x, y, width, height), placed)
-        elif not placed():
+        check_layout()
+        if not placed():
             raise _Unavailable("arrange-unverified")
         if layout in _TRANSFERS and state == set(self.axes):
             self.maximize(pinned, True)
+            check_layout()
         if layout in _TRANSFERS:
             actual, _ = _destination(rows, self.x.bounds(window), "center")
             if actual != monitor:

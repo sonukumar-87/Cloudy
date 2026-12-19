@@ -49,6 +49,10 @@
 
 ### Windows and Linux source preview
 
+* Move a whole window to the monitor on the left, right, above or below on Windows and X11. Keep half-screen tiling separate. If there is no clear neighbor, leave the window where it is.
+* Use “the other monitor” only with exactly two displays. Use “next” or “previous” to cycle on larger desktops.
+* Check the X11 work area and display arrangement again before moving the window. A detected change stops the request.
+
 * Stop typing between complete characters on Windows and X11. If a stop or timeout may have left a partial edit, Cloudy tells you to check the editor before trying again.
 * Do not close a tab after an unverified tab change. Window focus alone cannot identify the selected tab.
 * Check visual scrolling against actual vertical page movement. A resize or unrelated repaint cannot confirm it. Reuse frames already requested for the task and never resend a scroll to verify it.
