@@ -1,6 +1,7 @@
 """Counts, states and RMS observations only. No audio, hardware or optional packages."""
 
 import importlib.util
+import math
 from pathlib import Path
 import sys
 from threading import Event, Thread
@@ -14,6 +15,48 @@ _spec = importlib.util.spec_from_file_location(
 )
 voice = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(voice)
+
+
+class _Samples(tuple):
+    ndim = 1
+    dtype = "float32"
+    size = property(len)
+
+
+def _arrays(rate=16000):
+    """Expand synthetic 10 ms levels so the decoder sees sample-accurate lengths."""
+    size = rate // 100
+
+    def dot(a, b):
+        if isinstance(a, tuple):
+            return sum(x * y for x, y in zip(a, b))
+        return a * b * size
+
+    def pad(signal, widths, *, mode):
+        if mode != "constant":
+            raise AssertionError("Expected constant padding")
+        left, right = widths
+        return _Samples((0.,) * left + signal + (0.,) * right)
+
+    return SimpleNamespace(
+        concatenate=lambda levels: _Samples(v for v in levels for _ in range(size)),
+        dot=dot, pad=Mock(side_effect=pad),
+        isfinite=lambda signal: SimpleNamespace(all=lambda: all(map(math.isfinite, signal))),
+    )
+
+
+def _drain(mic, run, np):
+    """Run the actual decoder synchronously until cancelled or out of fixture jobs."""
+    take = run.jobs.get
+
+    def get(block=True, timeout=None):
+        if block and run.jobs.empty():
+            run.close()
+            raise voice.Empty
+        return take(block, timeout)
+
+    with patch.object(run.jobs, "get", side_effect=get):
+        mic._decode(run, np)
 
 
 class EnvelopeTests(unittest.TestCase):
@@ -392,6 +435,25 @@ class InputTests(unittest.TestCase):
         self.sd.InputStream.assert_called_once()
         self.text.assert_not_called()
 
+    def test_stall_during_blank_retry_cannot_reopen_or_deliver_late_text(self):
+        self.mic._model = Mock()
+
+        def recognize(*args, **kwargs):
+            if self.mic._model.recognize.call_count == 1:
+                return ""
+            self.assertFalse(self.run.idle())
+            with self.stall_after([]):
+                self.capture()
+            return "stale"
+
+        self.mic._model.recognize.side_effect = recognize
+        self.run.submit([.02] * 20, 16000, True)
+        _drain(self.mic, self.run, _arrays())
+        self.assertEqual(self.mic._model.recognize.call_count, 2)
+        self.sd.InputStream.assert_called_once()
+        self.assertIn("No microphone frames", self.statuses()[-1])
+        self.text.assert_not_called()
+
     def test_finished_turn_allows_idle_retry_without_replaying_callback(self):
         self.mic._model = Mock()
         self.mic._model.recognize.return_value = "1"
@@ -675,6 +737,25 @@ class PushToTalkTests(unittest.TestCase):
         self.sd.InputStream.return_value.close.assert_called_once()
         self.default.assert_not_called()
 
+    def test_released_4860ms_blank_retries_same_whole_with_250ms_tail_once(self):
+        np = _arrays()
+        self.model.recognize.side_effect = ["", "  recovered  "]
+        with patch.dict(sys.modules, {"numpy": np}):
+            token = self.feed([.03] + [.02] * 484 + [.01])
+            self.mode = "Act"
+            self.model.recognize.assert_not_called()
+            self.assertTrue(self.mic.end_push_to_talk(token))
+            self.finish()
+        first, retry = self.model.recognize.call_args_list
+        self.assertEqual(first.kwargs, {"sample_rate": 16000})
+        self.assertEqual(retry.kwargs, first.kwargs)
+        self.assertEqual(len(first.args[0]), 77760)
+        self.assertEqual(retry.args[0], first.args[0] + (0.,) * 4000)
+        self.assertEqual(self.events[-2:], [("Guide", "recovered"), "Push-to-talk finished."])
+        self.assertEqual(sum(isinstance(e, tuple) for e in self.events), 1)
+        self.sd.InputStream.assert_called_once()
+        self.default.assert_not_called()
+
     def test_cold_model_keeps_first_word_and_releases_device_before_decode(self):
         ready, closed = Event(), Event()
         self.addCleanup(ready.set)
@@ -883,19 +964,171 @@ class PushToTalkTests(unittest.TestCase):
 
     def test_blank_tags_and_decoder_failure_are_terminal_without_text(self):
         for result in ("", "[BLANK_AUDIO]", "(coughing) [music]", "♪", "♪ [Music] ♪",
-                       "(background music)", "[music playing].", RuntimeError("hidden")):
-            with self.subTest(result=result):
+                       "(background music)", "[music playing].", "...", None, RuntimeError("hidden")):
+            with self.subTest(result=result), patch.dict(sys.modules, {"numpy": _arrays()}):
                 self.events.clear()
-                self.model.recognize.side_effect = [result]
+                self.model.recognize.reset_mock()
+                self.model.recognize.side_effect = [result, ""]
                 token = self.feed([.02] * 18)
                 self.assertTrue(self.mic.end_push_to_talk(token))
                 self.finish()
+                self.assertEqual(self.model.recognize.call_count, 2 if result == "" else 1)
+                if result == "":
+                    self.assertEqual(self.events[-1], voice._NO_SPEECH)
                 self.assertNotIn("hidden", str(self.events))
                 self.assertTrue(self.events[-1].startswith(("No speech", "Could not recognize")))
                 self.assertFalse(any(isinstance(e, tuple) for e in self.events))
         self.assertEqual(voice._spoken_text("  Type [music]  "), "Type [music]")
         self.assertEqual(voice._spoken_text("Play music"), "Play music")
         self.assertEqual(voice._spoken_text("Type (background music)"), "Type (background music)")
+
+
+class BlankRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.status, self.text = Mock(), Mock()
+        self.mic = voice.Microphone(self.text, self.status, Mock())
+        self.mic._model = Mock()
+        self.recognize = self.mic._model.recognize
+        self.run = voice._Run()
+        self.addCleanup(self.run.close)
+
+    def test_recovery_preserves_queue_callbacks_rate_and_next_success(self):
+        first, second = Mock(), Mock()
+        self.run.submit([.02] * 20, 48000, True, first)
+        self.run.submit([.03] * 25, 48000, True, second)
+        self.recognize.side_effect = [" \t", "first", "second"]
+        np = _arrays(48000)
+        _drain(self.mic, self.run, np)
+        initial, retry, fresh = self.recognize.call_args_list
+        self.assertEqual(retry.kwargs, {"sample_rate": 48000})
+        self.assertEqual(retry.args[0], initial.args[0] + (0.,) * 12000)
+        self.assertEqual(len(fresh.args[0]), 12000)
+        np.pad.assert_called_once()
+        first.assert_called_once_with("first")
+        second.assert_called_once_with("second")
+        self.text.assert_not_called()
+        self.status.assert_not_called()
+
+    def test_empty_short_quiet_sparse_and_invalid_input_cannot_retry(self):
+        np = _arrays()
+        for levels in ([], [.02] * 11, [0.] * 50, [.002] * 100, ([.02] * 5 + [0.] * 3) * 8,
+                       [.02] * 20 + [math.nan], [math.inf] + [.02] * 20):
+            self.run.submit(levels, 16000, True)
+        self.run.submit([.02] * 20, 12345, True)
+        self.recognize.return_value = ""
+        _drain(self.mic, self.run, np)
+        np.pad.assert_not_called()
+        self.assertEqual(self.recognize.call_count, 8)
+        self.status.assert_not_called()
+        self.text.assert_not_called()
+
+    def test_committed_speech_piece_can_recover_but_only_a_full_turn_can_run(self):
+        self.run.submit([.03] * 429, 16000, False)
+        self.run.submit([.04] * 566, 16000, False)
+        self.run.submit([.05] * 45, 16000, True)
+        self.run.submit([.04] * 40, 16000, True)
+        self.recognize.side_effect = ["", "open", " ", "a new", "", "tab", "next"]
+        np = _arrays()
+        _drain(self.mic, self.run, np)
+        self.assertEqual(self.text.call_count, 2)
+        self.assertEqual([c.args[0] for c in self.text.call_args_list], ["open a new tab", "next"])
+        self.assertEqual(self.recognize.call_count, 7)
+        for first, retry in zip(self.recognize.call_args_list[:6:2], self.recognize.call_args_list[1:6:2]):
+            self.assertEqual(retry.args[0], (0.,) * 3200 + first.args[0] + (0.,) * 5600)
+            self.assertEqual(retry.kwargs, first.kwargs)
+        self.status.assert_not_called()
+
+    def test_blank_middle_after_reframing_drops_prefix_and_suffix_then_rearms(self):
+        for final in (False, False, True, True):
+            self.run.submit([.03] * 50, 16000, final)
+        self.recognize.side_effect = ["open", "", "", "next command"]
+        np = _arrays()
+        _drain(self.mic, self.run, np)
+        self.text.assert_called_once_with("next command")
+        self.assertEqual(self.status.call_count, 1)
+        np.pad.assert_called_once()
+        self.assertEqual(self.recognize.call_count, 4)
+
+    def test_blank_first_middle_or_last_piece_cannot_recover_a_partial(self):
+        np = _arrays()
+        for final in (False, True, False, False, True, False, True, True):
+            self.run.submit([.02] * 20, 16000, final)
+        # The remainder of each incomplete turn is discarded without inference.
+        self.recognize.side_effect = ["", "prefix", "", "prefix", "", "next"]
+        _drain(self.mic, self.run, np)
+        np.pad.assert_not_called()
+        self.assertEqual(self.recognize.call_count, 6)
+        self.assertEqual(self.status.call_count, 3)
+        self.text.assert_called_once_with("next")
+
+    def test_held_partial_or_unreleased_job_cannot_become_a_final(self):
+        for final in (False, True):
+            hold = voice._Hold()
+            if not final:
+                hold.released.set()
+                hold.deadline = time.monotonic() + voice._RELEASE_SECONDS
+            run = voice._Run(hold)
+            run.submit([.02] * 20, 16000, final)
+            _drain(self.mic, run, _arrays())
+            self.assertTrue(run.cancel.is_set())
+        self.recognize.assert_not_called()
+        self.text.assert_not_called()
+
+    def test_second_blank_tag_or_failure_never_replays_or_merges(self):
+        for _ in range(4):
+            self.run.submit([.02] * 20, 16000, True)
+        self.recognize.side_effect = ["", "", "", "[noise]", "", RuntimeError("private"), "fresh"]
+        _drain(self.mic, self.run, _arrays())
+        self.assertEqual(self.recognize.call_count, 7)
+        self.status.assert_called_once_with("Could not recognize this request. Still listening.")
+        self.text.assert_called_once_with("fresh")
+
+    def test_stop_or_deadline_before_or_during_retry_does_not_publish(self):
+        for fault in ("stop", "continuous timeout", "release timeout"):
+            for stage in ("first", "padding", "retry"):
+                with self.subTest(fault=fault, stage=stage):
+                    hold = voice._Hold() if fault == "release timeout" else None
+                    run = voice._Run(hold)
+                    clock = Mock()
+                    clock.monotonic.return_value = 100
+                    budget = voice._RELEASE_SECONDS if hold else voice._DECODE_SECONDS
+                    if hold:
+                        hold.deadline = 100 + budget
+                        hold.released.set()
+                    self.recognize.reset_mock()
+                    self.status.reset_mock()
+                    np = _arrays()
+                    pad = np.pad.side_effect
+
+                    def interrupt(where):
+                        if where == stage:
+                            if fault == "stop":
+                                run.close()
+                            else:
+                                clock.monotonic.return_value += budget
+
+                    def recognize(*args, **kwargs):
+                        first = self.recognize.call_count == 1
+                        interrupt("first" if first else "retry")
+                        return "" if first else "stale"
+
+                    def prepare(*args, **kwargs):
+                        interrupt("padding")
+                        return pad(*args, **kwargs)
+
+                    self.recognize.side_effect = recognize
+                    np.pad.side_effect = prepare
+                    with patch.object(voice, "time", clock):
+                        run.submit([.02] * 20, 16000, True)
+                        _drain(self.mic, run, np)
+                    self.assertEqual(self.recognize.call_count, 2 if stage == "retry" else 1)
+                    self.assertEqual(np.pad.call_count, int(stage != "first"))
+                    self.text.assert_not_called()
+                    if fault == "stop":
+                        self.status.assert_not_called()
+                    else:
+                        self.assertTrue(run.timed_out)
+                        self.status.assert_called_once_with(voice._RELEASE_TIMEOUT if hold else voice._DECODE_TIMEOUT)
 
 
 class TurnCallbackTests(unittest.TestCase):
@@ -938,6 +1171,25 @@ class TurnCallbackTests(unittest.TestCase):
 
         with self.assertRaises(StopIteration):
             self.mic._read(self.run, Stream(), 16000, self.np)
+
+    def test_continuous_blank_keeps_endpoint_tail_and_original_mode_once(self):
+        def levels():
+            yield from [.02] * 465 + [0.] * 125
+            self.mode = "Act"
+            yield from [.03] * 12 + [0.] * 30
+
+        self.np = _arrays()
+        self.observe(levels())
+        self.mic._model.recognize.side_effect = ["", "two words", "next"]
+        _drain(self.mic, self.run, self.np)
+        first, retry, following = self.mic._model.recognize.call_args_list
+        # Preserve all 210 ms already committed by the endpoint.
+        self.assertEqual(first.args[0], (.02,) * 74400 + (0.,) * 3360)
+        self.assertEqual(retry.args[0], first.args[0] + (0.,) * 4000)
+        self.assertEqual(len(following.args[0]), (18 + 12 + 21) * 160)
+        self.assertEqual(self.snapshots, ["Guide", "Act"])
+        self.assertEqual(self.delivered, [("Guide", 2), ("Act", 1)])
+        self.default.assert_not_called()
 
     def test_mode_switch_during_decode_only_affects_the_next_utterance(self):
         entered, release, finished = Event(), Event(), Event()

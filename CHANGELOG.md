@@ -49,6 +49,8 @@
 
 ### Windows and Linux source preview
 
+* Retry a blank Parakeet segment with a short silence margin if the mic heard sustained speech. Keep the original recording boundaries and never submit a request missing an unrecovered piece.
+
 * Keep a tray Mute click active through a lost microphone signal and recovery. An old click cannot turn the mic on or mute the next session.
 * Keep a new tab in the browser you are already using. Naming a different browser still selects it explicitly.
 * Refresh both OpenRouter model lists from one response. Clear saved image choices that lose image support, including when you refresh in text mode. Keep unlisted manual IDs and ignore late responses from a previous selection.

@@ -302,6 +302,26 @@ def _meter(rms: float) -> float:
     return min(1.0, max(0.0, rms * 12.0))
 
 
+def _voiced_for_retry(signal, rate, np, *, minimum=12):
+    """Reconfirm speech in the committed samples only, before adding silence."""
+    if (type(rate) is not int or rate not in _INPUT_RATES or getattr(signal, "ndim", None) != 1
+            or signal.dtype != "float32"):
+        return False
+    size = rate // 100
+    if not minimum * size <= signal.size <= rate * _HOLD_SECONDS or not np.isfinite(signal).all():
+        return False
+    gate = _Endpoint()
+    for start in range(0, signal.size - size + 1, size):
+        frame = signal[start:start + size]
+        energy = float(np.dot(frame, frame))
+        if not math.isfinite(energy) or energy < 0:
+            return False
+        gate.push(math.sqrt(energy / size))
+        if gate.voiced >= minimum:
+            return True
+    return False
+
+
 def _spoken_text(transcript: str) -> str:
     """Reject empty decoder output and standalone noise annotations.
 
@@ -488,7 +508,11 @@ class _Run:
                 self.timed_out = True
             return self.timed_out
 
-    def ready(self, status):
+    def ready(self, status, *, check_release=False):
+        if check_release and self.hold and (
+                self.hold.deadline is None or time.monotonic() >= self.hold.deadline):
+            self.fail(status, _RELEASE_TIMEOUT, timed_out=True)
+            return False
         if self.expired():
             self.fail(status, _DECODE_TIMEOUT)
             return False
@@ -885,6 +909,22 @@ class Microphone:
             # Discard trimmed silence as well as any frames sent for decoding.
             del frames[:len(frames) - len(gate.levels)]
 
+    def _recognize(self, run, np, signal, rate, *, whole):
+        transcript = self._model.recognize(signal, sample_rate=rate)
+        # Some Parakeet CPU decodes return a blank at the original boundary.
+        # A long turn can go blank at an internal cut. Confirm that this
+        # piece alone contains sustained speech, reframe it once in memory,
+        # and keep the same turn, queue slot and deadline. A missing piece
+        # still rejects the whole utterance. Never retry a noise tag.
+        if (isinstance(transcript, str) and (not transcript or transcript.isspace())
+                and run.ready(self._on_status, check_release=True)
+                and _voiced_for_retry(signal, rate, np, minimum=12 if whole else 24)):
+            margins = (0, round(rate * 0.25)) if whole else (round(rate * 0.2), round(rate * 0.35))
+            padded = np.pad(signal, margins, mode="constant")
+            if run.ready(self._on_status, check_release=True):
+                transcript = self._model.recognize(padded, sample_rate=rate)
+        return _spoken_text(transcript)
+
     def _decode(self, run, np):
         parts = []
         current = None
@@ -903,6 +943,9 @@ class Microphone:
                 continue
             if not run.ready(self._on_status):
                 return
+            if run.hold and (not final or not run.hold.released.is_set()):
+                run.fail(self._on_status, "Could not finish push-to-talk. Hold again to retry.")
+                return
             # A queue can be empty during inference. Acknowledge the final
             # only after its recognition and callback have both returned.
             completed = turn, final
@@ -920,9 +963,9 @@ class Microphone:
             if not run.ready(self._on_status):
                 return
             try:
-                words = _spoken_text(self._model.recognize(signal, sample_rate=rate))
+                words = self._recognize(run, np, signal, rate, whole=final and not parts)
             except Exception:
-                if not run.ready(self._on_status):
+                if not run.ready(self._on_status, check_release=True):
                     return
                 if run.hold:
                     self._model = None
@@ -939,7 +982,7 @@ class Microphone:
             finally:
                 del signal
             errors = 0
-            if not run.ready(self._on_status):
+            if not run.ready(self._on_status, check_release=True):
                 return
             if run.hold:
                 if not words:
