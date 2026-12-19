@@ -22,7 +22,7 @@ struct AgentBridgeRequest:Decodable,Sendable {
         case .act:
             guard Set(fields.keys)==["workspace","snapshot","actions"],request.arguments.snapshot != nil,
                   let actions=request.arguments.actions else {throw WindowPlanError.invalid}
-            try WindowPlan.check(actions)
+            try WindowPlan.checkWireShape(actions)
         }
         return request
     }
@@ -48,13 +48,30 @@ struct AgentBridgeReply:Encodable,Sendable {
 final class AgentBridge:Sendable {
     typealias Handler = @MainActor @Sendable (AgentBridgeRequest) async -> AgentBridgeReply
     enum Failure:LocalizedError {
-        case unavailable
-        var errorDescription:String? {"Cloudy couldn’t open the local MCP connection. Try moving Cloudy to a shorter path."}
+        case unavailable, pathTooLong
+        var errorDescription:String? {
+            switch self {
+            case .unavailable: "Cloudy couldn’t open the local MCP connection."
+            case .pathTooLong: "The private MCP socket path is too long for macOS."
+            }
+        }
     }
     let url:URL
     private let source:DispatchSourceRead
     private let queue=DispatchQueue(label:"cloudy.localAgents.connections",qos:.utility,attributes:.concurrent)
     private let permits=DispatchSemaphore(value:6)
+
+    // Keep the same private directory and random token. Darwin also needs
+    // one byte for the trailing NUL, even for a multibyte home directory.
+    static func socketURL(in directory:URL) throws -> URL {
+        let token=String(UUID().uuidString.prefix(10))
+        let limit=MemoryLayout.size(ofValue:sockaddr_un().sun_path)
+        for name in ["agent-"+token+".sock",token] {
+            let candidate=directory.appendingPathComponent(name,isDirectory:false)
+            if candidate.path.utf8.count < limit {return candidate}
+        }
+        throw Failure.pathTooLong
+    }
 
     init(directory:URL,handler:@escaping Handler)throws {
         let fm=FileManager.default
@@ -62,10 +79,9 @@ final class AgentBridge:Sendable {
         var info=stat()
         guard lstat(directory.path,&info)==0, info.st_mode & S_IFMT == S_IFDIR,
               info.st_uid==getuid(),info.st_mode & 0o077 == 0 else {throw Failure.unavailable}
-        url=directory.appendingPathComponent("agent-"+UUID().uuidString.prefix(10)+".sock")
+        url=try Self.socketURL(in:directory)
         let path=url.path
         var address=sockaddr_un()
-        guard path.utf8.count<MemoryLayout.size(ofValue:address.sun_path) else {throw Failure.unavailable}
         address.sun_family=sa_family_t(AF_UNIX)
         address.sun_len=UInt8(MemoryLayout<sockaddr_un>.size)
         withUnsafeMutableBytes(of:&address.sun_path) { bytes in

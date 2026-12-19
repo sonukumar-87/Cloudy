@@ -151,6 +151,10 @@ public final class PermissionCoordinator {
         let result = source.preflight(c, requested: progress.requested[c.id] != nil)
         let prior = states[c]
         states[c] = result
+        // A saved confirmation can outlive the grant, even on the first check after relaunch.
+        if current == c, stage == .confirmTarget, result != .authorized {
+            show(.pane)
+        }
         if prior == .authorized && result != .authorized {
             generation &+= 1
             onRevocation?(c)
@@ -205,6 +209,7 @@ public final class PermissionCoordinator {
         select(c)
         let status = inspect(c)
         guard status == .notDetermined else {
+            if status == .authorized { show(.confirmTarget) }
             message = status == .authorized ? "Access is already enabled." : "Review this permission in System Settings."
             return
         }

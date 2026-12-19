@@ -73,6 +73,19 @@ struct CommandParserTests {
         }
     }
 
+    @Test func directionalDisplayCommandsRequireOneExactDestinationAndReleasedInput() throws {
+        for name in ["left-display", "right-display", "above-display", "below-display"] {
+            let commands = try parse("window " + name)
+            #expect(commands.count == 1 && commands.first?.kind == .hotkey)
+            #expect(commands.first?.name == "window" && commands.first?.options["window"] == name)
+            rejected("window " + name + " left")
+            rejected("hold command\nwindow " + name + "\nrelease", line: 2)
+        }
+        for name in ["left display", "left-monitor", "up-display", "below", "right-display-2"] {
+            rejected("window " + name)
+        }
+    }
+
     @Test func pointersAndHolds() throws {
         let commands = try parse("move +2,0 5200\ndrag 12,+3\nconfirm 1 8,9\nmove-1,-2\nclick\nclick right 2\nscroll15\nsleep")
         #expect(commands.map(\.line) == Array(1...8))
@@ -115,6 +128,34 @@ struct CommandParserTests {
                 Issue.record("Invalid frame accepted")
             } catch { #expect(error is LocalizedError) }
         }
+    }
+
+    @Test func repairOnlyRecognizesAnExactCurrentQuotedMenuPath() throws {
+        let paths=["View › Zoom In","View › Zoom Out","Format › Café"]
+        let line = #"menu #1 "View › Zoom In""#
+        var stream=CommandStream(repairFormatting:true,menuPaths:paths)
+        try stream.append("menu #1 \"View › Zoom")
+        #expect(try stream.takeReady(size:size,pointer:pointer).isEmpty)
+        try stream.append(" In\"\r\n")
+        let ready=try stream.takeReady(size:size,pointer:pointer)
+        let expected=try parse("menu #1")
+        #expect(ready==expected)
+        #expect(try stream.finish(size:size,pointer:pointer)==ready)
+        for bad in [#"menu #2 "View › Zoom In""#,line+" and click",line+" ⌘=",
+                    #"menu #1 "Zoom In""#,#"menu #01 "View › Zoom In""#,
+                    #"menu #4 "View › Zoom In""#,"menu #3 \"Format › Cafe\u{301}\""] {
+            var check=CommandStream(repairFormatting:true,menuPaths:paths)
+            try check.append(bad)
+            #expect(throws:CommandError.self) {try check.finish(size:size,pointer:pointer)}
+        }
+        for configured in [false,true] {
+            var check=CommandStream(repairFormatting:configured,menuPaths:configured ? [] : paths)
+            try check.append(line)
+            #expect(throws:CommandError.self) {try check.finish(size:size,pointer:pointer)}
+        }
+        var literal=CommandStream(repairFormatting:true,menuPaths:paths)
+        try literal.append("text "+line)
+        #expect(try literal.finish(size:size,pointer:pointer).first?.text==line)
     }
 
     @Test func literalPayloads() throws {

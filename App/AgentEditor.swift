@@ -9,7 +9,7 @@ enum ModelService:String,CaseIterable,Identifiable {
         case .ollama:"http://127.0.0.1:11434/v1"
         case .studio:"http://127.0.0.1:1234/v1"
         case .llama:"http://127.0.0.1:8080/v1"
-        case .router:"https://openrouter.ai/api/v1"
+        case .router:CompatibleEndpoint.openRouterBaseURL
         case .gemini:"https://generativelanguage.googleapis.com/v1beta/openai"
         case .groq:"https://api.groq.com/openai/v1"
         case .deepseek:"https://api.deepseek.com"
@@ -28,7 +28,7 @@ enum ModelService:String,CaseIterable,Identifiable {
     @State private var entry:AgentProfile
     @State private var service:ModelService
     @State private var key=""
-    @State private var catalog:[String]=[]
+    @State private var fetched:CompatibleEndpoint.Catalog?
     @State private var search=""
     @State private var issue:String?
     @State private var picking=false
@@ -40,6 +40,11 @@ enum ModelService:String,CaseIterable,Identifiable {
     private var host:String {entry.baseURL.trimmingCharacters(in:.whitespacesAndNewlines)}
     private var endpoint:CompatibleEndpoint? {try? .init(baseURL:host)}
     private var keyless:Bool {endpoint?.isLocal == true}
+    private var publicCatalog:Bool {endpoint?.isOpenRouter == true}
+    private var catalog:[String] {
+        guard let fetched else {return []}
+        return entry.vision ? fetched.images : fetched.text
+    }
     private var sameHost:Bool {saved?.baseURL == host && saved != nil}
     private var isSelected:Bool {saved != nil && saved?.id==hub.profiles.selectedID}
     private var options:[String] {search.isEmpty ? catalog:catalog.filter{$0.localizedCaseInsensitiveContains(search)}}
@@ -48,19 +53,20 @@ enum ModelService:String,CaseIterable,Identifiable {
     private var inUse:Bool {
         (isSelected && !session.mayChangeDestination) || hub.tasks.contains{$0.active && $0.profileID==entry.id}
     }
-    init(hub:AgentHub,session:ComposerSession,saved:AgentProfile?){
+    init(hub:AgentHub,session:ComposerSession,saved:AgentProfile?,preset:ModelService = .ollama){
         self.hub=hub
         self.session=session
         self.saved=saved
-        _entry=State(initialValue:saved ?? AgentProfile(name:"",baseURL:ModelService.ollama.base,model:""))
-        _service=State(initialValue:saved.flatMap{ model in ModelService.allCases.first{$0.base==model.baseURL} ?? .custom } ?? .ollama)
+        let initial = hub.profiles.localOnly && !preset.local ? ModelService.ollama : preset
+        _entry=State(initialValue:saved ?? AgentProfile(name:initial == .router ? initial.rawValue:"",baseURL:initial.base,model:""))
+        _service=State(initialValue:saved.map{ model in ModelService.allCases.first{$0.base==model.baseURL} ?? .custom } ?? initial)
     }
 
     var body:some View {
         VStack(alignment:.leading,spacing:15) {
             HStack {
                 Image(systemName:keyless && !entry.cloudTag ? "laptopcomputer" : "cloud").font(.title2)
-                Text(saved==nil ? "Add a model":"Edit model").font(.title2.bold())
+                Text(saved==nil ? (service == .router ? "Add OpenRouter":"Add a model"):"Edit model").font(.title2.bold())
                 Spacer()
                 if busy {ProgressView().controlSize(.small)}
             }
@@ -76,7 +82,8 @@ enum ModelService:String,CaseIterable,Identifiable {
                             }
                         }.labelsHidden().fixedSize()
                     }
-                    .onChange(of:service) { _,next in
+                    .onChange(of:service) { previous,next in
+                        if previous == .router && saved == nil && entry.name == previous.rawValue {entry.name=""}
                         entry.baseURL=next.base
                         entry.vision=next != .deepseek
                         key=""
@@ -99,7 +106,9 @@ enum ModelService:String,CaseIterable,Identifiable {
                     } else if endpoint != nil {
                         SecureField(sameHost ? "Leave blank to keep the saved key" : "API key for this provider",text:$key)
                             .accessibilityLabel("Provider API key")
-                        Text("The key goes only to the address above and is saved in this Mac’s Keychain. Your OpenAI key stays separate.")
+                        Text(publicCatalog
+                             ? "Fetch the public catalog without sending a key. Saving and using a model requires an OpenRouter key in this Mac’s Keychain."
+                             : "The key goes only to the address above and is saved in this Mac’s Keychain. Your OpenAI key stays separate.")
                             .font(.callout)
                     } else {
                         Text("Use an HTTPS API base or http://127.0.0.1 with a port and API path. Leave keys out of the address.")
@@ -108,8 +117,8 @@ enum ModelService:String,CaseIterable,Identifiable {
                     HStack {
                         Text("Model").font(.headline)
                         Spacer()
-                        Button(catalog.isEmpty ? "Fetch models":"Refresh models",action:fetch)
-                            .buttonStyle(SoftButton()).disabled(endpoint==nil || needsKey || (hub.profiles.localOnly && !keyless))
+                        Button(fetched == nil ? "Fetch models":"Refresh models",action:fetch)
+                            .buttonStyle(SoftButton()).disabled(endpoint==nil || (needsKey && !publicCatalog) || (hub.profiles.localOnly && !keyless))
                             .accessibilityIdentifier("agents.fetch")
                     }
                     if !catalog.isEmpty {
@@ -141,12 +150,23 @@ enum ModelService:String,CaseIterable,Identifiable {
                             }.frame(height:min(162,CGFloat(options.count)*32))
                         }
                     }
-                    if catalog.isEmpty || picking {
+                    if publicCatalog && fetched != nil && catalog.isEmpty {
+                        Text("No matching models in the public catalog. Change the image setting or enter a model ID.").font(.callout)
+                    }
+                    if publicCatalog || catalog.isEmpty || picking {
                         TextField("Or enter an exact model ID",text:$entry.model)
                             .accessibilityLabel("Model ID")
                     }
                     Toggle("Model accepts images",isOn:$entry.vision).toggleStyle(.switch).disabled(isSelected)
-                        .onChange(of:entry.vision) {_,enabled in if !enabled {useOnDesktop=false}}
+                        .onChange(of:entry.vision) {_,enabled in
+                            if !enabled {useOnDesktop=false}
+                            if publicCatalog,let fetched {
+                                let previous=enabled ? fetched.text:fetched.images
+                                if previous.contains(entry.model) && !catalog.contains(entry.model) {entry.model=""}
+                                search=""
+                                picking=true
+                            }
+                        }
                     if isSelected && !entry.vision {
                         Text("Select a different model for the main bar before changing this entry to a text-only service.")
                             .font(.callout.weight(.medium))
@@ -164,13 +184,19 @@ enum ModelService:String,CaseIterable,Identifiable {
             }.scrollBounceBehavior(.basedOnSize)
             HStack {
                 if saved != nil {
-                    Button("Remove",role:.destructive) {removing=true}.buttonStyle(SoftButton()).disabled(busy || inUse)
+                    Button("Remove",role:.destructive) {removing=true}.buttonStyle(SoftButton())
+                        .disabled(busy || inUse || isSelected)
+                    if isSelected {
+                        Text("Choose another main bar model before removing this one.")
+                            .font(.caption).foregroundStyle(colors.footnote)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
                 }
                 Spacer()
                 Button("Cancel"){operation?.cancel();key="";dismiss()}.buttonStyle(SoftButton())
                     .disabled(pending).keyboardShortcut(.cancelAction)
                 Button("Save",action:save).buttonStyle(SoftButton(primary:true))
-                    .disabled(busy || inUse || entry.model.isEmpty || endpoint==nil || needsKey || (isSelected && !entry.vision))
+                    .disabled(busy || inUse || entry.model.isEmpty || endpoint==nil || needsKey || (isSelected && !entry.vision) || (hub.profiles.localOnly && !keyless))
                     .accessibilityIdentifier("agents.save")
             }
         }
@@ -179,7 +205,7 @@ enum ModelService:String,CaseIterable,Identifiable {
         .background(CloudBackdrop()).foregroundStyle(colors.ink)
         .onChange(of:entry.baseURL) {_,_ in key="";invalidate()}
         .onChange(of:key) {_,_ in
-            if !catalog.isEmpty {catalog=[];picking=false;issue=nil}
+            if !publicCatalog && fetched != nil {fetched=nil;picking=false;issue=nil}
         }
         .onDisappear {operation?.cancel();key=""}
         .interactiveDismissDisabled(pending)
@@ -189,7 +215,7 @@ enum ModelService:String,CaseIterable,Identifiable {
         }
     }
 
-    private func invalidate() {catalog=[];picking=false;search="";entry.model="";issue=nil}
+    private func invalidate() {fetched=nil;picking=false;search="";entry.model="";issue=nil}
     private func fetch() {
         guard let endpoint,!busy else {return}
         guard !hub.profiles.localOnly || endpoint.isLocal else {issue="Choose a server on this Mac.";return}
@@ -198,22 +224,24 @@ enum ModelService:String,CaseIterable,Identifiable {
             defer {operation=nil}
             do {
                 let token:String?
-                if endpoint.isLocal {token=nil}
+                if endpoint.isLocal || endpoint.isOpenRouter {token=nil}
                 else if !key.isEmpty {try CredentialVault.validate(key);token=key}
                 else {token=try await hub.profiles.key(for:entry)}
-                let choices=try await endpoint.models(key:token)
+                guard !hub.profiles.localOnly || endpoint.isLocal else {return}
+                let choices=try await endpoint.catalog(key:token)
                 try Task.checkCancellation()
-                catalog=Array(Set(choices)).sorted()
+                guard self.endpoint == endpoint,!hub.profiles.localOnly || endpoint.isLocal else {return}
+                fetched=choices
                 picking=true
                 search=""
-                if choices.isEmpty {issue="This server reports no loaded models."}
+                if !endpoint.isOpenRouter && choices.text.isEmpty {issue="This server reports no loaded models."}
             } catch {
                 if !Task.isCancelled {issue=WindowAgent.reason(error)}
             }
         }
     }
     private func save() {
-        guard !busy,!inUse,(!isSelected || entry.vision),let endpoint else {return}
+        guard !busy,!inUse,!needsKey,(!isSelected || entry.vision),let endpoint else {return}
         var item=entry
         item.baseURL=endpoint.baseURL
         guard !hub.profiles.localOnly || item.runsLocally else {issue="Choose a model that runs on this Mac.";return}
@@ -232,14 +260,12 @@ enum ModelService:String,CaseIterable,Identifiable {
         }
     }
     private func delete() {
-        guard let saved,!busy,!inUse else {return}
+        guard let saved,!busy,!inUse,!isSelected else {return}
         pending=true
-        let reset=isSelected
         operation=Task {
             defer {operation=nil;pending=false}
             do {
                 try await hub.profiles.remove(saved.id)
-                if reset {session.resetDestination()}
                 key=""
                 dismiss()
             } catch {issue=WindowAgent.reason(error)}

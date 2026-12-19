@@ -41,6 +41,7 @@ let package = Package(
         .executableTarget(name: "DesktopAssistantHelper", dependencies: [helperKit], path: "Helper"),
         .testTarget(name: "ServiceTests", dependencies: [
             .target(name:"DesktopAssistant"),
+            .product(name: "AssistantCapture", package: "Capture"),
             .product(name: "AssistantScreenText", package: "ScreenText"),
             .product(name: "AssistantControl", package: "Control"),
             helperKit, .product(name: "AssistantSystem", package: "System"),

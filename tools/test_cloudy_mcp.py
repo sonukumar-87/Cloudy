@@ -86,8 +86,12 @@ class BridgeTests(unittest.TestCase):
                     request = stream.readline(mcp.MAX_REQUEST + 1)
                     self.assertTrue(request.endswith(b"\n"))
                     requests.append(json.loads(request.decode("utf-8")))
+                    # Split only if the second write has bytes. On Darwin an
+                    # empty send can raise EPIPE after the reader has already
+                    # consumed a complete short line and closed its socket.
                     connection.sendall(reply[:5])
-                    connection.sendall(reply[5:])
+                    if len(reply) > 5:
+                        connection.sendall(reply[5:])
                     if not reply.endswith(b"\n"):
                         connection.shutdown(socket.SHUT_WR)
                     self.assertEqual(stream.read(1), b"")  # No second request on this connection.

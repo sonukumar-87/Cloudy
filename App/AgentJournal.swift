@@ -37,10 +37,11 @@ import NaturalLanguage
     private let retention: Int
     private let now: () -> Date
 
-    convenience init(profile: UUID, notes: Int, words: Int, memory: Int, retention: Int) throws {
-        let root = URL.applicationSupportDirectory.appending(path: "Cloudy/Profiles")
+    convenience init(profile: UUID, notes: Int, words: Int, memory: Int, retention: Int,
+                     persist: Bool = true) throws {
+        let root = persist ? URL.applicationSupportDirectory.appending(path: "Cloudy/Profiles") : nil
         try self.init(profile: profile, notes: notes, words: words, memory: memory,
-                      retention: retention, directory: root.appending(path: profile.uuidString), fixtureKey: nil, now: { .now })
+                      retention: retention, directory: root?.appending(path: profile.uuidString), fixtureKey: nil, now: { .now })
     }
 
     #if SWIFT_PACKAGE
@@ -53,7 +54,7 @@ import NaturalLanguage
     #endif
 
     private init(profile: UUID, notes: Int, words: Int, memory: Int, retention: Int,
-                 directory: URL, fixtureKey: SymmetricKey?, now: @escaping () -> Date) throws {
+                 directory: URL?, fixtureKey: SymmetricKey?, now: @escaping () -> Date) throws {
         guard (1...100).contains(notes), (1...10000).contains(words),
               (1...10000).contains(memory), (1...3650).contains(retention) else { throw JournalError.limit }
         self.now = now
@@ -61,9 +62,13 @@ import NaturalLanguage
         self.words = words
         memoryLimit = memory
         self.retention = retention
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        store = try AgentJournalStore(directory: directory, profile: profile, fixtureKey: fixtureKey, now: now)
+        if let directory {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            store = try AgentJournalStore(directory: directory, profile: profile, fixtureKey: fixtureKey, now: now)
+        } else {
+            store = try AgentJournalStore(temporaryProfile: profile, now: now)
+        }
         try store.configure {
             try store.save(Head(), .head, 0)
         }

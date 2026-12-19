@@ -21,8 +21,13 @@ public struct ModelDefaults: Decodable, Sendable {
     public let efforts: [String]
     public let fast: Bool
     public static let current: Self = {
-        guard let url = Bundle.main.url(forResource: "ModelDefaults", withExtension: "json")
-                ?? Bundle.module.url(forResource: "ModelDefaults", withExtension: "json"),
+        let bundled = Bundle.main.url(forResource: "ModelDefaults", withExtension: "json")
+        #if CLOUDY_STANDALONE
+        let resource = bundled
+        #else
+        let resource = bundled ?? Bundle.module.url(forResource: "ModelDefaults", withExtension: "json")
+        #endif
+        guard let url = resource,
               let data = try? Data(contentsOf: url),
               let model = try? JSONDecoder().decode(Self.self, from: data)
         else { return Self(agent: "", voice: "", transcription: "", fastModels: [], ultraModels: [], efforts: [], fast: false) }
@@ -110,9 +115,11 @@ public enum SettingsRegistry {
             .init("steps", "Maximum steps per task", .slider(1...100, 1, "steps"), "100", "Pauses after this many steps or ten minutes. Say Continue to resume the same task.")
         ]),
         .init(.general, "Focus and shortcuts", [
-            .init("workMode","How Cloudy helps",.choice(["Background","Guide","Private","Foreground"]),"Background"),
+            .init("workMode","How Cloudy helps",.choice(["Foreground","Background","Guide","Private"]),"Foreground"),
             .init("speechInput","Speech recognition",.choice(["On this Mac","OpenAI","GPT Live"]),"On this Mac"),
             .init("speechReply","Spoken reply voice",.choice(["On this Mac","OpenAI","Realtime API"]),"On this Mac"),
+            .init("replyModel","Realtime reply model",.choice(RealtimeReplyModel.allCases.map(\.rawValue)),RealtimeReplyModel.mini.rawValue),
+            .init("replyVoice","Realtime voice",.choice(RealtimeVoice.allCases.map(\.rawValue)),RealtimeVoice.marin.rawValue),
             .init("focus", "Focus on open", .choice(["Automatic", "Keep active app", "Focus assistant"]), "Automatic"),
             .init("hidden", "Keep working when hidden", .toggle, "0"),
             .init("voiceStart", "Start in voice mode", .toggle, "0"),
@@ -125,6 +132,7 @@ public enum SettingsRegistry {
             .init("developer", "Show developer controls", .toggle, "0")
         ]),
         .init(.general, "Memory and usage", [
+            .init("saveHistory", "Save task history", .toggle, "1", "When off, new foreground tasks keep their notes and history in memory only. Saved tasks stay on this Mac."),
             .init("notes", "Notes per task", .slider(1...100, 1, ""), "8"),
             .init("words", "Words per note", .slider(1...10000, 1, ""), "1000"),
             .init("memory", "Permanent memory", .slider(1...10000, 1, "words"), "100"),
@@ -225,4 +233,15 @@ public enum SettingsRegistry {
     ]
 
     public static let rows = Dictionary(uniqueKeysWithValues: sections.flatMap(\.rows).map { ($0.id, $0) })
+}
+
+/// A voice preference never enables audio or changes a microphone route.
+/// These identifiers are the only model names used to construct a socket URL.
+public enum RealtimeReplyModel: String, CaseIterable, Sendable {
+    case mini = "gpt-realtime-2.1-mini"
+    case standard = "gpt-realtime-2.1"
+}
+
+public enum RealtimeVoice: String, CaseIterable, Sendable {
+    case marin, cedar, alloy, ash, ballad, coral, echo, sage, shimmer, verse
 }

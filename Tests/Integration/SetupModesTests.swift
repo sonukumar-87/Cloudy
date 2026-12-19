@@ -153,6 +153,31 @@ private struct SetupNoCredentials: AgentCredentialStore {
         #expect(desktop.frames == 0 && desktop.performed.isEmpty)
     }
 
+    @Test func pinnedWindowCapturesSmartBindingOnlyForTheSelectedHostedRoute() throws {
+        let f = try Fixture(managed: true)
+        defer { f.hub.shutdown() }
+        f.hub.pinned = target
+        try #require(f.profiles.choose(.codex, localOnly: false))
+        // Stop synchronously before the first synthetic observation. Only
+        // the captured policy and the selected planner are under test here.
+        func check(_ id: UUID?, smart: Bool) throws {
+            let job = try f.hub.submit("Press Increment", to: target, using: id)
+            defer { job.stop() }
+            #expect(job.smartBinding == smart && job.profileID == id)
+            #expect(!job.external && !job.automatic && job.target == target)
+        }
+        try check(AgentProfile.codex.id, smart: false)
+        f.profiles.setSmartRouting(true)
+        try check(AgentProfile.codex.id, smart: true)
+        try check(nil, smart: false)
+        try #require(f.profiles.choose(nil, localOnly: false))
+        try check(nil, smart: true)
+        try #require(f.profiles.setLocalOnly(true))
+        try check(AgentProfile.onDevice.id, smart: false)
+        #expect(throws: WindowPlanError.localOnly) { try f.hub.submit("Read", to: target, using: nil) }
+        #expect(f.surface.reads == 0)
+    }
+
     @Test func changingModeRechecksAnExistingJobBeforeRedirection() throws {
         let f = try Fixture()
         defer { f.hub.shutdown() }
@@ -178,8 +203,28 @@ private struct SetupNoCredentials: AgentCredentialStore {
         #expect(f.hub.tasks.isEmpty && f.hub.sharedWindows.isEmpty)
     }
 
+    @Test func controlsFollowTheLatestActiveAutomaticJobAtEachTransition() throws {
+        let f = try Fixture("Background")
+        let hub = f.hub
+        defer { hub.onChange = {}; hub.shutdown() }
+        let other = Choice(id: 73, pid: 802, name: "Counter")
+        var targets = [UInt32?]()
+        hub.onChange = { [weak hub] in targets.append(hub?.controlledTask?.target.id) }
+        let a = try hub.submitAutomatic("Read the totals in Ledger", to: target)
+        a.setPace(.slower)
+        let b = try hub.submitAutomatic("Read the score in Counter", to: other)
+        hub.controlledTask?.setPaused(true)
+        #expect(b.paused && !a.paused)
+        #expect(throws: WindowPlanError.inUse) { try hub.submitAutomatic("Read again", to: sibling) }
+        b.stop()
+        #expect(hub.controlledTask === a && a.pace == .slower)
+        a.stop()
+        #expect(targets == [target.id, other.id, target.id, nil])
+        #expect(hub.running == 0 && hub.pinned == nil && f.surface.reads == 0)
+    }
+
     @Test func backgroundRoutesANamedRequestWithoutAnExplicitModePhrase() async throws {
-        let f = try Fixture()
+        let f = try Fixture("Background")
         defer { f.hub.shutdown() }
         try #require(f.store.value("workMode") == "Background")
         let goal = "Compare the totals in Ledger"
@@ -205,7 +250,7 @@ private struct SetupNoCredentials: AgentCredentialStore {
     @Test func ambiguousOrMissingAutomaticTargetNeverFallsBackToDesktop() async throws {
         let goal = "Compare the totals in Ledger"
         for choices in [[target, sibling], [Choice]()] {
-            let f = try Fixture()
+            let f = try Fixture("Background")
             defer { f.hub.shutdown() }
             f.hub.findTarget = { try $0.choose(choices) }
             f.session.draft = goal
@@ -265,8 +310,36 @@ private struct SetupNoCredentials: AgentCredentialStore {
         #expect(f.hub.tasks.isEmpty && f.surface.reads == 0)
         let local = reopen()
         #expect(local.localOnly && local.selected == .onDevice)
-        local.setLocalOnly(false)
+        local.speechSettings = f.store
+        #expect(local.setLocalOnly(false))
+        #expect(reopen().selected == .onDevice)
+        #expect(local.choose(.codex, localOnly: false))
         #expect(reopen().selected == .codex)
+    }
+
+    @Test func onlyLeavingLocalOnlyRequiresFreshSpeechConsent() throws {
+        let f = try Fixture(managed: true)
+        defer { f.hub.shutdown() }
+        try #require(f.profiles.setLocalOnly(false))
+        try #require(f.store.set("spokenStatus", "1"))
+        try #require(f.store.set("speechInput", "GPT Live"))
+        try #require(f.store.set("speechReply", "Realtime API"))
+        // Changing planners without toggling the policy keeps paid choices intact.
+        try #require(f.profiles.choose(.codex, localOnly: false))
+        #expect(f.session.usesLiveAPI(f.store) && f.session.usesReplyAPI(f.store))
+        try #require(f.profiles.setLocalOnly(true))
+        #expect(!f.session.usesLiveAPI(f.store) && !f.session.usesReplyAPI(f.store))
+        try #require(f.profiles.setLocalOnly(false))
+        #expect(f.profiles.selected == .onDevice && f.store.enabled("spokenStatus"))
+        #expect(!f.session.usesLiveAPI(f.store) && !f.session.usesReplyAPI(f.store))
+        try #require(f.store.set("speechInput", "OpenAI"))
+        try #require(f.store.set("speechReply", "OpenAI"))
+        #expect(f.session.usesHostedVoice(f.store) && f.session.usesReplyAPI(f.store))
+        try #require(f.profiles.setLocalOnly(true))
+        try #require(f.profiles.choose(nil, localOnly: false))
+        #expect(!f.session.usesHostedVoice(f.store) && !f.session.usesReplyAPI(f.store))
+        let saved = SettingsStore(defaults: f.defaults)
+        #expect(saved.value("speechInput") == "On this Mac" && saved.value("speechReply") == "On this Mac")
     }
 }
 #endif

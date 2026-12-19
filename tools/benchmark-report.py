@@ -49,14 +49,10 @@ def timing(values):
     return f"{median(values):g} / {p95}"
 
 
-def report(paths):
-    runs = read_runs(paths or [ROOT / "benchmarks/planner.csv"])
+def groups(runs, published=False):
     rows = defaultdict(list)
-    results = [v for trials in runs.values() for v in trials.values()]
-    failures = sum(not v[0] for v in results)
-    print(f"{len(results)} recorded trials, {failures} failures")
     for (run, provider), trials in runs.items():
-        if not paths and (run, provider) not in {
+        if published and (run, provider) not in {
             ("repeat1", "qwen"), ("repeat2", "qwen"), ("repeat3", "qwen"), ("planner-after", "codex")
         }:
             continue
@@ -64,6 +60,44 @@ def report(paths):
             if scenario == "color":
                 scenario = "first image" if index == 1 else "repeated image"
             rows[provider, scenario].append(result)
+    return rows
+
+
+def compare(paths):
+    baseline = groups(read_runs([ROOT / "benchmarks/planner.csv"]), published=True)
+    current = groups(read_runs(paths or [ROOT / "benchmarks/recheck.csv"]))
+    if not baseline or not current or not set(current).issubset(baseline):
+        raise ValueError("Missing comparable benchmark rows")
+
+    def center(rows, column):
+        samples = [row[column] for row in rows if row[0] and row[column] >= 0]
+        return median(samples) if samples else None
+
+    def pair(before, after, column):
+        a, b = center(before, column), center(after, column)
+        if a is None or b is None:
+            return "—"
+        return f"{a:g} → {b:g} ({b-a:+g})"
+
+    def passes(rows):
+        return f"{sum(int(row[0]) for row in rows)}/{len(rows)}"
+
+    print("Published → recheck. Medians of successful timings in ms (change in ms).")
+    print("A negative change means less time. A dash means no comparable timing.")
+    print("| Planner | Task | Passed | First output or press | Completion |")
+    print("|---|---|---:|---:|---:|")
+    for (provider, name), after in sorted(current.items()):
+        before = baseline[provider, name]
+        print(f"| {provider} | {name} | {passes(before)} → {passes(after)} | "
+              f"{pair(before, after, 1)} | {pair(before, after, 2)} |")
+
+
+def report(paths):
+    runs = read_runs(paths or [ROOT / "benchmarks/planner.csv"])
+    rows = groups(runs, published=not paths)
+    results = [v for trials in runs.values() for v in trials.values()]
+    failures = sum(not v[0] for v in results)
+    print(f"{len(results)} recorded trials, {failures} failures")
     print("\n" + ("New runs" if paths else "Published comparison cohorts") +
           ". Timings use successful trials only, in ms. P95 needs at least 20 samples.\n")
     print("| Planner | Task | Passed | First median / p95 | Total median / p95 |")
@@ -76,8 +110,10 @@ def report(paths):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare", action="store_true", help="Compare the published medians with the recheck or supplied CSV files")
     parser.add_argument("csv", type=Path, nargs="*", help="Complete raw run files, one per invocation")
     try:
-        report(parser.parse_args().csv)
+        args = parser.parse_args()
+        (compare if args.compare else report)(args.csv)
     except (OSError, ValueError, csv.Error) as error:
         parser.error(str(error))

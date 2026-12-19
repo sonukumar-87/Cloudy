@@ -6,6 +6,54 @@ import AssistantControl
 @testable import DesktopAssistant
 
 @MainActor struct ComposerFlowTests {
+    @Test func recentActivityKeepsParallelJobsSeparateAndCalculatesMonotonicTimes() {
+        final class Clock { var time = ContinuousClock.now }
+        let clock=Clock()
+        let work=RecentWork(now:{clock.time})
+        let foreground=UUID(), background=UUID()
+        work.begin(background,.window)
+        work.begin(foreground,.desktop)
+        work.pauseWindow(background,paused:true)
+        clock.time += .milliseconds(154)
+        work.action(foreground,step:1,captureMS:28)
+        work.voiceMiss(.missed)
+        clock.time += .milliseconds(501)
+        work.action(foreground,step:2,captureMS:13)
+        work.finish(foreground,.finished,steps:2,calls:1)
+        work.finish(foreground,.failed)
+        work.action(foreground,step:5,captureMS:3)
+        let item=work.entries.first{$0.id==foreground}
+        #expect(item?.totalMS == 655 && item?.firstActionMS == 154 && item?.captureMS == 28)
+        #expect(item?.steps == 2 && item?.calls == 1 && item?.state == .finished)
+        #expect(work.entries.first?.state == .missed)
+        work.clearFinished()
+        #expect(work.entries.map(\.id) == [background])
+        #expect(work.entries.first?.waiting == true)
+        work.pauseWindow(background,paused:false)
+        work.finish(background,.stopped)
+        #expect(work.entries.first?.waiting == false)
+        #expect(work.entries.first?.state == .stopped)
+        work.clearFinished()
+        #expect(work.entries.isEmpty)
+    }
+
+    @Test func aBusyOfficeDoesNotEvictAnActiveTaskOrCountHandoffs() {
+        let work=RecentWork()
+        let id=UUID(),pass=UUID()
+        work.begin(id,.window)
+        work.begin(id,.window)
+        work.begin(pass,.shortcut)
+        work.handoff(pass)
+        #expect(work.entries.count == 1)
+        for _ in 0..<200 {work.voiceMiss(.address)}
+        #expect(work.entries.count == 60)
+        #expect(work.entries.last?.id == id)
+        work.finish(id,.question)
+        #expect(work.entries.last?.state.needsAttention == true)
+        work.clearFinished()
+        #expect(work.entries.isEmpty)
+    }
+
     @Test func statusAvoidsEdgesAndClearsAfterTerminalStates() {
         for height in [38.0,74.0,138.0] {
             let underBar = CursorCue.placement(compact:false,editorHeight:height,extra:0)
@@ -62,8 +110,11 @@ import AssistantControl
             session.cue = { states.append($0) }
             session.send(store)
             #expect(session.typedProgress && session.mode == .acting)
+            #expect(session.activity.entries.first?.state == .running)
             session.send(store)
             await session.waitForTask()
+            #expect(session.activity.entries.count == 1)
+            #expect(session.activity.entries.first?.state == .finished)
             #expect(count == 1)
             #expect(session.draft.isEmpty && session.mode == .draft)
             #expect(session.actionSummary == "Opened Calculator")
@@ -110,10 +161,10 @@ import AssistantControl
             },respond:{ _,_,_ in Issue.record("Unexpected chatbot"); return nil })
             session.canRecord = { true }
             session.mode = .transcribing
-            session.acceptTranscript("Hello, can you hear me? Play Sunrise by Example Studio on YouTube.",ask:true,preferences:store,start:DispatchTime.now().uptimeNanoseconds)
+            session.acceptTranscript("Hello, can you hear me? Play High by Stephen Sanchez on YouTube.",ask:true,preferences:store,start:DispatchTime.now().uptimeNanoseconds)
             #expect(session.voiceTask && session.isCompact(store))
             await session.waitForTask()
-            #expect(requests == [.youtube("Sunrise by Example Studio",play:true)])
+            #expect(requests == [.youtube("High by Stephen Sanchez",play:true)])
             #expect(session.draft.isEmpty)
         }
     }

@@ -6,6 +6,23 @@ import AssistantCore
 @testable import DesktopAssistant
 
 @MainActor struct CompactActivityTests {
+    @Test func actionFailuresUseOnlyClosedDiagnosticCategories() throws {
+        let activity=RecentWork()
+        let a=UUID(),b=UUID()
+        activity.begin(a,.window)
+        activity.finish(a,.failed,issue:.workspace(.uncertain))
+        activity.finish(a,.failed,issue:.browser)
+        #expect(activity.entries.first?.issue == .workspace(.uncertain))
+        activity.begin(b,.shortcut)
+        activity.finish(b,.finished,issue:.browser)
+        #expect(activity.entries.first?.issue == nil)
+        #expect(RecentWork.Issue(AgentFailure.stale) == .agent(.stale))
+        #expect(RecentWork.Issue(WindowWorkspace.Failure.stale) == .workspace(.stale))
+        #expect(RecentWork.Issue(WindowPlanError.timeout) == .planner(.timeout))
+        let arbitrary=NSError(domain:"example",code:1,userInfo:[NSLocalizedDescriptionKey:"private"])
+        #expect(RecentWork.Issue(arbitrary) == nil)
+    }
+
     @Test func busyAlwaysReplacesTheEditor() throws {
         let name = "cloudy.activity." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: name))

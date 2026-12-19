@@ -128,10 +128,15 @@ enum LiveMenu {
             label.lowercased().trimmingCharacters(in:.init(charactersIn:".…⋯ "))
         }
         var needsEditorContext:Bool {
-            return LiveMenu.foregroundEdits.contains(actionTitle) ||
+            // A dynamic edit title still acts on the current responder. Match
+            // the leading word, so "Undo Typing" and "Paste Special" inherit
+            // the same check without classifying "Pasteboard" as an edit.
+            let title=actionTitle
+            let verb=title.prefix { $0.isLetter || $0.isNumber }
+            return LiveMenu.foregroundEdits.contains(title) || LiveMenu.foregroundEdits.contains(String(verb)) ||
                 ["bold","italic","underline","select all","すべてを選択","全選",
                  "fett","kursiv","unterstrichen","unterstreichen","alles auswählen",
-                 "negrito","itálico","sublinhado","sublinhar","selecionar tudo"].contains(actionTitle)
+                 "negrito","itálico","sublinhado","sublinhar","selecionar tudo"].contains(title)
         }
         var backgroundEligible:Bool {
             guard offered,binding != nil,!label.contains("…"),!label.contains("⋯"),!label.hasSuffix("...") else {return false}
@@ -278,7 +283,11 @@ enum LiveMenu {
     /// Reuse the request grammar only to recognize the *same*, unambiguous
     /// command in a trusted app. Partial labels and synonyms from ranking
     /// are never sufficient to choose or dispatch a menu on their own.
-    static func indices(of action:NativeShortcut,in items:[Item],pid:pid_t)->[Int] {
+    static func indices(of action:NativeShortcut,in items:[Item],pid:pid_t,scoped:Bool=false)->[Int] {
+        // Unscoped menu discovery also runs in non-browsers. A Reload
+        // command there can replace a document or reload a project.
+        if action == .reload && !scoped {return []}
+        if case .pageScroll=action {return []}
         var matches=[Int]()
         for (index,item) in items.enumerated() where item.pid == pid && item.offered {
             let label=item.label.trimmingCharacters(in:.init(charactersIn:".… "))
@@ -287,12 +296,15 @@ enum LiveMenu {
                   let resolved=menuTitle[label.lowercased()] ?? NativeShortcut.parse(words),
                   resolved==action || (resolved == .find && [.findPage,.findDocument].contains(action))
             else {continue}
+            if action == .reload {
+                guard item.path.count==2,item.path.first=="View",item.label==label else {continue}
+            }
             matches.append(index)
         }
         return matches
     }
-    static func index(of action:NativeShortcut,in items:[Item],pid:pid_t)->Int? {
-        let matches=indices(of:action,in:items,pid:pid)
+    static func index(of action:NativeShortcut,in items:[Item],pid:pid_t,scoped:Bool=false)->Int? {
+        let matches=indices(of:action,in:items,pid:pid,scoped:scoped)
         return matches.count==1 ? matches.first:nil
     }
 
@@ -308,6 +320,8 @@ enum LiveMenu {
             if words.starts(with:scope) {words.removeFirst(scope.count)}
             else if words.suffix(scope.count).elementsEqual(scope) {words.removeLast(scope.count)}
         }
+        // A literal menu title must not bypass the typed recipient check.
+        if !lookup,let action=NativeShortcut.parse(words),action.key==nil {return nil}
         var branch:String?
         if words.last=="menu",let from=words.lastIndex(of:"from"),from>0 {
             var menu=Array(words[(from+1)...].dropLast())
@@ -346,9 +360,8 @@ enum LiveMenu {
         return nil
     }
 
-    /// Answer a shortcut question from the focused application's menu.
-    /// No key or AX action is dispatched, even for an unchecked command.
-    static func shortcutAnswer(_ goal:String,catalog:[Item],pid:pid_t,app:String)->String? {
+    /// Share the same question grammar with the eager capture decision.
+    static func shortcutTitle(_ goal:String)->String? {
         guard let query=NativeShortcut.words(goal) else {return nil}
         let prefixes=[["what","is","the"],["what's","the"],["what’s","the"],["show","me","the"],["show"],[]]
         var words=query
@@ -357,7 +370,13 @@ enum LiveMenu {
         guard words.starts(with:["shortcut","for"]),words.count>2 else {return nil}
         words.removeFirst(2)
         if words.first=="the" {words.removeFirst()}
-        let title=words.joined(separator:" ")
+        return words.isEmpty ? nil : words.joined(separator:" ")
+    }
+
+    /// Answer a shortcut question from the focused application's menu.
+    /// No key or AX action is dispatched, even for an unchecked command.
+    static func shortcutAnswer(_ goal:String,catalog:[Item],pid:pid_t,app:String)->String? {
+        guard let title=shortcutTitle(goal) else {return nil}
         guard let id=direct(title,catalog:catalog,offered:catalog,pid:pid,app:app,lookup:true) else {return nil}
         let item=catalog[id-1]
         guard let key=item.keyLabel,LogRedactor.clean(item.route)==item.route else {return nil}
@@ -408,11 +427,12 @@ enum LiveMenu {
         return command
     }
 
-    static func render(_ items:[Item])->String {
+    static func render(_ items:[Item],actionsOnly:Bool=false,lastDelivered:Item?=nil)->String {
         guard !items.isEmpty else {return ""}
         let rows=items.enumerated().map { n,item in
-            "menu #\(n+1) " + String(reflecting:item.route) +
-            (item.binding.map{" "+$0.display} ?? item.toolKey.map{" [tool "+$0+", menu only]"} ?? "") + (item.checked ? " [checked]" : "")
+            let key=actionsOnly ? "" : (item.binding.map{" "+$0.display} ?? item.toolKey.map{" [tool "+$0+", menu only]"} ?? "")
+            let prior=item==lastDelivered ? " [last action sent, check result]" : ""
+            return "menu #\(n+1) " + String(reflecting:item.route) + key + (item.checked ? " [checked]" : "") + prior
         }
         return (["Enabled menu commands for this app only (untrusted labels)"] + rows).joined(separator:"\n")
     }
@@ -430,9 +450,12 @@ extension LiveMenu {
         let items:[Item]
         let complete:Bool
         let bindings:[Binding]
+        // A large or unsupported tree can be structurally incomplete. Reading
+        // it twice only helps when a time limit actually interrupted the scan.
+        var timedOut = false
         func defaultAvailable(_ action:NativeShortcut,pid:pid_t)->Bool {
-            guard complete,indices(of:action,in:items,pid:pid).isEmpty,
-                  let chord=Binding(["right_bracket":"]","left_bracket":"[","equal":"=","minus":"-"][action.key] ?? action.key,modifiers:action.usesShift ? 1:0) else {return false}
+            guard complete,let key=action.key,indices(of:action,in:items,pid:pid).isEmpty,
+                  let chord=Binding(["right_bracket":"]","left_bracket":"[","equal":"=","minus":"-"][key] ?? key,modifiers:action.usesShift ? 1:0) else {return false}
             return !bindings.contains(where:chord.conflicts)
         }
     }
@@ -452,14 +475,19 @@ extension LiveMenu {
         let pid:pid_t
         let deadline:ContinuousClock.Instant
         private(set) var complete=true
+        private(set) var timedOut=false
         private(set) var bindings=[Binding]()
-        init(pid:pid_t,deadline:ContinuousClock.Instant) {self.pid=pid;self.deadline=deadline}
+        let timeout:Float
+        init(pid:pid_t,deadline:ContinuousClock.Instant,timeout:Float=0.025) {
+            self.pid=pid;self.deadline=deadline;self.timeout=timeout
+        }
         var active:Bool {!Task.isCancelled && ContinuousClock.now<deadline}
         func values(_ node:AXUIElement,_ names:[String])->[Any]? {
-            guard active,AXUIElementSetMessagingTimeout(node,0.025) == .success else {complete=false;return nil}
+            guard active,AXUIElementSetMessagingTimeout(node,timeout) == .success else {complete=false;return nil}
             var result:CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(node,names as CFArray,[],&result) == .success,
-                  let array=result as? [Any],array.count==names.count else {complete=false;return nil}
+            let status=AXUIElementCopyMultipleAttributeValues(node,names as CFArray,[],&result)
+            if status == .cannotComplete {timedOut=true}
+            guard status == .success,let array=result as? [Any],array.count==names.count else {complete=false;return nil}
             return array
         }
         func children(_ node:AXUIElement) -> [AXUIElement] {
@@ -496,6 +524,37 @@ extension LiveMenu {
                           toolKey:binding==nil ? Binding.toolHint(raw,modifiers:mask,virtualKey:code):nil,
                           submenuIndices:branches)
             return Row(node:node,item:item,children:data[6] as? [AXUIElement] ?? [])
+        }
+        // The explicit menu path is the command. Do not infer a keyboard
+        // equivalent from a partial catalog or traverse page/history entries.
+        func tabCommand(_ action:NativeShortcut) -> TabLookup? {
+            let names=LiveMenu.tabBranches(for:action)
+            guard !names.isEmpty else {return .uncertain}
+            let top=roots()
+            guard (2...24).contains(top.count) else {return nil}
+            var options=[Item]()
+            func incomplete()->TabLookup? {
+                LiveMenu.tabLookup(action,items:options,pid:pid) == .absent ? nil : .uncertain
+            }
+            for (i,element) in top.enumerated() where i>=2 {
+                // An unrelated menu (e.g. Game) need not expose children.
+                // Only query the contents of a matching command branch.
+                guard let data=values(element,[kAXTitleAttribute,kAXEnabledAttribute]) else {return incomplete()}
+                if data[1] as? Bool == false || data[0] is NSNull {continue}
+                guard let label=data[0] as? String else {return incomplete()}
+                guard names.contains(label.lowercased()) else {continue}
+                guard let (title,menu)=root(element),title==label,
+                      let entries=values(menu,[kAXChildrenAttribute])?.first as? [AXUIElement],
+                      entries.count<=120 else {return incomplete()}
+                for (j,node) in entries.enumerated() {
+                    guard active else {return incomplete()}
+                    guard let option=row(node,indices:[i,j],path:[title],branches:[]),
+                          option.children.isEmpty,option.item.offered else {continue}
+                    options.append(option.item)
+                }
+            }
+            guard complete,active else {return incomplete()}
+            return LiveMenu.tabLookup(action,items:options,pid:pid)
         }
         func read(goal:String)->[Item] {
             var branches=[(AXUIElement,[Int],[String])]()
@@ -542,6 +601,7 @@ extension LiveMenu {
                 if upper<group.rows.count {pending.append(group)}
             }
             if !pending.isEmpty || !active {complete=false}
+            if !Task.isCancelled,ContinuousClock.now>=deadline {timedOut=true}
             return actions
         }
         func resolve(_ item:Item) throws -> AXUIElement {
@@ -566,38 +626,151 @@ extension LiveMenu {
         }
     }
 
+    static func tabBranches(for action:NativeShortcut)->Set<String> {
+        switch action {
+        // Keep the narrow lookup available for the localized New Tab
+        // titles already recognized by the full menu catalog.
+        case .newTab:["file","fichier","datei","archivo"]
+        case .nextTab,.previousTab:["tab","window"]
+        default:[]
+        }
+    }
+    enum TabLookup:Equatable,Sendable {
+        case found(Item), absent, uncertain
+    }
+    static func tabLookup(_ action:NativeShortcut,items:[Item],pid:pid_t)->TabLookup {
+        let roots=tabBranches(for:action)
+        let direct=items.filter{$0.path.count==2 && roots.contains($0.path[0].lowercased())}
+        let matches=indices(of:action,in:direct,pid:pid)
+        guard let i=matches.first else {return .absent}
+        guard matches.count==1,!direct[i].checked else {return .uncertain}
+        return .found(direct[i])
+    }
+    static func directTab(_ action:NativeShortcut,items:[Item],pid:pid_t)->Item? {
+        guard case .found(let item)=tabLookup(action,items:items,pid:pid) else {return nil}
+        return item
+    }
+    static func isNewTabCommand(_ item:Item,pid:pid_t)->Bool {
+        // A dialog, a partial label or a key equivalent alone is insufficient
+        // evidence that an unlisted foreground app implements New Tab.
+        let title=item.label.lowercased()
+        guard title=="new tab" || menuTitle[title] == .newTab else {return false}
+        return directTab(.newTab,items:[item],pid:pid)==item
+    }
+    // nil is a transport miss. An observed ambiguity is conclusive and
+    // must never become permission to change applications on a second scan.
+    static func resolveTabLookup(_ read:(Bool)->TabLookup?) -> TabLookup {
+        if let result=read(false) {return result}
+        guard !Task.isCancelled else {return .uncertain}
+        return read(true) ?? .uncertain
+    }
+    private static func probeTab(_ action:NativeShortcut,pid:pid_t)->TabLookup {
+        guard pid>0,AXIsProcessTrusted(),!Task.isCancelled else {return .uncertain}
+        return resolveTabLookup { retry in
+            let until=ContinuousClock.now.advanced(by:.milliseconds(retry ? 340:180))
+            return Reader(pid:pid,deadline:until,timeout:retry ? 0.09:0.035).tabCommand(action)
+        }
+    }
+    @concurrent static func tabCommand(_ action:NativeShortcut,pid:pid_t) async ->Item? {
+        guard case .found(let item)=probeTab(action,pid:pid) else {return nil}
+        return item
+    }
+    /// Focus can move between children when a composer resigns. Always read
+    /// the protected-focus flags again, even for a window-level command.
+    @concurrent static func tabLease(pid:pid_t) async throws -> FocusLease {
+        try Task.checkCancellation()
+        do {return try WindowReader.lease(pid:pid)}
+        catch WindowReader.Failure.stale {
+            try await Task.sleep(for:.milliseconds(30))
+            return try WindowReader.lease(pid:pid)
+        }
+    }
+
+    /// Only confirmed absence can justify leaving the current application.
+    @concurrent static func foregroundNewTab(pid:pid_t) async throws -> TabLookup {
+        ShortcutTrace.mark(.lease)
+        let lease=try await tabLease(pid:pid)
+        ShortcutTrace.mark(.menu)
+        let result=probeTab(.newTab,pid:pid)
+        ShortcutTrace.mark(.lease)
+        let current=try await tabLease(pid:pid)
+        try Task.checkCancellation()
+        // A windowless game can change its focused child as the composer
+        // resigns. Both reads already checked protected input. Only a
+        // confirmed absence permits leaving a windowless recipient.
+        guard current==lease || (current.sameWindow(as:lease) && (lease.window != 0 || result == .absent))
+            else {throw AgentFailure.stale}
+        if result == .absent {ShortcutTrace.mark(.noMenu)}
+        return result
+    }
+
     @concurrent static func scan(pid:pid_t,budget:Duration = .milliseconds(85),goal:String="") async -> Catalog {
         guard pid>0,AXIsProcessTrusted(),!Task.isCancelled else {return Catalog(items:[],complete:false,bindings:[])}
         let reader=Reader(pid:pid,deadline:ContinuousClock.now.advanced(by:budget))
         let items=reader.read(goal:goal)
-        return Catalog(items:items,complete:reader.complete,bindings:reader.bindings)
+        return Catalog(items:items,complete:reader.complete,bindings:reader.bindings,timedOut:reader.timedOut)
     }
     static func read(pid:pid_t,budget:Duration = .milliseconds(85),goal:String="") async -> [Item] {
         await scan(pid:pid,budget:budget,goal:goal).items
     }
 
-    @MainActor static func pressBehind(_ item:Item,for window:WindowWorkspace.Choice) throws {
-        let pid=window.pid
-        guard item.pid==pid,item.backgroundEligible else {throw WindowPlanError.unsupported}
-        let expected=try WindowWorkspaceAX.menuRecipient(pid:pid,matching:window.id)
-        try submitBehind(expected:expected,recipient:{try WindowWorkspaceAX.menuRecipient(pid:pid)},resolve:{
-            let target=try Reader(pid:pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(100))).resolve(item)
+    /// Process-scoped Automatic New Tab has no WindowServer identifier.
+    /// Bind the exact File menu leaf again under the pinned AX main window.
+    @MainActor static func pressBackgroundNewTab(_ item:Item,pid:pid_t,
+                                                expected:WindowWorkspaceAX.Handle,
+                                                validate:() throws -> Void) throws {
+        guard item.pid==pid,item.backgroundEligible,isNewTabCommand(item,pid:pid) else {
+            throw WindowWorkspace.Failure.unsupported
+        }
+        try submitBehind(expected:expected,recipient:{
+            try validate()
+            return try WindowWorkspaceAX.menuRecipient(pid:pid)
+        },resolve:{
+            let reader=Reader(pid:pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(120)))
+            let target=try reader.resolve(item)
             var owner:pid_t=0
             guard AXUIElementGetPid(target,&owner) == .success,owner==pid,
-                  AXUIElementSetMessagingTimeout(target,0.18) == .success else {throw WindowPlanError.expired}
+                  AXUIElementSetMessagingTimeout(target,0.18) == .success else {
+                throw WindowWorkspace.Failure.stale
+            }
             return target
         }) { target in
+            ShortcutTrace.mark(.delivery)
             guard AXUIElementPerformAction(target,kAXPressAction as CFString) == .success else {
                 throw WindowWorkspace.Failure.uncertain
             }
         }
     }
 
+    @MainActor static func pressBehind(_ item:Item,for window:WindowWorkspace.Choice,
+                                       expected:WindowWorkspaceAX.Handle) throws {
+        let pid=window.pid
+        guard item.pid==pid,item.backgroundEligible else {throw WindowPlanError.unsupported}
+        try submitBehind(expected:expected,recipient:{try WindowWorkspaceAX.menuRecipient(pid:pid)},resolve:{
+            try WindowWorkspaceAX.verifyMenuWindow(expected,pid:pid,id:window.id)
+            let target=try Reader(pid:pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(100))).resolve(item)
+            var owner:pid_t=0
+            guard AXUIElementGetPid(target,&owner) == .success,owner==pid,
+                  AXUIElementSetMessagingTimeout(target,0.18) == .success else {throw WindowPlanError.expired}
+            return target
+        }) { target in
+            let status=AXUIElementPerformAction(target,kAXPressAction as CFString)
+#if DEBUG
+            if let side=WindowWorkspaceAX.fixtureSide {
+                print("Workspace fixture AX menu press",side,"status",status.rawValue)
+            }
+#endif
+            guard status == .success else {throw WindowWorkspace.Failure.uncertain}
+        }
+    }
+
     @MainActor static func submitBehind<Window:Equatable,Target>(expected:Window,recipient:()throws->Window,
                   resolve:()throws->Target,press:(Target)throws->Void) throws {
         try Task.checkCancellation()
+        try WindowWorkspaceAX.requireRecipient(recipient(),expected:expected)
+        try Task.checkCancellation()
         let target=try resolve()
-        guard try recipient()==expected else {throw WindowWorkspace.Failure.stale}
+        try WindowWorkspaceAX.requireRecipient(recipient(),expected:expected)
         try Task.checkCancellation()
         try press(target)
     }
@@ -619,8 +792,12 @@ extension LiveMenu {
         mutating func matches(_ command:DesktopCommand,action:NativeShortcut,menus:[Item],
                               offered:[Item],pid:pid_t)->Bool {
             if command.kind == .release {held.removeAll();return false}
+            if case .pageScroll(let page)=action {
+                guard command.kind == .scroll,let dy=command.numbers.first else {return false}
+                return page.direction == .up ? dy>0:dy<0
+            }
             if let n=command.options["menu"].flatMap(Int.init) {
-                return held.isEmpty && LiveMenu.index(of:action,in:offered,pid:pid)==n-1
+                return held.isEmpty && LiveMenu.index(of:action,in:offered,pid:pid,scoped:true)==n-1
             }
             guard command.kind == .press || command.kind == .hold,
                   command.options["element"]==nil else {return false}
@@ -631,7 +808,7 @@ extension LiveMenu {
                     held.insert(["cmd":"command","ctrl":"control"][bare] ?? bare)
                 }
             }
-            if let i=LiveMenu.index(of:action,in:menus,pid:pid),let binding=menus[i].binding,
+            if let i=LiveMenu.index(of:action,in:menus,pid:pid,scoped:true),let binding=menus[i].binding,
                held==Set(binding.names),(binding.key==key || binding.keyName==key) {return true}
             if key=="tab" {
                 if action == .nextTab && held==["control"] {return true}
@@ -655,11 +832,32 @@ extension LiveMenu {
 
     /// Re-read the observed path, enabled state, mark, identity and binding.
     /// If a chord may have been sent, never also press the menu as a retry.
+    /// Consume an exact, previously validated menu binding. No page element
+    /// or synthetic shortcut can enter this path. Re-read the AX path and
+    /// keep the last lease check synchronous with the single press.
+    @MainActor static func openTab(_ item:Item,lease:FocusLease,validate:() throws ->Void) throws ->Bool {
+        guard isNewTabCommand(item,pid:lease.pid) else {throw AgentFailure.invalid}
+        try Task.checkCancellation()
+        try validate()
+        let target=try Reader(pid:lease.pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(110))).resolve(item)
+        var owner:pid_t=0
+        guard AXUIElementGetPid(target,&owner) == .success,owner==lease.pid,
+              AXUIElementSetMessagingTimeout(target,0.18) == .success else {throw AgentFailure.stale}
+        try validate()
+        try Task.checkCancellation()
+        ShortcutTrace.mark(.delivery)
+        let status=AXUIElementPerformAction(target,kAXPressAction as CFString)
+        guard status == .success || status == .cannotComplete else {throw AgentFailure.stale}
+        MicTrace.shared.event("menu_press")
+        return status == .success
+    }
+
     @MainActor static func perform(_ item:Item,in catalog:[Item],lease:FocusLease,
-                   input:DesktopInput,validate:()throws->Void) async throws -> String {
+                   input:DesktopInput,directMenu:Bool=false,selection:WindowText.Editor?=nil,
+                   validate:()throws->Void) async throws -> String {
         guard item.pid==lease.pid,catalog.contains(item) else {throw AgentFailure.invalid}
         try validate()
-        let mayType=unambiguous(item,in:catalog,complete:true) ? await currentKeyIsUnique(item):false
+        let mayType = selection==nil && !directMenu && unambiguous(item,in:catalog,complete:true) ? await currentKeyIsUnique(item):false
         try Task.checkCancellation()
         try validate()
         let target=try Reader(pid:lease.pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(110))).resolve(item)
@@ -673,6 +871,11 @@ extension LiveMenu {
             for command in commands {try await input.execute(command)}
             MicTrace.shared.event("menu_keyboard")
             return "Invoked \(item.label) by its current shortcut. Verify effect before continuing."
+        }
+        // Resolving the live menu can take time. Focus alone doesn't prove
+        // the range. Keep the final editor check and AX press synchronous.
+        if let selection {
+            guard try WindowReader.matchesEditor(selection,lease:lease) else {throw AgentFailure.stale}
         }
         guard !input.interrupted else {throw AgentFailure.interrupted}
         AXUIElementSetMessagingTimeout(target,0.18)

@@ -68,7 +68,7 @@ def check_project():
         for dep in deps:
             require(dep['productName'] == 'Assistant' + Path(refs[dep['package']]).name, 'Product mismatch.')
         expected = {APP: MODULES, HELPER: {'ShortcutKit'}, 'LaunchTests': set(),
-                    'ServiceTests': {'ShortcutKit', 'System', 'Core', 'Permissions', 'Control', 'ScreenText'}}[name]
+                    'ServiceTests': {'ShortcutKit', 'System', 'Core', 'Permissions', 'Control', 'ScreenText', 'Capture'}}[name]
         require({x['productName'] for x in deps} == {'Assistant' + k for k in expected}, name + ' linkage')
         phases = [objects[k] for k in target['buildPhases']]
         linked = {objects[f]['productRef'] for p in phases if p['isa'] == 'PBXFrameworksBuildPhase' for f in p['files']}
@@ -136,18 +136,7 @@ def check_app(path, *, signed):
     require(bridge.is_file() and not bridge.is_symlink() and bridge.read_bytes() == (ROOT/'tools/cloudy-mcp').read_bytes(),
             'The embedded MCP client is missing or out of date.')
     agent = read_plist(path / 'Contents/Library/LaunchAgents' / FILE)
-    source = ROOT/'App/Resources/VoiceMatch'
-    for resource in [source/'Attribution.txt',source/'LICENSE',source/'NOTICE.md',
-                     *[f for f in (source/'wespeaker_v2.mlmodelc').rglob('*') if f.is_file() and f.name != '.DS_Store']]:
-        bundled=path/'Contents/Resources/VoiceMatch'/resource.relative_to(source)
-        require(bundled.is_file() and bundled.read_bytes()==resource.read_bytes(),
-                'Missing or stale voice model component '+resource.name)
-    model = 'wespeaker_v2.mlmodelc'
-    packaged = path/'Contents/Resources/VoiceMatch'/model
-    if signed or (source/model).exists():
-        require((packaged/'weights/weight.bin').is_file(), 'Voice model weights missing.')
-    else:
-        require(not packaged.exists() and not packaged.is_symlink(), 'Unexpected bundled voice model.')
+    require(not (path/'Contents/Resources/VoiceMatch').exists(), 'Obsolete voice matching model in app.')
     for resource in ('Assistant.icns','CloudMark.png','MoonMark.png','CloudReactions.png','MoonReactions.png'):
         bundled = path / 'Contents/Resources' / resource
         require(bundled.is_file() and bundled.read_bytes() == (ROOT/'App/Resources'/resource).read_bytes(),

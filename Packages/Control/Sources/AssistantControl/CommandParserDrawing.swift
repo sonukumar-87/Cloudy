@@ -8,6 +8,8 @@ struct CommandDrawing {
                                      "eraser", "selection", "bg", "text1"]
     private var board = "desktop"
     private var canvases: Set<String> = []
+    // Until the first clear, canvases may have been opened in an earlier batch.
+    private var canvasInventoryKnown = false
     private var closed: Set<String> = []
     private var owners: [String: String] = [:]
     private var tool = ""
@@ -17,9 +19,8 @@ struct CommandDrawing {
     mutating func parse(_ command: inout DesktopCommand, _ args: inout CommandArguments) throws {
         switch command.kind {
         case .clearAnnotations:
-            owners.removeAll()
-            stroke.removeAll()
-            position = nil
+            self = Self()
+            canvasInventoryKnown = true
         case .canvasList:
             break
         case .canvas:
@@ -28,6 +29,10 @@ struct CommandDrawing {
             let id = try args.identifier(args.take("a canvas name"))
             guard id != "desktop" || operation == "select" else {
                 throw args.error("The desktop can only be selected.")
+            }
+            if canvasInventoryKnown, id != "desktop", operation == "select" || operation == "close",
+               !canvases.contains(id) {
+                throw args.error("That canvas is not open.")
             }
             switch operation {
             case "open":

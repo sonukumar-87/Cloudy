@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 import AssistantCore
 
@@ -269,13 +270,103 @@ struct AnswerPlacement {
 
 // MARK: - Desktop answer
 
+/// The text is always present and shaped in full. Only the opacity of the
+/// leading edge changes, so neither the baseline nor the line breaks move.
+struct AnswerWritingFrame: Equatable {
+    static let complete = Self(elapsed: 0, duration: 0)
+    static let feather: TimeInterval = 0.105
+    let elapsed: TimeInterval
+    let duration: TimeInterval
+
+    func opacity(at index: Int, count: Int) -> Double {
+        guard duration > 0, elapsed < duration, index > 0, count > 1 else { return 1 }
+        let delay = (duration - Self.feather) * Double(index) / Double(count - 1)
+        let t = min(1, max(0, (elapsed - delay) / Self.feather))
+        return t * t * (3 - 2 * t)
+    }
+}
+
+@MainActor @Observable final class AnswerWriting {
+    private(set) var frame = AnswerWritingFrame.complete
+    @ObservationIgnored private var started: TimeInterval?
+    var isWriting: Bool { started != nil }
+
+    /// Only the first presentation gets a reveal. Streaming updates already
+    /// arrive progressively. Never dim a prefix the reader has seen.
+    func present(_ value: AttributedString, replacing previous: AttributedString?,
+                 pages: AnswerPages, motion: Bool, now: TimeInterval) {
+        guard motion, pages.count == 1 else { finish(); return }
+        if let previous {
+            if previous != value { finish() }
+            return
+        }
+        let characters = value.characters
+        let count = characters.count
+        guard (2...120).contains(count), characters.first?.isWhitespace == false,
+              characters.filter(\.isNewline).count < 3 else { finish(); return }
+        started = now
+        let sweep = min(0.92, Double(count - 1) * 0.022)
+        frame = AnswerWritingFrame(elapsed: 0, duration: sweep + AnswerWritingFrame.feather)
+    }
+
+    func advance(to now: TimeInterval) {
+        guard let started else { return }
+        let elapsed = max(frame.elapsed, now - started)
+        guard elapsed < frame.duration else { finish(); return }
+        frame = AnswerWritingFrame(elapsed: elapsed, duration: frame.duration)
+    }
+
+    func finish() {
+        started = nil
+        if frame != .complete { frame = .complete }
+    }
+}
+
+/// Use SwiftUI's shaped glyphs, including the original fonts and link tint.
+/// Logical indices keep right-to-left runs in reading order and glyphs
+/// belonging to the same source index share one opacity.
+private struct AnswerWritingRenderer: TextRenderer {
+    let frame: AnswerWritingFrame
+
+    func draw(layout: Text.Layout, in context: inout GraphicsContext) {
+        guard frame != .complete else {
+            for line in layout { context.draw(line) }
+            return
+        }
+        let indices = Set(layout.flatMap { line in line.flatMap(\.characterIndices) }).sorted()
+        let ranks = Dictionary(uniqueKeysWithValues: indices.enumerated().map { ($0.element, $0.offset) })
+        for line in layout {
+            for run in line {
+                for slice in run {
+                    guard let index = slice.characterIndices.first, let rank = ranks[index] else {
+                        context.draw(slice)
+                        continue
+                    }
+                    let opacity = frame.opacity(at: rank, count: indices.count)
+                    guard opacity > 0 else { continue }
+                    var ink = context
+                    ink.opacity *= opacity
+                    ink.draw(slice)
+                }
+            }
+        }
+    }
+}
+
 private struct AnswerText: View {
     let value: AttributedString
+    var writing: AnswerWriting? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+
     var body: some View {
+        // Keep a single full Text for accessibility throughout the animation.
+        let frame = reduced || voiceOver ? AnswerWritingFrame.complete : (writing?.frame ?? .complete)
         Text(value)
             .font(.system(size: 21, weight: .semibold, design: .rounded))
             .lineSpacing(4).multilineTextAlignment(.leading)
             .foregroundStyle(.white).tint(.cyan)
+            .textRenderer(AnswerWritingRenderer(frame: frame))
             .shadow(color: .black, radius: 1.1).shadow(color: .black, radius: 2)
             .shadow(color: .black.opacity(0.9), radius: 6, y: 2)
             .privacySensitive()
@@ -288,8 +379,9 @@ private struct AnswerText: View {
 struct AnswerDocument: View {
     let value: AttributedString
     var width: CGFloat?
+    var writing: AnswerWriting? = nil
     var body: some View {
-        AnswerText(value: value)
+        AnswerText(value: value, writing: writing)
             .fixedSize(horizontal: width == nil, vertical: true)
             .frame(width: width, alignment: .leading)
             // Keep the dark edge inside the hosting layer on bright desktops.
@@ -318,7 +410,15 @@ struct AnswerDocument: View {
     private let surface = AnswerTrackingView()
     private let scroll = NSScrollView()
     private let document = AnswerDragView()
+    // Width probing may install both an unwrapped and a wrapped root. Never
+    // expose either intermediate layout on the live surface.
+    private let measure = NSHostingView(rootView: AnswerDocument(value: AttributedString()))
     private let label = NSHostingView(rootView: AnswerDocument(value: AttributedString()))
+    private let writing = AnswerWriting()
+    // A new panel is created for each fresh answer. Reuse this preference
+    // across its streamed updates, but check system accessibility live.
+    private let motionEnabled = SettingsStore().enabled("motionFX")
+    private var writingLink: CADisplayLink?
     private let tools = AnswerToolState()
     private lazy var controls = AnswerToolHost(rootView: AnswerToolbar(state: tools))
     private var placement = AnswerPlacement()
@@ -359,7 +459,8 @@ struct AnswerDocument: View {
         // Keep even the spaces between letters draggable on a clear window.
         document.wantsLayer = true
         document.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.005).cgColor
-        label.sizingOptions = [.intrinsicContentSize]
+        measure.sizingOptions = [.intrinsicContentSize]
+        label.sizingOptions = []
         document.addSubview(label)
         tools.owner = self
         controls.sizingOptions = []
@@ -369,12 +470,42 @@ struct AnswerDocument: View {
     }
 
     func present(_ text: String, pages: AnswerPages, canCopy: Bool, on source: NSScreen) {
+        let previousScreen = answerScreen
         if placement.offset == nil, !placement.isDragging { answerScreen = currentScreen(for: source) }
+        let value = ReplyFormatting.render(text)
+        let previous = isVisible ? label.rootView.value : nil
+        writing.present(value, replacing: previous, pages: pages,
+                        motion: motionEnabled && !requiresStaticText, now: CACurrentMediaTime())
+        if !writing.isWriting { finishWriting() }
+        if previous == value, pages == tools.pages, canCopy == tools.canCopy,
+           previousScreen === answerScreen { return }
         let resetScroll = !isVisible || tools.pages.number != pages.number
         tools.pages = pages
         tools.canCopy = canCopy
-        fit(ReplyFormatting.render(text), resetScroll: resetScroll)
+        fit(value, resetScroll: resetScroll)
         if !isVisible { orderFrontRegardless() }
+        if writing.isWriting, writingLink == nil {
+            let link = label.displayLink(target: self, selector: #selector(writeFrame(_:)))
+            writingLink = link
+            link.add(to: .main, forMode: .common)
+        }
+    }
+
+    private var requiresStaticText: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || NSWorkspace.shared.isVoiceOverEnabled
+    }
+
+    @objc private func writeFrame(_ link: CADisplayLink) {
+        guard link === writingLink else { return }
+        guard isVisible, !requiresStaticText else { finishWriting(); return }
+        writing.advance(to: CACurrentMediaTime())
+        if !writing.isWriting { finishWriting() }
+    }
+
+    private func finishWriting() {
+        writingLink?.invalidate()
+        writingLink = nil
+        writing.finish()
     }
 
     private func fit(_ value: AttributedString, resetScroll: Bool) {
@@ -382,7 +513,7 @@ struct AnswerDocument: View {
         let visible = display.visibleFrame
         let limit = AnswerPlacement.textWidth(screen: display.frame, visible: visible)
         let scrollY = resetScroll ? 0 : scroll.contentView.bounds.minY
-        let measured = AnswerDocument.fit(value, widthLimit: limit, in: label)
+        let measured = AnswerDocument.fit(value, widthLimit: limit, in: measure)
         let size = AnswerPlacement.panelSize(text: measured, toolsWidth: tools.pages.controlsWidth(canCopy: tools.canCopy),
                                              visible: visible)
         let next = placement.frame(size: size, screen: display.frame, visible: visible)
@@ -392,16 +523,19 @@ struct AnswerDocument: View {
         scroll.frame = CGRect(x: 0, y: 0, width: size.width, height: bodyHeight)
         let height = ceil(measured.height) + 2 * AnswerPlacement.inset
         // A page prepared for a large display can be taller than its destination.
+        if height > bodyHeight { finishWriting() }
         scroll.hasVerticalScroller = height > bodyHeight
         document.setFrameSize(CGSize(width: size.width, height: max(height, bodyHeight)))
         let width = ceil(measured.width) + 2 * AnswerPlacement.inset
         label.frame = CGRect(x: floor((size.width - width) / 2), y: 0, width: width, height: height)
+        label.rootView = AnswerDocument(value: value, width: measure.rootView.width, writing: writing)
         scroll.contentView.scroll(to: CGPoint(x: 0, y: min(scrollY, max(0, height - bodyHeight))))
         scroll.reflectScrolledClipView(scroll.contentView)
         tools.hovered = next.contains(NSEvent.mouseLocation)
     }
 
     func beginDrag(at point: CGPoint) {
+        finishWriting()
         let desktop = NSScreen.screens.reduce(CGRect.null) { $0.union($1.visibleFrame) }
         placement.begin(at: point, frame: frame, desktop: desktop.isEmpty ? nil : desktop)
         tools.dragging = true
@@ -440,15 +574,18 @@ struct AnswerDocument: View {
 
     @objc private func displaysChanged(_ note: Notification) {
         guard let display = answerScreen, isVisible else { return }
+        finishWriting()
         answerScreen = currentScreen(for: display)
         if !placement.isDragging { fit(label.rootView.value, resetScroll: false) }
     }
 
     func discard() {
+        finishWriting()
         orderOut(nil)
         NotificationCenter.default.removeObserver(self, name: NSApplication.didChangeScreenParametersNotification, object: nil)
         tools.owner = nil
         label.rootView = AnswerDocument(value: AttributedString())
+        measure.rootView = AnswerDocument(value: AttributedString())
         contentView = nil
         answerScreen = nil
         close()

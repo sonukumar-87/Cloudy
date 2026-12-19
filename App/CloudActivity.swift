@@ -50,6 +50,7 @@ struct CloudActivity: View {
     var prompt: ActivityPrompt?
     var enteringFromBar = false
     var stage: ActivityStage?
+    var finishTurn: (() -> Void)?
     @State private var arrived = false
 
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -61,6 +62,7 @@ struct CloudActivity: View {
     static let markHeight: CGFloat = 42
     static let overlap: CGFloat = 4
     static let pillHeight: CGFloat = 24
+    private static let finishWidth: CGFloat = 52
 
     static func liveCaption(_ words: String, speaking: Bool) -> String? {
         guard speaking, !words.isEmpty else { return nil }
@@ -106,6 +108,15 @@ struct CloudActivity: View {
             HStack(spacing: 0) {
                 details
                 if let prompt { controls(prompt) }
+                if let finishTurn {
+                    action("Finish", perform: finishTurn)
+                        .frame(width: Self.finishWidth)
+                        .foregroundStyle(.mint)
+                        .accessibilityLabel("Finish request")
+                        .accessibilityHint("Process this request and keep listening")
+                        .accessibilityIdentifier("activity.finishRequest")
+                        .help("Finish this request and keep listening")
+                }
                 Button(action: stop) {
                     Circle().fill(.white).frame(width: 16, height: 16)
                         .overlay {
@@ -185,7 +196,7 @@ struct CloudActivity: View {
                     Text(verbatim: caption)
                         .truncationMode(.head)
                         .foregroundStyle(.white.opacity(0.78))
-                        .frame(width: 124, alignment: .leading)
+                        .frame(width: finishTurn == nil ? 124 : 124 - Self.finishWidth, alignment: .leading)
                         .privacySensitive()
                         .accessibilityIdentifier("composer.liveText")
                         .transition(.asymmetric(insertion: .opacity, removal: .identity))
