@@ -121,6 +121,41 @@ import Testing
         }
     }
 
+    @Test(arguments: [false, true])
+    func heldWatchdogAllowsColdStartAndCountsSplitProgress(loads: Bool) async {
+        let session = VoiceSession()
+        let startup = AsyncStream<Void>.makeStream()
+        defer { startup.continuation.finish(); session.stop() }
+        let stream = LocalCaptionStream(decode: { pcm in
+            if pcm == nil {
+                for await _ in startup.stream {}
+                return ""
+            }
+            return "First part"
+        })
+        let caption = VoiceCaption(engine: .parakeet, injected: stream)
+        session.explicitlyAddressed = true
+        session.onWords = { _, _ in Issue.record("A split cannot complete a hold") }
+        session.attachDecoder(caption)
+        var waits = [Duration]()
+        let expired = await session.heldReleaseTimedOut { budget in
+            waits.append(budget)
+            guard loads else { return }
+            if waits.count == 1 {
+                startup.continuation.finish()
+                try await stream.drain()
+            } else if waits.count == 2 {
+                // A committed split can finish without a final or a retry.
+                let span = caption.feed(Data(count: 16_000 * 21), rate: 16_000)
+                session.observeSpeech(true, samples: span) {}
+                caption.recoverFinal(signalEnd: span.upperBound)
+                try await stream.drain()
+            }
+        }
+        let expected: [Duration] = loads ? [.seconds(32), .seconds(22), .seconds(22)] : [.seconds(32)]
+        #expect(expired && waits == expected)
+    }
+
     @Test func heldWatchdogRespectsProgressAndInputReplacement() async throws {
         let session = VoiceSession()
         defer { session.stop() }

@@ -211,6 +211,17 @@ struct BrowserTabState:Equatable,Sendable {
         throw WindowWorkspace.Failure.unsupported
     }
 
+    /// A menu acknowledgement alone cannot make a relative tab action
+    /// repeatable. The focused child may change, the owning window may not.
+    @MainActor static func verifyForeground(_ action:NativeShortcut,before:Self?,
+                                             read:(pid_t) async throws -> Self?,
+                                             current:() throws -> FocusLease) async throws -> Bool {
+        guard let before,before.canCheck(action) else {return false}
+        return try await before.verify(action,read:read) {
+            try NativeShortcut.requireWindow(current(),pid:before.pid,window:before.window)
+        }
+    }
+
     /// Retry read-only queries to tolerate a delayed tab strip. Never send a
     /// second keystroke. A possibly delivered command is not safe to replay.
     @MainActor func verify(_ action:NativeShortcut,background:Bool=false,
@@ -224,23 +235,19 @@ struct BrowserTabState:Equatable,Sendable {
             try Task.checkCancellation()
             try check()
             let observed=try await read(pid)
-            if newTab {
-                try Task.checkCancellation()
-                try check()
-            }
+            try Task.checkCancellation()
+            try check()
             guard let next=observed else {continue}
             // A switch to another window invalidates this receipt, even if
             // the original window becomes focused again during the wait.
             guard next.pid==pid,next.window==window else {return false}
-            // An unrelated tab change cannot be rescued by a later count.
-            if newTab {
-                if next.count == count {continue}
+            // Wait only while unchanged or unreadable. A later change
+            // cannot rescue a contradictory count or selection.
+            if next.count != count {
                 return confirms(action,after:next)
             }
-            if confirms(action,after:next) {
-                try Task.checkCancellation()
-                try check()
-                return true
+            if Self.selectionNeeded(for:action),let now=next.selected,now != selected {
+                return confirms(action,after:next)
             }
         }
         return false

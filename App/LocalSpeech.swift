@@ -41,6 +41,8 @@ enum LocalSpeechEngine:String {
 /// audio stay out of arguments, environment, diagnostics and temp files.
 final class SpeechPipe:@unchecked Sendable {
     enum Failure:Error {case closed,protocolError,timeout}
+    static let startupLimit:Duration = .seconds(30)
+    static let decodeLimit:Duration = .seconds(10)
     private enum State {case cold,ready,closed}
     private let queue=DispatchQueue(label:"Cloudy.local-recognition",qos:.userInitiated)
     private let process:Process?
@@ -65,8 +67,8 @@ final class SpeechPipe:@unchecked Sendable {
         reader=output.fileHandleForReading
         // Match the installer's allowance for loading the model from disk.
         // A warm decoder keeps its smaller deadline for each utterance.
-        startupTimeout = .seconds(30)
-        timeout = .seconds(10)
+        startupTimeout = Self.startupLimit
+        timeout = Self.decodeLimit
     }
     #if SWIFT_PACKAGE
     // A test peer owns the opposite ends. Exercise the real handshake and
@@ -372,6 +374,7 @@ final class SpeechPipe:@unchecked Sendable {
     private var through=0,id=0
     private var latestSignalEnd=0
     private(set) var retryRevision=0
+    private(set) var completedParts=0
     private var retiredID=0
     private let rate=VoiceExcerpt.rate
 
@@ -644,9 +647,12 @@ final class SpeechPipe:@unchecked Sendable {
                        !isStale(item) {
                         emptyPreview(item.range.upperBound)
                     }
-                    if item.kind == .part && !recognized {turn.missingPart=true}
                     let line=[turn.prefix,words].filter{!$0.isEmpty}.joined(separator:" ")
-                    if item.kind == .part {turn.prefix=line}
+                    if item.kind == .part {
+                        completedParts &+= 1
+                        if !recognized {turn.missingPart=true}
+                        turn.prefix=line
+                    }
                     if final {
                         MicTrace.shared.event("parakeet_final_ms",elapsed)
                         if turn.missingPart || !recognized {

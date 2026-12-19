@@ -164,8 +164,8 @@ final class AgentProfiles {
         selectedID = includesLocalModel ? AgentProfile.onDevice.id : localHelpers.first(where: \.vision)?.id
     }
 
-    // Another settings window may have removed a profile since this view opened.
-    private func reloadIfChanged() {
+    // Another settings window may have changed the destination or Local only.
+    func reloadIfChanged() {
         let data = defaults.data(forKey: storageKey)
         guard data != lastRead else { return }
         lastRead = data

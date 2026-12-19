@@ -388,6 +388,12 @@ enum NativeShortcut: Equatable {
         return LiveMenu.isNewTabCommand(item,pid:pid)
     }
 
+    // A different window is a lost recipient. Falling back to the visual
+    // agent here would let it act on the replacement window.
+    static func requireWindow(_ lease:FocusLease,pid:pid_t,window:Int) throws {
+        guard window != 0,lease.pid==pid,lease.window==window else {throw AgentFailure.stale}
+    }
+
     @concurrent func target(pid:pid_t,bundleID:String,pointer:CGPoint?=nil,
                             directMenu:LiveMenu.Item?=nil) async throws -> FocusLease {
         guard acceptsTarget(pid:pid,bundleID:bundleID,directMenu:directMenu) else {
@@ -409,8 +415,9 @@ enum NativeShortcut: Equatable {
             }
         }
         guard let focused = read(app,kAXFocusedWindowAttribute),
-              CFGetTypeID(focused) == AXUIElementGetTypeID(),Int(bitPattern:CFHash(focused)) == lease.window,
-              let bounds = lease.bounds,!bounds.isEmpty else {throw InstantCommand.Fallback.needsAgent}
+              CFGetTypeID(focused) == AXUIElementGetTypeID() else {throw InstantCommand.Fallback.needsAgent}
+        try Self.requireWindow(lease,pid:pid,window:Int(bitPattern:CFHash(focused)))
+        guard let bounds = lease.bounds,!bounds.isEmpty else {throw InstantCommand.Fallback.needsAgent}
         let window = focused as! AXUIElement
         guard read(window,kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
               read(window,kAXModalAttribute) as? Bool != true,
