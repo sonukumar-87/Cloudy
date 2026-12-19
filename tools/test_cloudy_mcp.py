@@ -86,12 +86,11 @@ class BridgeTests(unittest.TestCase):
                     request = stream.readline(mcp.MAX_REQUEST + 1)
                     self.assertTrue(request.endswith(b"\n"))
                     requests.append(json.loads(request.decode("utf-8")))
-                    # Split only if the second write has bytes. On Darwin an
-                    # empty send can raise EPIPE after the reader has already
-                    # consumed a complete short line and closed its socket.
-                    connection.sendall(reply[:5])
-                    if len(reply) > 5:
-                        connection.sendall(reply[5:])
+                    # On Darwin an empty send can raise EPIPE after a short reply.
+                    # An immediate EOF needs only the shutdown below.
+                    for chunk in (reply[:5], reply[5:]):
+                        if chunk:
+                            connection.sendall(chunk)
                     if not reply.endswith(b"\n"):
                         connection.shutdown(socket.SHUT_WR)
                     self.assertEqual(stream.read(1), b"")  # No second request on this connection.
@@ -269,8 +268,17 @@ class BridgeTests(unittest.TestCase):
     def test_notifications_malformed_frames_and_recovery(self):
         server = session(self.path)
         notice = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "observe"}}
+        # Decoder depth limits vary across Python versions. A decoded array
+        # is valid JSON but still an invalid request for this MCP version.
+        nested = b"[" * 2048 + b"]" * 2048 + b"\n"
+        try:
+            json.loads(nested)
+        except RecursionError:
+            nested_error = -32700
+        else:
+            nested_error = -32600
         data = (lines(notice, {"jsonrpc": "2.0", "method": "ignored"})
-                + b"bad\n\xff\n" + b"[" * 2048 + b"]" * 2048 + b"\n"
+                + b"bad\n\xff\n" + nested
                 + b'{"id":1,"id":2}\n{"id":NaN}\n{"id":"\\ud800"}\n'
                 + b'{"id":' + b"1" * 4096 + b"}\n"
                 + b" " * (mcp.MAX_STDIO_LINE + 1) + lines(rpc(8, "tools/call", name="observe"))
@@ -284,7 +292,7 @@ class BridgeTests(unittest.TestCase):
             exchange.assert_not_called()
         replies = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual([item["error"]["code"] for item in replies if "error" in item],
-                         [-32700] * 8 + [-32600] * 3 + [-32602, -32700])
+                         [-32700, -32700, nested_error] + [-32700] * 5 + [-32600] * 3 + [-32602, -32700])
         self.assertEqual(replies[-2], {"jsonrpc": "2.0", "id": 0, "result": {}})
 
     def test_invalid_arguments_never_reach_socket(self):
@@ -391,6 +399,30 @@ class BridgeTests(unittest.TestCase):
             with connection:
                 connection.settimeout(1)
                 self.assertEqual(connection.recv(1), b"")
+
+    def test_reply_fixture_never_sends_empty_chunks(self):
+        for reply, chunks in [(b"", []), (b"[]\n", [b"[]\n"]), (b"null\n", [b"null\n"]),
+                              (b"false\n", [b"false", b"\n"])]:
+            with self.subTest(reply=reply):
+                listener, connection = mock.Mock(), mock.MagicMock()
+                listener.accept.return_value = connection, None
+                connection.makefile.return_value = io.BytesIO(b"{}\n")
+                self.assertEqual(self.respond(listener, [reply]), [{}])
+                self.assertEqual(connection.sendall.call_args_list, [mock.call(part) for part in chunks])
+                if not reply:
+                    connection.shutdown.assert_called_once_with(socket.SHUT_WR)
+
+    def test_action_eof_is_uncertain_and_next_observation_recovers(self):
+        server = session(self.path)
+        with ThreadPoolExecutor(1) as pool:
+            replies = [b"", lines({"ok": True, "text": "Recovered"})]
+            received = pool.submit(self.respond, self.listener(), replies)
+            result = server.call("act", {"snapshot": SNAPSHOT, "actions": [PRESS]})
+            self.assertTrue(result["isError"])
+            self.assertEqual(result["_meta"]["cloudyAction"]["state"], "uncertain")
+            self.assertFalse(result["_meta"]["cloudyAction"]["retrySafe"])
+            self.assertFalse(server.call("observe", {})["isError"])
+            self.assertEqual([request["tool"] for request in received.result()], ["act", "observe"])
 
     def test_malformed_and_oversized_app_replies_recover(self):
         bad = [b"invalid\n", b'{"ok":true,"text":"partial"}', b"\xff\n",
