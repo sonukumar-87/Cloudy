@@ -15,6 +15,7 @@ import Testing
         var currentID: UInt32 = 12
         var currentPID: pid_t = 34
         var replaceControl = false
+        var revealSecondButton = false
         var fieldValue: String?
         var dispatchError: Error?
         var verificationError: Error?
@@ -36,7 +37,13 @@ import Testing
                                 enabled: sent.isEmpty, actions: ["AXPress"])
             }
             let identity = replaceControl && reads > 1 ? 43 : 42
-            let text = try rows.publish([.init(identity: identity, control: control)])
+            var entries = [WindowWorkspaceRows<Int>.Entry(identity: identity, control: control)]
+            if revealSecondButton && reads > 1 {
+                let other = WindowWorkspacePolicy.Control(role: "AXButton", title: "Decrement",
+                    bounds: box.offsetBy(dx: 120, dy: 0), enabled: true, actions: ["AXPress"])
+                entries.append(.init(identity: 44, control: other))
+            }
+            let text = try rows.publish(entries)
             var readback = rows.readback
             readback.windowBounds = frame
             return .init(image: Data([1]), text: text, size: frame.size, readback: readback)
@@ -111,6 +118,28 @@ import Testing
         } else {
             #expect(job.complete && calls == 3 && surface.attempts == [1, 2] && surface.sent == [2])
         }
+    }
+
+    @Test(arguments: [
+        #"{"actions":[{"type":"press","index":3}]}"#,
+        #"{"actions":[{"type":"press","index":2},{"type":"press","index":3}]}"#,
+        #"{"finish":"done","message":"Done."}"#
+    ])
+    func movedWindowCannotRedirectExpandOrSkipTheRefusedPress(_ replacement: String) async {
+        let surface = Surface()
+        surface.revealSecondButton = true
+        let job = WindowAgent(target: .init(id: 12, pid: 34, name: "Fixture"), surface: surface,
+                              provider: "Fixture", profileID: nil, external: false)
+        var calls = 0
+        job.run("Press Increment") { input, _, _ in
+            calls += 1
+            if calls == 1 { return #"{"actions":[{"type":"press","index":1}]}"# }
+            #expect(input.contains("[#2] AXButton") && input.contains("[#3] AXButton"))
+            return replacement
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && calls == 2 && surface.reads == 2)
+        #expect(surface.attempts == [1] && surface.sent.isEmpty)
     }
 
     @Test func fieldMoveDuringTheExtraPreflightRequiresANewEmptyFieldCheck() async {

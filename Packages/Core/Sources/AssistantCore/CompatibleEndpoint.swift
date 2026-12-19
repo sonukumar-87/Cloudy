@@ -125,8 +125,10 @@ public struct CompatibleEndpoint: Hashable, Sendable {
             }
             var text = Set<String>(), images = Set<String>()
             for model in valid {
-                guard let spec = model.architecture, spec.output_modalities.contains("text") else { continue }
-                if spec.input_modalities.contains("text") { text.insert(model.id) }
+                // Even a visual step includes a text request and needs a text action.
+                guard let spec = model.architecture, spec.input_modalities.contains("text"),
+                      spec.output_modalities.contains("text") else { continue }
+                text.insert(model.id)
                 if spec.input_modalities.contains("image") { images.insert(model.id) }
             }
             return Catalog(text: text.sorted(), images: images.sorted())
