@@ -440,6 +440,7 @@ private struct WindowGoal {
             reportGame("Verified")
         }
         var staleRefreshes=0
+        var refreshedAfterMove=false
         while active,steps<limit {
             try await waitForCaption()
             if paused {
@@ -760,6 +761,15 @@ private struct WindowGoal {
             let chess=transfer.map {
                 ChessDelivery(before:state.sample,transfer:$0,step:steps+1)
             }
+            // Limit recovery to one single-control proposal before any input.
+            // The extra field read can fail before completed even increments.
+            let relocation:WindowWorkspace.MovePreflight?
+            if !refreshedAfterMove,operationsBefore==0,sequence==nil,plan.actions.count==1,
+               state.sample.squares.isEmpty,state.sample.chessTurn==nil,
+               let row=actions.first?.controlIndex,evidence.controls[row]?.enabled==true,
+               evidence.complete,let bounds=evidence.windowBounds {
+                relocation = .init(target:target,bounds:bounds,checkingField:literalWrite != nil)
+            } else {relocation=nil}
             func rememberInterruption(_ error:Error? = nil) {
                 guard let chess else {return}
                 let sent=chess.presses
@@ -786,12 +796,39 @@ private struct WindowGoal {
                             self.active && !self.paused && self.revision==atStart
                         })
                     }
+                    if let relocation {
+                        return try await WindowWorkspace.$movePreflight.withValue(relocation) {try await apply()}
+                    }
                     guard let chess else {return try await apply()}
                     return try await WindowActionReceipt.$current.withValue(chess.presses) {try await apply()}
                 }
                 executing=delivery
                 defer {executing=nil}
                 next=try await delivery.value
+            } catch WindowPlanError.expired where relocation?.movedTo != nil && batch.completed<=1 && !batch.needsEvidence {
+                refreshedAfterMove=true
+                pendingFinalPress=false
+                handoff=nil
+                guard active,atStart==revision else {continue}
+                guard batch.completed<limit else {throw WindowPlanError.limit}
+                status="Checking the moved window"
+                if bound != nil {batch.lookForButton(initialTitles?.first)}
+                let fresh=try await batch.observe()
+                guard active,atStart==revision else {continue}
+                // The workspace retains its pinned AX window. Also require
+                // the original control and parent to survive renumbering.
+                let view=fresh.sample.readback
+                guard view.complete,view.windowBounds==relocation?.movedTo,
+                      let row=actions.first?.controlIndex,let old=evidence.controls[row],
+                      let live=view.controls.values.first(where:{$0.id==old.id}),
+                      live.role==old.role,live.label.utf8.elementsEqual(old.label.utf8),
+                      live.enabled,live.number==old.number,
+                      live.value?.data(using:.utf8)==old.value?.data(using:.utf8) else {
+                    throw WindowWorkspace.Failure.stale
+                }
+                state=fresh
+                feedback="The window moved before delivery. No action ran. Use only the new window rows."
+                continue
             } catch WindowWorkspace.Failure.stale where move && batch.completed==operationsBefore+1 && staleRefreshes<2 {
                 // Verification rejected the first square before delivery.
                 // Never reuse either old row. A partial pair is not retried.

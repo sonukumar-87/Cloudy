@@ -241,7 +241,7 @@ private final class Sweep5Memory: UserDefaults {
         let moved = window.offsetBy(dx: 0, dy: -1)
         #expect(AgentFrame.activeDisplay(displays, window: moved, mouse: mouse, keeping: 2) == 1)
         #expect(AgentFrame.activeDisplay([side, base], window: moved, mouse: mouse, keeping: 2) == 1)
-        #expect(AgentFrame.activeDisplay([side, base], window: top, mouse: mouse) == 0)
+        #expect(AgentFrame.activeDisplay([side, base], window: top, mouse: mouse) == nil)
     }
 }
 #endif

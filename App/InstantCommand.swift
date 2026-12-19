@@ -617,11 +617,25 @@ enum InstantCommand:Equatable {
         }
         try device.start()
         var uncertain=false
+        let scroll = scrollDirection
+        let baseline = scroll == nil ? nil :
+            try await ScrollFeedback.read(pid:pid,point:point,expected:lease)
         if let observed,let lease {
             let detail=try await LiveMenu.perform(observed,in:catalog,lease:lease,input:device,directMenu:directMenu,validate:validate)
             uncertain=detail.contains("unconfirmed")
         } else {
             for command in commands {try await device.execute(command)}
+        }
+        if let scroll {
+            // There is only one dispatch. A delayed or unsupported AX response
+            // can change the status, but must never cause a second scroll.
+            let outcome = try await ScrollFeedback.verify(baseline,direction:scroll,check:{
+                guard !device.interrupted else {throw AgentFailure.interrupted}
+                try validate()
+            },read:{
+                try await ScrollFeedback.read(pid:pid,point:point,expected:lease)
+            })
+            return ScrollFeedback.result(outcome,lease:lease)
         }
         if let (action,tabs)=tabCheck {
             let verified=try await tabs.verify(action,read:{await BrowserTabState.read(pid:$0,for:action)}) {

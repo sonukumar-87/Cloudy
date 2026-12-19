@@ -100,20 +100,16 @@ struct AgentFrame:Sendable {
         return LogRedactor.clean(ax.render(bounds:space.bounds,pixels:space.size,limit:3200,compact:true))
     }
     static func activeDisplay(_ displays:[CGRect], window:CGRect?, mouse:CGPoint, keeping prior:Int? = nil) -> Int? {
-        if let window,!window.isEmpty {
-            let overlaps = displays.map{ d -> CGFloat in
-                let visible = d.intersection(window)
-                return visible.isEmpty ? 0 : visible.width*visible.height
-            }
-            if let area = overlaps.max(),area > 0 {
-                // A window straddling equally sized displays should not switch
-                // the selected screen because the user moved their pointer.
-                if let prior,overlaps.indices.contains(prior),overlaps[prior]==area {return prior}
-                if let index = displays.indices.first(where:{overlaps[$0] == area && displays[$0].contains(mouse)}) { return index }
-                return overlaps.firstIndex(of:area)
-            }
+        guard let window else {return displays.firstIndex(where:{$0.contains(mouse)})}
+        let overlaps = displays.map{ d -> CGFloat in
+            let visible = d.intersection(window)
+            return visible.isEmpty ? 0 : visible.width*visible.height
         }
-        return displays.firstIndex(where:{$0.contains(mouse)})
+        guard let area = overlaps.max(),area > 0 else {return nil}
+        // Moving the pointer alone must not switch screens while tied.
+        if let prior,overlaps.indices.contains(prior),overlaps[prior]==area {return prior}
+        if let index = displays.indices.first(where:{overlaps[$0] == area && displays[$0].contains(mouse)}) { return index }
+        return overlaps.firstIndex(of:area)
     }
 }
 
@@ -128,6 +124,19 @@ struct AgentFrame:Sendable {
 
     static func displayID(_ screen:NSScreen) -> CGDirectDisplayID? {
         (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+    static func captureDisplay(_ displays:[(id:CGDirectDisplayID,bounds:CGRect)],lease:FocusLease,
+                               mouse:CGPoint,previous:CGDirectDisplayID?,locked:Bool) throws -> Int {
+        // AX can still report a removed screen's window during rearrangement.
+        // Only a genuinely windowless target may follow the pointer.
+        guard lease.window == 0 || lease.bounds != nil else {throw AgentFailure.stale}
+        let prior = previous.flatMap { id in displays.firstIndex{$0.id == id} }
+        guard let index = AgentFrame.activeDisplay(displays.map{$0.bounds},window:lease.bounds,
+                                                   mouse:mouse,keeping:prior) else {
+            throw lease.bounds == nil ? AgentFailure.noImage : AgentFailure.stale
+        }
+        if locked,let previous,previous != displays[index].id {throw AgentFailure.stale}
+        return index
     }
     static func screen(_ space:PictureSpace) throws -> NSScreen {
         guard let found = NSScreen.screens.first(where:{displayID($0) == space.displayID}),
@@ -194,6 +203,10 @@ struct AgentFrame:Sendable {
         try validateScreens(frame)
     }
 
+    static func validateWindow(_ expected:FocusLease,current:FocusLease,focus:Bool) throws {
+        guard current.sameWindow(as:expected), !focus || current.focus == expected.focus
+        else { throw AgentFailure.stale }
+    }
     func validate(_ frame:AgentFrame,focus:Bool = true) throws {
         try Task.checkCancellation()
         let active = try Self.foreground()
@@ -201,8 +214,7 @@ struct AgentFrame:Sendable {
         guard active.processIdentifier == frame.ax.lease.pid,
               CGDisplayIsActive(frame.space.displayID) != 0, CGDisplayBounds(frame.space.displayID) == frame.space.bounds else { throw AgentFailure.stale }
         let current = try WindowReader.lease(pid:active.processIdentifier)
-        guard current.sameWindow(as:frame.ax.lease), !focus || current.focus == frame.ax.lease.focus
-        else { throw AgentFailure.stale }
+        try Self.validateWindow(frame.ax.lease,current:current,focus:focus)
         try validateScreens(frame)
     }
     func prepare(after delay:Duration = .zero) {
@@ -285,18 +297,14 @@ struct AgentFrame:Sendable {
         windowAccessibility.select(pid)
         let start = try await Self.readLease(pid)
         try Task.checkCancellation()
-        let screens = NSScreen.screens.compactMap { screen -> (NSScreen,CGRect)? in
-            guard let id = Self.displayID(screen) else { return nil }
-            return (screen,CGDisplayBounds(id))
+        let screens = NSScreen.screens.compactMap { screen -> (screen:NSScreen,id:CGDirectDisplayID,bounds:CGRect)? in
+            guard let id = Self.displayID(screen),CGDisplayIsActive(id) != 0 else { return nil }
+            return (screen,id,CGDisplayBounds(id))
         }
         let mouse = CGEvent(source:nil)?.location ?? .zero
-        let previous=lastDisplay.flatMap { id in screens.firstIndex{Self.displayID($0.0)==id} }
-        guard let index = AgentFrame.activeDisplay(screens.map{$0.1},window:start.bounds,
-                                                   mouse:mouse,keeping:previous) else {throw AgentFailure.noImage}
-        let screen = screens[index].0
-        if settings.enabled("oneDisplay"),let prior = lastDisplay, prior != Self.displayID(screen) {
-            throw AgentFailure.stale
-        }
+        let index = try Self.captureDisplay(screens.map{($0.id,$0.bounds)},lease:start,mouse:mouse,
+                                            previous:lastDisplay,locked:settings.enabled("oneDisplay"))
+        let (screen,id,bounds) = screens[index]
         lastTick = .now
         async let text = WindowReader.snapshot(pid:pid)
         let query=menuGoal
@@ -306,7 +314,7 @@ struct AgentFrame:Sendable {
         let shot = try await ScreenAttachment.frame(on:screen,longest:limit,
                          quality:0.64,cursor:false)
         let snapshot = try await text
-        guard snapshot.lease == start else { throw AgentFailure.stale }
+        guard snapshot.lease == start,shot.id == id,shot.bounds == bounds else { throw AgentFailure.stale }
         let space = PictureSpace(displayID:shot.id,bounds:shot.bounds,size:shot.size)
         let position = space.picture(mouse)
         let pointer = space.contains(position) ? position : CGPoint(x:space.size.width/2,y:space.size.height/2)

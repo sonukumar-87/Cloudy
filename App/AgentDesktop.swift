@@ -118,7 +118,7 @@ enum AgentPolicy {
         return frame
     }
     private func arm(_ frame:AgentFrame,screen:NSScreen) throws {
-        let pid = frame.ax.lease.pid, space = frame.space
+        let lease = frame.ax.lease, space = frame.space
         let motion = settings.value("motion")
         let input = DesktopInput(space:space,pointer:frame.pointer,motion:motion,
                         keyDelay:settings.enabled("instant") ? 0 : (Double(settings.value("delay")) ?? 0.25),
@@ -126,7 +126,12 @@ enum AgentPolicy {
                         guardTarget:{ [weak self] in
                             guard let self, !self.takenOver else { throw AgentFailure.interrupted }
                             let front = try AgentCapture.foreground()
-                            guard front.processIdentifier == pid else { throw AgentFailure.stale }
+                            guard front.processIdentifier == lease.pid else { throw AgentFailure.stale }
+                        },guardButtonDown:{
+                            // Hover may change the focused child. A sibling window
+                            // or a move to another display invalidates the point.
+                            let current = try WindowReader.lease(pid:lease.pid)
+                            try AgentCapture.validateWindow(lease,current:current,focus:false)
                         },cursor:{ [weak self] point,angle,press in
                             guard let self else { return }
                             self.lastPoint = (space,point)

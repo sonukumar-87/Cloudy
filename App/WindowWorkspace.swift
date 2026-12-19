@@ -272,6 +272,9 @@ import UniformTypeIdentifiers
             busy = false
             if observed == nil {gesture?.reset()}
         }
+        // A literal edit first rereads the field set, before entering perform.
+        // Only that preflight read may report movement. Later reads verify input.
+        let fieldWindow = Self.movePreflight?.takeFieldWindow(observed)
         observed = nil
         observedMain = nil
         centers.removeAll(keepingCapacity:true)
@@ -287,6 +290,9 @@ import UniformTypeIdentifiers
             // Reacquire geometry only for a fresh observation of the same
             // chosen ID and process. Actions still require observed bounds.
             let window = try self.validate()
+            if let fieldWindow, fieldWindow.bounds.origin != window.bounds.origin {
+                try Self.checkActionFrame(fieldWindow, current: window)
+            }
             startedScan = true
             defer { firstScan = false }
             return try await self.readSnapshot(window,ax:ax,purpose:purpose,firstScan:firstScan)
@@ -491,19 +497,58 @@ import UniformTypeIdentifiers
 
     func scroll(_ index: Int, down: Bool) async throws { try await perform(index, .scroll(down: down)) }
 
+    // Only the agent's first control can request this receipt. A generic
+    // stale error can also come from AX dispatch or a later verification.
+    @MainActor final class MovePreflight {
+        fileprivate let observed: WindowWorkspacePolicy.Window
+        fileprivate(set) var movedTo: CGRect?
+        private var checkingField: Bool
+
+        init(target: Choice, bounds: CGRect, checkingField: Bool) {
+            observed = .init(id: target.id, pid: target.pid, bounds: bounds)
+            self.checkingField = checkingField
+        }
+
+        func takeFieldWindow(_ previous: WindowWorkspacePolicy.Window?) -> WindowWorkspacePolicy.Window? {
+            guard checkingField else { return nil }
+            checkingField = false
+            return previous == observed ? previous : nil
+        }
+    }
+    @TaskLocal static var movePreflight: MovePreflight?
+
+    static func checkActionFrame(_ observed: WindowWorkspacePolicy.Window,
+                                 current: WindowWorkspacePolicy.Window) throws {
+        guard observed != current else { return }
+        guard let check = movePreflight, check.observed == observed,
+              current.id == observed.id, current.pid == observed.pid,
+              current.bounds.origin != observed.bounds.origin else { throw Failure.stale }
+        check.movedTo = current.bounds
+        // Exit both the read retry loop and AX verification before dispatch.
+        // WindowBatch records expired as a refusal and spends the old view.
+        throw WindowPlanError.expired
+    }
+
+    private func validateAction(_ window: Policy.Window) throws {
+        guard Self.movePreflight != nil else { _ = try validate(window); return }
+        // validate() checks owner, uniqueness and background status. Never
+        // substitute its new window frame into the old AX operation.
+        try Self.checkActionFrame(window, current: validate())
+    }
+
     private func perform(_ index: Int, _ operation: Policy.Operation) async throws {
         let ax = try begin()
         defer { busy = false }
         guard let window = observed else { throw Failure.stale }
         do {
             guard actions < 8 else { throw Failure.limit }
-            _ = try await Self.stableRead {try self.validate(window)}
+            try await Self.stableRead { try self.validateAction(window) }
             // Travel while the AX actor resolves the same numbered row.
             // On validation the tip must already be on the target. Pulse
             // only when the OS has accepted the operation.
             gesture?.approach(centers[index])
             try await ax.perform(index, operation, window: window) { [self] in
-                _ = try validate(window)
+                try validateAction(window)
                 gesture?.land()
             }
             actions += 1

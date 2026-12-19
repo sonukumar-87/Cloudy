@@ -4,6 +4,10 @@
 
 ### On the Mac
 
+* Check the vertical scrollbar at the pointer after local scrolling. Report unchanged or unavailable feedback instead of treating a posted event as proof. No replay or screenshot is needed.
+* Recheck the chosen window just before clicking. Stop on an offscreen target or a different window of the same app.
+* If a background window moved before the first action, read its controls again once. Only recover when the app can prove the original action was never delivered.
+
 * Pin up to six drafts in Quick Controls, reopen them to edit and send only when ready. Pinned drafts disappear when Cloudy quits.
 * Keep an unfinished phrase if a second push-to-talk attempt ends before it captures audio. Allow the local decoder extra time on its first start while keeping shorter deadlines on subsequent turns.
 * Use a working Codex installation when the first one cannot launch. Keep replies that arrive before the CLI acknowledges a turn and ignore messages for a different turn.

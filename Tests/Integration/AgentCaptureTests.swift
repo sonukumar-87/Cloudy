@@ -102,6 +102,43 @@ struct AgentCaptureTests {
         #expect(AgentFrame.activeDisplay(rects,window:CGRect(x:-900,y:10,width:980,height:800),mouse:.zero) == 0)
         #expect(AgentFrame.activeDisplay(rects,window:nil,mouse:.zero) == 1)
     }
+    @MainActor @Test func offscreenWindowCannotSelectThePointersDisplay() throws {
+        let main = CGRect(x:0,y:0,width:1440,height:900)
+        let left = CGRect(x:-1280,y:200,width:1280,height:800)
+        let mouse = CGPoint(x:90,y:80)
+        func select(_ bounds:CGRect?,window:Int = 7,at point:CGPoint) throws -> Int {
+            let lease = FocusLease(pid:42,window:window,bounds:bounds,focus:3)
+            return try AgentCapture.captureDisplay([(11,left),(22,main)],lease:lease,mouse:point,
+                                                   previous:22,locked:false)
+        }
+        let outside:[CGRect?] = [
+            CGRect(x:1600,y:100,width:800,height:500), // removed right display
+            CGRect(x:-900,y:0,width:800,height:200),  // touches the edge above left
+            CGRect(x:-120,y:-120,width:120,height:120), // corner only
+            .zero, nil
+        ]
+        for bounds in outside {
+            #expect(throws:AgentFailure.stale) { _ = try select(bounds,at:mouse) }
+        }
+        #expect(try select(nil,window:0,at:mouse) == 1)
+        #expect(throws:AgentFailure.noImage) { _ = try select(nil,window:0,at:CGPoint(x:-100,y:10)) }
+        #expect(try select(CGRect(x:-900,y:1,width:800,height:200),at:mouse) == 0)
+    }
+    @MainActor @Test func movedWindowFollowsVisibleAreaAndKeepsTheDisplayLockByID() throws {
+        let top = CGRect(x:0,y:-800,width:1000,height:800)
+        let main = CGRect(x:0,y:0,width:1440,height:900)
+        let split = CGRect(x:50,y:-150,width:600,height:300)
+        func select(_ bounds:CGRect,locked:Bool) throws -> Int {
+            let lease = FocusLease(pid:42,window:7,bounds:bounds,focus:3)
+            return try AgentCapture.captureDisplay([(81,top),(12,main)],lease:lease,
+                mouse:CGPoint(x:70,y:-40),previous:12,locked:locked)
+        }
+        #expect(try select(split,locked:true) == 1)
+        let moved = split.offsetBy(dx:0,dy:-1)
+        #expect(try select(moved,locked:false) == 0)
+        #expect(throws:AgentFailure.stale) { _ = try select(moved,locked:true) }
+        #expect(try select(main,locked:true) == 1)
+    }
     @Test func equalDisplaySplitRetainsTheChosenScreenOnlyWhileTied() {
         let left=CGRect(x:-1000,y:0,width:1000,height:850), right=CGRect(x:0,y:0,width:1000,height:850)
         let split=CGRect(x:-100,y:60,width:200,height:280), mouse=CGPoint(x:40,y:180)
