@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import Callable, NamedTuple
 
 
@@ -14,6 +15,44 @@ IMAGE_RECIPIENTS = {"ollama": "local Ollama", "codex": "OpenAI via Codex", "open
                     "openrouter": "OpenRouter and the model provider"}
 _INPUT_STATUS = {"starting": "Starting mic", "silent": "No mic signal", "muting": "Muting mic",
                  "finishing": "Finishing voice request"}
+TASK_CATEGORIES = {"window": "Window layout", "web": "Open in browser", "launch": "App launch",
+                   "key": "Shortcut", "type": "Typing", "draw": "Drawing", "scroll": "Scrolling",
+                   "steps": "Local steps", "planner": "Planner request", "other": "Other request",
+                   "local": "Local request", "append": "Append"}
+TASK_OUTCOMES = {"guide": "Guide", "sent": "Sent", "answer": "Answer", "ask": "Your turn",
+                 "changed": "Target changed", "failed": "Check setup", "limit": "Limit reached",
+                 "stopped": "Stopped", "timeout": "Timed out", "unverified": "Check result",
+                 "drawing_error": "Drawing unavailable", "finished": "Finished"}
+
+
+@dataclass(frozen=True, slots=True)
+class RecentTask:
+    """Only fixed codes and elapsed time cross the menu thread boundary."""
+
+    category: str
+    outcome: str
+    milliseconds: int
+
+    def __post_init__(self):
+        if (type(self.category) is not str or self.category not in TASK_CATEGORIES
+                or type(self.outcome) is not str or self.outcome not in TASK_OUTCOMES
+                or type(self.milliseconds) is not int or self.milliseconds < 0):
+            raise ValueError("Invalid task status")
+
+    @property
+    def result(self):
+        return "Step shown" if self.outcome == "guide" else TASK_OUTCOMES[self.outcome]
+
+    @property
+    def label(self):
+        ms = self.milliseconds
+        if ms < 1000:
+            duration = f"{ms} ms"
+        elif ms < 3_600_000:
+            duration = f"{ms / 1000:.1f} s"
+        else:
+            duration = "1 h+"
+        return f"{TASK_CATEGORIES[self.category]} · {self.result} · {duration}"
 
 
 class _State(NamedTuple):
@@ -24,6 +63,7 @@ class _State(NamedTuple):
     background: bool = False
     mic_status: str = ""
     image_provider: str = ""
+    recent: tuple[RecentTask, ...] = ()
 
     @property
     def mic_action(self):
@@ -77,7 +117,7 @@ def _make_icon(session):
     if session.foreground:
         modes.append(item("Act (foreground)", session.action("foreground"),
                           checked=lambda _: not (session.state.guide or session.state.background)))
-    menu = pystray.Menu(
+    controls = (
         item("Show Cloudy", session.action("show"), default=True),
         item(lambda _: session.state.status, None, enabled=False),
         pystray.Menu.SEPARATOR,
@@ -89,9 +129,20 @@ def _make_icon(session):
         item("Stop", session.action("stop")),
         pystray.Menu.SEPARATOR,
         item("Recent tasks", session.action("recent")),
-        item("Quit Cloudy", session.action("quit")),
     )
-    return pystray.Icon("cloudy", image, "Cloudy", menu)
+    quit_item = item("Quit Cloudy", session.action("quit"))
+
+    def entries():
+        # Build each menu from one immutable snapshot. Native disabled items
+        # follow the host theme and have no callback or task to replay.
+        rows = session.state.recent
+        yield from controls
+        for task in rows:
+            yield item(task.label, None, enabled=False)
+        yield pystray.Menu.SEPARATOR
+        yield quit_item
+
+    return pystray.Icon("cloudy", image, "Cloudy", pystray.Menu(entries))
 
 
 class _Session:
@@ -184,12 +235,14 @@ class QuickTray:
         self.stop()
         return False
 
-    def update(self, listening: bool, guide: bool, busy: bool, recent: tuple[str, ...],
+    def update(self, listening: bool, guide: bool, busy: bool, recent: tuple[RecentTask | str, ...],
                *, background: bool = False, mic_status: str = "", image_provider: str = "") -> None:
-        # Never retain a request, transcript, result, or even a text preview.
+        # Legacy strings contribute only to the count. Never parse or keep them.
+        rows = tuple(task for task in recent[:3] if type(task) is RecentTask)
         state = _State(bool(listening), bool(guide), bool(busy), len(recent), bool(background),
-                       mic_status if not listening and mic_status in _INPUT_STATUS else "",
-                       image_provider if image_provider in IMAGE_RECIPIENTS else "")
+                       mic_status if not listening and type(mic_status) is str and mic_status in _INPUT_STATUS else "",
+                       image_provider if type(image_provider) is str and image_provider in IMAGE_RECIPIENTS else "",
+                       rows)
         if state == self._state:
             return
         self._state = state

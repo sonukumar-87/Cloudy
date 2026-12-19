@@ -28,6 +28,42 @@ class DirectWebTests(TestCase):
             with self.subTest(text=text):
                 self.assertEqual(local_plan(text), (Action("web", url, browser),))
 
+    def test_local_names_and_unknown_suffixes_never_become_web_actions(self):
+        for name in ("photo.heic", "notes.notatld", "invoice.odt", "draft.pages", "archive.tar.gz",
+                     "com.apple.Notes", "org.example.dev", "io.github.tools", "net.example.com",
+                     "Notes.app", "budget.csv", "clip.mov", "report.zip", "example.org."):
+            for request in (f"Open {name}.", f"Visit {name} in Chrome", f"Open Firefox and go to {name}."):
+                with self.subTest(request=request):
+                    self.assertIsNone(local_plan(request))
+        self.assertIsNone(local_plan("Open photo.heic"))
+        self.assertIsNone(local_plan("Open example.org!."))
+
+    def test_inferred_hosts_and_explicit_https_have_distinct_rules(self):
+        for request, url in (
+            ("Please open News.BBC.co.uk.", "https://news.bbc.co.uk"),
+            ("Open example.org, please.", "https://example.org"),
+            ("Could you open docs.example.dev?", "https://docs.example.dev"),
+            ("Visit example.ai!", "https://example.ai"),
+            ("Open HTTPS://Example.app.", "https://example.app"),
+            ("Open https://example.zip/File.md", "https://example.zip/File.md"),
+            ("Open https://org.example.dev", "https://org.example.dev"),
+            ("Open https://example.engineering/Gallery", "https://example.engineering/Gallery"),
+        ):
+            with self.subTest(request=request):
+                self.assertEqual(local_plan(request), (Action("web", url, "browser"),))
+
+    def test_literal_url_tail_keeps_punctuation_and_empty_delimiters(self):
+        for tail in ("#Step.", "#Step!", "#Step?", "/Part.", "/Part!", "/Part?", "?q=Word.",
+                     "?q=What?!", "/Guide?a=One%2Btwo#Step.", "/Guide?#", "/Guide#", "#"):
+            for prefix in ("", "https://", "HTTPS://"):
+                with self.subTest(prefix=prefix, tail=tail):
+                    request = f"Open Firefox and visit {prefix}Example.org{tail}"
+                    self.assertEqual(local_plan(request), (Action("web", "https://example.org" + tail, "firefox"),))
+        self.assertEqual(local_plan("Open example.org/Search?q=One, please."),
+                         (Action("web", "https://example.org/Search?q=One,", "browser"),))
+        self.assertEqual(local_plan("Visit https://example.org? in Chrome."),
+                         (Action("web", "https://example.org?", "chrome"),))
+
     def test_search_terms_stay_in_one_query_item(self):
         for text, target, browser, key, query in (
             ("Open Chrome and search NASA satellite photos.", "www.google.com", "chrome", "q", "NASA satellite photos"),
@@ -36,6 +72,7 @@ class DirectWebTests(TestCase):
             ("Search the web for कॉफी", "www.google.com", "browser", "q", "कॉफी"),
             ("Search in-camera editing on Google", "www.google.com", "browser", "q", "in-camera editing"),
             ("Search for A&B in Mozilla Firefox", "www.google.com", "firefox", "q", "A&B"),
+            ("Search Google for C#.", "www.google.com", "browser", "q", "C#"),
             ("Search YouTube for Saturn V in Microsoft Edge", "www.youtube.com", "edge", "search_query", "Saturn V"),
             ("Search for Tea on YouTube", "www.youtube.com", "browser", "search_query", "Tea"),
             ("Search YouTube for “rock and roll”", "www.youtube.com", "browser", "search_query", "rock and roll"),
@@ -102,6 +139,18 @@ class BrowserDispatchTests(TestCase):
                                                           browser="chrome")
             self.desktop.active.assert_not_called()
             self.desktop.reset_mock()
+
+    def test_spoken_link_handoff_preserves_fragment_and_skips_local_names(self):
+        for portal in (False, True):
+            self.desktop.launch_only.return_value = portal
+            result = self.run_task("Open example.org#Step.")
+            self.assertEqual((result.outcome, result.actions), ("sent", 1))
+            self.desktop.open_web.assert_called_once_with("https://example.org#Step.", browser="browser")
+            self.desktop.reset_mock()
+            for text in ("Open com.apple.Notes.", "Open photo.heic."):
+                result = Engine(self.desktop).run(text)
+                self.assertEqual((result.actions, result.calls, result.captures), (0, 0, 0))
+                self.desktop.open_web.assert_not_called()
 
     def test_guide_and_errors_do_not_disclose_the_query(self):
         request = "Search for sample on YouTube"

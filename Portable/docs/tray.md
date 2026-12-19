@@ -15,9 +15,15 @@ Open the cloud icon on the Windows taskbar or the Linux indicator panel. Check t
 | Act (foreground) | Select Act directly, including from Guide or Background. This does not run a task. |
 | Guide only | Show the next step without acting. Turn off to return to Act. |
 | Background | Pick a supported editor for a local text append. Mute first when changing editor mode. |
-| Recent tasks | Show timing and outcome for up to ten tasks. The tray itself displays only a count. |
+| Recent tasks | Open the full history of up to ten tasks in Cloudy. The three newest results appear directly below this button. |
 | Stop | Mute the microphone, clear the queue and request cancellation. A step in progress may finish. |
 | Show Cloudy / Quit Cloudy | Restore the existing window or exit the app. Closing the main window also quits. |
+
+## Check recent tasks
+
+Open the tray menu to see up to three completed tasks, newest first, without opening the window. Each row shows a fixed task category, result and elapsed time, such as **Typing · Sent · 240 ms**. Time includes waiting in the queue. **Step shown** means Guide displayed a suggestion. The rows use the system menu’s light or dark appearance and cannot run a task.
+
+Choose **Recent tasks** or press **Alt+R** in Cloudy to see the full session history. **Clear recent** clears both views. The tray keeps only fixed status codes and durations for its three rows, plus the history count. Requests, transcripts, replies, target names and model names stay out of these rows.
 
 ## Talk once
 

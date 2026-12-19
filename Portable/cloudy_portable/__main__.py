@@ -30,6 +30,7 @@ def main(argv=None):
     parser.add_argument("--model", default="", help="Planner model ID. Optional for Codex.")
     parser.add_argument("--visual", action="store_true", help="Share visible window pixels, including overlapping content, with the selected planner.")
     parser.add_argument("--guide", action="store_true", help="Explain the first step without acting.")
+    parser.add_argument("--no-welcome", action="store_true", help="Skip the setup window for this launch.")
     args = parser.parse_args(argv)
     if args.run is None and (args.visual or args.guide or args.provider != "native" or args.model):
         parser.error("Use these settings with --run. The window has its own controls.")
@@ -52,8 +53,12 @@ def main(argv=None):
         return 0
     if args.run is None:
         try:
+            from . import welcome
             from .gui import run
-            run(adapter)
+            if not args.no_welcome and welcome.should_show():
+                run(adapter, first_run=True)
+            else:
+                run(adapter)
         except (ImportError, RuntimeError):
             print("Cloudy needs a graphical desktop and Python with Tk support.", file=sys.stderr)
             return 2

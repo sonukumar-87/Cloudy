@@ -1,4 +1,4 @@
-"""Run the native input probe and Tk lifecycle check on a fresh hosted runner."""
+"""Run the native input probe and Tk lifecycle and setup checks on a fresh hosted runner."""
 
 from contextlib import contextmanager
 import os
@@ -67,10 +67,10 @@ class _NativeResult(unittest.TextTestResult):
         super().addFailure(test, err)
 
 
-def _run(module, case):
+def _run(module, case, folder="tests"):
     loader = unittest.TestLoader()
     loader.testNamePatterns = [f"*.{case}.*"]
-    suite = loader.discover(str(Path(__file__).resolve().parents[1] / "tests"), pattern=module)
+    suite = loader.discover(str(Path(__file__).resolve().parents[1] / folder), pattern=module)
     if loader.errors or suite.countTestCases() != 1:
         raise RuntimeError(f"expected exactly one native test in {module}")
     result = unittest.TextTestRunner(verbosity=2, resultclass=_NativeResult).run(suite)
@@ -91,19 +91,24 @@ def _run(module, case):
         raise RuntimeError("no interactive desktop for required native checks")
 
 
+_CONTROLS = (
+    ("test_native_desktop_sequence.py", "GuiLifecycleSmoke"),
+    ("first_run.py", "FirstRunSmoke", "ci"),
+)
+_WINDOWS_CHECKS = {
+    "editor": (("test_windows.py", "NativeSmoke"),),
+    "controls": _CONTROLS,
+    "background": (("test_windows_background.py", "NativeBackground"),),
+}
+
+
 def _checks(module, case):
     # The Windows input probe also establishes whether this VM has a desktop.
     _run(module, case)
-    _run("test_native_desktop_sequence.py", "GuiLifecycleSmoke")
+    for check in _CONTROLS:
+        _run(*check)
     if sys.platform == "win32":
         _run("test_windows_background.py", "NativeBackground")
-
-
-_WINDOWS_CHECKS = {
-    "editor": ("test_windows.py", "NativeSmoke"),
-    "controls": ("test_native_desktop_sequence.py", "GuiLifecycleSmoke"),
-    "background": ("test_windows_background.py", "NativeBackground"),
-}
 
 
 def main(phase=None):
@@ -112,7 +117,8 @@ def main(phase=None):
     if phase is not None:
         if sys.platform != "win32" or phase not in _WINDOWS_CHECKS:
             raise RuntimeError("unsupported native check")
-        _run(*_WINDOWS_CHECKS[phase])
+        for check in _WINDOWS_CHECKS[phase]:
+            _run(*check)
     elif sys.platform == "linux":
         with _window_manager():
             _checks("test_linux.py", "LinuxSmoke")

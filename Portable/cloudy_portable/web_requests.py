@@ -1,14 +1,23 @@
 """User-directed web requests. No model actions, history lookups or browser inspection."""
 from __future__ import annotations
 
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit
 
-# Deliberately require a hostname, never an app search or a file locator.
-_FILE_ENDINGS = frozenset((
-    "app", "doc", "docx", "exe", "gif", "html", "jpeg", "jpg", "json", "md", "mov",
-    "mp3", "mp4", "pdf", "png", "ppt", "pptx", "py", "rtf", "sh", "svg", "txt",
-    "xls", "xlsx", "zip", "csv", "log", "msi", "bat", "ps1", "dll", "deb", "rpm",
-))
+# A conservative offline set for inferring a site from speech. Ambiguous
+# endings such as .app, .md, .mov and .zip require an explicit HTTPS URL.
+_WEB_ENDINGS = frozenset("""
+    com org net edu gov mil int info biz name pro aero coop museum travel mobi
+    ai io dev tech cloud online site website store shop blog news media design
+    digital agency studio software tools space world live video tv fm music
+    art photography gallery game games club network systems solutions company
+    services support center today life wiki xyz link work jobs email finance
+    technology business social chat global international
+    education school science health law london paris tokyo asia cat eu me co
+    ae ar at au be bg br ca ch cl cn cz de dk ee eg es fi fr gr hk hr hu id ie
+    il in is it jp ke kr lt lu lv mx my ng nl no nz pe ph pk pl pt ro ru sa se
+    sg si sk th tr tw ua uk us vn za
+""".split())
+_BUNDLE_PREFIXES = frozenset(("com", "org", "net", "io"))
 _LOCAL_ENDINGS = frozenset(("local", "localdomain", "localhost", "test", "invalid", "lan", "internal"))
 _CONNECTORS = frozenset(("and", "or", "then", "also", "before", "after", "without", "instead",
                          "but", "if", "while", "my", "our", "this", "these", "those", "that",
@@ -24,20 +33,25 @@ def _web_address(raw: str) -> str | None:
             or any(c in raw for c in ' "<>\\{}|^' + chr(96))):
         return None
     explicit = raw.lower().startswith("https://")
+    address = raw if explicit else "https://" + raw
     try:
-        parts = urlsplit(raw if explicit else "https://" + raw)
+        parts = urlsplit(address)
     except ValueError:
         return None
     host = parts.netloc.lower()
     labels = host.split(".")
     if (len(labels) < 2 or len(host) > 253 or not 2 <= len(labels[-1]) <= 24
-            or not labels[-1].isalpha() or labels[-1] in _LOCAL_ENDINGS
-            or (not explicit and labels[-1] in _FILE_ENDINGS)):
+            or not labels[-1].isalpha() or labels[-1] in _LOCAL_ENDINGS):
+        return None
+    # Reverse-domain app IDs may themselves end in a common web suffix.
+    if not explicit and (labels[-1] not in _WEB_ENDINGS or
+                         (len(labels) >= 3 and labels[0] in _BUNDLE_PREFIXES)):
         return None
     if any(not (1 <= len(label) <= 63 and label[0].isalnum() and label[-1].isalnum()
                 and all(c.isalnum() or c == "-" for c in label)) for label in labels):
         return None
-    return urlunsplit(("https", host, parts.path, parts.query, parts.fragment))
+    # Rebuilding from parsed fields drops empty query and fragment markers.
+    return "https://" + host + address[len("https://") + len(host):]
 
 
 def _subject(raw: str) -> str | None:
@@ -73,17 +87,20 @@ def web_request(text: str, names: dict[str, str]) -> tuple[str, str] | None:
             break
     if end - start < 2:
         return None
-    # Strip dictation punctuation only at a command boundary, not from a URL's
-    # query, fragment or path.
+    # Normalize the final command word for browser names and search terms.
+    # Leave the original token intact until we know whether it's an address.
     if tokens[-1].rstrip(".?!") in ("please", "thanks"):
         end -= 1
-        original[end-1] = original[end-1].removesuffix(",")
     if end - start < 2:
         return None
-    if "/" not in original[end-1].removeprefix("https://") and "?" not in original[end-1][:-1]:
-        original[end-1] = original[end-1].removesuffix(".").removesuffix("?").removesuffix("!")
-    tokens[end-1] = original[end-1].casefold()
-    if not tokens[end-1]:
+    final = end - 1
+    word = original[final]
+    if end < len(original):
+        word = word.removesuffix(",")
+    if word.endswith((".", "?", "!")):
+        word = word[:-1]
+    tokens[final] = word.casefold()
+    if not word:
         return None
 
     def take(*sequence):
@@ -122,10 +139,22 @@ def web_request(text: str, names: dict[str, str]) -> tuple[str, str] | None:
             end -= n + 1
             break
 
+    def destination():
+        if start != end - 1:
+            return None
+        raw = original[start]
+        # Only a bare host can lose a sentence mark. Once a path, query
+        # or fragment starts, even its final punctuation is literal.
+        explicit = raw.lower().startswith("https://")
+        remainder = raw[len("https://"):] if explicit else raw.removesuffix("?")
+        if start == final and not any(c in remainder for c in "/?#"):
+            raw = word
+        address = _web_address(raw)
+        return (address, browser or "browser") if address else None
+
     if take("open") or take("go", "to") or take("visit") or take("launch"):
         if start == end - 1:
-            address = _web_address(original[start])
-            return (address, browser or "browser") if address else None
+            return destination()
         if browser:
             return None
         browser, comma = browser_prefix()
@@ -136,13 +165,11 @@ def web_request(text: str, names: dict[str, str]) -> tuple[str, str] | None:
         elif not take("then") and not comma:
             return None
         if take("open") or take("go", "to") or take("visit"):
-            if start != end - 1:
-                return None
-            address = _web_address(original[start])
-            return (address, browser) if address else None
+            return destination()
 
     if not take("search"):
         return None
+    original[final] = word
     video = take("youtube") or take("you", "tube")
     explicit = video or take("google") or take("the", "web")
     has_for = take("for")

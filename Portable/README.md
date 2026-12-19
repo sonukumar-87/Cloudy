@@ -28,6 +28,14 @@ source .venv/bin/activate
 
 Your distribution may package the matching Python venv and Tk modules separately.
 
+## First launch
+
+Run `python -m cloudy_portable`. The five-page welcome guide starts once and stays available under **Set up**. Finish or skip the tour to remember that you’ve seen it. To skip only this launch, use `--no-welcome`. Each session still starts with Native, microphone off and images off.
+
+1. Under **Planner**, choose **Native** to start with built-in commands. For a local model, choose **Ollama**, open the download page if needed and install a model in Ollama. Select **Use Ollama** and **Find models**. Codex, OpenAI and OpenRouter are separate choices.
+2. Under **Listening**, follow the package instructions if you want speech. Choose **Download / verify Parakeet** to check the files and fetch only missing or damaged ones. You can cancel and retry. Choose **Choose input** to pick a microphone.
+3. Preview a command under **Try it**. This sample never opens another app. For your own commands, start with **Guide only**. Press **Esc** in Cloudy to stop work.
+
 ## Try it without controlling an app
 
 ```sh
@@ -68,7 +76,7 @@ These shortcuts work inside Cloudy. Use the optional tray menu when the window i
 | **Alt+P** / **Alt+S** | Pin the typed draft or open **Saved**. |
 | **Esc** | Stop work, clear the queue, cancel a hold and mute the mic. A step already in progress may finish. |
 
-The [optional tray menu](docs/tray.md) offers **Show Cloudy**, **Listen** or **Mute**, **Act (foreground)**, **Guide only**, **Background**, **Stop**, **Recent tasks** and **Quit Cloudy**. Choosing Background brings up the editor picker. Recent tasks opens the list in the window. The tray shows a count and status without request text. If the desktop has no compatible tray, use the window. Closing the window quits Cloudy.
+The [optional tray menu](docs/tray.md) offers **Show Cloudy**, **Listen** or **Mute**, **Act (foreground)**, **Guide only**, **Background**, **Stop**, **Recent tasks** and **Quit Cloudy**. Choosing Background brings up the editor picker. See up to three recent action categories and outcomes in the tray. **Recent tasks** opens the full in-memory list in the window. The tray shows a count and status without request text. If the desktop has no compatible tray, use the window. Closing the window quits Cloudy.
 
 ### Saved drafts and recent tasks
 
@@ -128,6 +136,8 @@ To request a launch from the terminal, use `python -m cloudy_portable --run "Ope
 
 ## Optional local voice
 
+We recommend NVIDIA Parakeet v3 for local recognition. Use **Set up → Listening** for the model download or use the commands below. The installer never opens the microphone.
+
 In the same environment, install the [optional packages](requirements-optional.txt) and download the speech model. The first two commands download packages and model files on a fresh setup.
 
 ```sh
@@ -159,6 +169,8 @@ Codex, OpenAI and OpenRouter can send request data off the device. In the CLI, `
 Cloudy’s speech module does not save recordings or transcript logs. Shell history can retain typed CLI requests.
 
 ### Use OpenRouter
+
+Switching model publishers turns off image sharing. Check the new destination before enabling images again.
 
 You can browse without a key. To send a planner request, set `OPENROUTER_API_KEY` in the environment before starting Cloudy. Keep the key out of the request and model fields. OpenRouter and the model provider can receive the request, context and any enabled images. Charges may apply.
 

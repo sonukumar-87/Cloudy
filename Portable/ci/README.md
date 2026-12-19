@@ -25,7 +25,8 @@ Python, models, settings and installed environments stay outside the archive.
 If the application has no `__main__.py` yet, the archive alone gets a small
 launcher for `gui.run(Desktop())`. A source entry point always wins.
 
-The build checks required files, Windows path compatibility, syntax, entry
+The build requires both `cloudy_portable/welcome.py` and `tests/test_welcome.py`.
+It checks required files, Windows path compatibility, syntax, entry
 order, CRCs and extracted bytes before replacing the output. The timestamp and
 file modes are fixed. `--check` regenerates the bytes in memory on the same
 interpreter and fails if any source changes. Compression libraries and
@@ -36,9 +37,9 @@ checkout line endings can differ across machines.
 [The workflow](../../.github/workflows/portable.yml) uses the
 [GitHub-hosted Ubuntu and Windows x64 images](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 Each job runs both offline suites and verifies the archive. Smoke opt-in is
-limited to one step per job. The runner helper checks
+limited to hosted desktop steps. The runner helper checks
 [`RUNNER_ENVIRONMENT`](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)
-and runs one input probe followed by one Cloudy window test.
+and runs an input probe followed by two Cloudy window tests.
 
 - Ubuntu provisions Xvfb, Openbox, X11 utilities and the XKB bridge on the
   temporary VM. A private display with TCP disabled contains the disposable
@@ -60,6 +61,13 @@ and presses Stop. Only the first edit of the interrupted task may land. A
 fresh request must run once before Cloudy closes through its window protocol.
 The fixture sends no OS input. The ordinary offline suite checks the same
 interruption and recovery through the engine without loading Tk.
+
+`FirstRunSmoke` follows on X11 and in the Windows `controls` step. It launches
+the real Tk setup with a disposable configuration directory, visits all five
+pages and checks that closing partway preserves the page. It previews a
+sample without changing the draft, finishes setup, and checks that the next
+launch skips the tour. The fixture replaces the desktop, tray, planner,
+capture and speech services. It lives in `ci/` and stays out of the ZIP.
 
 Pull requests and pushes only validate. After both matrix jobs succeed, a
 manual workflow run makes a fresh source ZIP available as a seven-day

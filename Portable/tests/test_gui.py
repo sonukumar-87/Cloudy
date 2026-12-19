@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 try:
-    from cloudy_portable import gui
+    from cloudy_portable import gui, tray
 finally:
     sys.path.pop(0)
 
@@ -484,10 +484,59 @@ class Preview(unittest.TestCase):
         self.assertNotIn("App launch", str(ui.recent))
         self.assertNotIn("fixture-", str(ui.history_list.mock_calls))
         self.assertNotIn("calculator", str(ui.history_list.mock_calls))
+        self.assertNotIn("fixture-", repr(ui.tray.mock_calls))
+        self.assertNotIn("calculator", repr(ui.tray.mock_calls))
         ui.history_list.insert.assert_called_with("end", *ui.recent)
         ui._close()
         self.assertFalse(ui.recent)
         self.root.destroy.assert_called_once()
+
+    def test_queued_finishes_publish_newest_codes_once_then_clear_both_views(self):
+        ui = self.ui
+        ui.tray = tray.QuickTray(self.fail)  # State only. No backend or desktop.
+        for request in ("open calculator", "type private-transcript", "new tab", "scroll down"):
+            self.assertTrue(ui._submit(request, True))
+        jobs = [ui.current, *ui.pending]
+        for i, (job, result) in enumerate(zip(jobs, ("sent", "timeout", "changed", "sent"))):
+            job.started = 10 - i / 4
+            done = ("done", job, gui.engine.Result(result, 1, 0, 0, "private-reply"))
+            ui.events.put(done)
+            ui.events.put(done)  # Stale duplicate after dispatch of the next job.
+        jobs[-1].cancel.set()
+        with patch.object(gui, "time") as clock:
+            clock.monotonic.return_value = 10.125
+            ui._poll()
+        self.assertEqual(len(ui.recent), 4)
+        state = ui.tray._state
+        self.assertFalse(state.busy)
+        self.assertEqual(state.recent_count, 4)
+        self.assertEqual(state.recent, (tray.RecentTask("scroll", "stopped", 875),
+                                        tray.RecentTask("key", "changed", 625),
+                                        tray.RecentTask("type", "timeout", 375)))
+        self.assertNotIn("private-", repr(state))
+        self.assertNotIn("calculator", repr(state))
+        ui._clear_recent()
+        self.assertFalse(ui.recent)
+        self.assertEqual(ui.tray._state.recent, ())
+        self.assertEqual(ui.tray._state.recent_count, 0)
+        self.assertTrue(ui._submit("save", True))
+        self.finish(ui.current)
+        self.assertEqual([task.category for task in ui.tray._state.recent], ["key"])
+
+    def test_unrecognized_result_and_drawing_error_keep_details_out_of_tray(self):
+        ui = self.ui
+        ui._submit("open notes then save", False)
+        ui._event("done", ui.current, gui.engine.Result("private-outcome", 0, 0, 0, "private-reply"))
+        ui._submit("draw a circle", False)
+        ui.current.error = "private-error"
+        ui.current.cancel.set()
+        self.finish(ui.current)
+        tasks = ui.tray.update.call_args.kwargs["recent"]
+        self.assertEqual([(t.category, t.outcome) for t in tasks],
+                         [("draw", "drawing_error"), ("steps", "finished")])
+        self.assertNotIn("private-", repr(ui.tray.mock_calls))
+        self.assertNotIn("private-", repr(ui.recent))
+        self.assertNotIn("notes", repr(ui.tray.mock_calls))
 
     def test_web_disclosure_history_and_wayland_exclude_query_and_url(self):
         desktop = Mock(spec=("launch_only", "open_web"))
@@ -979,8 +1028,12 @@ class Preview(unittest.TestCase):
         ui._poll()
         self.assertTrue(first.guide)
         self.assertFalse(ui.guide.get())
-        ui._event("done", first, gui.engine.Result("guide", 0, 0, 0, "synthetic-result"))
-        ui.tray.update.assert_called_with(listening=True, guide=False, busy=False, recent=("",), background=False)
+        first.started = 10
+        with patch.object(gui, "time") as clock:
+            clock.monotonic.return_value = 11.25
+            ui._event("done", first, gui.engine.Result("guide", 0, 0, 0, "synthetic-result"))
+        ui.tray.update.assert_called_with(listening=True, guide=False, busy=False,
+                                          recent=(tray.RecentTask("type", "guide", 1250),), background=False)
         self.assertNotIn("synthetic", repr(ui.tray.mock_calls))
         self.assertNotIn("Typing", repr(ui.tray.mock_calls))
         ui._clear_recent()
@@ -1750,6 +1803,10 @@ class Preview(unittest.TestCase):
         self.assertIn("Background", ui.recent[0])
         self.assertNotIn("Hello", ui.recent[0])
         self.assertNotIn("private", ui.recent[0])
+        task, = ui.tray.update.call_args.kwargs["recent"]
+        self.assertEqual((task.category, task.outcome), ("append", "sent"))
+        self.assertNotIn("Hello", repr(ui.tray.mock_calls))
+        self.assertNotIn("private", repr(ui.tray.mock_calls))
         self.assertFalse(ui.desktop.mock_calls)
 
     def test_no_cross_mode_fallback_or_late_picker_results(self):
@@ -1817,6 +1874,53 @@ class Preview(unittest.TestCase):
     def toggle_images(self, enabled):
         self.ui.images.set(enabled)
         self.ui._images_changed()
+
+    def test_openrouter_image_choice_does_not_cross_publishers(self):
+        ui = self.router_setup()
+        self.router_scan(both=["alpha/first", "alpha/second", "beta/different"])
+        ui.model.set("alpha/first")
+        self.toggle_images(True)
+        ui.model.set("alpha/second")
+        self.assertTrue(ui.images.get())
+        ui.model.set("beta/different")
+        self.assertFalse(ui.images.get())
+        self.assertEqual(ui.model.get(), "beta/different")
+        self.assertIn("Images off", ui.notice.get())
+        self.assertIn("publisher", ui.notice.get())
+        self.assertNotIn("beta/different", ui.notice.get())
+        self.assertTrue(ui._submit("Explain this", False))
+        self.assertFalse(ui.current.images)
+        self.assertEqual(ui.current.model, "beta/different")
+        self.finish(ui.current)
+        self.toggle_images(True)
+        self.assertEqual(ui.model.get(), "beta/different")
+        self.assertTrue(ui.images.get())
+        self.assertNotIn("publisher changed", ui.notice.get())
+
+    def test_openrouter_manual_edit_cannot_bridge_two_image_publishers(self):
+        ui = self.router_setup()
+        ui.model.set("alpha/first")
+        self.toggle_images(True)
+        ui.model.set("")
+        ui.model.set("beta/different")
+        self.assertFalse(ui.images.get())
+        self.assertTrue(ui._submit("Explain this", True))
+        self.assertEqual((ui.current.model, ui.current.images), ("beta/different", False))
+
+    def test_openrouter_new_vision_only_choice_requires_fresh_toggle(self):
+        ui = self.router_setup()
+        self.router_scan(text=["alpha/text"], images=["alpha/image", "beta/image"])
+        ui.model.set("alpha/text")
+        self.toggle_images(True)
+        ui.model.set("alpha/image")
+        ui.model.set("beta/image")
+        self.assertFalse(ui.images.get())
+        self.assertFalse(ui._submit("Explain this", False))
+        self.assertIsNone(ui.current)
+        self.toggle_images(True)
+        self.assertEqual(ui.model.get(), "beta/image")
+        self.assertTrue(ui._submit("Explain this", False))
+        self.assertTrue(ui.current.images)
 
     def test_openrouter_text_and_vision_choices_survive_toggles_and_provider_switch(self):
         ui = self.router_setup()

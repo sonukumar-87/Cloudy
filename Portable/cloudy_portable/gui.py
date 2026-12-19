@@ -15,22 +15,18 @@ from urllib.parse import urlsplit
 from . import engine, voice
 from .commands import SHAPES, local_plan, request_shape
 from .planners import _valid_model, installed_models, openrouter_catalog, planner_for
-from .tray import IMAGE_RECIPIENTS as _RECIPIENTS, QuickTray
+from .tray import (IMAGE_RECIPIENTS as _RECIPIENTS, TASK_CATEGORIES as _CATEGORIES,
+                   TASK_OUTCOMES as _OUTCOMES, QuickTray, RecentTask)
 
 
 _PROVIDERS = {"Native": "native", "Ollama": "ollama", "Codex": "codex", "OpenAI": "openai",
               "OpenRouter": "openrouter"}
 _BG, _CARD, _INK, _MUTED = "#f2f5fa", "#ffffff", "#182540", "#52647e"
 _BLUE, _TINT, _EDGE, _GREEN = "#2855cf", "#eaf0ff", "#d9e0ed", "#087862"
-_OUTCOMES = {"guide": "Guide", "sent": "Sent", "answer": "Answer", "ask": "Your turn",
-             "changed": "Target changed", "failed": "Check setup", "limit": "Limit reached",
-             "stopped": "Stopped", "timeout": "Timed out", "unverified": "Check result"}
-_CATEGORIES = {"window": "Window layout", "web": "Open in browser", "launch": "App launch",
-               "key": "Shortcut", "type": "Typing",
-               "draw": "Drawing", "scroll": "Scrolling"}
 # Match both "mic" and "microphone", including progress text after the name.
 _MIC_STARTING = ("Preparing local speech", "Starting mic", "Reconnecting mic")
 _SAVED_LIMIT = 6
+_VOICE_SETUP_PENDING = "Finish or cancel the Parakeet download in Set up first."
 _MINIMIZE_TIMEOUT = 1.6
 _MINIMIZE_POLL_MS = 40
 
@@ -83,18 +79,18 @@ class _Job:
             return False
         return True
 
-    def summary(self):
+    def summary(self, plan) -> tuple[str, str]:
         # Never interpolate a command, target, model, transcript or reply into history.
-        plan = local_plan(self.text)
         if not plan:
-            category = "Planner request" if self.provider != "native" else "Other request"
+            code = "planner" if self.provider != "native" else "other"
         elif len(plan) > 1:
-            category = f"{len(plan)} local steps"
+            code = "steps"
         else:
-            category = _CATEGORIES.get(plan[0].kind, "Local request")
+            code = plan[0].kind if plan[0].kind in _CATEGORIES else "local"
+        category = f"{len(plan)} local steps" if code == "steps" else _CATEGORIES[code]
         source = "Voice" if self.spoken else "Typed"
         mode = "Background" if self.target is not None else "Guide" if self.guide else "Act"
-        return f"{source}  ·  {mode}  ·  {category}"
+        return ("append" if self.target is not None else code), f"{source}  ·  {mode}  ·  {category}"
 
 
 def _capture(surface):
@@ -254,6 +250,7 @@ class _Preview:
         from tkinter import font, ttk
 
         self.root, self.desktop, self.tk = root, desktop, tk
+        self.setup = None
         self.events, self.pending = queue.SimpleQueue(), deque()
         events = self.events
         self.tray_epoch = {"session": object(), "mic": object()}
@@ -267,7 +264,7 @@ class _Preview:
         self.target_scan = None
         self.editors = []
         self.one_shot = sys.platform == "linux"
-        self.recent = deque(maxlen=10)
+        self._history: deque[tuple[str, RecentTask]] = deque(maxlen=10)
         self.saved: list[str] = []  # Explicit drafts only. Never copy jobs, targets or voice turns.
         self.launch_only = getattr(desktop, "launch_only", lambda: False)() is True
         self.current = self.mic = self.voice_token = self.overlay = None
@@ -283,6 +280,8 @@ class _Preview:
         # selections and the last successful lists local to this window.
         self.models: dict[tuple[str, bool], str] = {}
         self.router_catalogs: dict[bool, tuple[str, ...]] = {}
+        self._image_publisher = ""
+        self._changed_publisher = False
         self.model_scan = None
         self.catalog_note = ""
         self.provider = "native"
@@ -337,6 +336,8 @@ class _Preview:
         label(header, "Wayland preview" if self.launch_only else "Preview",
               self.small, _MUTED).pack(side="left", padx=10)
         button(header, "Stop  Esc", self._stop, "#ffe8eb", "#a12239").pack(side="right")
+        self.setup_button = button(header, "Set up", self._open_setup)
+        self.setup_button.pack(side="right", padx=(0, 8))
         label(header, "", self.small, _MUTED, textvariable=self.queue_size).pack(side="right", padx=10)
 
         task = section(1)
@@ -352,6 +353,8 @@ class _Preview:
                                     selectcolor=_TINT, fg=_BLUE, font=self.bold, underline=0,
                                     takefocus=True, highlightcolor=_INK)
             choice.pack(side="right", padx=(6, 0))
+            if mode == "guide":
+                self.guide_choice = choice
         self.mode_hint = label(task, "", self.small, _MUTED, justify="left", wraplength=465)
         self.mode_hint.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 0))
         self.draft = tk.StringVar(root)
@@ -519,6 +522,14 @@ class _Preview:
         self.entry.focus_set()
         self._poll_timer = root.after(35, self._poll)
 
+    def _open_setup(self):
+        if self.closed:
+            return
+        if self.setup is None:
+            from .welcome import Welcome
+            self.setup = Welcome(self)
+        self.setup.show()
+
     def _message(self, status, text):
         self.state.set(status)
         self.output.configure(state="normal")
@@ -533,14 +544,19 @@ class _Preview:
             target.focus_set()
         return "break"
 
+    @property
+    def recent(self):
+        return tuple(line for line, _ in self._history)
+
     def _refresh_recent(self):
+        lines = self.recent
         self.history_list.delete(0, "end")
-        self.history_list.insert("end", *(self.recent or ("No finished tasks yet.",)))
-        self.clear_recent.configure(state="normal" if self.recent else "disabled")
-        self.activity.tab(self.history_page, text=f"Recent tasks ({len(self.recent)})  Alt+R")
+        self.history_list.insert("end", *(lines or ("No finished tasks yet.",)))
+        self.clear_recent.configure(state="normal" if lines else "disabled")
+        self.activity.tab(self.history_page, text=f"Recent tasks ({len(lines)})  Alt+R")
 
     def _clear_recent(self):
-        self.recent.clear()
+        self._history.clear()
         self._refresh_recent()
         self._update_tray()
         self.history_list.focus_set()
@@ -686,9 +702,10 @@ class _Preview:
             self.selected_mode.set(previous)
             self._message("Mute first", "Mute the microphone before changing the destination editor.")
             return "break"
+        # Even reselecting the current mode supersedes older queued tray choices.
+        self.tray_epoch.update(foreground=object(), guide=object(), background=object())
         self.selected_mode.set("background" if background else "guide" if guide else "act")
         if self.background_mode != background or guide != self.displayed_guide:
-            self.tray_epoch.update(foreground=object(), guide=object(), background=object())
             self.guide.set(guide)
             self.background_mode = background
             self.images.set(False)
@@ -817,7 +834,8 @@ class _Preview:
                 flags["image_provider"] = self.provider
             try:
                 self.tray.update(listening=self.listening, guide=self.guide.get(),
-                                 busy=bool(self.current or self.pending), recent=("",) * len(self.recent),
+                                 busy=bool(self.current or self.pending),
+                                 recent=tuple(task for _, task in self._history),
                                  background=self.background_mode, **flags)
             except Exception:
                 self._stop_tray()
@@ -865,6 +883,8 @@ class _Preview:
 
     def _provider(self, event=None):
         self.provider = _PROVIDERS[self.provider_name.get()]
+        self._image_publisher = ""
+        self._changed_publisher = False
         self.images.set(False)
         self.model_box.configure(values=())
         self.model.set(self.models.get((self.provider, False), ""))
@@ -877,6 +897,21 @@ class _Preview:
         visual = self.provider == "openrouter" and self.images.get()
         key = (self.provider, visual)
         model = self.model.get()
+        if visual and (identifier := model.strip()):
+            # An OpenRouter ID starts with its publisher. An empty edit
+            # between selections must not forget who was approved.
+            publisher = identifier.partition("/")[0].casefold() or identifier.casefold()
+            if self._image_publisher and self._image_publisher != publisher:
+                self.images.set(False)
+                self._changed_publisher = True
+                self._image_publisher = ""
+                self.model_box.configure(values=self.router_catalogs.get(False, ()))
+                # Leave the new selection in view. A vision-only model
+                # remains ineligible until images are explicitly enabled.
+                if not self._router_mismatch(identifier):
+                    self.models["openrouter", False] = model
+            else:
+                self._image_publisher = publisher
         # An untouched input mode can inherit a manual ID. A cleared choice
         # must stay empty when the user switches back to that mode.
         if self.provider != "openrouter" or model or key in self.models:
@@ -906,6 +941,8 @@ class _Preview:
             self.model.set(choice)
 
     def _images_changed(self):
+        self._image_publisher = ""
+        self._changed_publisher = False
         self._reset_catalog()
         self._settings()
 
@@ -946,6 +983,8 @@ class _Preview:
                 warning = "Images can include overlapping windows and private content at each step."
             state = f"Images on for {recipient}." if self.images.get() else "Images off."
             note = self._router_note(hint) if self.provider == "openrouter" else self.catalog_note or hint
+            if self.provider == "openrouter" and self._changed_publisher and not self.images.get():
+                warning = "Model publisher changed. Turn sharing on again to send images."
             details = f"{state} {warning}\n{context} go to {recipient}. {note}"
         sharing = self.current and self.current.images
         if sharing and not self.images.get():
@@ -1074,6 +1113,9 @@ class _Preview:
 
     def _start_mic(self, *, hold=None):
         if self.closed or self.mic is not None or self.stopping_mic:
+            return
+        if self.setup is not None and self.setup.installing:
+            self.voice_state.set(_VOICE_SETUP_PENDING)
             return
         if self.background_mode and self._selected_editor() is None:
             self._message("Pick an editor", "Choose a document before starting voice.")
@@ -1236,7 +1278,8 @@ class _Preview:
         if plan and plan[0].kind == "web":
             self._message(status, _web_hint(plan[0], job.guide))
         else:
-            self._message(status, job.summary())
+            _, summary = job.summary(plan)
+            self._message(status, summary)
         if job.images:
             self._clear()
         delay = 0
@@ -1309,6 +1352,8 @@ class _Preview:
             pass  # Never force activation or retry against a replaced window.
 
     def _stop(self, event=None):
+        if self.setup is not None:
+            self.setup.cancel()
         self.tray_epoch.update(session=object(), foreground=object(), guide=object(), background=object())
         self.target_scan = None
         if self.current:
@@ -1338,6 +1383,8 @@ class _Preview:
 
     def _end_timers(self):
         self.closed = True
+        if self.setup is not None:
+            self.setup.cancel()
         if self.current:
             self.current.cancel.set()
         self.pending.clear()
@@ -1352,7 +1399,7 @@ class _Preview:
         self._forget_saved()
         self._stop_tray()
         self._stop()
-        self.recent.clear()
+        self._history.clear()
         self.root.destroy()
 
     def _poll(self):
@@ -1381,7 +1428,12 @@ class _Preview:
     def _event(self, kind, owner, value):
         if self.closed:
             return
-        if kind == "tray":
+        if kind == "setup":
+            if self.setup is not None:
+                self.setup.receive(owner, value)
+                if not self.setup.installing and self.voice_state.get() == _VOICE_SETUP_PENDING:
+                    self.voice_state.set("Local speech · Microphone off")
+        elif kind == "tray":
             if self.tray_active and (owner is self.tray_epoch.get(value, self.tray_epoch["session"])
                                      or value in ("quit", "stop")):
                 self._tray_action(value)
@@ -1500,18 +1552,21 @@ class _Preview:
                     self.editors = []
                     self.editor_box.configure(values=())
                 if owner.error:
-                    status, text = "Drawing unavailable", owner.error
+                    outcome, text = "drawing_error", owner.error
                 elif owner.cancel.is_set():
                     possible_edit = (isinstance(value, engine.Result) and value.typing_started
                                      or owner.target is not None and owner.dispatched)
-                    status, text = "Stopped", engine.EDIT_WARNING if possible_edit else "Task stopped."
+                    outcome, text = "stopped", engine.EDIT_WARNING if possible_edit else "Task stopped."
                 elif isinstance(value, engine.Result):
-                    status, text = _OUTCOMES.get(value.outcome, "Finished"), value.text
+                    outcome = value.outcome if type(value.outcome) is str and value.outcome in _OUTCOMES else "finished"
+                    text = value.text
                 else:
-                    status, text = "Check setup", value or "Couldn’t finish the request."
-                outcome = "Step shown" if status == "Guide" else status
+                    outcome, text = "failed", value or "Couldn’t finish the request."
+                status = _OUTCOMES[outcome]
                 seconds = max(0.0, time.monotonic() - owner.started)
-                self.recent.appendleft(f"{owner.summary()}  ·  {outcome}  ·  {seconds:.1f} s")
+                category, summary = owner.summary(local_plan(owner.text))
+                task = RecentTask(category, outcome, round(seconds * 1000))
+                self._history.appendleft((f"{summary}  ·  {task.result}  ·  {seconds:.1f} s", task))
                 owner.text = ""
                 self._refresh_recent()
                 if self.one_shot and same_editor:
@@ -1590,7 +1645,7 @@ class _Preview:
         panel.after(6500, lambda: self._clear() if self.overlay is panel else None)
 
 
-def run(desktop):
+def run(desktop, *, first_run=False):
     """Start the preview on the caller's main thread."""
     try:
         import tkinter as tk
@@ -1602,6 +1657,8 @@ def run(desktop):
         raise RuntimeError("Cloudy needs a graphical desktop with Tk.") from None
     preview = _Preview(root, desktop)
     try:
+        if first_run:
+            root.after_idle(preview._open_setup)
         if preview.tray_active:
             try:
                 if not preview.tray.start():

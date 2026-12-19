@@ -1,4 +1,4 @@
-"""Offline Cloudy voice input for Windows and Linux. Only --install-model uses HTTP."""
+"""Offline Cloudy voice input for Windows and Linux. Only explicit model installation uses HTTP."""
 
 from __future__ import annotations
 
@@ -26,6 +26,9 @@ _FILES = {
     "decoder_joint-model.int8.onnx": "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
     "encoder-model.int8.onnx": "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
 }
+_INSTALL_FAILED = "Model installation failed. Check connection, storage and model files."
+_INSTALL = threading.Lock()
+_READ_SIZE = 256 * 1024
 _STOP_SECONDS = 0.5
 _RESTART_SECONDS = 5.0
 _LOAD_SECONDS = 60.0
@@ -97,23 +100,41 @@ def devices() -> list[tuple[int, str]]:
         return []
 
 
+def _check_cancelled(cancel):
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError()
+
+
+def _verified_stream(source, name, cancel, dest=None):
+    """Bound both cached and incoming data. Never assume a declared length."""
+    remaining = 700_000_000 if name.startswith("encoder") else 32_000_000
+    digest = hashlib.sha256()
+    while True:
+        _check_cancelled(cancel)
+        block = source.read(min(_READ_SIZE, remaining + 1))
+        _check_cancelled(cancel)
+        if not block:
+            return digest.hexdigest() == _FILES[name]
+        remaining -= len(block)
+        if remaining < 0:
+            return False
+        if dest is not None and dest.write(block) != len(block):
+            raise OSError("Incomplete model write")
+        digest.update(block)
+
+
 def _matches(path: Path, cancel: threading.Event | None = None) -> bool:
     try:
+        _check_cancelled(cancel)
         if not _regular(path):
             return False
-        digest = hashlib.sha256()
         with path.open("rb") as source:
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                if cancel is not None and cancel.is_set():
-                    return False
-                digest.update(block)
-        return digest.hexdigest() == _FILES[path.name]
+            return _verified_stream(source, path.name, cancel)
     except FileNotFoundError:
         return False
 
 
-def _install_model() -> None:
-    import tempfile
+def _model_opener():
     from urllib.parse import urlsplit
     from urllib.request import HTTPRedirectHandler, build_opener
 
@@ -123,34 +144,113 @@ def _install_model() -> None:
                 raise ValueError("Unexpected redirect")
             return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-    folder = _model_dir()
+    return build_opener(HTTPSRedirect())
+
+
+def _model_snapshot(folder):
+    # Never displace an unrelated directory or files changed during a download.
     if folder.resolve() != folder:
         raise ValueError("Unexpected model directory")
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    opener = build_opener(HTTPSRedirect())
-    for name, expected in _FILES.items():
-        path = folder / name
-        if _matches(path):
-            continue
-        if path.is_symlink() or (path.exists() and not _regular(path)):
-            raise ValueError("Unexpected model file")
-        # Same volume for atomic replace. Interrupted downloads cannot be loaded.
-        with tempfile.TemporaryDirectory(dir=folder.parent) as staging:
-            candidate = Path(staging) / name
-            digest = hashlib.sha256()
-            limit = 700_000_000 if name.startswith("encoder") else 32_000_000
-            with opener.open(_BASE + name, timeout=60) as source, candidate.open("xb") as dest:
-                while block := source.read(1024 * 1024):
-                    limit -= len(block)
-                    if limit < 0:
-                        raise ValueError("Model file exceeds size limit")
-                    digest.update(block)
-                    dest.write(block)
-            if digest.hexdigest() != expected:
-                raise ValueError("Model verification failed")
-            candidate.replace(path)
-    if not _present(folder):
-        raise ValueError("Unexpected model contents")
+    if not folder.exists():
+        return None
+    entries = {}
+    for path in folder.iterdir():
+        if path.name not in _FILES or not _regular(path):
+            raise ValueError("Unexpected model contents")
+        info = path.stat()
+        entries[path.name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return entries
+
+
+def _install_model(progress: Callable[[int, int], None] | None = None,
+                   cancel: threading.Event | None = None) -> None:
+    import shutil
+    import tempfile
+
+    _check_cancelled(cancel)
+    folder = _model_dir()
+    original = _model_snapshot(folder)
+    verified = set()
+
+    def report(name):
+        _check_cancelled(cancel)
+        verified.add(name)
+        if progress is not None:
+            progress(len(verified), len(_FILES))
+        _check_cancelled(cancel)
+
+    for name in _FILES:
+        if _matches(folder / name, cancel):
+            report(name)
+    _check_cancelled(cancel)
+    if len(verified) == len(_FILES):
+        if not _present(folder) or _model_snapshot(folder) != original:
+            raise ValueError("Model changed during verification")
+        _check_cancelled(cancel)
+        return
+
+    # Build a complete sibling on the same volume. Never publish one file at
+    # a time, even on repair of an incomplete or corrupt existing installation.
+    folder.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=".parakeet-", dir=folder.parent))
+    staged, previous = work / "new", work / "previous"
+    published = False
+    try:
+        staged.mkdir(mode=0o700)
+        opener = _model_opener()
+        for name in _FILES:
+            _check_cancelled(cancel)
+            candidate = staged / name
+            if name in verified:
+                # Reuse verified weights without duplicating them on disk.
+                try:
+                    candidate.hardlink_to(folder / name)
+                    continue
+                except OSError:
+                    stream = (folder / name).open("rb")
+            else:
+                stream = opener.open(_BASE + name, timeout=15)
+            with stream as source, candidate.open("xb") as dest:
+                if not _verified_stream(source, name, cancel, dest):
+                    raise ValueError("Model verification failed")
+            if name not in verified:
+                report(name)
+
+        if not _present(staged) or _model_snapshot(folder) != original:
+            raise ValueError("Model changed during installation")
+        _check_cancelled(cancel)
+        if original is not None:
+            folder.rename(previous)
+            if _model_snapshot(previous) != original:
+                raise ValueError("Model changed during installation")
+        _check_cancelled(cancel)
+        staged.rename(folder)
+        published = True
+    finally:
+        # Restore before cleanup so a failed rollback retains the original.
+        if not published and previous.exists():
+            previous.rename(folder)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def install_model(progress: Callable[[int, int], None] | None = None,
+                  cancel: threading.Event | None = None) -> None:
+    """Explicit, synchronous setup. Progress counts verified files, including cache hits.
+
+    Callbacks run on the calling thread. Only normal return confirms installation.
+    Cancellation raises InterruptedError and other failures use a fixed UI message.
+    """
+    _check_cancelled(cancel)
+    if not _INSTALL.acquire(blocking=False):
+        raise RuntimeError("Model installation is already in progress.")
+    try:
+        _install_model(progress, cancel)
+    except Exception as error:
+        if isinstance(error, InterruptedError) or (cancel is not None and cancel.is_set()):
+            raise InterruptedError() from None
+        raise RuntimeError(_INSTALL_FAILED) from None
+    finally:
+        _INSTALL.release()
 
 
 class _ModelUnavailable(Exception):
@@ -1009,9 +1109,9 @@ def _main() -> int:
     parser.add_argument("--install-model", action="store_true", help="Fetch and verify Parakeet v3")
     if parser.parse_args().install_model:
         try:
-            _install_model()
+            install_model()
         except Exception:
-            print("Model installation failed. Check connection, storage and model files.", file=sys.stderr)
+            print(_INSTALL_FAILED, file=sys.stderr)
             return 1
         print("Parakeet v3 int8 verified.")
     else:

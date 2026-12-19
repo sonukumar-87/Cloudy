@@ -56,6 +56,12 @@
 
 ### Windows and Linux source preview
 
+* Meet Cloudy in a five-step welcome guide. Choose a planner, open the Ollama download page, review data sharing, choose a microphone and try a command without changing another app. Use Set up to revisit any step.
+* Download or verify local Parakeet from the guide, track checked files and cancel or retry without starting the microphone. Python speech dependencies still require a separate installation.
+* Show the three latest action categories and outcomes in the tray. Ignore delayed mode changes after an explicit keyboard choice.
+* Turn off image sharing when changing OpenRouter model publishers. Preserve explicit text and image choices across normal mode changes.
+* Keep bare filenames and application identifiers out of website launches. Preserve punctuation inside paths, queries and fragments.
+
 * Retry a blank Parakeet segment with a short silence margin if the mic heard sustained speech. Keep the original recording boundaries and never submit a request missing an unrecovered piece.
 
 * Keep a tray Mute click active through a lost microphone signal and recovery. An old click cannot turn the mic on or mute the next session.

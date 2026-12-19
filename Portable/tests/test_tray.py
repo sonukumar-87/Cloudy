@@ -24,11 +24,17 @@ class Item:
         return value(self) if callable(value) else value
 
 
-class Menu(tuple):
+class Menu:
     SEPARATOR = object()
 
-    def __new__(cls, *items):
-        return super().__new__(cls, (item for item in items if isinstance(item, Item)))
+    def __init__(self, *items):
+        self.items = items[0] if len(items) == 1 and callable(items[0]) else lambda: items
+
+    def __iter__(self):
+        return (item for item in self.items() if isinstance(item, Item))
+
+    def __getitem__(self, index):
+        return tuple(self)[index]
 
 
 class Icon:
@@ -175,6 +181,71 @@ class TrayTests(unittest.TestCase):
         recent.action(icon, recent)
         background.action(icon, background)
         self.assertEqual(self.events, ["recent", "recent"])
+
+    def test_windows_and_linux_show_three_read_only_rows_and_keep_history_action(self):
+        tasks = (tray.RecentTask("type", "sent", 240),
+                 tray.RecentTask("key", "guide", 1234),
+                 tray.RecentTask("planner", "timeout", 30000),
+                 tray.RecentTask("web", "sent", 500))
+        self.quick.update(False, False, False, tasks)
+        for platform in ("win32", "linux"):
+            with self.subTest(platform=platform), patch.object(tray.sys, "platform", platform), \
+                    patch.object(tray.os, "getenv", return_value="fake"):
+                icon = self.start()
+                history, *rows, quit_item = icon.menu[6:]
+                self.assertEqual(history.value("text"), "Recent tasks")
+                self.assertEqual(quit_item.value("text"), "Quit Cloudy")
+                self.assertEqual(icon.title, "Cloudy · Ready · 4 recent")
+                self.assertEqual([row.value("text") for row in rows], [
+                    "Typing · Sent · 240 ms", "Shortcut · Step shown · 1.2 s",
+                    "Planner request · Timed out · 30.0 s"])
+                for row in rows:
+                    self.assertIsNone(row.action)
+                    self.assertFalse(row.value("enabled"))
+                    self.assertFalse(row.value("default"))
+                self.assertFalse(self.events)
+                history.action(icon, history)
+                self.assertEqual(self.events, ["recent"])
+                self.events.clear()
+                self.quick.stop()
+                self.assertTrue(icon.finished.wait(1))
+
+    def test_recent_rebuild_at_capacity_and_clear_use_complete_snapshots(self):
+        tasks = tuple(tray.RecentTask("key", "sent", i) for i in range(10, 0, -1))
+        self.quick.update(False, False, False, tasks)
+        icon = self.start()
+        original = iter(icon.menu)
+        next(original)
+        newest = tray.RecentTask("window", "changed", 11)
+        self.quick.update(False, False, False, (newest,) + tasks[:-1])
+        self.assertTrue(icon.refreshed.wait(1))
+        self.assertIn("10 recent", icon.title)
+        self.assertEqual([i.value("text") for i in list(original)[-4:-1]],
+                         [t.label for t in tasks[:3]])
+        self.assertEqual([i.value("text") for i in icon.menu[-4:-1]],
+                         [newest.label, tasks[0].label, tasks[1].label])
+        icon.refreshed.clear()
+        self.quick.update(False, False, False, ())
+        self.assertTrue(icon.refreshed.wait(1))
+        self.assertEqual([i.value("text") for i in icon.menu[6:]], ["Recent tasks", "Quit Cloudy"])
+        self.assertEqual(icon.title, "Cloudy · Ready")
+        self.assertEqual(self.quick._session.state.recent, ())
+
+    def test_recent_rejects_free_text_and_invalid_durations(self):
+        for fields in (("private-app", "sent", 3), ("type", "private-reply", 3),
+                       ("key", "sent", "private-time"), ("key", "sent", -1),
+                       ("type", "sent", True), ("type", "sent", 1.5)):
+            with self.assertRaisesRegex(ValueError, "^Invalid task status$"):
+                tray.RecentTask(*fields)
+        self.assertEqual(tray.RecentTask("draw", "sent", 3_600_000).label, "Drawing · Sent · 1 h+")
+        self.quick.update(False, False, False, ("Typing · Sent · 1 ms", ("type", "sent", 1),
+                                               SimpleNamespace(label="private-reply")))
+        icon = self.start()
+        self.assertEqual(self.quick._state.recent, ())
+        self.assertIn("3 recent", icon.title)
+        for text in ("Typing", "private-reply"):
+            self.assertNotIn(text, repr(self.quick._session.state))
+            self.assertNotIn(text, icon.title + "".join(i.value("text") for i in icon.menu))
 
     def test_foreground_action_is_explicit_and_checked_only_in_act(self):
         self.quick = tray.QuickTray(self.events.append, foreground=True)

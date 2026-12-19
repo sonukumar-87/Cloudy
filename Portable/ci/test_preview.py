@@ -47,10 +47,13 @@ class ArchiveTests(unittest.TestCase):
                 backend.Desktop.assert_called_once_with()
                 gui.run.assert_called_once_with(backend.Desktop.return_value)
 
-    def test_build_requires_entry_point(self):
-        del self.files["cloudy_portable/__main__.py"]
-        with self.assertRaisesRegex(ValueError, "__main__"):
-            build["archive"](self.files)
+    def test_build_requires_entry_point_and_setup(self):
+        for name in ("cloudy_portable/__main__.py", "cloudy_portable/welcome.py", "tests/test_welcome.py"):
+            with self.subTest(name=name):
+                files = self.files.copy()
+                del files[name]
+                with self.assertRaisesRegex(ValueError, name):
+                    build["archive"](files)
 
     def test_invalid_syntax_and_syntax_warnings(self):
         for source in (b"if (:", b"if x is 123: pass"):
@@ -71,6 +74,8 @@ class ArchiveTests(unittest.TestCase):
         entry = CI.parent / "cloudy_portable" / "__main__.py"
         expected = entry.read_bytes() if entry.exists() else build["_PREVIEW_ENTRY"]
         self.assertEqual(files["cloudy_portable/__main__.py"], expected)
+        self.assertIn("cloudy_portable/welcome.py", files)
+        self.assertIn("tests/test_welcome.py", files)
         self.assertIn("cloudy_portable/wayland.py", files)
         self.assertIn("tests/test_wayland.py", files)
         for name in files:
@@ -79,7 +84,53 @@ class ArchiveTests(unittest.TestCase):
             self.assertNotIn(Path(name).suffix, {".zip", ".pyc", ".env", ".log", ".sqlite"})
 
 
+class FirstRunLayoutTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with patch.dict(sys.modules, {"tkinter": None, "cloudy_portable": None}):
+            cls.smoke = runpy.run_path(str(CI / "first_run.py"))
+
+    def test_button_must_be_mapped_contained_and_large_enough_for_its_label(self):
+        parent, button = Mock(), Mock()
+        parent.winfo_width.return_value, parent.winfo_height.return_value = 150, 50
+        button.winfo_class.return_value = "Button"
+        button.winfo_reqwidth.return_value, button.winfo_reqheight.return_value = 120, 30
+        check = self.smoke["_check_box"]
+        for visible, x, y, width, height in (
+            (True, 30, 20, 120, 30), (False, 30, 20, 120, 30),
+            (True, 31, 20, 120, 30), (True, 30, 21, 120, 30), (True, -1, 0, 120, 30),
+            (True, 30, 20, 119, 30), (True, 30, 20, 120, 29),
+        ):
+            button.winfo_viewable.return_value = visible
+            button.winfo_x.return_value, button.winfo_y.return_value = x, y
+            button.winfo_width.return_value, button.winfo_height.return_value = width, height
+            with self.subTest(visible=visible, x=x, y=y, width=width, height=height):
+                if visible and (x, y, width, height) == (30, 20, 120, 30):
+                    check(button, parent)
+                else:
+                    with self.assertRaises(AssertionError):
+                        check(button, parent)
+
+    def test_tab_click_targets_reject_missing_truncated_or_split_titles(self):
+        centers = self.smoke["_tab_centers"]
+        first = [None, 0, 0, 0, None]
+        self.assertEqual(centers(first + [1, 1, 1], [3, 3]), [2, 6])
+        for end in ([], [1, 1], [1, None, 1, 1]):
+            with self.subTest(end=end), self.assertRaises(AssertionError):
+                centers(first + end, [3, 3])
+
+
 class NativeGateTests(unittest.TestCase):
+    def test_native_runner_discovers_one_setup_test_without_loading_tk_or_cloudy(self):
+        with patch.dict(sys.modules, {"tkinter": None, "cloudy_portable": None}), \
+                patch.dict(os.environ, {}, clear=True), patch.object(unittest, "TextTestRunner") as runner:
+            run = runner.return_value.run
+            run.return_value.skipped = []
+            run.return_value.wasSuccessful.return_value = True
+            native["_run"]("first_run.py", "FirstRunSmoke", "ci")
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0].countTestCases(), 1)
+
     def test_hosted_failure_annotations_show_source_location_without_exception_text(self):
         class BrokenWidget(unittest.TestCase):
             def runTest(self):
@@ -99,6 +150,7 @@ class NativeGateTests(unittest.TestCase):
     def test_lifecycle_follows_input_on_the_same_disposable_desktop(self):
         env = {"CLOUDY_PORT_SMOKE": "1", "RUNNER_ENVIRONMENT": "github-hosted"}
         gui = ("test_native_desktop_sequence.py", "GuiLifecycleSmoke")
+        setup = ("first_run.py", "FirstRunSmoke", "ci")
 
         @contextmanager
         def manager():
@@ -108,13 +160,12 @@ class NativeGateTests(unittest.TestCase):
             finally:
                 events.append("end")
 
-        def run(module, case):
-            events.append((module, case))
-            return True
+        def run(*check):
+            events.append(check)
 
         for platform, expected in (
-            ("linux", ["start", ("test_linux.py", "LinuxSmoke"), gui, "end"]),
-            ("win32", [("test_windows.py", "NativeSmoke"), gui, ("test_windows_background.py", "NativeBackground")]),
+            ("linux", ["start", ("test_linux.py", "LinuxSmoke"), gui, setup, "end"]),
+            ("win32", [("test_windows.py", "NativeSmoke"), gui, setup, ("test_windows_background.py", "NativeBackground")]),
         ):
             events = []
             with self.subTest(platform=platform), patch.dict(os.environ, env, clear=True), \
@@ -141,8 +192,8 @@ class NativeGateTests(unittest.TestCase):
 
     def test_windows_job_names_each_required_check_and_keeps_the_same_gates(self):
         env = {"CLOUDY_PORT_SMOKE": "1", "RUNNER_ENVIRONMENT": "github-hosted"}
-        for name, case in (("editor", "NativeSmoke"), ("controls", "GuiLifecycleSmoke"),
-                           ("background", "NativeBackground")):
+        for name, cases in (("editor", ["NativeSmoke"]), ("controls", ["GuiLifecycleSmoke", "FirstRunSmoke"]),
+                            ("background", ["NativeBackground"])):
             with patch.dict(os.environ, {}, clear=True), patch.object(sys, "platform", "win32"), \
                     patch.dict(native["main"].__globals__, _run=Mock()):
                 run = native["main"].__globals__["_run"]
@@ -151,8 +202,7 @@ class NativeGateTests(unittest.TestCase):
                 run.assert_not_called()
                 os.environ.update(env)
                 native["main"](name)
-                run.assert_called_once()
-                self.assertEqual(run.call_args.args[1], case)
+                self.assertEqual([c.args[1] for c in run.call_args_list], cases)
                 with self.assertRaisesRegex(RuntimeError, "unsupported native check"):
                     native["main"]("unknown")
 
