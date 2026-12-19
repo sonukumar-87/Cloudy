@@ -4,6 +4,27 @@ import Testing
 @testable import AssistantControl
 
 struct TypingLiteralTests {
+    @Test func suiteLookupMatchesOnlyExactAppsInRealFolders() throws {
+        let fm=FileManager.default
+        let root=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        let main=root.appendingPathComponent("Creative Suite",isDirectory:true)
+        let other=root.appendingPathComponent("Another Suite",isDirectory:true)
+        let link=root.appendingPathComponent("Alias",isDirectory:true)
+        let package=root.appendingPathComponent("Parent.app",isDirectory:true)
+        try fm.createDirectory(at:main,withIntermediateDirectories:true)
+        defer {try? fm.removeItem(at:root)}
+        try fm.createSymbolicLink(at:link,withDestinationURL:main)
+        for folder in [main,other,package] {
+            try fm.createDirectory(at:folder.appendingPathComponent("Illustration 2026.app"),withIntermediateDirectories:true)
+        }
+        try fm.createSymbolicLink(at:main.appendingPathComponent("Renamed.app"),withDestinationURL:other)
+        func count(_ name:String,_ folders:[URL])->Int {InstalledApp.nestedApplications(named:name,in:folders).count}
+        #expect(count("illustration 2026",[main,link,package])==1)
+        #expect(count("illustration 2026",[main,other])==2)
+        #expect(count("Illustration",[main])==0)
+        #expect(count("Renamed",[main])==0)
+    }
+
     private let size = CGSize(width: 100, height: 100)
 
     @Test func streamedLiteralsRetainOriginalScalars() throws {

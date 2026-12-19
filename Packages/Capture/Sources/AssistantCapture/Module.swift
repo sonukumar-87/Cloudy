@@ -84,6 +84,17 @@ public enum ScreenAttachment {
             try Task.checkCancellation()
             throw Failure.capture
         }
+        let jpeg = try await encodeJPEG(image, limit: limit, quality: quality)
+        try Task.checkCancellation()
+        guard CGDisplayIsActive(displayID) != 0, CGDisplayBounds(displayID) == bounds,
+              CGPreflightScreenCaptureAccess() else { throw Failure.display }
+        return Frame(jpeg:jpeg,size:CGSize(width:image.width,height:image.height),
+                     id:displayID,bounds:bounds,time:timestamp)
+    }
+
+    // Keep the ImageIO destination and its mutable storage on the worker.
+    // ImageIO is synchronous, so observe cancellation at its boundaries.
+    @concurrent nonisolated static func encodeJPEG(_ image: CGImage, limit: Int, quality: Double) async throws -> Data {
         try Task.checkCancellation()
         guard image.width > 0, image.height > 0, max(image.width, image.height) <= limit
         else { throw Failure.encoding }
@@ -93,12 +104,10 @@ public enum ScreenAttachment {
         else { throw Failure.encoding }
         let options = [kCGImageDestinationLossyCompressionQuality: min(1,max(0,quality))] as CFDictionary
         CGImageDestinationAddImage(destination, image, options)
-        guard CGImageDestinationFinalize(destination), bytes.length > 0, bytes.length <= 4 * 1024 * 1024
-        else { throw Failure.encoding }
         try Task.checkCancellation()
-        guard CGDisplayIsActive(displayID) != 0, CGDisplayBounds(displayID) == bounds,
-              CGPreflightScreenCaptureAccess() else { throw Failure.display }
-        return Frame(jpeg:bytes as Data,size:CGSize(width:image.width,height:image.height),
-                     id:displayID,bounds:bounds,time:timestamp)
+        let finalized = CGImageDestinationFinalize(destination)
+        try Task.checkCancellation()
+        guard finalized, bytes.length > 0, bytes.length <= 4 * 1024 * 1024 else { throw Failure.encoding }
+        return bytes as Data
     }
 }

@@ -6,6 +6,7 @@ import Foundation
 import Testing
 import os
 @testable import AssistantControl
+@testable import DesktopAssistant
 
 @MainActor struct DesktopInputTests {
     /// No Quartz objects, TIS queries, real clocks, permissions or displays.
@@ -38,12 +39,12 @@ import os
         var onInterrupt: (@MainActor @Sendable () -> Void)?
 
         func session(motion: String = "Instant", delay: Double = 0, press: Double = 0,
-                     symbolic: Bool = true) throws -> DesktopInput {
+                     symbolic: Bool = true, guardButtonDown: @escaping @MainActor () throws -> Void = {}) throws -> DesktopInput {
             let input = DesktopInput(space: space, pointer: .zero, motion: motion,
                                      keyDelay: delay, pressMS: press, symbolic: symbolic, guardTarget: {
                 self.checks += 1
                 if !self.validTarget { throw DesktopInputFailure.focus }
-            }, cursor: { self.cursor.append(($0, $1, $2)) }, device: self)
+            }, guardButtonDown: guardButtonDown, cursor: { self.cursor.append(($0, $1, $2)) }, device: self)
             try input.start()
             return input
         }
@@ -617,6 +618,38 @@ import os
         #expect(!MacInputDevice.safeFocus(role: "AXTextArea", subrole: nil, protected: true))
         #expect(!MacInputDevice.safeFocus(role: "AXTextArea", subrole: nil, protected: "unknown"))
         #expect(MacInputDevice.safeFocus(role: "AXTextArea", subrole: nil, protected: false))
+    }
+
+    @Test func staleWindowDuringPreflightRetryReleasesOnlyTheHeldModifier() async throws {
+        let f = Fixture()
+        var changed = false
+        let input = try f.session(guardButtonDown:{ if changed {throw AgentFailure.stale} })
+        defer { f.onSleep = nil; input.stop() }
+        try await input.execute(command(.hold,"shift"))
+        f.beforePrepare = { event,_ in
+            if !changed,event == .button(.left,down:true,count:1) {throw DesktopInputFailure.pointerWindow}
+        }
+        f.onSleep = { changed = true }
+        await #expect(throws:AgentFailure.stale) { try await input.execute(command(.click)) }
+        #expect(f.sleeps == [0.020] && f.stops == 1)
+        #expect(f.events == [.key(56,down:true,literal:nil),.key(56,down:false,literal:nil)])
+    }
+
+    @Test func confirmationCanStillBeCancelledDuringButtonPreflightRetry() async throws {
+        let f = Fixture()
+        let input = try f.session()
+        defer { f.onSleep = nil; input.stop() }
+        var retry = false
+        f.beforePrepare = { event,_ in
+            if !retry,event == .button(.left,down:true,count:1) {
+                retry = true
+                throw DesktopInputFailure.pointerWindow
+            }
+        }
+        f.onSleep = { if retry {try await input.execute(command(.cancelConfirmation))} }
+        let confirm = command(.confirm,"",[30],to:CGPoint(x:400,y:300))
+        await #expect(throws:CancellationError.self) { try await input.execute(confirm) }
+        #expect(retry && f.events == [.move(nil)] && f.stops == 1)
     }
 
     @Test func confirmCancelAndClock() async throws {
