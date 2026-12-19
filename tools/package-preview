@@ -14,7 +14,7 @@ CFG = ROOT/'Configuration'
 OUT = ROOT/'.build'/'Distribution'
 APP = 'Cloudy.app'
 VERSION = '0.1.0'
-REVISION = 3
+REVISION = 4
 STEM = 'Cloudy-{}-preview.{}-arm64'.format(VERSION, REVISION)
 TARGET = 'local.desktopassistant.app'
 REQUIRED = ['LICENSE','LICENSE-MIT','LICENSE-APACHE','THIRD_PARTY.md']
@@ -118,6 +118,8 @@ def verify(app):
     require(ent==plistlib.loads((CFG/'App.entitlements').read_bytes()),'Incorrect preview capabilities')
     info=plistlib.loads((app/'Contents/Info.plist').read_bytes())
     require(info['CFBundleIdentifier']==TARGET and info['CloudyReleaseChannel']=='preview','Wrong app')
+    require(info['CFBundleShortVersionString']==VERSION and info['CFBundleVersion']==str(REVISION),
+            'The app version must match the disk image name')
     binary=app/'Contents/MacOS/Cloudy'
     require(subprocess.check_output(['/usr/bin/lipo','-archs',binary]).strip()==b'arm64','Expected Apple silicon')
     for p in app.rglob('*'):

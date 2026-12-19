@@ -117,6 +117,14 @@ struct QuickDrafts {
         guard session.followUpMic==nil,!dictating else {return false}
         return voiceOn || (canType && session.canAsk && readyTarget)
     }
+    func setSpokenReplies(_ enabled:Bool) {
+        // The menu can stay open while settings change. Only Voice setup can confirm a paid voice.
+        if enabled {
+            guard session.mayChangeVoiceInput,
+                  ReplyActivation.choice(enabling:true,store:store,session:session) == .system else {return}
+        }
+        if store.set("spokenStatus",enabled ? "1":"0"),!enabled {session.stopVoiceReply()}
+    }
     var readyTarget:Bool {store.value("workMode") != "Private" || hub?.pinned != nil}
     var speechName:String {
         if session.followUpMic != nil {return "Hold to speak · Release to finish"}
@@ -573,9 +581,8 @@ struct QuickDrafts {
                         } label:{Label(value,systemImage:store.value("motion")==value ? "checkmark":"cursorarrow")}
                     }
                 }
-                Toggle("Spoken replies",isOn:Binding(get:{store.enabled("spokenStatus")},set:{on in
-                    if store.set("spokenStatus",on ? "1":"0"),!on {session.stopVoiceReply()}
-                })).disabled(!store.enabled("spokenStatus") && (!session.mayChangeVoiceInput || session.usesReplyAPI(store)))
+                Toggle("Spoken replies",isOn:Binding(get:{store.enabled("spokenStatus")},set:{controls.setSpokenReplies($0)}))
+                    .disabled(!store.enabled("spokenStatus") && (!session.mayChangeVoiceInput || session.usesReplyAPI(store)))
                 Toggle("Require “Cloudy”",isOn:Binding(get:{store.enabled("addressVoice")},set:{on in
                     _=store.set("addressVoice",on ? "1":"0")
                 })).disabled(!session.mayChangeVoiceInput)

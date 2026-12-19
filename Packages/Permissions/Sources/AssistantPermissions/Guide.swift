@@ -122,7 +122,8 @@ public struct AccessTour: Equatable, Sendable {
 
     @discardableResult public mutating func advance(states: [Capability:AccessState], skip: Bool = false) -> Bool {
         guard let current, skip || states[current] == .authorized else { return false }
-        pending.removeFirst()
+        // Only an explicit skip dismisses the entire pane. A grant can leave its other check pending.
+        if skip { pending.removeFirst() }
         pending = pending.compactMap { Self.target(for: $0, states: states) }
         return true
     }

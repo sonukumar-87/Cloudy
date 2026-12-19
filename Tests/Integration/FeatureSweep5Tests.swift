@@ -142,6 +142,35 @@ private final class Sweep5Memory: UserDefaults {
         #expect(tour.pending.isEmpty)
     }
 
+    @Test func tourRechecksCurrentSharedPaneWithoutCountingItTwice() {
+        for first in [Capability.accessibility, .posting] {
+            let other: Capability = first == .accessibility ? .posting : .accessibility
+            var states: [Capability: AccessState] = [
+                first: .denied, other: .unknown, .screen: .authorized, .monitoring: .authorized
+            ]
+            var tour = AccessTour(start: first, states: states)
+            #expect(tour.pending == [first])
+            states[first] = .authorized
+            tour.advance(states: states)
+            #expect(tour.pending == [other])
+            #expect(tour.index == 1 && tour.total == 1)
+            let advanced = tour.advance(states: states)
+            #expect(!advanced)
+            states[other] = .authorized
+            tour.advance(states: states)
+            #expect(tour.pending.isEmpty)
+        }
+    }
+
+    @Test func skippingSharedPaneSkipsBothChecks() {
+        let states: [Capability: AccessState] = [
+            .accessibility: .denied, .posting: .denied, .screen: .denied, .monitoring: .restricted
+        ]
+        var tour = AccessTour(start: .posting, states: states)
+        tour.advance(states: states, skip: true)
+        #expect(tour.pending == [.screen])
+    }
+
     @Test func tourRechecksUnvisitedSharedPaneWithoutAddingStops() {
         var states: [Capability: AccessState] = [
             .screen: .denied, .accessibility: .denied, .posting: .unknown, .monitoring: .restricted

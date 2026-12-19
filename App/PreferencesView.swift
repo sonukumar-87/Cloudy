@@ -11,6 +11,29 @@ extension EnvironmentValues {
     }
 }
 
+extension QuickDestination {
+    enum GeneralResetResult: Equatable { case completed, unavailable, shortcutFailure }
+
+    // General includes both the work mode and voice routes. A shortcut
+    // helper round trip can outlive the idle session that requested reset.
+    func resetGeneral(restoreShortcuts: @MainActor () async -> Bool) async -> GeneralResetResult {
+        guard available else { return .unavailable }
+        let owner = store.profile, source = hub, pin = hub?.pinned
+        let mode = store.value("workMode")
+        guard await restoreShortcuts() else { return .shortcutFailure }
+        store.reload()
+        guard available, store.profile == owner, source === hub, hub?.pinned == pin,
+              store.value("workMode") == mode else { return .unavailable }
+        store.reset(.general)
+        session.stopVoiceReply()
+        if mode != store.value("workMode") {
+            hub?.pinned = nil
+            session.resetDestination()
+        }
+        return .completed
+    }
+}
+
 struct PreferencesView: View {
     @Bindable var store: SettingsStore
     let helper: HelperSettings
@@ -23,7 +46,8 @@ struct PreferencesView: View {
     @State private var query = ""
     @State private var scrollPosition = ScrollPosition(edge:.top)
     @State private var reset = false
-    @State private var resetIssue = false
+    @State private var resetIssue: String?
+    private var destination: QuickDestination { .init(store: store, session: session) }
     @Environment(ShortcutController.self) private var shortcuts
     @State private var folderIssue: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -88,17 +112,28 @@ struct PreferencesView: View {
         }
         .confirmationDialog("Reset \(page.rawValue) settings?", isPresented:$reset) {
             Button("Restore defaults",role:.destructive) {
-                let target = page
+                guard page == .general else { store.reset(page); return }
                 Task {
-                    if target == .general, !(await shortcuts.restoreDefaults()) { resetIssue = true; return }
-                    store.reset(target)
+                    let result = await destination.resetGeneral { await shortcuts.restoreDefaults() }
+                    switch result {
+                    case .completed: break
+                    case .shortcutFailure: resetIssue = shortcuts.notice ?? "Wait for the helper to finish, then try again."
+                    case .unavailable:
+                        resetIssue = "The session changed. Shortcuts may have reset. Finish work and stop listening before trying again."
+                    }
                 }
             }
             Button("Cancel",role:.cancel) {}
-        } message: { Text("Only this section will change. Your API key and files will stay on this Mac.") }
-        .alert("Couldn’t reset shortcuts", isPresented:$resetIssue) {
-            Button("OK") { resetIssue = false }
-        } message: { Text(shortcuts.notice ?? "Wait for the helper to finish, then try again.") }
+        } message: {
+            if page == .general && store.value("workMode") != "Foreground" {
+                Text("Work mode will return to Automatic and any pinned window will be unpinned. Your API key and files will stay on this Mac.")
+            } else {
+                Text("Only this section will change. Your API key and files will stay on this Mac.")
+            }
+        }
+        .alert("Couldn’t reset General settings", isPresented: Binding(get: { resetIssue != nil }, set: { if !$0 { resetIssue = nil } })) {
+            Button("OK") { resetIssue = nil }
+        } message: { Text(resetIssue ?? "") }
         .alert("Recording folder",isPresented: Binding(get:{ folderIssue != nil },set:{ if !$0 { folderIssue = nil } })) {
             Button("OK") { folderIssue = nil }
         } message: { Text(folderIssue ?? "") }
@@ -318,6 +353,7 @@ struct PreferencesView: View {
                 if !searching && !voice {
                     Button("Reset \(page.rawValue)…") { reset = true }
                         .buttonStyle(SoftButton()).padding(.bottom,10)
+                        .disabled(page == .general && !destination.available)
                 }
             }.padding(.horizontal,10).padding(.top,4).padding(.bottom,22)
                 .frame(maxWidth:.infinity,alignment:.leading)

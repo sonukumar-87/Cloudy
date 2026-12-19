@@ -58,6 +58,8 @@ enum ReplyActivation: Equatable {
 
     @MainActor static func choice(enabling: Bool, store: SettingsStore, session: ComposerSession) -> Self {
         if !enabling { return .off }
+        // set() reloads preferences. Decide consent against that same saved voice.
+        store.reload()
         return session.usesReplyAPI(store) ? .confirmPaid : .system
     }
 }

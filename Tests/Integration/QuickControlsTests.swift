@@ -38,14 +38,45 @@ import AssistantCore
         #expect(controls.status == "Transcribing")
     }
 
-    private func disclosureFixture() throws -> (QuickDestination, AgentProfiles) {
-        let defaults = PlannerMemoryDefaults()
+    private func disclosureFixture(defaults: PlannerMemoryDefaults = PlannerMemoryDefaults()) throws -> (QuickDestination, AgentProfiles) {
         let store = SettingsStore(defaults: defaults)
         let profiles = AgentProfiles(owner: store.profile, defaults: defaults, credentials: DisclosureCredentials())
         let session = ComposerSession()
         let directory = try #require(URL(string: "memory://quick-disclosure"))
         session.hub = AgentHub(store: store, directory: directory, profiles: profiles)
         return (QuickDestination(store: store, session: session), profiles)
+    }
+
+    @Test(arguments: ["Realtime API", "OpenAI"])
+    func staleReplyToggleCannotActivatePaidVoice(_ choice: String) throws {
+        let defaults = PlannerMemoryDefaults()
+        let (controls, _) = try disclosureFixture(defaults: defaults)
+        let other = SettingsStore(defaults: defaults)
+        try #require(other.set("speechReply", choice))
+        #expect(controls.store.value("speechReply") == "On this Mac")
+        controls.setSpokenReplies(true)
+        #expect(!SettingsStore(defaults: defaults).enabled("spokenStatus"))
+        #expect(controls.store.value("speechReply") == choice)
+
+        // Welcome also needs a fresh decision even when the menu hasn't opened.
+        try #require(controls.store.set("speechReply", "On this Mac"))
+        try #require(other.set("speechReply", choice))
+        #expect(ReplyActivation.choice(enabling: true, store: controls.store, session: controls.session) == .confirmPaid)
+        #expect(!controls.store.enabled("spokenStatus"))
+    }
+
+    @Test func quickRepliesRecheckTheMicrophoneBeforeEnablingSystemVoice() throws {
+        let (controls, _) = try disclosureFixture()
+        controls.session.mode = .recording
+        controls.setSpokenReplies(true)
+        #expect(!controls.store.enabled("spokenStatus"))
+        controls.session.mode = .draft
+        controls.setSpokenReplies(true)
+        #expect(controls.store.enabled("spokenStatus"))
+        controls.session.mode = .recording
+        controls.setSpokenReplies(false)
+        #expect(!controls.store.enabled("spokenStatus"))
+        controls.session.mode = .draft
     }
 
     @Test(arguments: [CompatibleEndpoint.openRouterBaseURL, "https://openrouter.ai:443/api/v1",
@@ -206,6 +237,47 @@ import AssistantCore
         let session=ComposerSession()
         session.hub=hub
         return (QuickDestination(store:store,session:session),hub)
+    }
+
+    @Test func generalResetCannotRetargetAnActiveOrNewlyStartedSession() async throws {
+        let (controls, hub) = try paceFixture()
+        try #require(controls.choose("Private"))
+        hub.pinned = ledger
+        try #require(controls.store.set("speechInput", "GPT Live"))
+        controls.session.mode = .recording
+        let blocked = await controls.resetGeneral {
+            Issue.record("Active voice must block shortcut changes too")
+            return true
+        }
+        #expect(blocked == .unavailable)
+        controls.session.mode = .draft
+        let interrupted = await controls.resetGeneral {
+            controls.session.mode = .acting
+            return true
+        }
+        #expect(interrupted == .unavailable)
+        #expect(controls.store.value("workMode") == "Private" && hub.pinned == ledger)
+        #expect(controls.store.value("speechInput") == "GPT Live")
+        controls.session.mode = .draft
+        let failed = await controls.resetGeneral { false }
+        #expect(failed == .shortcutFailure)
+        #expect(controls.store.value("workMode") == "Private" && hub.pinned == ledger)
+        let restored = await controls.resetGeneral { true }
+        #expect(restored == .completed)
+        #expect(controls.store.value("workMode") == "Foreground" && hub.pinned == nil)
+        #expect(controls.store.value("speechInput") == "On this Mac")
+    }
+
+    @Test func generalResetPreservesAReplacementPinWhileRestoringShortcuts() async throws {
+        let (controls, hub) = try paceFixture()
+        try #require(controls.choose("Private"))
+        hub.pinned = ledger
+        let result = await controls.resetGeneral {
+            hub.pinned = counter
+            return true
+        }
+        #expect(result == .unavailable)
+        #expect(controls.store.value("workMode") == "Private" && hub.pinned == counter)
     }
 
     @Test func actionPaceChangesOnlyTheWindowAndKeepsTheSpeechHold() throws {
