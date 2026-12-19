@@ -577,6 +577,60 @@ class Preview(unittest.TestCase):
         self.assertTrue(ui.tray.update.call_args.kwargs["listening"])
         self.mic.assert_called_once()
 
+    def test_reconnecting_clears_listening_until_fresh_signal(self):
+        ui = self.ui
+        ui._toggle_mic()
+        token = ui.voice_token
+        callbacks = self.mic.call_args.kwargs
+        emit = self.tray_factory.call_args.args[0]
+        callbacks["on_status"]("Listening")
+        callbacks["on_level"](.8)
+        ui._poll()
+        ui.level.configure.assert_called_with(value=.8)
+        for status in ("Reconnecting microphone", "Reconnecting mic", "Reconnecting microphone…",
+                       "Starting mic"):
+            with self.subTest(status=status):
+                callbacks["on_status"](status)
+                emit("mic")  # Queued against the previous tray state.
+                callbacks["on_level"](.7)
+                callbacks["on_status"]("Incomplete request skipped. Still listening.")
+                ui._poll()
+                self.assertIs(ui.voice_token, token)
+                self.assertEqual(ui.voice_state.get(), status)
+                self.assertFalse(ui.listening)
+                self.assertFalse(ui.no_signal)
+                self.root.title.assert_called_with("Cloudy · Starting mic")
+                ui.level.configure.assert_called_with(value=0)
+                self.assertFalse(ui.tray.update.call_args.kwargs["listening"])
+                callbacks["on_status"]("Listening")
+                callbacks["on_level"](.4)
+                ui._poll()
+                self.root.title.assert_called_with("Cloudy · Listening · Act")
+                self.assertTrue(ui.tray.update.call_args.kwargs["listening"])
+                ui.level.configure.assert_called_with(value=.4)
+        self.mic.assert_called_once()
+        self.background.assert_not_called()
+
+    def test_reconnecting_after_signal_loss_preserves_terminal_error(self):
+        ui = self.ui
+        ui._toggle_mic()
+        status = self.mic.call_args.kwargs["on_status"]
+        status("No microphone signal. Speak or check mute and input selection.")
+        ui._poll()
+        self.assertTrue(ui.no_signal)
+        status("Reconnecting microphone")
+        ui._poll()
+        self.assertFalse(ui.no_signal)
+        self.root.title.assert_called_with("Cloudy · Starting mic")
+        status("Reconnecting microphone")
+        self.mic.return_value.is_running = False
+        error = "Microphone stopped. Reconnect it or select another input."
+        status(error)
+        ui._poll()
+        self.assertEqual(ui.voice_state.get(), error)
+        self.assertIsNone(ui.mic)
+        self.background.assert_called_once()
+
     def test_dead_session_cannot_publish_listening_or_deliver_buffered_text(self):
         ui = self.ui
         ui._toggle_mic()

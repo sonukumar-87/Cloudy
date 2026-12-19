@@ -52,22 +52,23 @@ def _run(module, case):
         if (sys.platform != "win32" or case != "NativeSmoke"
                 or "no input desktop" not in result.skipped[0][1]):
             raise RuntimeError("unexpected native smoke skip")
-        print("::warning::Windows has no interactive desktop. Native input and GUI lifecycle were skipped.")
+        print("::error::Windows has no interactive desktop. Re-run on an interactive hosted VM.")
         outcome = "Skipped input and GUI lifecycle because the VM had no interactive Windows desktop"
     else:
         outcome = "Passed on a disposable target"
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as output:
             output.write(f"**{case}** {outcome}\n")
-    return not result.skipped
+    if result.skipped:
+        raise RuntimeError("no interactive desktop for required native checks")
 
 
 def _checks(module, case):
     # The Windows input probe also establishes whether this VM has a desktop.
-    if _run(module, case):
-        _run("test_native_desktop_sequence.py", "GuiLifecycleSmoke")
-        if sys.platform == "win32":
-            _run("test_windows_background.py", "NativeBackground")
+    _run(module, case)
+    _run("test_native_desktop_sequence.py", "GuiLifecycleSmoke")
+    if sys.platform == "win32":
+        _run("test_windows_background.py", "NativeBackground")
 
 
 def main():

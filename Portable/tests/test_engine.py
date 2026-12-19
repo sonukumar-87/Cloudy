@@ -233,6 +233,36 @@ class DispatchTests(unittest.TestCase):
         planner.next.assert_not_called()
         self.grab.assert_not_called()
 
+    def test_text_setup_preserves_the_requested_editor(self):
+        self.desktop.active.return_value = "editor"
+        planner = Mock(spec_set=["prepare", "next"])
+        planner.prepare.side_effect = lambda cancel: setattr(self.desktop.identity, "return_value", (11, 55))
+        planner.next.side_effect = [reply("type", "sample"), DONE]
+        self.check_result(self.dispatch(planner=planner), "changed")
+        planner.next.assert_not_called()
+        self.assertFalse(self.effects())
+
+    def test_unconfirmed_new_window_never_edits_the_original(self):
+        self.desktop.active.return_value = "editor"
+        self.desktop.identity.return_value = ("editor", 25, 8)
+        def change_child(*args, **kw):
+            self.desktop.identity.return_value = ("editor", 25, 9)
+        self.desktop.shortcut.side_effect = change_child
+        self.planner.next.side_effect = [reply("key", "new_window"), reply("type", "sample"), DONE]
+        self.check_result(self.dispatch(), "changed", actions=1, calls=1)
+        self.desktop.type_text.assert_not_called()
+        self.check_result(self.dispatch("Open a new window then press backspace"), "changed", actions=1)
+        self.assertEqual(self.desktop.shortcut.call_args_list, [call("new_window", expected="editor")] * 2)
+
+    def test_scroll_can_change_the_focused_child(self):
+        self.desktop.identity.return_value = ("chrome", 25, 8)
+        def change_child(*args, **kw):
+            self.desktop.identity.return_value = ("chrome", 25, 9)
+        self.desktop.scroll.side_effect = change_child
+        self.grab.side_effect = [b"old", b"new"]
+        self.planner.next.side_effect = [reply("scroll", "4"), DONE]
+        self.check_result(self.dispatch(visual=True), "answer", actions=1, calls=2, captures=2)
+
     def test_same_app_other_window_stops_before_another_capture(self):
         def switch(*args, **kw):
             self.desktop.identity.return_value = (44, 15)

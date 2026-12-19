@@ -28,12 +28,15 @@ _OUTCOMES = {"guide": "Guide", "sent": "Sent", "answer": "Answer", "ask": "Your 
              "stopped": "Stopped"}
 _CATEGORIES = {"window": "Window layout", "launch": "App launch", "key": "Shortcut", "type": "Typing",
                "draw": "Drawing", "scroll": "Scrolling"}
+# Match both "mic" and "microphone", including progress text after the name.
+_MIC_STARTING = ("Preparing local speech", "Starting mic", "Reconnecting mic")
 
 
 @dataclass(eq=False)
 class _VoiceToken:
     # Worker callbacks can read this flag without touching Tk variables.
     guide: bool
+    waiting_for_signal: bool = False
 
 
 @dataclass(eq=False)
@@ -867,6 +870,8 @@ class _Preview:
         elif kind in ("speech", "guide_speech", "voice", "level"):
             if owner is not self.voice_token or self.mic is None:
                 return
+            starting = kind == "voice" and value.startswith(_MIC_STARTING)
+            no_signal = kind == "voice" and value.startswith(("No microphone signal", "No mic signal"))
             if not self.mic.is_running:
                 # Failure closes the stream before enqueuing its reason. Skip
                 # buffered text, meter readings and startup notices until then.
@@ -877,23 +882,27 @@ class _Preview:
                     self.level.configure(value=0)
                     self._mic_title()
                     self._update_tray()
-                if (kind == "voice" and value not in ("Preparing local speech", "Listening")
-                        and not value.startswith("No microphone signal") and not value.endswith("Still listening.")):
+                if (kind == "voice" and not starting and not no_signal
+                        and value != "Listening" and not value.endswith("Still listening.")):
                     self._mic_off(value)
                 return
             if kind in ("speech", "guide_speech"):
                 # A final already in the mailbox must never upgrade from Guide to Act.
                 self._submit(value, True, guide_only=kind == "guide_speech")
             elif kind == "level":
-                self.level.configure(value=value)
+                if not owner.waiting_for_signal:
+                    self.level.configure(value=value)
             else:
                 if value.endswith("Still listening.") and not self.listening:
                     return
                 self.voice_state.set(value)
-                if value == "Listening" or value.startswith("No microphone signal"):
+                if value == "Listening" or starting or no_signal:
                     self.listening = value == "Listening"
-                    self.no_signal = not self.listening
-                    if self.no_signal:
+                    self.no_signal = no_signal
+                    # Reconnection keeps the session token. A late meter sample
+                    # must not revive the previous input before fresh signal.
+                    owner.waiting_for_signal = not self.listening
+                    if owner.waiting_for_signal:
                         self.level.configure(value=0)
                     self.tray_epoch["mic"] = object()
                     self._mic_title()

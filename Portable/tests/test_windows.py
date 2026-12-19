@@ -1083,13 +1083,32 @@ def _smoke_child():
         api._wait_frame(api.target())
         before = desktop.bounds()
         outer_before = api.outer_bounds(window)
-        desktop.arrange("left", expected="notes")
-        pump()
+        # Exercise the actual request parser and dispatcher on the disposable
+        # Win32 window. A native placement must never hit a visual planner.
+        runner = Engine(desktop, visual=True, planner=Mock(spec_set=[]),
+                        grab=Mock(side_effect=AssertionError("local request captured a frame")))
+        def send_local(request):
+            result = runner.run(request)
+            if (result.outcome, result.actions, result.captures, result.calls) != ("sent", 1, 0, 0):
+                raise RuntimeError("native request failed: " + result.text)
+            pump()
+        send_local("Put this window on the left")
         after = desktop.bounds()
         if (desktop.identity() != identity or after[2:] == before[2:] or
                 api.outer_bounds(window)[2:] == outer_before[2:] or
                 after != (area[0], area[1], area[2] // 2, area[3])):
             raise RuntimeError("disposable window resize or focus mismatch")
+        send_local("Move the window to the right half of the screen")
+        if (desktop.identity() != identity or
+                desktop.bounds() != (area[0] + area[2] // 2, area[1], area[2] - area[2] // 2, area[3])):
+            raise RuntimeError("right half or focus mismatch")
+        right_half = desktop.bounds()
+        send_local("Maximize the window")
+        if not api.zoomed(window) or desktop.identity() != identity:
+            raise RuntimeError("maximize or focus mismatch")
+        send_local("Restore it")
+        if api.zoomed(window) or desktop.identity() != identity or api._wait_frame(api.target(), right_half) != right_half:
+            raise RuntimeError("restore or focus mismatch")
         buf = C.create_unicode_buffer(64)
 
         def expect_edit(text, caret):
@@ -1105,7 +1124,7 @@ def _smoke_child():
                     return
             raise RuntimeError("disposable edit content or caret mismatch")
 
-        desktop.type_text("Cloudy \u03a9", expected="notes")
+        send_local("Type Cloudy \u03a9")
         expect_edit("Cloudy \u03a9", 8)
         for caret in (7, 6):
             desktop.shortcut("left", expected="notes")

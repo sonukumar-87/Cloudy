@@ -30,6 +30,10 @@
 
 ### Windows and Linux source preview
 
+* Recover once from a missing input stream at startup or during an idle pause when the same device can be confirmed. Clear the level meter while reconnecting. Keep separate phrases distinct as speech fades into steady background noise.
+* Keep text requests on the selected window during Codex startup. If a new window fails to open, stop before editing the original document.
+* Check left and right tiling, maximize, restore and typing through the local dispatcher on disposable Windows and X11 desktops. A missing desktop now fails the hosted checks.
+
 * Tile, center, maximize, restore and move the foreground window across displays on Windows and Linux X11. Verify the result locally without a planner request or an image.
 * Show the recipient before enabling images, distinguish captures from planner calls and keep longer status messages readable when resizing.
 * Show when the mic is starting, listening or losing its signal. Ignore late callbacks from a stopped session.

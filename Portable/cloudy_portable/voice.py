@@ -185,24 +185,27 @@ class _Endpoint:
         self.floor = 0.0013
         self.calibrated = False
         self.foreground = 0.0
+        self.sustained = 0.0
 
     def _room_tail(self) -> int:
         # Like the Mac gate, compare a steady return to room noise with
         # sustained speech *before* the drop. The live envelope decays into
         # the pause and can otherwise keep the turn open indefinitely.
+        # For weaker contrast use the Mac room ceiling and require a
+        # longer, narrower band to avoid mistaking a sustained vowel for idle.
         for length, ratio, spread in ((25, 0.32, 1.6), (60, 0.45, 1.3)):
             if self.voiced < 12 + length - 1:
                 continue
             tail = self.levels[-length:]
             if max(tail) > min(tail) * spread:
                 continue
-            # Require nine of twelve preceding windows, so a click cannot
-            # establish the reference. A smaller drop needs a longer pause.
-            reference = sorted(self.levels[-length - 12:-length])[3]
             typical = sum(tail) / length
-            if typical <= min(reference, 0.25) * ratio:
+            if length == 60 and typical >= 0.018:
+                continue
+            if typical <= self.sustained * ratio:
                 self.floor = typical
                 self.calibrated = True
+                self.sustained = 0.0
                 return length
         return 0
 
@@ -236,6 +239,11 @@ class _Endpoint:
             self.quiet = 0
             level = min(rms, 0.25)
             self.foreground += (level - self.foreground) * (0.28 if level > self.foreground else 0.01)
+            # Nine hits in 120 ms let a word taper off without letting
+            # an isolated click set the reference for the whole turn.
+            if self.voiced >= 12:
+                sustained = sorted(self.levels[-12:])[3]
+                self.sustained = max(self.sustained, min(sustained, 0.25))
         else:
             self.floor += (rms - self.floor) * (0.18 if rms < self.floor else 0.045)
             # Reset only where changing the multiplier cannot raise the
@@ -258,6 +266,7 @@ class _Endpoint:
                 self.onset.clear()
                 self.voiced = self.quiet = 0
                 self.foreground = 0.0
+                self.sustained = 0.0
                 return count, True
 
         # Leave at least 1.5 s for the next piece. Never publish a partial
@@ -275,6 +284,37 @@ def _meter(rms: float) -> float:
 
 class _InputIssue(RuntimeError):
     """Only fixed, safe messages from the capture loop reach the status line."""
+
+
+class _IdleStall(_InputIssue):
+    """An active stream had no frames and no speech in flight."""
+
+
+def _input_identity(info):
+    # PortAudio indices can be reused after a device change. Never retry
+    # on an index alone or resolve the system default a second time.
+    index, name, host = info.get("index"), info.get("name"), info.get("hostapi")
+    if (type(index) is not int or index < 0 or not isinstance(name, str) or not name.strip()
+            or type(host) is not int or host < 0):
+        return None
+    return index, name, host, info.get("max_input_channels"), info.get("default_samplerate")
+
+
+def _start_input(sd, index, rate, channels, cancel):
+    if cancel is not None and cancel.is_set():
+        raise RuntimeError("Cancelled")
+    stream = sd.InputStream(device=index, samplerate=int(rate), channels=channels, dtype="float32")
+    try:
+        actual = getattr(stream, "samplerate", None)
+        if actual not in _INPUT_RATES:
+            raise ValueError("Unsupported stream rate")
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("Cancelled")
+        stream.start()
+        return stream, int(actual)
+    except Exception:
+        stream.close()
+        raise
 
 
 def _open_input(sd, device, cancel=None):
@@ -299,21 +339,13 @@ def _open_input(sd, device, cancel=None):
         for channels in dict.fromkeys((min(maximum, 8), min(maximum, 2), 1)):
             if cancel is not None and cancel.is_set():
                 raise RuntimeError("Cancelled")
-            stream = None
             try:
-                stream = sd.InputStream(device=index, samplerate=int(rate),
-                                        channels=channels, dtype="float32")
-                actual = getattr(stream, "samplerate", None)
-                if actual not in _INPUT_RATES:
-                    raise ValueError("Unsupported stream rate")
-                if cancel is not None and cancel.is_set():
-                    raise RuntimeError("Cancelled")
-                stream.start()
-                return stream, int(actual)
+                stream, actual = _start_input(sd, index, rate, channels, cancel)
             except (sd.PortAudioError, OSError, ValueError, RuntimeError):
-                if stream is not None:
-                    stream.close()
                 continue
+            identity = _input_identity(info)
+            retry = (identity, rate, channels) if identity is not None else None
+            return stream, actual, retry
     raise ValueError("Unsupported input")
 
 
@@ -343,6 +375,7 @@ class _Run:
         self._state = threading.Lock()
         self.jobs = Queue(maxsize=12)
         self._turn = 0
+        self._pending_turn = None
         self._dropping = False
         self.worker: threading.Thread | None = None
         self.capture: threading.Thread | None = None
@@ -353,6 +386,7 @@ class _Run:
             if self.cancel.is_set():
                 return True
             turn = self._turn
+            self._pending_turn = turn
             if final:
                 self._turn += 1
             if self._dropping:
@@ -364,6 +398,15 @@ class _Run:
                 self._dropping = not final
                 return False
             return True
+
+    def finish_turn(self, turn):
+        with self._state:
+            if self._pending_turn == turn:
+                self._pending_turn = None
+
+    def idle(self):
+        with self._state:
+            return self._pending_turn is None and not self.cancel.is_set()
 
     def close(self) -> bool:
         # Never wait for a callback or native inference to drop queued input.
@@ -493,19 +536,37 @@ class Microphone:
             try:
                 if run.cancel.is_set():
                     return
-                stream, rate = _open_input(sd, self._device, run.cancel)
-                try:
-                    self._read(run, stream, rate, np)
-                except _InputIssue as problem:
-                    run.fail(self._on_status, str(problem))
-                except Exception:
-                    # Retire pending recognition before potentially slow driver cleanup.
-                    run.fail(self._on_status, "Microphone interrupted. Check the device and try again.")
-                finally:
+                stream, rate, retry = _open_input(sd, self._device, run.cancel)
+                while True:
                     try:
-                        stream.abort()
+                        self._read(run, stream, rate, np)
+                        return
+                    except _InputIssue as problem:
+                        if not isinstance(problem, _IdleStall) or retry is None:
+                            run.fail(self._on_status, str(problem))
+                            return
+                        run.emit(self._on_status, "No microphone signal. Reconnecting to the same input.")
+                    except Exception:
+                        # Retire pending recognition before potentially slow driver cleanup.
+                        run.fail(self._on_status, "Microphone interrupted. Check the device and try again.")
+                        return
                     finally:
-                        stream.close()
+                        try:
+                            stream.abort()
+                        finally:
+                            stream.close()
+
+                    if run.cancel.is_set():
+                        return
+                    # Keep the input lock, but discard the entire old read loop.
+                    # Try exactly the working format once, without probing others.
+                    identity, requested, channels = retry
+                    retry = None
+                    index = identity[0]
+                    if _input_identity(sd.query_devices(index, "input")) != identity:
+                        run.fail(self._on_status, "Microphone changed. Check input selection and try again.")
+                        return
+                    stream, rate = _start_input(sd, index, requested, channels, run.cancel)
             finally:
                 self._input.release()
         except Exception:
@@ -526,6 +587,10 @@ class Microphone:
             if not stream.active or available < 0:
                 raise _InputIssue("Microphone stopped. Reconnect it or select another input.")
             if time.monotonic() - last >= _INPUT_TIMEOUT:
+                # Even an unconfirmed onset, a pending final or a decode in
+                # progress rules out reconnecting. Never splice two streams.
+                if available == 0 and not gate.voiced and not any(gate.onset) and run.idle():
+                    raise _IdleStall("No microphone frames arrived. Check the device and try again.")
                 raise _InputIssue("No microphone frames arrived. Check the device and try again.")
             if available < size:
                 run.cancel.wait(0.005)
@@ -580,15 +645,23 @@ class Microphone:
         current = None
         skipped = False
         errors = 0
+        completed = None
         while not run.cancel.is_set():
             # Release the previous callback before waiting, including after a skipped turn.
             on_text = None
+            if completed is not None:
+                run.finish_turn(completed)
+                completed = None
             try:
                 turn, frames, rate, final, on_text = run.jobs.get(timeout=0.05)
             except Empty:
                 continue
             if run.cancel.is_set():
                 return
+            # A queue can be empty during inference. Acknowledge the final
+            # only after its recognition and callback have both returned.
+            if final:
+                completed = turn
             if turn != current:
                 # A full queue may have dropped the previous final. Never
                 # attach an incomplete prefix to a later request.

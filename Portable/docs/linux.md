@@ -273,6 +273,6 @@ It creates one temporary Tk entry, limits recognition to its random class,
 checks destination IDs against its own windows and verifies click, repeated
 typing and two separate Backspace requests. It also requests a left-half
 resize, checks the resulting X11 and Tk dimensions and verifies the pinned
-identity. It fails if the fixture does not gain focus naturally or the window
+identity. On the hosted runner the dispatcher then moves the same window to the right, maximizes, restores the previous dimensions and types into the original editor. It fails if the fixture does not gain focus naturally or the window
 manager does not perform the resize.
 It launches no other app. The mock suite does not establish real app compatibility.

@@ -127,6 +127,22 @@ class Engine:
                 check(.06)
             raise Changed("Launch requested. The app didn’t take focus.")
 
+        def new_window_token(app, old):
+            # Sending the shortcut doesn't prove a new document opened. A
+            # focused child changing inside the old window does not count.
+            until = time.monotonic() + 1.2
+            while time.monotonic() < until:
+                check()
+                current = self.desktop.active()
+                if current and current != app:
+                    break
+                if current == app:
+                    token = self.desktop.identity()
+                    if token and old and token[:2] != old[:2]:
+                        return app, token[:2]
+                check(.04)
+            raise Changed("Couldn’t confirm a new window. Check the active document.")
+
         def perform(action, surface=None):
             nonlocal expected
             check()
@@ -192,10 +208,15 @@ class Engine:
                 for action in actions:
                     if steps >= self.max_steps:
                         return result("limit", "Step limit reached.")
+                    follow = steps + 1 < len(actions)
+                    opening = follow and action.kind == "key" and action.value == "new_window"
+                    original = self.desktop.identity() if opening else None
                     perform(action)
                     steps += 1
-                    if steps < len(actions):
+                    if follow:
                         check(self.settle)
+                        if opening:
+                            new_window_token(expected, original)
                 return result("sent", "Local action sent." if steps == 1 else f"{steps} local actions sent.")
             if not self.planner:
                 return result("ask", "Choose a planner for this request. Nothing was shared.")
@@ -203,12 +224,15 @@ class Engine:
             if portal and not self.guide:
                 return result("changed", "On Wayland select Guide or ask to open one app.")
             prepare = getattr(self.planner, "prepare", None)
-            initial_surface = None
+            initial_surface = initial_text = None
             if prepare:
                 # A CLI handshake can take seconds. Pin the requested window
                 # without reading pixels, then recheck before the first frame.
                 if self.visual and not portal:
                     initial_surface = Surface.read(self.desktop)
+                elif not portal:
+                    front = self.desktop.active()
+                    initial_text = (front, self.desktop.identity() if front else None)
                 self.status("Checking planner setup")
                 prepare(cancel)
                 check()
@@ -241,6 +265,10 @@ class Engine:
                 if expected and app != expected:
                     raise Changed("The foreground application changed.")
                 token = surface.identity if surface else self.desktop.identity() if app else None
+                if initial_text is not None:
+                    if initial_text != (app, token):
+                        raise Changed("The active window changed during setup. Ask again when ready.")
+                    initial_text = None
                 # The first pair is HWND/PID on Windows and app/XID on X11.
                 # A new child control within the same window may take focus.
                 window = (app, token[:2]) if token else None
@@ -248,8 +276,6 @@ class Engine:
                     raise Changed("The active window changed. Switch back and ask again.")
                 image = None
                 if surface:
-                    if prior_scroll is not None and prior_scroll[0].identity != surface.identity:
-                        raise Changed("The scrolling window changed.")
                     check()
                     image = self.grab(surface)
                     captures += 1
@@ -257,8 +283,7 @@ class Engine:
                     if not isinstance(image, bytes) or not image:
                         raise ValueError("The screenshot was unavailable.")
                     if prior_scroll is not None:
-                        _, frame = prior_scroll
-                        prior_scroll = None
+                        frame, prior_scroll = prior_scroll, None
                         # Reuse the next planned observation, checking one more
                         # time locally only if the app has yet to repaint.
                         if image == frame:
@@ -295,16 +320,17 @@ class Engine:
                 self.status("Working")
                 perform(action, surface)
                 steps += 1
-                retarget = (action.kind == "launch" or (action.kind == "key"
-                            and (action.value == "new_window" or expected != app)))
+                retarget = action.kind == "launch" or (action.kind == "key" and expected != app)
                 pinned_window = None if retarget else window
                 if surface:
                     recent.append((action, window, image))
                     if action.kind == "scroll":
-                        prior_scroll = (surface, image)
+                        prior_scroll = image
                 previous = action
                 history.append(describe(action))
                 check(self.settle)
+                if action.kind == "key" and action.value == "new_window":
+                    pinned_window = new_window_token(app, token)
             return result("limit", "Step limit reached.")
         except Stopped:
             return result("stopped", "Task stopped.")

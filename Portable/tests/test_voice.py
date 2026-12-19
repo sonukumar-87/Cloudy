@@ -108,6 +108,18 @@ class EnvelopeTests(unittest.TestCase):
             self.assertFalse(self.observe(2 * room, 22))
             self.assertEqual(self.observe(room, 30), [(18 + 22 + 21, True)])
 
+    def test_tapered_word_keeps_its_reference_only_until_the_pause(self):
+        self.observe(.05, 35)
+        self.observe(.02, 15)
+        self.assertEqual(self.observe(.008, 30), [(50 + 21, True)])
+        self.assertFalse(self.observe(.015, 100))
+        self.assertEqual(self.observe(.008, 30), [(9 + 100 + 21, True)])
+
+    def test_loud_plateau_at_moderate_contrast_does_not_end_speech(self):
+        self.observe(.10, 35)
+        self.assertFalse(self.observe(.04, 100))
+        self.assertEqual(self.observe(0, 30), [(135 + 21, True)])
+
     def test_single_peak_cannot_turn_sustained_speech_into_room_tone(self):
         self.observe(.008, 35)
         self.observe(.20, 1)
@@ -227,7 +239,8 @@ class InputTests(unittest.TestCase):
         self.run = voice._Run()
         self.addCleanup(self.run.close)
         self.sd = Mock(PortAudioError=OSError)
-        self.sd.query_devices.return_value = dict(index=7, default_samplerate=48000, max_input_channels=2)
+        self.sd.query_devices.return_value = dict(index=7, name="Test input", hostapi=0,
+                                                 default_samplerate=48000, max_input_channels=2)
         self.stream = self.sd.InputStream.return_value
         self.stream.samplerate = 16000
         self.stream.active = True
@@ -239,6 +252,152 @@ class InputTests(unittest.TestCase):
 
     def capture(self):
         self.mic._capture(self.run, self.sd, self.np)
+
+    def stall_after(self, levels):
+        # Advance the fake clock only when the first driver runs dry.
+        clock = Mock()
+        clock.monotonic.return_value = 0
+        self.stream.read.side_effect = [(self.Block(160, (level,)), False) for level in levels]
+
+        def available(stream):
+            if stream.read.call_count < len(levels):
+                return 160
+            clock.monotonic.return_value += 3
+            return 0
+
+        type(self.stream).read_available = property(available)
+        return patch.object(voice, "time", clock)
+
+    def test_startup_stall_pins_resolved_default_and_waits_for_new_signal(self):
+        self.mic = voice.Microphone(self.text, self.status, Mock())
+        second = Mock(active=True, samplerate=16000, read_available=160)
+        second.read.side_effect = [(self.Block(160, (rms,)), False) for rms in (0, .02)]
+        self.sd.InputStream.side_effect = [self.stream, second]
+        self.status.side_effect = lambda value: self.run.close() if value == "Listening" else None
+        closed = []
+        second.start.side_effect = lambda: closed.append(self.stream.close.call_count)
+        with self.stall_after([]):
+            self.capture()
+        self.assertEqual(closed, [1])
+        self.assertEqual([c.args for c in self.sd.query_devices.call_args_list], [(None, "input"), (7, "input")])
+        self.assertEqual([c.kwargs["device"] for c in self.sd.InputStream.call_args_list], [7, 7])
+        self.assertEqual(second.read.call_count, 2)
+        self.assertTrue(self.statuses()[0].startswith("No microphone signal"))
+        self.assertEqual(self.statuses()[1:], ["Listening"])
+        second.close.assert_called_once()
+
+    def test_idle_stall_discards_preroll_and_keeps_first_new_utterance(self):
+        second = Mock(active=True, samplerate=16000, read_available=160)
+        second.read.side_effect = [(self.Block(160, (r,)), False) for r in [.02] * 12 + [0] * 30]
+        self.sd.InputStream.side_effect = [self.stream, second]
+        self.run.submit = Mock(side_effect=lambda *_: self.run.close())
+        with self.stall_after([.0001] * 20):
+            self.capture()
+        self.assertEqual(self.statuses()[::2], ["Listening", "Listening"])
+        self.assertTrue(self.statuses()[1].startswith("No microphone signal"))
+        self.run.submit.assert_called_once_with([.02] * 12 + [0] * 21, 16000, True, None)
+        self.text.assert_not_called()
+
+    def test_second_timeout_is_terminal_and_never_reopens_again(self):
+        second = Mock(active=True, samplerate=16000, read_available=0)
+        self.stream.read_available = 0
+        self.sd.InputStream.side_effect = [self.stream, second]
+        with patch.object(voice, "_INPUT_TIMEOUT", 0):
+            self.capture()
+        self.assertTrue(self.run.cancel.is_set())
+        self.assertEqual(self.sd.InputStream.call_count, 2)
+        self.assertNotIn("Listening", self.statuses())
+        self.assertIn("No microphone frames", self.statuses()[-1])
+        second.close.assert_called_once()
+
+    def test_failed_retry_uses_only_previously_working_format(self):
+        second = Mock(samplerate=48000)
+        second.start.side_effect = OSError("hidden")
+        self.stream.samplerate = 48000
+        self.sd.InputStream.side_effect = [OSError(), OSError(), self.stream, second]
+        with self.stall_after([]):
+            self.capture()
+        calls = self.sd.InputStream.call_args_list
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[-1], calls[-2])
+        self.assertEqual(calls[-1].kwargs["samplerate"], 48000)
+        self.assertTrue(self.run.cancel.is_set())
+        self.assertNotIn("hidden", str(self.statuses()))
+        self.assertNotIn("Listening", self.statuses())
+        second.close.assert_called_once()
+
+    def test_reused_index_or_changed_host_never_opens_replacement(self):
+        original = self.sd.query_devices.return_value
+        for changed in (dict(name="Other"), dict(hostapi=1), dict(index=8), dict(name="")):
+            with self.subTest(changed=changed):
+                self.run = voice._Run()
+                self.sd.reset_mock()
+                self.sd.query_devices.side_effect = [original, dict(original, **changed)]
+                with self.stall_after([]):
+                    self.capture()
+                self.assertTrue(self.run.cancel.is_set())
+                self.sd.InputStream.assert_called_once()
+                self.assertIn("changed", self.statuses()[-1])
+                self.assertNotIn("Other", str(self.statuses()))
+
+    def test_stop_during_reconnection_prevents_reopen(self):
+        self.stream.close.side_effect = self.run.close
+        with self.stall_after([]):
+            self.capture()
+        self.sd.query_devices.assert_called_once()
+        self.sd.InputStream.assert_called_once()
+        self.assertEqual(len(self.statuses()), 1)
+        self.assertTrue(self.statuses()[0].startswith("No microphone signal"))
+
+    def test_stall_during_onset_speech_multipart_or_queued_final_never_retries(self):
+        for levels in ([.02, 0], [.02] * 20, [.02] * 1050, [.02] * 12 + [0] * 30):
+            with self.subTest(windows=len(levels)):
+                self.run = voice._Run()
+                self.sd.reset_mock()
+                with self.stall_after(levels):
+                    self.capture()
+                self.assertTrue(self.run.cancel.is_set())
+                self.sd.InputStream.assert_called_once()
+                self.assertTrue(self.run.jobs.empty())
+                self.assertIn("No microphone frames", self.statuses()[-1])
+        self.text.assert_not_called()
+
+    def test_stall_during_inference_with_empty_queue_drops_late_result(self):
+        def recognize(*args, **kwargs):
+            with self.stall_after([]):
+                self.capture()
+            return "1"
+
+        self.mic._model = Mock()
+        self.mic._model.recognize.side_effect = recognize
+        self.run.submit([1], 16000, True)
+        self.mic._decode(self.run, self.np)
+        self.sd.InputStream.assert_called_once()
+        self.text.assert_not_called()
+
+    def test_finished_turn_allows_idle_retry_without_replaying_callback(self):
+        self.mic._model = Mock()
+        self.mic._model.recognize.return_value = "1"
+        self.run.submit([1], 16000, True)
+        second = Mock(active=True, samplerate=16000, read_available=160)
+        second.read.return_value = self.Block(160, (.0001,)), False
+        self.sd.InputStream.side_effect = [self.stream, second]
+        # Stall only after the decoder has finished and asks for more work.
+        take = self.run.jobs.get
+
+        def get(block=True, timeout=None):
+            if block and self.run.jobs.empty():
+                with self.stall_after([.0001] * 10):
+                    self.capture()
+                raise voice.Empty
+            return take(block, timeout)
+
+        self.status.side_effect = lambda _: self.run.close() if second.read.called else None
+        with patch.object(self.run.jobs, "get", side_effect=get):
+            self.mic._decode(self.run, self.np)
+        self.text.assert_called_once_with("1")
+        self.assertEqual(self.sd.InputStream.call_count, 2)
+        self.assertEqual(self.statuses()[-1], "Listening")
 
     def test_repeated_identical_commands_survive_rising_room_noise_on_one_stream(self):
         delivered, finished = Event(), Event()
@@ -302,6 +461,8 @@ class InputTests(unittest.TestCase):
         self.assertTrue(self.run.jobs.empty())
 
     def test_no_frames_times_out_without_listening_and_restarts_cleanly(self):
+        # An index alone is not enough to authorize an automatic retry.
+        del self.sd.query_devices.return_value["name"]
         self.stream.read_available = 0
         with patch.object(voice, "_INPUT_TIMEOUT", 0):
             self.capture()
@@ -374,7 +535,8 @@ class InputTests(unittest.TestCase):
         failed.start.side_effect = OSError("hidden")
         selected = Mock(samplerate=44100.0)
         self.sd.InputStream.side_effect = [failed, OSError(), selected]
-        stream, rate = voice._open_input(self.sd, 7)
+        stream, rate, retry = voice._open_input(self.sd, 7)
+        self.assertIsNotNone(retry)
         self.assertIs(stream, selected)
         self.assertEqual(rate, 44100)
         failed.close.assert_called_once()

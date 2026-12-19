@@ -750,6 +750,8 @@ class LibraryTests(unittest.TestCase):
 class LinuxSmoke(unittest.TestCase):
     def test_only_this_tk_window_receives_events(self):
         from concurrent.futures import ThreadPoolExecutor
+        with patch.object(sys, "path", [str(_path.parents[1]), *sys.path]):
+            from cloudy_portable.engine import Engine
         import secrets
         import time
         import tkinter as tk
@@ -810,7 +812,13 @@ class LinuxSmoke(unittest.TestCase):
             desktop.click(left + w // 2, top + h // 2, "editor")
             root.update()
             self.assertEqual(clicks, [True])
-            desktop.type_text("aa", "editor")
+            runner = Engine(desktop, visual=True, planner=Mock(spec_set=[]),
+                            grab=Mock(side_effect=AssertionError("local request captured a frame")))
+            def send_local(request):
+                result = runner.run(request)
+                self.assertEqual((result.outcome, result.actions, result.captures, result.calls),
+                                 ("sent", 1, 0, 0), result.text)
+            send_local("Type aa")
             root.update()
             self.assertEqual(entry.get(), "aa")
             for remaining in ("a", ""):
@@ -823,7 +831,7 @@ class LinuxSmoke(unittest.TestCase):
             # Keep Tk processing ConfigureNotify while the adapter waits for
             # the WM. Only the test thread touches Tk, and dispatch occurs once.
             with ThreadPoolExecutor(max_workers=1) as worker:
-                resize = worker.submit(desktop.arrange, "left", expected="editor")
+                resize = worker.submit(send_local, "Put this window on the left")
                 wait_for(resize.done, "Window manager did not finish arranging the fixture")
                 resize.result()
             after = desktop.bounds()
@@ -841,3 +849,26 @@ class LinuxSmoke(unittest.TestCase):
                     left, right, top, bottom = linux._WindowManager(x).extents(wrapper)
                 self.assertEqual(after, (left, top, screen[0] // 2 - left - right,
                                          screen[1] - top - bottom))
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    resize = worker.submit(send_local, "Move the window to the right half of the screen")
+                    wait_for(resize.done, "Window manager did not move the fixture to the right")
+                    resize.result()
+                self.assertEqual(desktop.bounds(), (screen[0] // 2 + left, top,
+                                 screen[0] - screen[0] // 2 - left - right, screen[1] - top - bottom))
+                self.assertEqual(desktop.identity(), pinned)
+                right_half = desktop.bounds()
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    zoom = worker.submit(send_local, "Maximize the window")
+                    wait_for(zoom.done, "Maximize did not finish")
+                    zoom.result()
+                    wait_for(lambda: desktop.bounds()[2] > right_half[2],
+                             "Maximize did not expand the editor")
+                    self.assertEqual(desktop.identity(), pinned)
+                    restore = worker.submit(send_local, "Restore it")
+                    wait_for(restore.done, "Restore did not finish")
+                    restore.result()
+                    wait_for(lambda: desktop.bounds() == right_half,
+                             "Restore lost the original half-screen placement")
+                self.assertEqual(desktop.identity(), pinned)
+                send_local("Type xy")
+                wait_for(lambda: entry.get() == "xy", "Typing after a move did not reach the same editor")

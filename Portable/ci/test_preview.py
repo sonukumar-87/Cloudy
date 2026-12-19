@@ -107,7 +107,7 @@ class NativeGateTests(unittest.TestCase):
                 native["main"]()
                 self.assertEqual(events, expected)
 
-    def test_only_windows_input_probe_may_skip_for_no_desktop(self):
+    def test_no_interactive_windows_desktop_cannot_pass_the_hosted_job(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "platform", "win32"), \
                 patch.object(unittest, "TestLoader") as loader, patch.object(unittest, "TextTestRunner") as runner, \
                 patch("builtins.print") as warning:
@@ -116,7 +116,8 @@ class NativeGateTests(unittest.TestCase):
             result = runner.return_value.run.return_value
             result.wasSuccessful.return_value = True
             result.skipped = [(None, "no input desktop")]
-            native["_checks"]("test_windows.py", "NativeSmoke")
+            with self.assertRaisesRegex(RuntimeError, "no interactive desktop"):
+                native["_checks"]("test_windows.py", "NativeSmoke")
             runner.return_value.run.assert_called_once()
             warning.assert_called_once()
             with self.assertRaisesRegex(RuntimeError, "unexpected native smoke skip"):

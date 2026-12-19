@@ -43,10 +43,12 @@ and runs one input probe followed by one Cloudy window test.
 - Ubuntu provisions Xvfb, Openbox, X11 utilities and the XKB bridge on the
   temporary VM. A private display with TCP disabled contains the disposable
   Tk window. A skipped Linux smoke test fails the job.
-- Windows creates a Win32 EDIT in its own process. If the input probe confirms
-  that the VM has no interactive desktop, both checks are skipped with a
-  warning in the summary. Lost focus, exceptions, a wrong result or an
-  unexpected skip fail the job.
+- Windows creates a Win32 EDIT in its own process. Missing interactive
+  desktops, skipped native checks, lost focus and unexpected results fail
+  the job. Check the step summary before retrying on another VM.
+- Both OS probes submit placement and typing requests through the real
+  dispatcher. They check the window location, focus and editor contents.
+  Local requests must use zero screenshots and zero planner calls.
 - On an interactive Windows runner, the background check appends text to an inactive EDIT control owned by the test and checks that it stayed in the background.
 - Guide's interactive portal chooser stays off. The Wayland tests use mocks.
 
