@@ -1,0 +1,640 @@
+"""Portable tests use fake Win32 exports. Only the opt-in child creates a window."""
+
+import ctypes as C
+from contextlib import contextmanager
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+
+# -I excludes the checkout from sys.path. Load only the adapter under test.
+_path = Path(__file__).resolve().parents[1] / "cloudy_portable" / "windows.py"
+_spec = importlib.util.spec_from_file_location("_windows_backend", _path)
+w = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(w)
+
+
+def fake_api():
+    """Mock the OS boundary, preserving the actual policy, ABI and dispatch logic."""
+    api = object.__new__(w._Win32)
+    api._folders = {
+        36: r"C:\Windows", 37: r"C:\Windows\System32", 28: r"C:\Local",
+        38: r"C:\Program Files", 42: r"C:\Program Files (x86)",
+    }
+    api.process = api.thread = api.desktop = lambda *a: 7
+    api.console = lambda: 2
+    api.session_id = lambda pid, out: setattr(out._obj, "value", 2) or 1
+
+    def desktop_info(handle, key, buf, *unused):
+        if key == 6:
+            buf._obj.value = 1
+        else:
+            buf.value = "Default"
+        return 1
+
+    api.object_info = desktop_info
+    api.dpi = Mock(side_effect=lambda context: 123 if context == -4 else -4)
+    api.hwnd, api.pid, api.focus = C.c_void_p(0x100000011).value, 37, 52
+    api.foreground = lambda: api.hwnd
+    api.visible = api.enabled = lambda hwnd: 1
+    api.minimized = lambda hwnd: 0
+    api.tid = lambda hwnd, out: setattr(out._obj, "value", api.pid) or 27
+    api.root = lambda hwnd, kind: api.hwnd
+    api.open_process = lambda rights, inherit, pid: pid
+    api.close = Mock()
+    api.image = r"C:\Windows\System32\notepad.exe"
+    api.image_name = lambda handle, kind, buf, n: setattr(buf, "value", api.image) or 1
+    api.family = "Microsoft.WindowsCalculator_8wekyb3d8bbwe"
+    api.family_name = lambda handle, size, buf: setattr(buf, "value", api.family) or 0
+    api.cls = "Notepad"
+    api.class_name = lambda hwnd, buf, n: setattr(buf, "value", api.cls) or 1
+    api.child = lambda *a: None
+    api.capture = None
+
+    def gui(thread, ptr):
+        info = ptr._obj
+        info.active, info.focus, info.capture = api.hwnd, api.focus, api.capture
+        return 1
+
+    def frame(hwnd, attr, out, size):
+        rect = out._obj
+        rect.left, rect.top, rect.right, rect.bottom = -640, -30, 500, 390
+        return 0
+
+    api.gui, api.frame = gui, frame
+    api.hit = lambda p: api.hwnd
+    api.position = (-150, 35)
+    api.move = Mock(side_effect=lambda x, y: setattr(api, "position", (x, y)) or 1)
+
+    def cursor(out):
+        out._obj.x, out._obj.y = api.position
+        return 1
+
+    api.cursor = cursor
+    api.pressed = lambda v: 0
+    api.default = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+    api.assoc = lambda flags, what, protocol, verb, buf, n: setattr(buf, "value", api.default) or 0
+    api.inject = Mock(side_effect=lambda n, array, stride: n)
+    return api
+
+
+class Platform(unittest.TestCase):
+    def test_inert_construction_and_unsupported_platform(self):
+        with patch.object(w, "_Win32") as factory, patch.object(w.sys, "platform", "other"):
+            d = w.Desktop()
+            self.assertEqual(set(d.doctor().values()), {"unsupported-platform"})
+            self.assertEqual(d.active(), "")
+            for method, args in [(d.identity, ()), (d.bounds, ()), (d.launch, ("browser",)),
+                                 (d.click, (2, 1)), (d.scroll, (1,)), (d.shortcut, ("save",)),
+                                 (d.type_text, ("test",))]:
+                with self.assertRaises(RuntimeError):
+                    method(*args)
+            factory.assert_not_called()
+
+    def test_native_binding_unavailable(self):
+        with patch.object(w.sys, "platform", "win32"), patch.object(w, "_dll", side_effect=OSError):
+            self.assertEqual(set(w.Desktop().doctor().values()), {"win32-unavailable"})
+
+    def test_abi(self):
+        wide = C.sizeof(C.c_void_p) == 8
+        self.assertEqual(C.sizeof(w._Input), 40 if wide else 28)
+        self.assertEqual(C.sizeof(w._GUI), 72 if wide else 48)
+        self.assertEqual(w._Input.event.offset, 8 if wide else 4)
+        self.assertEqual(C.sizeof(w._Key), 24 if wide else 16)
+        self.assertEqual(C.sizeof(w._Mouse), 32 if wide else 24)
+        self.assertEqual(C.sizeof(w._TrustFile), 32 if wide else 16)
+        self.assertEqual(C.sizeof(w._TrustData), 88 if wide else 52)
+        self.assertEqual(w._TrustData.state.offset, 56 if wide else 32)
+        self.assertEqual(w._CertPrefix.cert.offset, 8 if wide else 4)
+
+    def test_exports_are_pointer_sized_and_physical(self):
+        exports = Mock()
+        with patch.object(w, "_dll", return_value=exports):
+            api = w._Win32()
+        for fn in (api.foreground, api.open_process, api.desktop, api.child, api.root,
+                   api.hit, api.dpi):
+            self.assertIs(fn.restype, C.c_void_p)
+        self.assertEqual(api.dpi.argtypes, (C.c_void_p,))
+        self.assertEqual(api.frame.argtypes[0], C.c_void_p)
+        self.assertEqual(api.image_name.argtypes[0], C.c_void_p)
+        self.assertIs(api.hit, exports.WindowFromPhysicalPoint)
+        self.assertIs(api.cursor, exports.GetPhysicalCursorPos)
+        self.assertIs(api.move, exports.SetPhysicalCursorPos)
+
+    def test_packaged_activation_keeps_full_com_pointers(self):
+        ole = Mock()
+        release, activate = Mock(return_value=0), Mock(return_value=0)
+        ole.CoInitializeEx.return_value = 0
+        address = C.c_void_p(0x100002000).value
+        methods = {address: release, address + 8: activate}
+        table = (C.c_void_p * 4)(None, None, *methods)
+        interface = C.pointer(C.cast(table, C.POINTER(C.c_void_p)))
+
+        def create(clsid, outer, server, iid, out):
+            self.assertEqual((len(clsid), server, len(iid)), (16, 4, 16))
+            out._obj.value = C.cast(interface, C.c_void_p).value
+            return 0
+
+        ole.CoCreateInstance.side_effect = create
+        with patch.object(w, "_dll", return_value=ole), \
+             patch.object(w.C, "WINFUNCTYPE", create=True, side_effect=lambda *a: methods.__getitem__):
+            w._activate(w._NOTEPAD_ID)
+            self.assertEqual(activate.call_args.args[0].value, C.cast(interface, C.c_void_p).value)
+            self.assertEqual(activate.call_args.args[1], w._NOTEPAD_ID)
+            # An already initialized MTA belongs to the caller.
+            ole.CoInitializeEx.return_value = -2147417850
+            activate.return_value = -1
+            with self.assertRaises(RuntimeError):
+                w._activate(w._NOTEPAD_ID)
+            self.assertEqual(release.call_count, 2)
+            ole.CoUninitialize.assert_called_once()
+
+    def test_trust_offline_and_provider_release(self):
+        dll = Mock()
+        high = C.c_void_p(0x100001234).value
+        leaf = w._CertPrefix(C.sizeof(w._CertPrefix), high)
+        dll.WTHelperGetProvCertFromChain.return_value = C.pointer(leaf)
+        actions = []
+
+        def verify(hwnd, policy, ptr):
+            data = ptr._obj
+            actions.append(data.action)
+            self.assertEqual((hwnd, data.flags, data.ui, data.choice), (-1, 0x1000, 2, 1))
+            self.assertEqual(data.file.contents.file, high)
+            data.state = high
+            return 0
+
+        def name(cert, kind, flags, oid, buf, count):
+            self.assertEqual((cert, kind, flags, oid), (high, 3, 0, b"2.5.4.10"))
+            buf.value = "Google LLC"
+            return len(buf.value) + 1
+
+        dll.WinVerifyTrust.side_effect = verify
+        dll.CertGetNameStringW.side_effect = name
+        with patch.object(w, "_dll", return_value=dll):
+            self.assertEqual(w._publisher("mock.exe", high), "Google LLC")
+            self.assertEqual(actions, [1, 2])
+            dll.WinVerifyTrust.side_effect = [1, 0]  # Any nonzero LONG is failure.
+            with self.assertRaises(RuntimeError):
+                w._publisher("mock.exe", high)
+            self.assertEqual(dll.WinVerifyTrust.call_count, 4)
+            dll.CertGetNameStringW.assert_called_once()
+
+    def test_untrusted_or_redirected_file_never_admitted(self):
+        dll = Mock()
+        path = r"C:\Local\Google\Chrome\Application\chrome.exe"
+        dll.CreateFileW.return_value = C.c_void_p(0x100001234).value
+        with patch.object(w, "_dll", return_value=dll), \
+             patch.object(w, "_publisher", return_value="Other") as publisher:
+            for dest in (r"C:\Temp\chrome.exe", path):
+                def resolve(handle, buf, n, flags):
+                    buf.value = "\\\\?\\" + dest
+                    return len(buf.value)
+                dll.GetFinalPathNameByHandleW.side_effect = resolve
+                with self.assertRaises(RuntimeError), w._signed_image(path, "Google LLC"):
+                    self.fail("bad image accepted")
+            self.assertEqual(dll.CloseHandle.call_count, 2)
+            publisher.assert_called_once()
+            dll.CreateFileW.return_value = C.c_void_p(-1).value
+            with self.assertRaises(RuntimeError), w._signed_image(path, "Google LLC"):
+                self.fail("invalid handle accepted")
+            self.assertEqual(dll.CloseHandle.call_count, 2)
+
+
+class Windows(unittest.TestCase):
+    def setUp(self):
+        self.d = w.Desktop()
+        self.a = self.d._api = fake_api()
+        # Guard against any accidental call to a real OS or process launcher.
+        for obj, name in [(w, "_dll"), (w.subprocess, "Popen"), (w, "_activate")]:
+            guard = patch.object(obj, name, side_effect=AssertionError("live call"))
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def test_doctor_static_no_personal_content(self):
+        result = self.d.doctor()
+        self.assertEqual(set(result.values()), {"ok"})
+        self.assertIn("type_text", result)
+        self.a.dpi.side_effect = lambda _: 0
+        self.assertEqual(self.d.doctor()["click"], "dpi-unavailable")
+        self.assertEqual(self.d.doctor()["bounds"], "dpi-unavailable")
+        with self.assertRaises(RuntimeError):
+            self.d.bounds()
+        self.a.console = lambda: 3
+        self.assertEqual(set(self.d.doctor().values()), {"interactive-console-required"})
+        self.assertEqual(self.d.active(), "")
+        with self.assertRaises(RuntimeError):
+            self.d.launch("camera")
+        with self.assertRaises(RuntimeError):
+            self.d.identity()
+        with self.assertRaises(RuntimeError):
+            self.d.shortcut("copy")
+        self.a.inject.assert_not_called()
+
+    def test_secure_desktop_and_lost_access(self):
+        self.a.object_info = lambda *unused: 1  # UOI_IO is false
+        self.assertEqual(self.d.active(), "")
+        self.a.object_info = fake_api().object_info
+        self.a.image_name = lambda *args: 0
+        self.assertEqual(self.d.active(), "")
+        self.a.close.assert_called_once_with(37)
+
+    def test_identity_stable_then_changes_without_title(self):
+        before = self.d.identity()
+        self.assertIs(type(before), tuple)
+        self.assertEqual(before, self.d.identity())
+        self.assertIn("notes", before)
+        self.assertIn(self.a.focus, before)
+        self.assertIn(self.a.hwnd, before)
+        self.assertFalse(any(isinstance(v, str) and v != "notes" for v in before))
+        self.a.focus += 1
+        other = self.d.identity()
+        self.assertNotEqual(before, other)
+        self.a.hwnd += 1
+        self.assertNotEqual(other, self.d.identity())
+        self.a.focus = None
+        with self.assertRaises(RuntimeError):
+            self.d.identity()
+        with self.assertRaises(RuntimeError):
+            self.d.type_text("x")
+
+    def test_unstable_snapshot(self):
+        target = self.a.target()
+        for method in (self.d.identity, self.d.bounds):
+            self.a.target = Mock(side_effect=[target, target._replace(pid=7)])
+            with self.assertRaises(RuntimeError):
+                method()
+
+    def test_recognition_filters_non_apps_and_foreign_focus(self):
+        for image, cls, expected in [
+            (r"C:\tmp\notepad.exe", "Notepad", ""),
+            (r"C:\Windows\explorer.exe", "Shell_TrayWnd", ""),
+            (r"C:\Windows\explorer.exe", "CabinetWClass", "files"),
+            (r"C:\Windows\System32\notepad.exe", "#32770", ""),
+            (r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_1_x64__8wekyb3d8bbwe\CalculatorApp.exe",
+             "ApplicationFrameWindow", "calculator"),
+            (r"C:\Program Files\Microsoft VS Code\Code.exe", "Chrome_WidgetWin_1", "editor"),
+            (r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe", "x", "settings"),
+            (r"C:\Windows\System32\cmd.exe", "ConsoleWindowClass", ""),
+        ]:
+            self.a.image, self.a.cls = image, cls
+            self.assertEqual(self.d.active(), expected)
+        self.a.image = self.a.default
+        self.a.root = lambda *unused: 99
+        with self.assertRaises(RuntimeError):
+            self.d.type_text("x", "chrome")
+        self.a.inject.assert_not_called()
+
+    def test_hosted_camera_requires_unique_child(self):
+        self.a.family = "Microsoft.WindowsCamera_8wekyb3d8bbwe"
+        self.a._image = lambda pid: (
+            r"c:\windows\system32\applicationframehost.exe" if pid == self.a.pid else
+            r"c:\program files\windowsapps\microsoft.windowscamera_1_x64__8wekyb3d8bbwe\windowscamera.exe")
+        self.a.child = lambda hwnd, prev, *unused: None if prev else 72
+        self.a.tid = lambda hwnd, out: setattr(out._obj, "value", 48 if hwnd == 72 else self.a.pid) or 1
+        self.assertEqual(self.d.active(), "camera")
+        self.a.child = lambda *unused: 72
+        self.assertEqual(self.d.active(), "")
+
+    def test_notepad_windows_root_and_packaged_fallback(self):
+        self.a.image = r"C:\Windows\NOTEPAD.EXE"
+        self.assertEqual(self.d.active(), "notes")
+        with patch.object(w.os.path, "isfile", side_effect=lambda p: p == r"C:\Windows\notepad.exe"), \
+             patch.object(w.subprocess, "Popen") as start, patch.object(w, "_activate") as activate:
+            self.d.launch("notes")
+            self.assertEqual(start.call_args.args[0], [r"C:\Windows\notepad.exe"])
+            activate.assert_not_called()
+        with patch.object(w.os.path, "isfile", return_value=False), patch.object(w, "_activate") as activate:
+            self.d.launch("notes")
+            activate.assert_called_once_with("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")
+        self.a.image = (r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11_x64__8wekyb3d8bbwe"
+                        r"\Notepad\Notepad.exe")
+        self.assertEqual(self.d.active(), "")  # Directory alone is insufficient.
+        self.a.family = "Microsoft.WindowsNotepad_8wekyb3d8bbwe"
+        self.assertEqual(self.d.active(), "notes")
+        self.a.family_name = lambda *args: 15700  # APPMODEL_ERROR_NO_PACKAGE
+        self.assertEqual(self.d.active(), "")
+
+    def test_local_install_signature_is_checked_once_per_action(self):
+        path = r"C:\Local\Google\Chrome\Application\chrome.exe"
+        self.a.image = self.a.default = path
+        checks = []
+
+        @contextmanager
+        def approved(file, publisher):
+            self.assertEqual((file, publisher), (path, "Google LLC"))
+            checks.append("open")
+            try:
+                yield
+            finally:
+                checks.append("close")
+
+        def during(*args, **kwargs):
+            self.assertEqual(checks[-1], "open")
+
+        with patch.object(w, "_signed_image", approved), \
+             patch.object(w.os.path, "isfile", side_effect=lambda p: p == path), \
+             patch.object(w.subprocess, "Popen", side_effect=during) as start:
+            self.d.launch("chrome")
+            self.d.launch("browser")
+            self.assertEqual(start.call_count, 2)
+            self.assertEqual(start.call_args.kwargs["executable"], path)
+            self.assertEqual(self.d.active(), "chrome")
+            self.a.inject.side_effect = lambda n, *unused: during() or n
+            self.d.type_text("sample", "browser")
+            self.assertEqual(self.a.inject.call_count, 6)
+            self.assertEqual(checks, ["open", "close"] * 4)
+        with patch.object(w, "_signed_image", side_effect=RuntimeError("denied")), \
+             patch.object(w.os.path, "isfile", side_effect=lambda p: p == path):
+            self.assertEqual(self.d.active(), "")
+            with self.assertRaises(RuntimeError):
+                self.d.launch("chrome")
+            with self.assertRaises(RuntimeError):
+                self.d.shortcut("copy", "browser")
+            self.assertEqual(self.a.inject.call_count, 6)
+
+    def test_user_editor_publisher_and_default_browser_exact_install(self):
+        self.a.image = r"C:\Local\Programs\Microsoft VS Code\Code.exe"
+        with patch.object(w, "_signed_image") as check:
+            self.assertEqual(self.d.active(), "editor")
+            check.assert_called_once_with(self.a.image, "Microsoft Corporation")
+        self.a.image = r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
+        self.assertEqual(self.d.active(), "chrome")
+        with self.assertRaises(RuntimeError):
+            self.d.shortcut("new_tab", "browser")
+        self.a.inject.assert_not_called()
+
+    def test_physical_geometry_and_dpi_restore_on_frame_change(self):
+        old = C.c_void_p(-2).value
+        self.a.dpi.side_effect = lambda context: old if context == -4 else C.c_void_p(-4).value
+        self.assertEqual(self.d.bounds(), (-640, -30, 1140, 420))
+        self.assertEqual([call.args for call in self.a.dpi.call_args_list], [(-4,), (old,)])
+        for fn, args in [(self.d.bounds, ()), (self.d.click, (0, 0))]:
+            # Both rectangles contain the point, but the frame changed while dispatching.
+            self.a.bounds = Mock(side_effect=[(-640, -30, 1140, 420), (-639, -30, 1140, 420)])
+            with self.assertRaisesRegex(RuntimeError, "window moved"):
+                fn(*args)
+            self.assertEqual(self.a.dpi.call_args.args, (old,))
+        self.a.inject.assert_not_called()
+
+    def test_session_zero_skip_is_distinct_from_api_failure(self):
+        self.a.session_id = lambda pid, out: setattr(out._obj, "value", 0) or 1
+        with self.assertRaises(w._NoConsole):
+            self.a.session()
+        self.a.session_id = lambda *args: 0
+        with self.assertRaises(RuntimeError) as caught:
+            self.a.session()
+        self.assertNotIsInstance(caught.exception, w._NoConsole)
+
+    def test_expected_mismatch_and_launch_only_terminal(self):
+        for expected in ("chrome", "terminal", "Notes", None):
+            for fn, args in [(self.d.shortcut, ("save",)), (self.d.type_text, ("",)),
+                             (self.d.click, (10, 10)), (self.d.scroll, (1,))]:
+                with self.assertRaises((ValueError, RuntimeError)):
+                    fn(*args, expected=expected)
+        self.a.move.assert_not_called()
+        self.a.inject.assert_not_called()
+
+    def test_input_rejected_for_unsupported_or_busy_even_without_expected(self):
+        self.a.capture = 6
+        with self.assertRaises(RuntimeError):
+            self.d.shortcut("select_all")
+        self.a.capture = None
+        self.a.pressed = lambda v: -32768 if v == 0x5B else 0
+        with self.assertRaises(RuntimeError):
+            self.d.shortcut("save")
+        self.a.pressed = lambda v: 0
+        self.a.image = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        with self.assertRaises(RuntimeError):
+            self.d.type_text("x")
+        self.a.inject.assert_not_called()
+
+    def test_named_chords(self):
+        for name, chord in w._CHORDS.items():
+            self.d.shortcut(name, "notes")
+            n, group, stride = self.a.inject.call_args.args
+            self.assertEqual(stride, C.sizeof(w._Input))
+            self.assertEqual(n, len(chord) * 2)
+            self.assertEqual([e.key.vk for e in group], list(chord + chord[::-1]))
+            self.assertEqual([bool(e.key.flags & 2) for e in group],
+                             [False] * len(chord) + [True] * len(chord))
+        self.d.shortcut("back")
+        self.assertEqual([e.key.flags for e in self.a.inject.call_args.args[1]], [0, 1, 3, 2])
+        with self.assertRaises(ValueError):
+            self.d.shortcut("alt+f4")
+
+    def test_unicode_no_clipboard_or_physical_enter(self):
+        self.d.type_text("a界🙂\n")
+        groups = [call.args[1] for call in self.a.inject.call_args_list]
+        self.assertEqual([len(g) for g in groups], [2, 2, 4, 2])
+        self.assertEqual([e.key.scan for g in groups for e in g if e.key.flags == 4],
+                         [97, 0x754C, 0xD83D, 0xDE42, 10])
+        self.assertTrue(all(e.kind == 1 and e.key.vk == 0 and e.key.flags in (4, 6)
+                            for g in groups for e in g))
+        for bad in ("bad\0", "bad\ud800", 3):
+            with self.assertRaises(ValueError):
+                self.d.type_text(bad)
+        self.assertEqual(self.a.inject.call_count, 4)
+
+    def test_text_stops_on_same_app_focus_change(self):
+        def change(n, group, stride):
+            self.a.focus += 1
+            return n
+        self.a.inject.side_effect = change
+        with self.assertRaises(RuntimeError):
+            self.d.type_text("ab", "notes")
+        self.a.inject.assert_called_once()
+
+    def test_partial_input_not_replayed(self):
+        self.a.inject.side_effect = lambda *a: 1
+        with self.assertRaises(RuntimeError):
+            self.d.type_text("ab")
+        self.a.inject.assert_called_once()
+
+    def test_partial_chord_releases_only_unmatched_keys(self):
+        for sent in (2, 4):
+            self.a.inject.reset_mock()
+            self.a.inject.side_effect = [sent, 2]
+            with self.assertRaises(RuntimeError):
+                self.d.shortcut("previous_tab")
+            self.assertEqual(self.a.inject.call_count, 2)
+            releases = self.a.inject.call_args.args[1]
+            self.assertEqual([(e.key.vk, e.key.flags) for e in releases], [(16, 2), (17, 2)])
+
+    def test_partial_chord_never_releases_into_new_target(self):
+        def changed(*args):
+            self.a.hwnd += 1
+            return 1
+        self.a.inject.side_effect = changed
+        with self.assertRaises(RuntimeError):
+            self.d.shortcut("save")
+        self.a.inject.assert_called_once()
+
+    def test_bounds_click_and_wheel(self):
+        self.assertEqual(self.d.bounds(), (-640, -30, 1140, 420))
+        self.d.click(-640, -30, "notes")
+        self.a.move.assert_called_once_with(-640, -30)
+        self.assertEqual([e.mouse.flags for e in self.a.inject.call_args.args[1]], [2, 4])
+        for delta in (-2, 1):
+            self.d.scroll(delta, "notes")
+            event = self.a.inject.call_args.args[1][0]
+            self.assertEqual((event.kind, event.mouse.flags), (0, 0x800))
+            self.assertEqual(C.c_int32(event.mouse.data).value, 120 * delta)
+        for invalid in (True, 0, 274, -274, 2.1):
+            with self.assertRaises(ValueError):
+                self.d.scroll(invalid)
+        self.assertEqual(self.a.inject.call_count, 3)
+
+    def test_click_invalid_obscured_and_cursor_race(self):
+        for point in ((True, 0), (2**32, 0), (0, 1.2), (500, 20), (0, 390), (-641, 0)):
+            with self.assertRaises((RuntimeError, ValueError)):
+                self.d.click(*point)
+        self.a.hit = lambda pt: 0
+        with self.assertRaises(RuntimeError):
+            self.d.click(0, 0)
+        with self.assertRaises(RuntimeError):
+            self.d.scroll(-1)
+        self.a.move.assert_not_called()
+        self.a.hit = lambda pt: self.a.hwnd
+        self.a.move.side_effect = lambda x, y: 1  # cursor did not end at requested point
+        with self.assertRaises(RuntimeError):
+            self.d.click(0, 0)
+        self.assertEqual(self.a.dpi.call_args.args, (123,))
+        self.a.inject.assert_not_called()
+
+    def test_click_rechecks_window_after_moving(self):
+        def moved(x, y):
+            self.a.hwnd += 1
+            self.a.position = (x, y)
+            return 1
+        self.a.move.side_effect = moved
+        with self.assertRaises(RuntimeError):
+            self.d.click(10, 10)
+        self.a.inject.assert_not_called()
+
+    def test_launch_fixed_paths_and_default(self):
+        with patch.object(w.subprocess, "Popen") as start, patch.object(w.os.path, "isfile", return_value=True):
+            for invalid in ("notepad.exe", "cmd", "../notes", "CHROME", "", [], "notes&x"):
+                with self.assertRaises(ValueError):
+                    self.d.launch(invalid)
+            start.assert_not_called()
+            self.d.launch("browser")
+            start.assert_called_once_with([self.a.default], executable=self.a.default,
+                                          cwd=r"C:\Program Files\Google\Chrome\Application", shell=False)
+            self.a.image = self.a.default
+            self.d.shortcut("location", "browser")
+            self.a.default = r"C:\Other\chrome.exe"
+            with self.assertRaises(RuntimeError):
+                self.d.launch("browser")
+            with self.assertRaises(RuntimeError):
+                self.d.shortcut("location", "browser")
+            start.assert_called_once()
+        with patch.object(w, "_activate") as activate:
+            self.d.launch("terminal")
+            activate.assert_called_once_with("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
+
+    def test_missing_app_and_blender_version(self):
+        with patch.object(w.os.path, "isfile", return_value=False):
+            with self.assertRaises(RuntimeError):
+                self.d.launch("chess")
+        with patch.object(w.os.path, "isdir", return_value=True), \
+             patch.object(w.os, "listdir", return_value=["Blender 4.9", "Blender 4.10", "Blender tmp"]):
+            self.assertTrue(next(self.a.paths("blender"))[0].endswith(r"Blender 4.10\blender.exe"))
+
+
+_SMOKE = sys.platform == "win32" and os.environ.get("CLOUDY_PORT_SMOKE") == "1"
+_NO_CONSOLE = 77
+
+
+@unittest.skipUnless(_SMOKE, "requires Windows and CLOUDY_PORT_SMOKE=1")
+class NativeSmoke(unittest.TestCase):
+    def test_disposable_edit_process(self):
+        result = subprocess.run([sys.executable, "-IB", str(Path(__file__).resolve()), "--own-edit"],
+                                shell=False, check=False, timeout=15)
+        if result.returncode == _NO_CONSOLE:
+            self.skipTest("requires an unlocked local Windows console, runner has no input desktop")
+        result.check_returncode()
+
+
+def _smoke_child():
+    """Use only this child process's new in-memory Win32 EDIT control."""
+    if not _SMOKE:
+        raise RuntimeError("native smoke test disabled")
+    u = w._dll("user32")
+    p, i, d, s = w._P, w._I, w._D, w._S
+    create = w._bind(u, "CreateWindowExW", p, d, s, s, d, i, i, i, i, p, p, p, p)
+    destroy = w._bind(u, "DestroyWindow", i, p)
+    focus = w._bind(u, "SetFocus", p, p)
+    peek = w._bind(u, "PeekMessageW", i, p, p, d, d, d)
+    translate = w._bind(u, "TranslateMessage", i, p)
+    dispatch = w._bind(u, "DispatchMessageW", C.c_ssize_t, p)
+    get_text = w._bind(u, "GetWindowTextW", i, p, s, i)
+    msg = (C.c_size_t * 16)()
+
+    def pump():
+        while peek(msg, None, 0, 0, 1):
+            translate(msg)
+            dispatch(msg)
+        time.sleep(0.01)
+
+    class OwnWindow(w._Win32):
+        def _identify(self, hwnd, pid):
+            if hwnd != window or pid != os.getpid():
+                raise RuntimeError("smoke window not foreground")
+            return pid, "notes"
+
+        def target(self):
+            result = super().target()
+            if result.focus != edit:
+                raise RuntimeError("smoke edit lost focus")
+            return result
+
+    desktop = w.Desktop()
+    api = desktop._api = OwnWindow()
+    try:
+        api.session()
+    except w._NoConsole:
+        raise SystemExit(_NO_CONSOLE) from None
+    window = create(0, "STATIC", "Cloudy disposable test", 0x10CF0000,
+                    100, 100, 420, 150, None, None, None, None)
+    if not window:
+        raise RuntimeError("cannot create disposable window")
+    try:
+        edit = create(0, "EDIT", "", 0x50800080, 10, 10, 350, 36, window, None, None, None)
+        if not edit:
+            raise RuntimeError("cannot create disposable edit")
+        deadline = time.monotonic() + 2
+        while api.foreground() != window and time.monotonic() < deadline:
+            pump()
+        if api.foreground() != window:
+            raise RuntimeError("smoke window did not receive foreground")
+        focus(edit)
+        pump()
+        identity = desktop.identity()
+        desktop.bounds()
+        sample = "Cloudy \u03a9"
+        desktop.type_text(sample, expected="notes")
+        buf = C.create_unicode_buffer(64)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            pump()
+            if desktop.identity() != identity:
+                raise RuntimeError("smoke target changed")
+            get_text(edit, buf, len(buf))
+            if buf.value == sample:
+                return
+        raise RuntimeError("disposable edit did not receive sample")
+    finally:
+        destroy(window)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--own-edit"]:
+        _smoke_child()
+    else:
+        unittest.main()

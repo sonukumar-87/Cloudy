@@ -1,0 +1,274 @@
+"""A single dispatcher for spoken and typed requests. No ambient desktop reads."""
+from __future__ import annotations
+
+import io
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+from .commands import APPS, BROWSERS, TAB_KEYS, Action, decode_action, local_plan, request_shape
+
+
+class Stopped(RuntimeError):
+    pass
+
+
+class Changed(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Result:
+    outcome: str
+    actions: int
+    calls: int
+    captures: int
+    text: str
+
+
+@dataclass(frozen=True)
+class Surface:
+    app: str
+    identity: tuple
+    rect: tuple[int, int, int, int]
+
+    @classmethod
+    def read(cls, desktop):
+        app = desktop.active()
+        if app not in APPS - {"terminal"}:
+            raise Changed("Select a supported app first.")
+        pinned = desktop.identity()
+        rect = desktop.bounds()
+        if (len(rect) != 4 or any(type(n) is not int for n in rect)
+                or not 1 <= rect[2] <= 16384 or not 1 <= rect[3] <= 16384
+                or rect[2] * rect[3] > 40_000_000):
+            raise Changed("The window is unavailable.")
+        result = cls(app, pinned, rect)
+        result.validate(desktop)
+        return result
+
+    def validate(self, desktop):
+        if (desktop.active() != self.app or desktop.bounds() != self.rect
+                or desktop.identity() != self.identity):
+            raise Changed("Focus or window changed. Ask again when ready.")
+
+    def point(self, action):
+        x, y, width, height = self.rect
+        return x + round(action.x * (width - 1) / 1000), y + round(action.y * (height - 1) / 1000)
+
+
+def capture(surface: Surface) -> bytes:
+    """Capture visible pixels, including occluding windows. No screenshots on disk."""
+    from PIL import ImageGrab
+    import sys
+    x, y, width, height = surface.rect
+    args = {"all_screens": True} if sys.platform == "win32" else {"xdisplay": ""}
+    frame = ImageGrab.grab(bbox=(x, y, x + width, y + height), **args)
+    try:
+        if frame.size != (width, height):
+            raise Changed("Capture coordinates changed.")
+        frame.thumbnail((1024, 1024))
+        output = io.BytesIO()
+        frame.convert("RGB").save(output, "JPEG", quality=82)
+        return output.getvalue()
+    finally:
+        frame.close()
+
+
+def portal_frame():
+    from .wayland import capture_window
+    from PIL import Image
+    with Image.open(io.BytesIO(capture_window())) as frame:
+        frame.thumbnail((1024, 1024))
+        output = io.BytesIO()
+        frame.convert("RGB").save(output, "JPEG", quality=82)
+        return output.getvalue()
+
+
+class Engine:
+    def __init__(self, desktop, *, planner=None, visual=False, guide=False, grab=capture,
+                 draw: Callable | None = None, status=lambda status: None,
+                 max_steps=24, seconds=180, settle=0.16):
+        if not 1 <= max_steps <= 100 or not 1 <= seconds <= 600:
+            raise ValueError("Task limit out of range")
+        self.desktop, self.planner = desktop, planner
+        self.visual, self.guide = visual, guide
+        self.grab, self.draw, self.status = grab, draw, status
+        self.max_steps, self.seconds, self.settle = max_steps, seconds, settle
+
+    def run(self, goal: str, stop: threading.Event | None = None) -> Result:
+        cancel = stop or threading.Event()
+        deadline = time.monotonic() + self.seconds
+        steps = calls = captures = 0
+        history = []
+        expected = ""
+
+        def result(outcome, text):
+            return Result(outcome, steps, calls, captures, text)
+
+        def check(delay=0.0):
+            if cancel.wait(delay) or time.monotonic() >= deadline:
+                raise Stopped("Stopped before the next action.")
+
+        def launch(app):
+            check()
+            self.desktop.launch(app)
+            # A successful process start is only a request. Wait for real
+            # foreground evidence before sending a subsequent shortcut.
+            until = time.monotonic() + 4
+            while time.monotonic() < until:
+                check()
+                current = self.desktop.active()
+                if current == app or (app == "browser" and current in BROWSERS):
+                    return current
+                check(.06)
+            raise Changed("Launch requested. The app didn’t take focus.")
+
+        def perform(action, surface=None):
+            nonlocal expected
+            check()
+            if action.kind == "launch":
+                expected = launch(action.value)
+                return
+            if action.kind == "draw":
+                if self.draw is None:
+                    raise RuntimeError("Open Cloudy’s window to draw.")
+                self.draw(action.value)
+                return
+            if surface:
+                surface.validate(self.desktop)
+            current = self.desktop.active()
+            if expected and current != expected:
+                raise Changed("The previous app lost focus.")
+            if action.kind == "key" and action.value == "new_tab":
+                if current not in BROWSERS or (action.target and action.target != current):
+                    current = launch(action.target or "browser")
+            if (current not in APPS - {"terminal"} or (action.target and current != action.target
+                    and not (action.target == "browser" and current in BROWSERS))):
+                raise Changed("Select the target app first.")
+            expected = current
+            check()
+            if action.kind == "key":
+                if action.value in TAB_KEYS and current not in BROWSERS:
+                    raise Changed("Select the requested browser first.")
+                self.desktop.shortcut(action.value, expected=current)
+            elif action.kind == "scroll":
+                self.desktop.scroll(int(action.value), expected=current)
+            elif action.kind == "type":
+                if current not in {"editor", "notes"}:
+                    raise Changed("Select a supported text editor first.")
+                self.desktop.type_text(action.value, expected=current)
+            elif action.kind == "click" and surface and self.visual:
+                self.desktop.click(*surface.point(action), expected=current)
+            else:
+                raise ValueError("Unsupported command")
+
+        try:
+            route = request_shape(goal)
+            check()
+            if route == "native":
+                actions = local_plan(goal)
+                if actions[0].kind == "stop":
+                    return result("stopped", "Stopped.")
+                if self.guide:
+                    return result("guide", " → ".join(describe(a) for a in actions))
+                if (any(a.kind != "draw" for a in actions)
+                        and getattr(self.desktop, "launch_only", lambda: False)() is True):
+                    if len(actions) != 1 or actions[0].kind != "launch":
+                        return result("changed", "Wayland accepts a single app launch. Choose Guide for other requests.")
+                    check()
+                    self.desktop.launch(actions[0].value)
+                    steps += 1
+                    return result("sent", "Launch request sent. Wayland does not report focus.")
+                self.status("On this computer")
+                for action in actions:
+                    if steps >= self.max_steps:
+                        return result("limit", "Step limit reached.")
+                    perform(action)
+                    steps += 1
+                    if steps < len(actions):
+                        check(self.settle)
+                return result("sent", "Local action sent." if steps == 1 else f"{steps} local actions sent.")
+            if not self.planner:
+                return result("ask", "Choose a planner for this request. Nothing was shared.")
+            if getattr(self.desktop, "launch_only", lambda: False)() is True:
+                if not self.guide:
+                    return result("changed", "On Wayland select Guide or ask to open one app.")
+                image = None
+                if self.visual:
+                    self.status("Choose one window to share with the planner")
+                    image = portal_frame()
+                    captures += 1
+                check()
+                calls += 1
+                reply = self.planner.next(goal, "", (), image, cancel)
+                check()
+                hint = decode_action(reply, bool(image))
+                return result("guide", hint.value if hint.kind in ("done", "ask") else describe(hint))
+            previous = None
+            while steps < self.max_steps:
+                check()
+                self.status("Checking the active window" if self.visual else "Planning with text")
+                surface = Surface.read(self.desktop) if self.visual else None
+                if surface and expected and surface.app != expected:
+                    raise Changed("The foreground application changed.")
+                image = None
+                if surface:
+                    image = self.grab(surface)
+                    captures += 1
+                    surface.validate(self.desktop)
+                    if not isinstance(image, bytes) or not image:
+                        raise ValueError("The screenshot was unavailable.")
+                app = surface.app if surface else self.desktop.active()
+                if expected and app != expected:
+                    raise Changed("The foreground application changed.")
+                token = self.desktop.identity() if not surface and app else None
+                check()
+                calls += 1
+                reply = self.planner.next(goal, app, tuple(history), image, cancel)
+                check()
+                if surface:
+                    surface.validate(self.desktop)
+                action = decode_action(reply, bool(image))
+                if action.kind in ("done", "ask"):
+                    return result("answer" if action.kind == "done" else "ask", action.value)
+                if self.guide:
+                    return result("guide", describe(action))
+                if action == previous:
+                    return result("ask", "The planner repeated its last step. Check the app before continuing.")
+                if not surface and action.kind not in ("launch", "draw"):
+                    if not token or app != self.desktop.active() or token != self.desktop.identity():
+                        raise Changed("Switch back to the original window.")
+                    expected = app
+                if not surface and action.kind == "key" and action.value == "enter":
+                    raise Changed("Confirm the change yourself in the app.")
+                self.status("Working")
+                perform(action, surface)
+                steps += 1
+                previous = action
+                history.append(describe(action))
+                check(self.settle)
+            return result("limit", "Step limit reached.")
+        except Stopped:
+            return result("stopped", "Task stopped.")
+        except Changed as exc:
+            return result("changed", str(exc))
+        except (RuntimeError, ValueError, OSError, ImportError, TimeoutError) as exc:
+            if cancel.is_set():
+                return result("stopped", "Task stopped.")
+            # Adapter or network exception text can contain user data.
+            if isinstance(exc, ImportError):
+                return result("failed", "Install the optional dependency for this feature.")
+            return result("failed", "Couldn’t complete this step. Check setup and the foreground app.")
+
+
+def describe(a: Action) -> str:
+    if a.kind == "click":
+        return f"Click at {a.x/10:g}% from the left, {a.y/10:g}% from the top"
+    if a.kind == "type":
+        return "Type the requested text in the editor"
+    if a.kind == "scroll":
+        return "Scroll " + ("up" if int(a.value) > 0 else "down")
+    return {"launch": "Open ", "key": "Use ", "draw": "Draw "}.get(a.kind, "") + a.value.replace("_", " ") + (
+        f" in {a.target}" if a.target else "")

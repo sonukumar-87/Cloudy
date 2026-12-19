@@ -1,0 +1,517 @@
+"""Counts, states and RMS observations only. No audio, hardware or optional packages."""
+
+import importlib.util
+from pathlib import Path
+import sys
+from threading import Event, Thread
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+_spec = importlib.util.spec_from_file_location(
+    "_voice_under_test", Path(__file__).resolve().parents[1] / "cloudy_portable/voice.py"
+)
+voice = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(voice)
+
+
+class EnvelopeTests(unittest.TestCase):
+    def setUp(self):
+        self.gate = voice._Endpoint()
+
+    def observe(self, rms, ticks):
+        cuts = []
+        for _ in range(ticks):
+            count, final = self.gate.push(rms)
+            if count or final:
+                cuts.append((count, final))
+        return cuts
+
+    def test_meter_is_bounded(self):
+        self.assertEqual(voice._meter(0), 0)
+        self.assertLess(voice._meter(0.01), voice._meter(0.04))
+        self.assertEqual(voice._meter(1), 1)
+
+    def test_idle_memory_and_sparse_bursts(self):
+        for _ in range(80):
+            self.assertFalse(self.observe(0.02, 5))
+            self.assertFalse(self.observe(0.0001, 3))
+        self.assertEqual(len(self.gate.levels), 18)
+        self.observe(0.02, 11)
+        self.assertEqual(self.observe(0, 30), [(0, True)])
+
+    def test_minimum_and_short_pause(self):
+        self.observe(0.02, 12)
+        self.assertFalse(self.observe(0, 29))
+        self.assertEqual(self.observe(0, 1), [(12 + 21, True)])
+        self.assertEqual(len(self.gate.levels), 9)
+
+    def test_fast_syllables_and_immediate_repeat(self):
+        # Four short bursts with brief dips never produce six consecutive hits.
+        for turn in range(100):
+            for burst in range(4):
+                if burst:
+                    self.assertFalse(self.observe(0, 1))
+                self.assertFalse(self.observe(0.02, 4))
+            prefix = 9 if turn else 0
+            self.assertEqual(self.observe(0, 30), [(prefix + 19 + 21, True)])
+
+    def test_onset_gaps_do_not_count_toward_minimum(self):
+        self.observe(0.02, 4)
+        self.observe(0, 2)
+        self.observe(0.02, 7)
+        self.assertEqual(self.observe(0, 30), [(0, True)])
+
+    def test_previous_turn_cannot_confirm_sparse_noise(self):
+        self.observe(0.02, 35)
+        self.observe(0, 30)
+        for _ in range(10):
+            self.assertFalse(self.observe(0.02, 2))
+            self.assertFalse(self.observe(0, 3))
+        self.assertFalse(self.observe(0, 40))
+
+    def test_breath_and_resumption(self):
+        self.observe(0.03, 250)
+        self.assertFalse(self.observe(0, 124))
+        self.observe(0.03, 15)
+        self.assertFalse(self.observe(0, 124))
+        self.assertEqual(self.observe(0, 1), [(250 + 124 + 15 + 21, True)])
+
+    def test_room_tone_releases_and_quieter_voice_can_restart(self):
+        self.observe(0.05, 60)
+        self.assertEqual(self.observe(0.008, 30), [(60 + 21, True)])
+        self.observe(0.0002, 60)
+        self.observe(0.004, 25)
+        self.assertEqual(self.observe(0, 30), [(18 + 25 + 21, True)])
+
+    def test_quieter_followup_over_steady_room_without_silent_gap(self):
+        self.observe(0.05, 60)
+        self.assertEqual(self.observe(0.008, 30), [(60 + 21, True)])
+        for _ in range(20):
+            self.observe(0.016, 20)
+            self.assertEqual(self.observe(0.008, 30), [(9 + 20 + 21, True)])
+        self.assertFalse(self.observe(0.008, 200))
+
+    def test_long_turn_splits_at_low_energy_without_early_final(self):
+        self.observe(0.02, 805)
+        self.observe(0.005, 1)
+        cuts = self.observe(0.02, 3500)
+        self.assertEqual(cuts[0], (805, False))
+        self.assertGreater(len(cuts), 3)
+        self.assertFalse(any(final for _, final in cuts))
+        cuts += self.observe(0, 125)
+        self.assertTrue(cuts[-1][1])
+        self.assertEqual(sum(n for n, _ in cuts), 805 + 1 + 3500 + 21)
+
+    def test_repeated_turns_rearm(self):
+        for turn in range(200):
+            self.assertFalse(self.observe(0.025, 35))
+            prefix = 18 if turn else 0
+            self.assertEqual(self.observe(0, 40), [(prefix + 35 + 21, True)])
+
+
+class DependencyTests(unittest.TestCase):
+    def test_disabled_modules_never_start_capture_or_suggest_model_install(self):
+        packages = ("sounddevice", "numpy", "onnx_asr", "onnxruntime")
+        for missing in packages:
+            with self.subTest(missing=missing):
+                modules = {name: Mock() for name in packages}
+                modules[missing] = None
+                status = Mock()
+                mic = voice.Microphone(Mock(), status, Mock())
+                mic._capture = Mock()
+                with patch.dict(sys.modules, modules), patch.object(voice, "_model_dir") as path:
+                    if missing == "sounddevice":
+                        self.assertEqual(voice.devices(), [])
+                    mic.start()
+                    mic._run.worker.join(1)
+                    self.assertFalse(mic.is_running)
+                    mic._capture.assert_not_called()
+                    path.assert_not_called()
+                    self.assertEqual(status.call_count, 2)
+                    self.assertIn(missing.replace("_", "-"), status.call_args.args[0].lower())
+                    self.assertNotIn("--install-model", status.call_args.args[0])
+
+    def test_disabled_input_needs_no_modules(self):
+        with patch.dict(sys.modules, dict.fromkeys(("sounddevice", "numpy", "onnx_asr", "onnxruntime"))), \
+             patch.object(voice, "_model_dir", side_effect=FileNotFoundError):
+            mic = voice.Microphone(Mock(), Mock(), Mock())
+            mic.stop()
+            self.assertFalse(mic.is_running)
+            self.assertEqual(set(voice.doctor().values()), {"missing"})
+            self.assertEqual(voice.devices(), [])
+
+    def test_unavailable_native_backend_or_discovery_failure(self):
+        backend = Mock()
+        backend.query_devices.side_effect = OSError("hidden")
+        with patch.dict(sys.modules, {"sounddevice": backend}), \
+             patch.object(voice.importlib.util, "find_spec", side_effect=RuntimeError("hidden")), \
+             patch.object(voice, "_model_dir", side_effect=OSError("hidden")):
+            self.assertEqual(set(voice.doctor().values()), {"unavailable"})
+            self.assertEqual(voice.devices(), [])
+        backend.InputStream.assert_not_called()
+
+    def test_missing_model_with_runtime_never_reaches_loader(self):
+        packages = {name: Mock() for name in ("sounddevice", "numpy", "onnx_asr", "onnxruntime")}
+        status = Mock()
+        mic = voice.Microphone(Mock(), status, Mock())
+        with patch.dict(sys.modules, packages), \
+             patch.object(voice, "_model_dir", side_effect=FileNotFoundError("hidden")):
+            mic.start()
+            mic._run.worker.join(1)
+            self.assertFalse(mic.is_running)
+            self.assertIn("--install-model", status.call_args.args[0])
+            self.assertNotIn("hidden", status.call_args.args[0])
+            packages["onnx_asr"].load_model.assert_not_called()
+            packages["sounddevice"].InputStream.assert_not_called()
+
+    def test_cancel_at_end_of_verification_does_not_initialize_runtime(self):
+        cancel = Event()
+        runtime = Mock()
+        asr = Mock()
+
+        def verified(*_):
+            cancel.set()
+            return True
+
+        with patch.dict(sys.modules, {"onnxruntime": runtime, "onnx_asr": asr}), \
+             patch.object(voice, "_model_dir", return_value=Path("unused")), \
+             patch.object(voice, "_present", return_value=True), \
+             patch.object(voice, "_matches", side_effect=verified):
+            self.assertIsNone(voice._load_model(cancel))
+            runtime.SessionOptions.assert_not_called()
+            asr.load_model.assert_not_called()
+
+
+class StateTests(unittest.TestCase):
+    def setUp(self):
+        self.level = Mock()
+        self.status = Mock()
+        self.text = Mock()
+        self.mic = voice.Microphone(self.text, self.status, self.level)
+        # Counts stand in for whole jobs at the capture/decoder boundary.
+        self.np = Mock()
+        self.np.concatenate.side_effect = lambda count: count
+        self.sd = Mock()
+        modules = patch.dict(sys.modules, {"numpy": self.np, "sounddevice": self.sd})
+        modules.start()
+        self.addCleanup(modules.stop)
+        model = patch.object(voice, "_load_model")
+        self.load = model.start()
+        self.addCleanup(model.stop)
+        self.recognize = self.load.return_value.recognize
+        self.recognize.return_value = "1"
+        self.mic._capture = Mock()
+        self.addCleanup(self.mic.stop)
+
+    def test_device_list_uses_original_indices_and_never_opens(self):
+        self.sd.query_devices.return_value = [
+            {"max_input_channels": 0}, {"max_input_channels": 2, "name": "1"},
+        ]
+        self.assertEqual(voice.devices(), [(1, "1")])
+        self.sd.InputStream.assert_not_called()
+
+    def test_input_fallback_keeps_explicit_index(self):
+        self.sd.PortAudioError = OSError
+        self.sd.query_devices.return_value = {
+            "index": 4, "default_samplerate": 48000, "max_input_channels": 1,
+        }
+        self.sd.InputStream.side_effect = [OSError(), object()]
+        self.assertEqual(voice._open_input(self.sd, 4)[1], 48000)
+        self.assertEqual([c.kwargs["device"] for c in self.sd.InputStream.call_args_list], [4, 4])
+        self.sd.query_devices.assert_called_once_with(4, "input")
+
+    def test_cancellation_during_device_lookup_prevents_open(self):
+        cancelled = Event()
+
+        def query(*args):
+            cancelled.set()
+            return {"index": 4, "default_samplerate": 48000, "max_input_channels": 1}
+
+        self.sd.query_devices.side_effect = query
+        with self.assertRaises(RuntimeError):
+            voice._open_input(self.sd, 4, cancelled)
+        self.sd.InputStream.assert_not_called()
+
+    def test_unavailable_device_cannot_redirect_to_default(self):
+        self.sd.query_devices.return_value = {"index": 0}
+        with self.assertRaises(ValueError):
+            voice._open_input(self.sd, 4)
+        self.sd.InputStream.assert_not_called()
+
+    def test_doctor_no_paths_devices_or_imports(self):
+        with patch.object(voice, "_model_dir", side_effect=OSError("hidden")), \
+             patch.object(voice.importlib.util, "find_spec", return_value=None):
+            result = voice.doctor()
+        self.assertEqual(len(result), 5)
+        self.assertEqual(set(result.values()), {"missing", "unavailable"})
+        self.assertFalse(self.sd.mock_calls)
+        self.load.assert_not_called()
+
+    def test_nonblocking_start_and_idempotent_stop_during_load(self):
+        entered, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def load(cancel):
+            entered.set()
+            release.wait(3)
+            return object()
+
+        self.load.side_effect = load
+        self.mic.start()
+        self.assertTrue(entered.wait(1))
+        self.assertTrue(self.mic.is_running)
+        self.mic.start()
+        run = self.mic._run
+        start = time.monotonic()
+        self.mic.stop()
+        self.mic.stop()
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertFalse(self.mic.is_running)
+        release.set()
+        run.worker.join(1)
+        self.load.assert_called_once()
+        self.mic._capture.assert_not_called()
+        self.text.assert_not_called()
+
+    def test_stuck_previous_session_cannot_leave_restart_preparing_forever(self):
+        with self.mic._engine, patch.object(voice, "_RESTART_SECONDS", 0.02):
+            self.mic.start()
+            self.mic._run.worker.join(1)
+            self.assertFalse(self.mic.is_running)
+            self.assertEqual(self.status.call_count, 2)
+            self.load.assert_not_called()
+            self.mic._capture.assert_not_called()
+
+    def test_one_callback_per_final_and_one_load_across_restarts(self):
+        done = Event()
+
+        def put_counts(run, *_):
+            for final in (False, False, True, True, True):
+                run.submit(1, 16000, final)
+
+        self.mic._capture.side_effect = put_counts
+        self.text.side_effect = lambda _: done.set() if self.text.call_count % 3 == 0 else None
+        for _ in range(4):
+            done.clear()
+            self.mic.start()
+            self.assertTrue(done.wait(1))
+            self.mic.stop()
+        self.assertEqual(self.load.call_count, 1)
+        self.assertEqual(self.recognize.call_count, 20)
+        self.assertEqual(self.text.call_count, 12)
+
+    def test_late_inference_and_events_cannot_cross_restart(self):
+        entered, release, fresh = Event(), Event(), Event()
+        self.addCleanup(release.set)
+
+        def decode(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+            return "1"
+
+        self.mic._capture.side_effect = lambda run, *_: run.submit(1, 16000, True)
+        self.recognize.side_effect = decode
+        self.mic.start()
+        self.assertTrue(entered.wait(1))
+        old = self.mic._run
+        self.mic.stop()
+        self.mic._capture.side_effect = lambda *_: fresh.set()
+        self.mic.start()
+        old.emit(self.level, 0.5)
+        old.emit(self.status, "1")
+        release.set()
+        self.assertTrue(fresh.wait(1))
+        self.assertEqual(self.status.call_count, 2)
+        self.level.assert_not_called()
+        self.text.assert_not_called()
+        self.assertTrue(self.mic.is_running)
+
+    def test_blank_middle_cannot_publish_a_partial_turn(self):
+        self.recognize.side_effect = ["1", "", "1"]
+        done = Event()
+        self.text.side_effect = lambda _: done.set()
+
+        def put_counts(run, *_):
+            for final in (False, False, True, True):
+                run.submit(1, 16000, final)
+
+        self.mic._capture.side_effect = put_counts
+        self.mic.start()
+        self.assertTrue(done.wait(1))
+        self.assertTrue(self.mic.is_running)
+        self.assertEqual(self.text.call_count, 1)
+        self.assertEqual(len(self.text.call_args.args[0]), 1)
+        self.assertEqual(self.recognize.call_count, 3)
+        self.assertEqual(self.status.call_count, 2)
+
+    def test_blank_turn_rearms_without_publishing(self):
+        self.recognize.side_effect = ["", "1"]
+        done = Event()
+        self.text.side_effect = lambda _: done.set()
+
+        def put_counts(run, *_):
+            for _ in range(2):
+                run.submit(1, 16000, True)
+
+        self.mic._capture.side_effect = put_counts
+        self.mic.start()
+        self.assertTrue(done.wait(1))
+        self.assertEqual(self.text.call_count, 1)
+        self.assertEqual(self.recognize.call_count, 2)
+        self.assertTrue(self.mic.is_running)
+
+    def test_model_failure_stops_before_capture_and_hides_exception(self):
+        self.load.side_effect = ValueError("hidden")
+        self.mic.start()
+        self.mic._run.worker.join(1)
+        self.assertFalse(self.mic.is_running)
+        self.assertNotIn("hidden", str(self.status.call_args_list))
+        self.mic._capture.assert_not_called()
+
+    def test_stop_from_callback_suppresses_queued_jobs(self):
+        done = Event()
+
+        def stop(_):
+            self.mic.stop()
+            done.set()
+
+        def put_counts(run, *_):
+            for _ in range(3):
+                run.submit(1, 16000, True)
+
+        self.mic._capture.side_effect = put_counts
+        self.text.side_effect = stop
+        self.mic.start()
+        self.assertTrue(done.wait(1))
+        self.assertFalse(self.mic.is_running)
+        self.assertEqual(self.recognize.call_count, 1)
+        self.assertEqual(self.text.call_count, 1)
+
+    def test_transient_failure_discards_whole_turn_then_recovers(self):
+        done = Event()
+        self.recognize.side_effect = ["1", RuntimeError("hidden"), "1", "1"]
+        self.text.side_effect = lambda _: done.set() if self.text.call_count == 2 else None
+
+        def put_counts(run, *_):
+            for final in (False, False, True, True, True):
+                run.submit(1, 16000, final)
+
+        self.mic._capture.side_effect = put_counts
+        self.mic.start()
+        self.assertTrue(done.wait(1))
+        self.assertTrue(self.mic.is_running)
+        self.assertEqual(self.recognize.call_count, 4)
+        self.assertEqual([len(c.args[0]) for c in self.text.call_args_list], [1, 1])
+        self.assertNotIn("hidden", str(self.status.call_args_list))
+
+    def test_repeated_decoder_failures_stop_and_allow_clean_reload(self):
+        self.recognize.side_effect = RuntimeError("hidden")
+
+        def put_counts(run, *_):
+            for _ in range(6):
+                run.submit(1, 16000, True)
+
+        self.mic._capture.side_effect = put_counts
+        self.mic.start()
+        old = self.mic._run
+        old.worker.join(1)
+        self.assertFalse(self.mic.is_running)
+        self.assertTrue(old.jobs.empty())
+        self.assertEqual(self.recognize.call_count, 3)
+        self.text.assert_not_called()
+        self.assertNotIn("hidden", str(self.status.call_args_list))
+        self.assertIsNone(self.mic._model)
+
+        done = Event()
+        self.recognize.side_effect = None
+        self.text.side_effect = lambda _: done.set()
+        self.mic._capture.side_effect = lambda run, *_: run.submit(1, 16000, True)
+        self.mic.start()
+        self.assertTrue(done.wait(1))
+        self.assertEqual(self.load.call_count, 2)
+        self.assertEqual(self.text.call_count, 1)
+
+    def test_backlog_lost_final_does_not_join_next_request(self):
+        run = voice._Run()
+        self.mic._model = self.load.return_value
+        for _ in range(11):
+            self.assertTrue(run.submit(1, 16000, True))
+        self.assertTrue(run.submit(1, 16000, False))
+        self.assertFalse(run.submit(1, 16000, True))
+
+        def count(_):
+            if self.text.call_count == 1:
+                run.submit(1, 16000, True)
+            if self.text.call_count == 12:
+                run.close()
+
+        self.text.side_effect = count
+        worker = Thread(target=self.mic._decode, args=(run, self.np), daemon=True)
+        worker.start()
+        worker.join(1)
+        run.close()
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.recognize.call_count, 13)
+        self.assertEqual(self.text.call_count, 12)
+        self.assertTrue(all(len(c.args[0]) == 1 for c in self.text.call_args_list))
+
+    def test_backlog_lost_middle_suppresses_suffix_even_after_space_frees(self):
+        run = voice._Run()
+        for _ in range(12):
+            run.submit(1, 16000, False)
+        self.assertFalse(run.submit(1, 16000, False))
+        run.jobs.get_nowait()
+        run.submit(1, 16000, True)
+        self.assertEqual(run.jobs.qsize(), 11)
+        run.submit(1, 16000, True)
+        self.assertEqual(run.jobs.qsize(), 12)
+        self.assertTrue(run.close())
+        self.assertTrue(run.jobs.empty())
+        run.submit(1, 16000, True)
+        self.assertTrue(run.jobs.empty())
+
+    def test_cancel_during_preparation_never_enters_decoder(self):
+        done = Event()
+
+        def cancel(count):
+            self.mic.stop()
+            done.set()
+            return count
+
+        self.np.concatenate.side_effect = cancel
+        self.mic._capture.side_effect = lambda run, *_: run.submit(1, 16000, True)
+        self.mic.start()
+        self.assertTrue(done.wait(1))
+        self.assertFalse(self.mic.is_running)
+        self.recognize.assert_not_called()
+        self.text.assert_not_called()
+
+    def test_cancel_during_native_call_drops_pending_counts_immediately(self):
+        ready, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def decode(*args, **kwargs):
+            ready.set()
+            release.wait(3)
+            raise RuntimeError("hidden")
+
+        def put_counts(run, *_):
+            for _ in range(8):
+                run.submit(1, 16000, True)
+
+        self.recognize.side_effect = decode
+        self.mic._capture.side_effect = put_counts
+        self.mic.start()
+        self.assertTrue(ready.wait(1))
+        old = self.mic._run
+        old.capture.join(1)
+        self.assertEqual(old.jobs.qsize(), 7)
+        with patch.object(voice, "_STOP_SECONDS", 0.02):
+            self.mic.stop()
+        self.assertTrue(old.jobs.empty())
+        release.set()
+        old.worker.join(1)
+        self.assertFalse(old.worker.is_alive())
+        self.assertEqual(self.status.call_count, 1)
+        self.text.assert_not_called()

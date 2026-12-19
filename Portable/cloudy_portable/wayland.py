@@ -1,0 +1,275 @@
+"""One user-requested Guide frame via ScreenCast. No desktop input or fallback."""
+
+from __future__ import annotations
+
+import ctypes as ct
+from contextlib import ExitStack
+import os
+import struct
+import subprocess
+import sys
+
+
+_MAX_BYTES = 32 * 1024 * 1024
+_MAX_EDGE = 4096
+_WINDOW = 2
+_ACTIVE = 1
+_ERRORS = {
+    20: "portal-dependencies-unavailable",
+    21: "portal-unavailable",
+    22: "portal-cancelled-or-denied",
+    23: "single-window-required",
+    24: "portal-session-closed",
+    25: "portal-stream-unavailable",
+    26: "portal-frame-unavailable",
+}
+
+
+class _Failure(Exception):
+    pass
+
+
+def _valid_png(data):
+    if not (45 <= len(data) <= _MAX_BYTES and
+            data.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") and
+            data.endswith(b"\0\0\0\0IEND\xaeB\x60\x82")):
+        return False
+    width, height = struct.unpack_from(">II", data, 16)
+    return 0 < width <= _MAX_EDGE and 0 < height <= _MAX_EDGE
+
+
+def _wayland():
+    return sys.platform == "linux" and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+
+
+def capture_window() -> bytes:
+    """Call only on a user's explicit Guide request. Returns one PNG or raises RuntimeError."""
+    if not _wayland():
+        raise RuntimeError("wayland-required")
+    if getattr(sys, "frozen", False) or not sys.executable or not os.path.isfile(__file__):
+        raise RuntimeError("portal-helper-unavailable")
+    # A separate process owns the GLib event loop, bus connection and plugin
+    # state. A timeout also ends the bus client's lifetime and its portal grant.
+    command = [sys.executable, "-ISB", os.path.abspath(__file__), "--one-window"]
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=90, check=False, shell=False)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("portal-timeout") from None
+    except OSError:
+        raise RuntimeError("portal-helper-unavailable") from None
+    if result.returncode:
+        raise RuntimeError(_ERRORS.get(result.returncode, "portal-capture-failed"))
+    if not _valid_png(result.stdout):
+        raise RuntimeError("portal-frame-unavailable")
+    return result.stdout
+
+
+# All native code below runs only in the one-shot helper. The portal is the
+# sole source of both the PipeWire connection and the selected stream.
+_P, _S, _I, _N, _U64 = ct.c_void_p, ct.c_char_p, ct.c_int, ct.c_size_t, ct.c_uint64
+_Ready = ct.CFUNCTYPE(None, _P, _P, _P)
+
+
+def _bind(lib, name, restype, *argtypes):
+    fn = getattr(lib, name)
+    fn.argtypes = argtypes
+    fn.restype = restype
+    return fn
+
+
+class _Portal:
+    def __init__(self):
+        lib = ct.CDLL("libportal.so.1")
+        self.new = _bind(lib, "xdp_portal_initable_new", _P, _P)
+        self.create = _bind(lib, "xdp_portal_create_screencast_session", None,
+                            _P, _I, _I, _I, _I, _S, _P, _Ready, _P)
+        self.created = _bind(lib, "xdp_portal_create_screencast_session_finish", _P, _P, _P, _P)
+        self.start = _bind(lib, "xdp_session_start", None, _P, _P, _P, _Ready, _P)
+        self.started = _bind(lib, "xdp_session_start_finish", _I, _P, _P, _P)
+        self.state = _bind(lib, "xdp_session_get_session_state", _I, _P)
+        self.streams = _bind(lib, "xdp_session_get_streams", _P, _P)
+        self.remote = _bind(lib, "xdp_session_open_pipewire_remote", _I, _P)
+        self.close = _bind(lib, "xdp_session_close", None, _P)
+        self.unref = _bind(lib, "g_object_unref", None, _P)
+        self.iterate = _bind(lib, "g_main_context_iteration", _I, _P, _I)
+        self.kind = _bind(lib, "g_variant_get_type_string", _S, _P)
+        self.count = _bind(lib, "g_variant_n_children", _N, _P)
+        self.child = _bind(lib, "g_variant_get_child_value", _P, _P, _N)
+        self.lookup = _bind(lib, "g_variant_lookup_value", _P, _P, _S, _S)
+        self.uint = _bind(lib, "g_variant_get_uint32", ct.c_uint32, _P)
+        self.uint64 = _bind(lib, "g_variant_get_uint64", _U64, _P)
+        self.release = _bind(lib, "g_variant_unref", None, _P)
+
+    def wait(self, begin, finish, *args):
+        result = []
+
+        @_Ready
+        def ready(source, response, _):
+            result.append(finish(source, response, None))
+
+        begin(*args, ready, None)
+        while not result:
+            self.iterate(None, 1)
+        return result[0]
+
+    def check_active(self, session):
+        # Process queued Closed notifications before accepting any pixels.
+        for _ in range(64):
+            if not self.iterate(None, 0):
+                if self.state(session) == _ACTIVE:
+                    return
+                break
+        raise _Failure(24)
+
+    def selected(self, session):
+        with ExitStack() as refs:
+            def own(value):
+                if not value:
+                    raise _Failure(23)
+                refs.callback(self.release, value)
+                return value
+
+            streams = own(self.streams(session))
+            if self.kind(streams) != b"a(ua{sv})" or self.count(streams) != 1:
+                raise _Failure(23)
+            row = own(self.child(streams, 0))
+            props = own(self.child(row, 1))
+            source = own(self.lookup(props, b"source_type", b"u"))
+            if self.uint(source) != _WINDOW:
+                raise _Failure(23)
+            # Only monitors have a compositor position. Reject contradictions.
+            position = self.lookup(props, b"position", None)
+            if position:
+                own(position)
+                raise _Failure(23)
+            node = self.uint(own(self.child(row, 0)))
+            serial = self.lookup(props, b"pipewire-serial", None)
+            if serial:
+                own(serial)
+                if self.kind(serial) != b"t":
+                    raise _Failure(23)
+                serial = self.uint64(serial)
+            return node, serial
+
+
+def _pipeline(fd, node, serial):
+    if type(fd) is not int or not 3 <= fd <= 0x7FFFFFFF:
+        raise _Failure(25)
+    if type(node) is not int or not 0 < node < 0x7FFFFFFF:
+        raise _Failure(23)
+    # Older ScreenCast portals supply only a node ID. This connection exposes
+    # only the selected stream, is opened once and is never reconnected.
+    if serial is None:
+        target = f"path={node}"
+    elif type(serial) is int and 0 < serial < 2**64:
+        target = f"target-object={serial}"
+    else:
+        raise _Failure(23)
+    return (f"pipewiresrc fd={fd} {target} num-buffers=1 ! "
+            f"video/x-raw,width=(int)[1,{_MAX_EDGE}],height=(int)[1,{_MAX_EDGE}] ! "
+            "videoconvert ! video/x-raw,format=RGB ! pngenc snapshot=true ! "
+            "appsink name=frame max-buffers=1 sync=false wait-on-eos=false").encode("ascii")
+
+
+class _Media:
+    def __init__(self):
+        lib = ct.CDLL("libgstapp-1.0.so.0")
+        init = _bind(lib, "gst_init_check", _I, _P, _P, _P)
+        find = _bind(lib, "gst_element_factory_find", _P, _S)
+        self.parse = _bind(lib, "gst_parse_launch", _P, _S, ct.POINTER(_P))
+        self.free_error = _bind(lib, "g_error_free", None, _P)
+        self.sink = _bind(lib, "gst_bin_get_by_name", _P, _P, _S)
+        self.state = _bind(lib, "gst_element_set_state", _I, _P, _I)
+        self.pull = _bind(lib, "gst_app_sink_try_pull_sample", _P, _P, _U64)
+        self.buffer = _bind(lib, "gst_sample_get_buffer", _P, _P)
+        self.size = _bind(lib, "gst_buffer_get_size", _N, _P)
+        self.extract = _bind(lib, "gst_buffer_extract", _N, _P, _N, _P, _N)
+        self.unref = _bind(lib, "gst_object_unref", None, _P)
+        self.release = _bind(lib, "gst_mini_object_unref", None, _P)
+        if not init(None, None, None):
+            raise _Failure(20)
+        for plugin in (b"pipewiresrc", b"videoconvert", b"capsfilter", b"pngenc", b"appsink"):
+            factory = find(plugin)
+            if not factory:
+                raise _Failure(20)
+            self.unref(factory)
+
+    def frame(self, description):
+        with ExitStack() as stack:
+            error = _P()
+            pipeline = self.parse(description, ct.byref(error))
+            if pipeline:
+                stack.callback(self.unref, pipeline)
+            # A partial pipeline can exist even if the fd or target was rejected.
+            if error:
+                self.free_error(error)
+                raise _Failure(25)
+            if not pipeline:
+                raise _Failure(25)
+            sink = self.sink(pipeline, b"frame")
+            if not sink:
+                raise _Failure(25)
+            stack.callback(self.unref, sink)
+            stack.callback(self.state, pipeline, 1)  # GST_STATE_NULL
+            if not self.state(pipeline, 4):  # GST_STATE_PLAYING
+                raise _Failure(25)
+            sample = self.pull(sink, 5_000_000_000)
+            if not sample:
+                raise _Failure(26)
+            stack.callback(self.release, sample)
+            buffer = self.buffer(sample)
+            size = self.size(buffer) if buffer else 0
+            if not 0 < size <= _MAX_BYTES:
+                raise _Failure(26)
+            data = ct.create_string_buffer(size)
+            if self.extract(buffer, 0, data, size) != size or not _valid_png(data.raw):
+                raise _Failure(26)
+            return data.raw
+
+
+def _capture():
+    try:
+        portal, media = _Portal(), _Media()
+    except (AttributeError, OSError):
+        raise _Failure(20) from None
+    with ExitStack() as stack:
+        handle = portal.new(None)
+        if not handle:
+            raise _Failure(21)
+        stack.callback(portal.unref, handle)
+        # WINDOW, no MULTIPLE, cursor hidden, no persistence or restore token.
+        session = portal.wait(portal.create, portal.created, handle, _WINDOW, 0, 1, 0, None, None)
+        if not session:
+            raise _Failure(21)
+        stack.callback(portal.unref, session)
+        stack.callback(portal.close, session)
+        if not portal.wait(portal.start, portal.started, session, None, None):
+            raise _Failure(22)
+        portal.check_active(session)
+        node, serial = portal.selected(session)
+        fd = portal.remote(session)
+        if fd < 0:
+            raise _Failure(25)
+        stack.callback(os.close, fd)
+        frame = media.frame(_pipeline(fd, node, serial))
+        portal.check_active(session)
+        return frame
+
+
+def _worker():
+    if not _wayland():
+        return 21
+    # Isolate binary output from any native diagnostics. The parent has
+    # redirected stderr to /dev/null. No image files or persisted tokens.
+    with os.fdopen(os.dup(1), "wb") as output:
+        os.dup2(2, 1)
+        try:
+            output.write(_capture())
+        except _Failure as exc:
+            return exc.args[0]
+        return 0
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--one-window"]:
+    raise SystemExit(_worker())

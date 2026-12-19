@@ -15,6 +15,13 @@
 * Keep the agent cursor anchored at the click point when pointer size or display scale changes. Follow Reduce Motion during a flight.
 * Update the Parakeet installer to an available upstream revision. The four model file hashes are unchanged.
 
+### Windows and Linux source preview
+
+* Add a [setup guide](Portable/README.md), a desktop window and a command line for Python 3.12. Check the desktop with `--doctor` and preview supported local actions with `--plan`.
+* Add local launch and keyboard actions on Windows and X11. Wayland has reduced control. Guide mode explains the plan without executing it.
+* Add optional local speech, local drawings and planner choices for Ollama, Codex or the OpenAI API. Visual input is opt-in.
+* Package the Python sources with the mascot, tests and license files. The preview has no native installers or background Chess agent. The existing Mac DMG is unchanged.
+
 ### Previous development changes · 18 December 2026
 
 The following changes are in development. The Preview 3 download below is unchanged.

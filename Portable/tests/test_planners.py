@@ -1,0 +1,498 @@
+"""Planner protocols over in-memory HTTP and JSON-lines fixtures only."""
+
+import base64
+import http.client
+import json
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    from cloudy_portable import planners
+    from cloudy_portable.engine import Engine
+    from cloudy_portable.commands import Action, decode_action
+
+
+GOAL = 'Explain “café”\nwithout changing the document.'
+REPLY = '{"action":"done","value":"Ready"}'
+FRAME = b"\xff\xd8fixture\xff\xd9"
+ENCODED = base64.b64encode(FRAME).decode("ascii")
+HISTORY = tuple(f"Step {n}" for n in range(16))
+
+
+def connection(payload, *, status=200):
+    conn = Mock(spec_set=["request", "getresponse", "close"])
+    response = conn.getresponse.return_value
+    response.status = status
+    response.read.return_value = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    return conn
+
+
+class OfflineCase(unittest.TestCase):
+    def replace(self, owner, field, **kwargs):
+        change = patch.object(owner, field, **kwargs)
+        mock = change.start()
+        self.addCleanup(change.stop)
+        return mock
+
+    def setUp(self):
+        self.cancel = threading.Event()
+        self.env = {"PATH": "/fixture/bin", "HOME": "/fixture/home", "OPENAI_API_KEY": "fixture-only"}
+        self.replace(planners, "os", new=SimpleNamespace(environ=self.env))
+        self.http = self.replace(http.client, "HTTPConnection")
+        self.https = self.replace(http.client, "HTTPSConnection")
+        self.which = self.replace(planners.shutil, "which", return_value=None)
+        self.process = self.replace(subprocess, "Popen")
+        self.folder = self.replace(planners.tempfile, "TemporaryDirectory")
+        self.folder.return_value.name = "/fixture/empty"
+        self.thread = self.replace(threading, "Thread")
+
+    def question(self, raw, *, image=False, app="chrome"):
+        self.assertEqual(json.loads(raw), {
+            "platform": sys.platform, "goal": GOAL, "app": app,
+            "sent": list(HISTORY[-12:]), "current_image": image,
+        })
+
+
+class ConfigurationTests(OfflineCase):
+    def test_native_and_provider_selection_do_not_touch_transports(self):
+        self.assertIsNone(planners.planner_for("native"))
+        for name, model in (("ollama", "local:7b"), ("openai", "x" * 160), ("codex", ""),
+                            ("codex", "selected-model")):
+            planner = planners.planner_for(name, model)
+            self.assertEqual((planner.provider, planner.model), (name, model))
+            planner.close()
+        for name, model in (("other", "model"), ("ollama", ""), ("openai", " "),
+                            ("openai", "x" * 161), ("codex", "with spaces"),
+                            ("ollama", "two\nlines"), ("codex", "model\0")):
+            with self.subTest(name=name, model=model), self.assertRaises(ValueError):
+                planners.planner_for(name, model)
+        self.which.assert_not_called()
+        self.process.assert_not_called()
+        self.http.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_cancel_before_next_does_not_even_discover_a_model(self):
+        self.cancel.set()
+        for provider in ("codex", "openai", "ollama"):
+            with self.subTest(provider=provider), self.assertRaises(RuntimeError):
+                planners.planner_for(provider, "fixture").next(GOAL, "", (), FRAME, self.cancel)
+        self.which.assert_not_called()
+        self.process.assert_not_called()
+        self.http.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_cli_resolution_uses_resolved_file_outside_working_directory(self):
+        self.assertIsNone(planners.command_path())
+        self.which.return_value = "fixture"
+        paths = self.replace(planners, "Path")
+        path = paths.return_value.resolve.return_value
+        for platform, suffix, regular, cwd, allowed in (
+            ("linux", "", True, False, True), ("linux", "", False, False, False),
+            ("linux", "", True, True, False), ("win32", ".cmd", True, False, False),
+            ("win32", ".EXE", True, False, True), ("win32", ".exe", True, True, False),
+        ):
+            with self.subTest(platform=platform, suffix=suffix, cwd=cwd), patch.object(sys, "platform", platform):
+                path.is_file.return_value = regular
+                path.parent = paths.cwd.return_value if cwd else "elsewhere"
+                path.suffix = suffix
+                self.assertEqual(planners.command_path(), str(path) if allowed else None)
+                self.which.assert_called_with("codex.exe" if platform == "win32" else "codex")
+
+    def test_missing_cli_and_missing_key_do_not_fall_through_to_a_different_provider(self):
+        self.env.clear()
+        for provider in ("codex", "openai", "unknown"):
+            with self.subTest(provider=provider), self.assertRaises(RuntimeError):
+                planners.Planner(provider, "fixture").next(GOAL, "", (), None, self.cancel)
+        self.http.assert_not_called()
+        self.https.assert_not_called()
+        self.process.assert_not_called()
+
+
+class TransportTests(OfflineCase):
+    def test_response_at_the_size_boundary_and_authorization(self):
+        conn = connection(b'{"ok":true}'.ljust(1_048_576))
+        self.assertEqual(planners._json(conn, "POST", "/test", {"q": "Ω"}, "fixture"), {"ok": True})
+        method, path, body, headers = conn.request.call_args.args
+        self.assertEqual((method, path, json.loads(body)), ("POST", "/test", {"q": "Ω"}))
+        self.assertEqual(headers, {"Content-Type": "application/json", "Authorization": "Bearer fixture"})
+        conn.getresponse.return_value.read.assert_called_once_with(1_048_577)
+        conn.close.assert_called_once()
+
+    def test_invalid_responses_close_once_without_following_redirects_or_retrying(self):
+        for status, raw, error in (
+            (302, b"redirect", RuntimeError), (401, b"private", RuntimeError),
+            (500, b"private", RuntimeError), (200, b"{}", None),
+            (200, b"[]", ValueError), (200, b"null", ValueError), (200, b"{", ValueError),
+            (200, b"\xff", RuntimeError), (200, b"{}" + b" " * 1_048_575, RuntimeError),
+        ):
+            with self.subTest(status=status, length=len(raw)):
+                conn = connection(raw, status=status)
+                if error:
+                    with self.assertRaises(error) as raised:
+                        planners._json(conn, "GET", "/test")
+                    self.assertNotIn("private", str(raised.exception))
+                else:
+                    self.assertEqual(planners._json(conn, "GET", "/test"), {})
+                if status != 200:
+                    conn.getresponse.return_value.read.assert_not_called()
+                conn.request.assert_called_once_with("GET", "/test", None, {"Content-Type": "application/json"})
+                conn.close.assert_called_once()
+
+    def test_transport_errors_close_the_connection_at_each_stage(self):
+        for phase, error, expected in (("request", TimeoutError(), TimeoutError),
+                                       ("getresponse", http.client.BadStatusLine("private"), RuntimeError),
+                                       ("read", http.client.IncompleteRead(b"private"), RuntimeError)):
+            with self.subTest(phase=phase):
+                conn = connection({})
+                owner = conn.getresponse.return_value if phase == "read" else conn
+                getattr(owner, phase).side_effect = error
+                with self.assertRaises(expected) as raised:
+                    planners._json(conn, "GET", "/test")
+                self.assertNotIn("private", str(raised.exception))
+                conn.close.assert_called_once()
+
+
+class EngineProviderTests(OfflineCase):
+    def test_configured_provider_never_sees_a_local_request(self):
+        desktop = Mock()
+        desktop.active.return_value = "chrome"
+        desktop.launch_only.return_value = False
+        grab = Mock(side_effect=AssertionError("Local commands must not capture"))
+        for name in ("ollama", "openai", "codex"):
+            with self.subTest(name=name):
+                desktop.reset_mock()
+                client = planners.planner_for(name, "fixture")
+                task = Engine(desktop, visual=True, grab=grab, planner=client, settle=0)
+                result = task.run("open a new tab", self.cancel)
+                self.assertEqual((result.outcome, result.actions, result.calls, result.captures),
+                                 ("sent", 1, 0, 0))
+                desktop.shortcut.assert_called_once_with("new_tab", expected="chrome")
+                client.close()
+        self.http.assert_not_called()
+        self.https.assert_not_called()
+        self.which.assert_not_called()
+        self.process.assert_not_called()
+
+    def test_cancel_while_http_reply_is_in_flight_discards_the_click(self):
+        response = connection({})
+        click = '{"action":"click","x":10,"y":20}'
+
+        def finish_read(limit):
+            self.cancel.set()
+            return json.dumps({"status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": click}]}
+            ]}).encode()
+
+        response.getresponse.return_value.read.side_effect = finish_read
+        self.https.return_value = response
+        desktop = Mock()
+        desktop.launch_only.return_value = False
+        desktop.active.return_value = "chrome"
+        desktop.identity.return_value = (10, 11)
+        desktop.bounds.return_value = (0, 0, 320, 200)
+        task = Engine(desktop, visual=True, grab=lambda surface: FRAME,
+                      planner=planners.planner_for("openai", "fixture"), settle=0)
+        result = task.run(GOAL, self.cancel)
+        self.assertEqual((result.outcome, result.actions, result.calls, result.captures),
+                         ("stopped", 0, 1, 1))
+        desktop.click.assert_not_called()
+        response.close.assert_called_once()
+        self.https.assert_called_once()
+
+
+class ProviderTests(OfflineCase):
+    def test_loopback_discovery_filters_cloud_remote_and_malformed_entries(self):
+        tags = connection({"models": [
+            {"name": "local:7b"}, {"name": "CLOUD:latest"}, {"name": "remote", "remote_host": "host"},
+            None, 4, {"name": 7}, {}, {"name": "vision:latest"},
+        ]})
+        self.http.return_value = tags
+        self.assertEqual(planners.installed_models(), ["local:7b", "vision:latest"])
+        self.http.assert_called_once_with("127.0.0.1", 11434, timeout=2)
+        tags.request.assert_called_once_with("GET", "/api/tags", None, {"Content-Type": "application/json"})
+        tags.close.assert_called_once()
+        self.https.assert_not_called()
+
+    def test_missing_model_never_starts_a_pull_or_sends_the_goal(self):
+        tags = connection({"models": [{"name": "other:7b"}]})
+        self.http.return_value = tags
+        with self.assertRaises(RuntimeError):
+            planners.planner_for("ollama", "local:7b").next(GOAL, "chrome", HISTORY, FRAME, self.cancel)
+        self.http.assert_called_once()
+        tags.request.assert_called_once_with("GET", "/api/tags", None, {"Content-Type": "application/json"})
+        self.https.assert_not_called()
+
+    def test_ollama_rechecks_installed_model_and_attaches_only_the_current_frame(self):
+        planner = planners.planner_for("ollama", "local:7b")
+        for image in (FRAME, None):
+            with self.subTest(visual=bool(image)):
+                tags = connection({"models": [{"name": "local:7b"}]})
+                chat = connection({"done": True, "message": {"content": REPLY}})
+                self.http.reset_mock()
+                self.http.side_effect = [tags, chat]
+                result = planner.next(GOAL, "chrome", HISTORY, image, self.cancel)
+                self.assertEqual(decode_action(result, bool(image)), Action("done", "Ready"))
+                self.assertEqual(self.http.call_args_list, [call("127.0.0.1", 11434, timeout=2),
+                                                            call("127.0.0.1", 11434, timeout=30)])
+                method, path, raw, headers = chat.request.call_args.args
+                self.assertEqual((method, path), ("POST", "/api/chat"))
+                self.assertNotIn("Authorization", headers)
+                body = json.loads(raw)
+                self.assertEqual((body["model"], body["format"], body["stream"]), ("local:7b", "json", False))
+                self.assertEqual(body["options"]["temperature"], 0)
+                system, user = body["messages"]
+                self.assertEqual(system, {"role": "system", "content": planners.PROMPT})
+                self.assertEqual(user["role"], "user")
+                self.question(user["content"], image=bool(image))
+                if image:
+                    self.assertEqual(user["images"], [ENCODED])
+                else:
+                    self.assertNotIn("images", user)
+                tags.close.assert_called_once()
+                chat.close.assert_called_once()
+        self.https.assert_not_called()
+
+    def test_openai_text_and_image_requests_and_output_parts(self):
+        planner = planners.planner_for("openai", "fixture-model")
+        for image in (FRAME, None):
+            with self.subTest(visual=bool(image)):
+                response = connection({"status": "completed", "output": [
+                    {"type": "reasoning", "content": []},
+                    {"type": "message", "content": [{"type": "output_text", "text": REPLY[:10]},
+                                                    {"type": "output_text", "text": REPLY[10:]}]},
+                ]})
+                self.https.reset_mock()
+                self.https.return_value = response
+                self.assertEqual(planner.next(GOAL, "", HISTORY, image, self.cancel), REPLY)
+                self.https.assert_called_once_with("api.openai.com", timeout=30)
+                method, path, raw, headers = response.request.call_args.args
+                self.assertEqual((method, path), ("POST", "/v1/responses"))
+                self.assertEqual(headers["Authorization"], "Bearer fixture-only")
+                self.assertNotIn(b"fixture-only", raw)
+                body = json.loads(raw)
+                self.assertEqual(body["model"], "fixture-model")
+                self.assertIs(body["store"], False)
+                self.assertEqual(body["instructions"], planners.PROMPT)
+                self.assertEqual(body["text"], {"format": {"type": "json_object"}})
+                user, = body["input"]
+                self.assertEqual(user["role"], "user")
+                first, *attachments = user["content"]
+                self.assertEqual(first["type"], "input_text")
+                self.question(first["text"], image=bool(image), app="unknown")
+                self.assertEqual(attachments, [{"type": "input_image",
+                                                "image_url": "data:image/jpeg;base64," + ENCODED}] if image else [])
+                response.close.assert_called_once()
+        self.http.assert_not_called()
+
+    def test_incomplete_malformed_and_empty_results_cannot_become_actions(self):
+        for provider, payload in (
+            ("ollama", {"done": 1, "message": {"content": REPLY}}),
+            ("ollama", {"done": True}), ("ollama", {"done": True, "message": {"content": None}}),
+            ("openai", {"status": "incomplete", "output": []}), ("openai", {"status": "completed"}),
+            ("openai", {"status": "completed", "output": [{"type": "message", "content": None}]}),
+            ("openai", {"status": "completed", "output": [{"type": "reasoning"}]}),
+            ("openai", {"status": "completed", "output": [{"type": "message", "content": [
+                {"type": "output_text", "text": REPLY}, {"type": "output_text", "text": REPLY}]}]}),
+        ):
+            with self.subTest(provider=provider, payload=payload):
+                response = connection(payload)
+                if provider == "ollama":
+                    self.http.side_effect = [connection({"models": [{"name": "local"}]}), response]
+                else:
+                    self.https.return_value = response
+                planner = planners.planner_for(provider, "local")
+                with self.assertRaises((ValueError, RuntimeError)):
+                    decode_action(planner.next(GOAL, "", (), None, self.cancel), False)
+                response.close.assert_called_once()
+
+    def test_codex_is_lazy_reuses_the_bridge_and_closes_once(self):
+        factory = self.replace(planners, "CodexBridge")
+        factory.return_value.propose.return_value = REPLY
+        client = planners.planner_for("codex")
+        factory.assert_not_called()
+        for image in (None, FRAME):
+            self.assertEqual(client.next(GOAL, "chrome", HISTORY, image, self.cancel), REPLY)
+            model, question, data, event = factory.return_value.propose.call_args.args
+            self.assertEqual(model, "")
+            self.assertIs(event, self.cancel)
+            self.assertEqual(data, ENCODED if image else None)
+            self.question(question, image=bool(image))
+        factory.assert_called_once_with()
+        client.close()
+        client.close()
+        factory.return_value.close.assert_called_once()
+        self.http.assert_not_called()
+        self.https.assert_not_called()
+
+
+def started(thread="t"):
+    return {"thread": {"id": thread, "ephemeral": True}, "modelProvider": "openai",
+            "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
+
+
+def start_events(thread="t", turn="u", *, first=True):
+    offset = 2 if first else 5
+    initialize = [{"id": 1, "result": {}}] if first else []
+    return initialize + [
+        {"id": offset, "result": {"account": {"type": "chatgpt"}}},
+        {"id": offset + 1, "result": started(thread)},
+        {"id": offset + 2, "result": {"turn": {"id": turn}}},
+    ]
+
+
+def item(kind="agentMessage", *, text=REPLY, phase="final_answer", thread="t", turn="u"):
+    return {"method": "item/completed", "params": {
+        "threadId": thread, "turnId": turn, "item": {"type": kind, "text": text, "phase": phase}}}
+
+
+def completed(status="completed", *, thread="t", turn="u"):
+    return {"method": "turn/completed", "params": {
+        "threadId": thread, "turn": {"id": turn, "status": status}}}
+
+
+class CodexBridgeTests(OfflineCase):
+    def setUp(self):
+        super().setUp()
+        self.replace(planners, "command_path", return_value="/fixture/bin/codex")
+        self.bridge = planners.CodexBridge()
+        self.proc = self.process.return_value
+
+    def feed(self, *messages):
+        # Run the reader synchronously over finite input, including EOF.
+        self.proc.stdout.readline.side_effect = [json.dumps(m).encode() + b"\n" for m in messages] + [b""]
+        self.bridge._reader()
+
+    def sent(self):
+        return [json.loads(c.args[0]) for c in self.proc.stdin.write.call_args_list]
+
+    def test_process_is_isolated_and_never_inherits_provider_credentials(self):
+        self.process.assert_called_once()
+        args, = self.process.call_args.args
+        kwargs = self.process.call_args.kwargs
+        self.assertEqual(args[:4], ["/fixture/bin/codex", "app-server", "--listen", "stdio://"])
+        self.assertTrue(all(flag == "-c" for flag in args[4::2]))
+        for option in ('history.persistence="none"', 'web_search="disabled"', "mcp_servers={}",
+                       "project_doc_max_bytes=0", "include_environment_context=false",
+                       "features.shell_tool=false", "features.computer_use=false", "features.plugins=false"):
+            self.assertIn(option, args[5::2])
+        self.assertEqual(kwargs["cwd"], "/fixture/empty")
+        self.assertEqual(kwargs["env"], {"HOME": "/fixture/home", "PATH": "/fixture/bin"})
+        self.assertFalse(kwargs["shell"])
+        self.assertEqual((kwargs["stdin"], kwargs["stdout"], kwargs["stderr"]),
+                         (subprocess.PIPE, subprocess.PIPE, subprocess.DEVNULL))
+        self.thread.return_value.start.assert_called_once_with()
+
+    def test_one_handshake_but_fresh_ephemeral_thread_and_account_check_per_step(self):
+        self.feed(*start_events(), item("userMessage"), item("reasoning"),
+                  item(text="ignore", phase="commentary"), item(thread="other"), item(turn="old"),
+                  completed(turn="old"), item(), completed(),
+                  *start_events("t2", "u2", first=False), item(thread="t2", turn="u2", phase=None),
+                  completed(thread="t2", turn="u2"))
+        self.assertEqual(self.bridge.propose("fixture", "one", ENCODED, self.cancel), REPLY)
+        self.assertEqual(self.bridge.propose("", "two", None, self.cancel), REPLY)
+        frames = self.sent()
+        self.assertEqual([f["method"] for f in frames], [
+            "initialize", "initialized", "account/read", "thread/start", "turn/start",
+            "account/read", "thread/start", "turn/start"])
+        self.assertEqual([f.get("id") for f in frames], [1, None, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(self.proc.stdin.flush.call_count, len(frames))
+        for index in (2, 5):
+            self.assertEqual(frames[index]["params"], {"refreshToken": False})
+            params = frames[index + 1]["params"]
+            self.assertIs(params["ephemeral"], True)
+            self.assertEqual(params["sandbox"], "read-only")
+            self.assertEqual(params["approvalPolicy"], "never")
+            self.assertEqual(params["modelProvider"], "openai")
+            self.assertEqual(params["baseInstructions"], planners.PROMPT)
+            self.assertEqual((params["dynamicTools"], params["environments"]), ([], []))
+            turn = frames[index + 2]["params"]
+            self.assertEqual(turn["approvalPolicy"], "never")
+            self.assertEqual(turn["sandboxPolicy"], {"type": "readOnly", "networkAccess": False})
+            self.assertEqual(turn["environments"], [])
+        self.assertEqual(frames[3]["params"]["model"], "fixture")
+        self.assertNotIn("model", frames[6]["params"])
+        self.assertEqual(frames[4]["params"]["threadId"], "t")
+        self.assertEqual(frames[4]["params"]["input"], [
+            {"type": "text", "text": "one"}, {"type": "image", "url": "data:image/jpeg;base64," + ENCODED}])
+        self.assertEqual(frames[7]["params"]["threadId"], "t2")
+        self.assertEqual(frames[7]["params"]["input"], [{"type": "text", "text": "two"}])
+
+    def test_wrong_account_or_weakened_thread_settings_stop_before_turn(self):
+        for override in (None, {"thread": {"id": "", "ephemeral": True}},
+                         {"thread": {"id": "t", "ephemeral": False}},
+                         {"modelProvider": "different"}, {"approvalPolicy": "on-request"},
+                         {"sandbox": {"type": "workspaceWrite"}},
+                         {"sandbox": {"type": "readOnly", "networkAccess": True}}):
+            with self.subTest(override=override):
+                self.proc.reset_mock()
+                self.bridge = planners.CodexBridge()
+                events = start_events()[:3]
+                if override is None:
+                    events[1]["result"]["account"]["type"] = "other"
+                else:
+                    events[2]["result"].update(override)
+                self.feed(*events)
+                with self.assertRaises(RuntimeError):
+                    self.bridge.propose("", "never send this", ENCODED, self.cancel)
+                self.assertNotIn("turn/start", [f["method"] for f in self.sent()])
+                self.assertNotIn("never send this", str(self.sent()))
+                self.assertNotIn(ENCODED, str(self.sent()))
+
+    def test_completion_requires_exactly_one_final_message_and_no_side_effects(self):
+        for events in ((completed(),), (item(), item(), completed()), (item(text=""), completed()),
+                       (item(), completed("failed")), (item("commandExecution"), completed()),
+                       ({"method": "account/updated", "params": {"authMode": "other"}},),
+                       ({"method": "requestApproval", "id": 45},), ({"error": "private"},),
+                       ({"method": "turn/completed", "params": {"threadId": "t"}},), ([],)):
+            with self.subTest(events=events):
+                self.proc.reset_mock()
+                self.bridge = planners.CodexBridge()
+                self.feed(*start_events(), *events)
+                with self.assertRaises((ValueError, RuntimeError)) as raised:
+                    self.bridge.propose("", GOAL, None, self.cancel)
+                self.assertNotIn("private", str(raised.exception))
+                self.assertEqual([f["method"] for f in self.sent()].count("turn/start"), 1)
+
+    def test_reader_stops_on_invalid_oversize_or_full_queue(self):
+        for raw in (b"{", b"x" * 1_048_577, b"{}", b""):
+            with self.subTest(size=len(raw)):
+                self.bridge = planners.CodexBridge()
+                self.bridge.events = queue.Queue(maxsize=1)
+                if raw == b"{}":
+                    self.bridge.events.put_nowait("already full")
+                self.proc.stdout.readline.reset_mock()
+                self.proc.stdout.readline.side_effect = [raw]
+                self.bridge._reader()
+                self.assertTrue(self.bridge.failed.is_set())
+                self.proc.stdout.readline.assert_called_once_with(1_048_577)
+                self.assertEqual(self.bridge.events.qsize(), int(raw == b"{}"))
+
+    def test_cancellation_and_deadline_win_over_queued_events(self):
+        self.bridge.cancel = self.cancel
+        self.bridge.events.put_nowait(item())
+        self.bridge.deadline = 0
+        with self.assertRaises(RuntimeError):
+            self.bridge._event()
+        self.bridge.deadline = float("inf")
+        self.cancel.set()
+        with self.assertRaises(RuntimeError):
+            self.bridge._event()
+        self.assertEqual(self.bridge.events.qsize(), 1)
+        self.proc.stdin.write.assert_not_called()
+
+    def test_close_releases_pipes_and_folder_even_if_termination_times_out(self):
+        self.proc.wait.side_effect = [subprocess.TimeoutExpired("fixture", 1), 0]
+        self.bridge.close()
+        self.assertTrue(self.bridge.closed.is_set())
+        self.proc.terminate.assert_called_once()
+        self.proc.kill.assert_called_once()
+        self.assertEqual(self.proc.wait.call_args_list, [call(timeout=1), call(timeout=2)])
+        self.proc.stdin.close.assert_called_once()
+        self.proc.stdout.close.assert_called_once()
+        self.folder.return_value.cleanup.assert_called_once()

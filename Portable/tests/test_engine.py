@@ -1,0 +1,522 @@
+"""Offline command, dispatch and capture tests. All desktop effects are mocks."""
+
+import json
+from pathlib import Path
+import sys
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+# Also works with isolated unittest discovery from outside Portable.
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    from cloudy_portable import engine
+    from cloudy_portable.commands import Action, decode_action, local_plan, request_shape
+
+
+def reply(kind, value):
+    return json.dumps({"action": kind, "value": value})
+
+
+GOAL = "Help me work through this task."
+CLICK = '{"action":"click","x":250,"y":750}'
+DONE = reply("done", "Finished")
+
+
+class LocalGrammarTests(unittest.TestCase):
+    def test_exact_requests_with_address_aliases_and_punctuation(self):
+        for text, action in (
+            ("Hey, Cloudy, could you please open the file explorer app for me?", Action("launch", "files")),
+            ("OKAY, launch Mozilla Firefox, thanks!", Action("launch", "firefox")),
+            ("Start the webcam", Action("launch", "camera")),
+            ("in Google Chrome, open another tab", Action("key", "new_tab", "chrome")),
+            ("go to the previous tab in Microsoft Edge", Action("key", "previous_tab", "edge")),
+            ("In Firefox focus the address bar", Action("key", "location", "firefox")),
+            ("Open a tab in web browser", Action("key", "new_tab", "browser")),
+            ("Press  Backspace.", Action("key", "backspace")),
+            ("draw an arrow on screen", Action("draw", "arrow")),
+            ("clear the drawing", Action("draw", "clear")),
+            ("Open terminal", Action("launch", "terminal")),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(local_plan(text), (action,))
+                self.assertEqual(request_shape(text), "native")
+
+    def test_one_unknown_clause_rejects_the_entire_chain(self):
+        for text in (
+            'He said "open a new tab"', '"open Chrome"', "don't open Chrome",
+            "open two tabs", "close the next tab in Notes", "new tab in Firefox in Chrome",
+            "open Chrome then tell me why", "save or undo", "stop then copy",
+            "open terminal and press enter", "copy then launch terminal",
+            "paste\nthen save", "open chrome --profile", "draw a square", "type   ",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(local_plan(text))
+                self.assertEqual(request_shape(text), "planner")
+
+    def test_chains_preserve_order_and_enforce_the_clause_limit(self):
+        text = "launch Chrome, and then open a tab, then scroll up and draw a circle then clear drawings"
+        self.assertEqual(local_plan(text), (
+            Action("launch", "chrome"), Action("key", "new_tab"), Action("scroll", "4"),
+            Action("draw", "circle"), Action("draw", "clear")))
+        eight = " then ".join(["undo"] * 8)
+        self.assertEqual(local_plan(eight), (Action("key", "undo"),) * 8)
+        self.assertIsNone(local_plan(eight + " then undo"))
+
+    def test_literal_type_keeps_case_spaces_punctuation_and_command_words(self):
+        for literal in ('  “Hello” and then Press Enter!  ', "cancel task", "Café ☕ for me, thanks!",
+                        "a" * 507):
+            self.assertEqual(local_plan("TyPe " + literal), (Action("type", literal),))
+        self.assertIsNone(local_plan("type one\ntwo"))
+        self.assertIsNone(local_plan("type " + "a" * 508))
+
+    def test_request_limits_precede_routing(self):
+        self.assertEqual(request_shape("x" * 4096), "planner")
+        for text in ("", " \t\n", "type one\0two", "x" * 4097):
+            with self.subTest(size=len(text)), self.assertRaises(ValueError):
+                request_shape(text)
+
+
+class PlannerActionTests(unittest.TestCase):
+    def test_valid_actions_preserve_text_and_restrict_scroll_units(self):
+        for kind, value in (("key", "new_tab"), ("key", "select_all"), ("launch", "editor"),
+                            ("draw", "clear"), ("done", "Ça marche"), ("ask", "Which one?"),
+                            ("type", "  Keep this!  "), ("type", "é" * 512),
+                            *(("scroll", n) for n in ("-4", "-1", "1", "4"))):
+            with self.subTest(kind=kind, value=value):
+                self.assertEqual(decode_action(reply(kind, value), False), Action(kind, value))
+
+    def test_only_one_bounded_json_object_and_no_duplicate_fields(self):
+        valid = reply("key", "undo")
+        self.assertEqual(decode_action(valid.ljust(8192), False), Action("key", "undo"))
+        for raw in (None, b"{}", "", "not JSON", "null", "[]", "true", "{}", valid + valid,
+                    valid.ljust(8193), "[" * 2000 + "]" * 2000,
+                    '{"action":"key","action":"key","value":"undo"}',
+                    r'{"action":"key","value":"copy","\u0076alue":"undo"}',
+                    '{"action":"key","value":"undo","target":"chrome"}',
+                    '{"action":"key","value":["undo"]}', '{"action":"key"}'):
+            with self.subTest(sample=str(raw)[:60]), self.assertRaises(ValueError):
+                decode_action(raw, True)
+
+    def test_planner_cannot_inherit_local_only_commands_or_supply_paths(self):
+        for kind, values in {
+            "launch": ("terminal", "Google Chrome", "/bin/app", "chrome --arg", "missing"),
+            "key": ("copy", "paste", "delete", "backspace", "close_tab", "ctrl+t", "NEW_TAB"),
+            "scroll": ("0", "+1", "-2", "100", 1, True),
+            "draw": ("text", "square"), "stop": ("",), "unknown": ("undo",),
+        }.items():
+            for value in values:
+                with self.subTest(kind=kind, value=value), self.assertRaises(ValueError):
+                    decode_action(reply(kind, value), True)
+
+    def test_text_fields_reject_controls_blanks_and_overlong_padding(self):
+        for kind in ("type", "ask", "done"):
+            for value in ("", "   ", "x\n", "\t", "a\0b", "a\u200bb", "a" * 513, "x" + " " * 512, None):
+                with self.subTest(kind=kind, value=value), self.assertRaises(ValueError):
+                    decode_action(reply(kind, value), True)
+
+    def test_click_needs_current_image_and_two_integer_coordinates(self):
+        with self.assertRaises(ValueError):
+            decode_action(CLICK, False)
+        for x, y in ((0, 1000), (1000, 0), (500, 501)):
+            raw = json.dumps(dict(action="click", x=x, y=y))
+            self.assertEqual(decode_action(raw, True), Action("click", x=x, y=y))
+        for delta in ({"x": True}, {"y": False}, {"x": -1}, {"y": 1001}, {"x": 1.0},
+                      {"y": "2"}, {"x": None}, {"value": "extra"}, {"action": "move"}):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                decode_action(json.dumps({"action": "click", "x": 2, "y": 3, **delta}), True)
+
+
+class VirtualStop(threading.Event):
+    """Advance virtual time on waits, including focus polling and settling."""
+
+    def __init__(self):
+        super().__init__()
+        self.now = 0.0
+        self.on_wait = None
+
+    def wait(self, timeout=0):
+        if timeout and not self.is_set():
+            self.now += timeout
+            if self.on_wait:
+                self.on_wait()
+        return self.is_set()
+
+
+class DispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.stop = VirtualStop()
+        clock = patch.object(engine, "time", SimpleNamespace(monotonic=lambda: self.stop.now))
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.desktop = Mock(spec_set=["launch_only", "active", "identity", "bounds", "launch",
+                                     "shortcut", "scroll", "type_text", "click"])
+        self.desktop.launch_only.return_value = False
+        self.desktop.active.return_value = "chrome"
+        self.desktop.identity.return_value = (11, 12)
+        self.desktop.bounds.return_value = (-240, 50, 201, 101)
+        self.planner = Mock(spec_set=["next"])
+        self.planner.next.side_effect = AssertionError("Unexpected planner call")
+        self.grab = Mock(return_value=b"fixture frame")
+        self.draw = Mock()
+        self.status = Mock()
+
+    def dispatch(self, goal=GOAL, **options):
+        args = dict(planner=self.planner, grab=self.grab, draw=self.draw, status=self.status)
+        return engine.Engine(self.desktop, **{**args, **options}).run(goal, self.stop)
+
+    def check_result(self, result, outcome, actions=0, calls=0, captures=0):
+        self.assertEqual((result.outcome, result.actions, result.calls, result.captures),
+                         (outcome, actions, calls, captures), result.text)
+
+    def effects(self):
+        return [c for c in self.desktop.method_calls
+                if c[0] in {"launch", "shortcut", "type_text", "scroll", "click"}]
+
+    def test_native_chain_bypasses_selected_visual_planner(self):
+        result = self.dispatch("Open a new tab then scroll down and draw a star then press escape",
+                               visual=True)
+        self.check_result(result, "sent", actions=4)
+        self.assertEqual(self.effects(), [call.shortcut("new_tab", expected="chrome"),
+                                          call.scroll(-4, expected="chrome"),
+                                          call.shortcut("escape", expected="chrome")])
+        self.draw.assert_called_once_with("star")
+        self.planner.next.assert_not_called()
+        self.grab.assert_not_called()
+        self.desktop.bounds.assert_not_called()
+        self.status.assert_called_once_with("On this computer")
+
+    def test_mixed_request_never_dispatches_the_recognized_prefix(self):
+        text = "open a new tab then explain the chart"
+        self.planner.next.side_effect = [reply("ask", "Which chart?")]
+        result = self.dispatch(text)
+        self.check_result(result, "ask", calls=1)
+        self.assertEqual(result.text, "Which chart?")
+        self.planner.next.assert_called_once_with(text, "chrome", (), None, self.stop)
+        self.assertEqual(self.effects(), [])
+
+    def test_no_planner_stop_invalid_and_native_guide_do_no_desktop_work(self):
+        for goal in ("Stop", "cancel", "stop everything", "Cloudy, cancel task!"):
+            self.check_result(self.dispatch(goal, visual=True, guide=True), "stopped")
+        for goal in (" ", "type x\0y", "x" * 4097):
+            self.check_result(self.dispatch(goal, visual=True), "failed")
+        self.check_result(self.dispatch(visual=True, planner=None), "ask")
+        guide = self.dispatch("open Chrome and new tab in Chrome", guide=True, visual=True)
+        self.check_result(guide, "guide")
+        self.assertIn("Open chrome", guide.text)
+        self.assertIn("Use new tab in chrome", guide.text)
+        literal = self.dispatch("type private fixture", guide=True)
+        self.assertNotIn("private fixture", literal.text)
+        self.assertEqual(self.desktop.method_calls, [])
+        self.grab.assert_not_called()
+        self.planner.next.assert_not_called()
+
+    def test_native_typing_preserves_literals_and_never_targets_a_browser(self):
+        literal = "  Undo and then Stop!  "
+        for app in ("notes", "editor", "chrome", "terminal", ""):
+            with self.subTest(app=app):
+                self.desktop.reset_mock()
+                self.desktop.active.return_value = app
+                result = self.dispatch("type " + literal)
+                if app in ("notes", "editor"):
+                    self.check_result(result, "sent", actions=1)
+                    self.desktop.type_text.assert_called_once_with(literal, expected=app)
+                else:
+                    self.check_result(result, "changed")
+                    self.assertEqual(self.effects(), [])
+                self.assertNotIn(literal, result.text)
+
+    def test_draw_is_local_and_missing_callback_is_a_sanitized_failure(self):
+        self.check_result(self.dispatch("clear annotations"), "sent", actions=1)
+        self.draw.assert_called_once_with("clear")
+        self.check_result(self.dispatch("draw an arrow", draw=None), "failed")
+        self.assertEqual(self.desktop.method_calls, [])
+
+    def test_new_tab_waits_for_the_named_or_default_browser(self):
+        for goal, launch, focused in (("Open a new tab in Chrome", "chrome", "chrome"),
+                                      ("Open a new tab", "browser", "edge"),
+                                      ("In Firefox, new tab", "firefox", "firefox")):
+            with self.subTest(goal=goal):
+                self.desktop.reset_mock()
+                self.desktop.active.return_value = "chess"
+                self.stop.on_wait = lambda: setattr(self.desktop.active, "return_value", focused)
+                self.check_result(self.dispatch(goal), "sent", actions=1)
+                self.assertEqual(self.effects(), [call.launch(launch),
+                                                  call.shortcut("new_tab", expected=focused)])
+
+    def test_launch_needs_focus_and_never_retries_the_launch(self):
+        self.desktop.active.return_value = "edge"
+        self.check_result(self.dispatch("launch Chrome then open a tab"), "changed")
+        self.assertEqual(self.effects(), [call.launch("chrome")])
+        self.assertGreaterEqual(self.stop.now, 4)
+
+    def test_relative_commands_never_launch_or_redirect(self):
+        for app, text in (("editor", "close tab"), ("chrome", "next tab in Firefox"),
+                          ("files", "focus the address bar"), ("", "paste"), ("terminal", "save")):
+            self.desktop.active.return_value = app
+            with self.subTest(text=text):
+                self.check_result(self.dispatch(text), "changed")
+                self.assertEqual(self.effects(), [])
+
+    def test_focus_change_between_native_actions_preserves_partial_count(self):
+        self.stop.on_wait = lambda: setattr(self.desktop.active, "return_value", "firefox")
+        self.check_result(self.dispatch("new tab then next tab"), "changed", actions=1)
+        self.assertEqual(self.effects(), [call.shortcut("new_tab", expected="chrome")])
+
+    def test_local_and_planner_limits_stop_before_the_next_effect(self):
+        for args in ({"max_steps": 0}, {"max_steps": 101}, {"seconds": 0}, {"seconds": 601}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                engine.Engine(self.desktop, **args)
+        self.check_result(self.dispatch("undo then redo", max_steps=1), "limit", actions=1)
+        self.planner.next.side_effect = [reply("scroll", "1")]
+        self.check_result(self.dispatch(max_steps=1), "limit", actions=1, calls=1)
+        self.assertEqual(self.effects(), [call.shortcut("undo", expected="chrome"),
+                                          call.scroll(1, expected="chrome")])
+
+    def test_text_planning_sends_only_descriptions_and_no_pixels(self):
+        self.desktop.active.return_value = "editor"
+        literal = "Private fixture Ω"
+        self.planner.next.side_effect = [reply("type", literal), reply("key", "undo"), DONE]
+        result = self.dispatch()
+        self.check_result(result, "answer", actions=2, calls=3)
+        self.assertEqual(result.text, "Finished")
+        self.assertEqual(self.effects(), [call.type_text(literal, expected="editor"),
+                                          call.shortcut("undo", expected="editor")])
+        typed = "Type the requested text in the editor"
+        self.assertEqual(self.planner.next.call_args_list, [
+            call(GOAL, "editor", (), None, self.stop),
+            call(GOAL, "editor", (typed,), None, self.stop),
+            call(GOAL, "editor", (typed, "Use undo"), None, self.stop)])
+        self.grab.assert_not_called()
+        self.desktop.bounds.assert_not_called()
+
+    def test_text_planner_rejects_unseen_click_confirmation_and_wrong_editor(self):
+        for raw, outcome in ((CLICK, "failed"), (reply("key", "enter"), "changed"),
+                             (reply("type", "hello"), "changed"), (reply("key", "paste"), "failed")):
+            with self.subTest(raw=raw):
+                self.planner.next.side_effect = [raw]
+                self.check_result(self.dispatch(), outcome, calls=1)
+                self.assertEqual(self.effects(), [])
+        self.grab.assert_not_called()
+
+    def test_text_planning_requires_the_original_app_and_focused_child(self):
+        for attr, changed in (("active", "firefox"), ("identity", (11, 13))):
+            with self.subTest(attr=attr):
+                def switch(*args):
+                    getattr(self.desktop, attr).return_value = changed
+                    return reply("key", "undo")
+
+                self.desktop.active.return_value = "chrome"
+                self.desktop.identity.return_value = (11, 12)
+                self.planner.next.side_effect = switch
+                self.check_result(self.dispatch(), "changed", calls=1)
+                self.assertEqual(self.effects(), [])
+        self.desktop.active.return_value = ""
+        self.planner.next.side_effect = [reply("key", "undo")]
+        self.check_result(self.dispatch(), "changed", calls=1)
+        self.assertEqual(self.effects(), [])
+
+    def test_planner_launch_waits_before_the_next_observation(self):
+        self.desktop.active.return_value = ""
+        self.stop.on_wait = lambda: setattr(self.desktop.active, "return_value", "firefox")
+        self.planner.next.side_effect = [reply("launch", "firefox"), reply("draw", "circle"), DONE]
+        self.check_result(self.dispatch(), "answer", actions=2, calls=3)
+        self.assertEqual(self.effects(), [call.launch("firefox")])
+        self.draw.assert_called_once_with("circle")
+        self.assertEqual([c.args[1] for c in self.planner.next.call_args_list], ["", "firefox", "firefox"])
+
+    def test_repeated_decoded_step_is_not_replayed(self):
+        self.planner.next.side_effect = [reply("scroll", "-1"), '{"value":"-1","action":"scroll"}']
+        self.check_result(self.dispatch(), "ask", actions=1, calls=2)
+        self.desktop.scroll.assert_called_once_with(-1, expected="chrome")
+
+    def test_visual_click_uses_current_frame_and_global_origin_once(self):
+        self.grab.side_effect = [b"first", b"second"]
+        self.planner.next.side_effect = [CLICK, DONE]
+        result = self.dispatch(visual=True)
+        self.check_result(result, "answer", actions=1, calls=2, captures=2)
+        self.desktop.click.assert_called_once_with(-190, 125, expected="chrome")
+        self.assertEqual(self.planner.next.call_args_list, [
+            call(GOAL, "chrome", (), b"first", self.stop),
+            call(GOAL, "chrome", ("Click at 25% from the left, 75% from the top",), b"second", self.stop)])
+
+    def test_empty_capture_never_authorizes_click_even_in_visual_mode(self):
+        self.grab.return_value = b""
+        self.planner.next.side_effect = [CLICK]
+        result = self.dispatch(visual=True)
+        self.assertEqual(result.outcome, "failed")
+        self.assertEqual(result.actions, 0)
+        self.assertEqual(self.effects(), [])
+
+    def test_window_switch_while_pinning_stops_before_capture(self):
+        self.desktop.identity.side_effect = [(11, 12), (11, 13)]
+        self.check_result(self.dispatch(visual=True), "changed")
+        self.grab.assert_not_called()
+        self.planner.next.assert_not_called()
+
+    def test_visual_guide_describes_one_action_without_clicking(self):
+        self.planner.next.side_effect = [CLICK]
+        guide = self.dispatch(visual=True, guide=True)
+        self.check_result(guide, "guide", calls=1, captures=1)
+        self.assertIn("25%", guide.text)
+        self.assertIn("75%", guide.text)
+        self.assertEqual(self.effects(), [])
+
+    def test_unsupported_focus_and_invalid_bounds_stop_before_capture(self):
+        for unsupported in ("", "terminal", "other"):
+            self.desktop.active.return_value = unsupported
+            self.check_result(self.dispatch(visual=True), "changed")
+        self.desktop.active.return_value = "chrome"
+        for rect in ((), (0, 1, 2), (True, 0, 10, 20), (0, 0, 1, 1.5), (0, 0, 0, 50),
+                     (0, 0, 1, -1), (0, 0, 16385, 1), (0, 0, 1, 16385), (0, 0, 8000, 5001)):
+            with self.subTest(rect=rect):
+                self.desktop.bounds.return_value = rect
+                self.check_result(self.dispatch(visual=True), "changed")
+        self.grab.assert_not_called()
+        self.planner.next.assert_not_called()
+
+    def test_focus_or_geometry_change_during_capture_discards_the_frame(self):
+        for field, value in (("active", "notes"), ("identity", (11, 99)), ("bounds", (0, 0, 201, 101))):
+            with self.subTest(field=field):
+                def move(surface):
+                    getattr(self.desktop, field).return_value = value
+                    return b"do not send"
+
+                method = getattr(self.desktop, field)
+                original = method.return_value
+                self.grab.side_effect = move
+                self.check_result(self.dispatch(visual=True), "changed", captures=1)
+                method.return_value = original
+        self.planner.next.assert_not_called()
+        self.assertEqual(self.effects(), [])
+
+    def test_stale_visual_coordinates_are_never_used_after_inference(self):
+        for field, value in (("active", "edge"), ("identity", (12, 12)), ("bounds", (-240, 50, 201, 102))):
+            with self.subTest(field=field):
+                def move(*args):
+                    getattr(self.desktop, field).return_value = value
+                    return CLICK
+
+                method = getattr(self.desktop, field)
+                original = method.return_value
+                self.planner.next.side_effect = move
+                self.check_result(self.dispatch(visual=True), "changed", calls=1, captures=1)
+                method.return_value = original
+        self.assertEqual(self.effects(), [])
+
+    def test_change_after_a_step_prevents_sending_another_frame(self):
+        self.planner.next.side_effect = [CLICK]
+        self.stop.on_wait = lambda: setattr(self.desktop.active, "return_value", "notes")
+        result = self.dispatch(visual=True)
+        self.assertEqual((result.outcome, result.actions, result.calls), ("changed", 1, 1))
+        self.planner.next.assert_called_once()
+        self.desktop.click.assert_called_once()
+
+    def test_cancellation_before_dispatch_bypasses_all_work(self):
+        self.stop.set()
+        for text in ("new tab", GOAL):
+            self.check_result(self.dispatch(text, visual=True), "stopped")
+        self.assertEqual(self.desktop.method_calls, [])
+        self.status.assert_not_called()
+        self.grab.assert_not_called()
+        self.planner.next.assert_not_called()
+
+    def test_cancellation_while_waiting_for_focus_or_settling(self):
+        self.stop.on_wait = self.stop.set
+        self.check_result(self.dispatch("open firefox and new tab"), "stopped")
+        self.assertEqual(self.effects(), [call.launch("firefox")])
+        self.stop.clear()
+        self.check_result(self.dispatch("undo then redo"), "stopped", actions=1)
+        self.desktop.shortcut.assert_called_once_with("undo", expected="chrome")
+
+    def test_stop_during_capture_or_planning_prevents_the_next_side_effect(self):
+        def grab(surface):
+            self.stop.set()
+            return b"discard"
+
+        self.grab.side_effect = grab
+        self.check_result(self.dispatch(visual=True), "stopped", captures=1)
+        self.planner.next.assert_not_called()
+        self.stop.clear()
+        self.grab.side_effect = None
+
+        def propose(goal, app, history, image, cancel):
+            self.assertIs(cancel, self.stop)
+            cancel.set()
+            return CLICK
+
+        self.planner.next.side_effect = propose
+        self.check_result(self.dispatch(visual=True), "stopped", calls=1, captures=1)
+        self.assertEqual(self.effects(), [])
+
+    def test_deadline_during_provider_wait_discards_even_a_valid_action(self):
+        def slow(*args):
+            self.stop.now += 1
+            return reply("key", "save")
+
+        self.planner.next.side_effect = slow
+        self.check_result(self.dispatch(seconds=1), "stopped", calls=1)
+        self.assertEqual(self.effects(), [])
+
+    def test_adapter_error_never_replays_or_exposes_exception_text(self):
+        self.desktop.shortcut.side_effect = [None, OSError("private fixture")]
+        result = self.dispatch("undo then save then redo")
+        self.check_result(result, "failed", actions=1)
+        self.assertNotIn("private fixture", result.text)
+        self.assertEqual(self.effects(), [call.shortcut("undo", expected="chrome"),
+                                          call.shortcut("save", expected="chrome")])
+
+    def test_capture_and_provider_errors_are_sanitized_and_counted(self):
+        self.grab.side_effect = ImportError("private fixture")
+        failed = self.dispatch(visual=True)
+        self.check_result(failed, "failed")
+        self.assertNotIn("private fixture", failed.text)
+        self.assertIn("dependency", failed.text)
+        self.planner.next.assert_not_called()
+        for error in (RuntimeError, TimeoutError, ValueError, OSError):
+            with self.subTest(error=error):
+                self.planner.next.side_effect = error("private fixture")
+                result = self.dispatch()
+                self.check_result(result, "failed", calls=1)
+                self.assertNotIn("private fixture", result.text)
+        self.assertEqual(self.effects(), [])
+
+
+class CaptureTests(unittest.TestCase):
+    def test_window_endpoints_do_not_cross_the_last_pixel(self):
+        for rect, first, last in (((-100, -50, 201, 101), (-100, -50), (100, 50)),
+                                  ((10, 20, 1, 1), (10, 20), (10, 20))):
+            surface = engine.Surface("chrome", (1,), rect)
+            self.assertEqual(surface.point(Action("click", x=0, y=0)), first)
+            self.assertEqual(surface.point(Action("click", x=1000, y=1000)), last)
+
+    def test_capture_requests_only_the_window_and_encodes_in_memory(self):
+        surface = engine.Surface("notes", (3,), (-20, 10, 100, 70))
+        for platform, flags in (("win32", {"all_screens": True}), ("linux", {"xdisplay": ""})):
+            grabber = Mock()
+            frame = grabber.grab.return_value
+            frame.size = (100, 70)
+            frame.convert.return_value.save.side_effect = lambda stream, *a, **kw: stream.write(b"jpeg")
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform), \
+                    patch.dict(sys.modules, {"PIL": SimpleNamespace(ImageGrab=grabber)}):
+                self.assertEqual(engine.capture(surface), b"jpeg")
+                grabber.grab.assert_called_once_with(bbox=(-20, 10, 80, 80), **flags)
+                frame.thumbnail.assert_called_once_with((1024, 1024))
+                frame.convert.assert_called_once_with("RGB")
+                save = frame.convert.return_value.save.call_args
+                self.assertEqual((save.args[1:], save.kwargs), (("JPEG",), {"quality": 82}))
+                frame.close.assert_called_once()
+
+    def test_mismatched_size_and_encode_failure_both_release_the_frame(self):
+        surface = engine.Surface("notes", (3,), (0, 0, 100, 70))
+        for size, error in (((99, 70), engine.Changed), ((100, 70), OSError)):
+            grabber = Mock()
+            frame = grabber.grab.return_value
+            frame.size = size
+            frame.convert.return_value.save.side_effect = OSError("encode")
+            with self.subTest(size=size), patch.dict(sys.modules, {"PIL": SimpleNamespace(ImageGrab=grabber)}):
+                with self.assertRaises(error):
+                    engine.capture(surface)
+                frame.close.assert_called_once()
+                if error is engine.Changed:
+                    frame.convert.assert_not_called()

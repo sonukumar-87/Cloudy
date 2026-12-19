@@ -1,0 +1,629 @@
+"""Local, foreground-only Windows adapter. No native calls until first use."""
+
+from __future__ import annotations
+
+import ctypes as C
+import ntpath
+import os
+import re
+import subprocess
+import sys
+import threading
+from contextlib import ExitStack, contextmanager
+from typing import NamedTuple
+
+
+# Windows uses LLP64. Fixed-width fields also let the ABI tests run on Unix.
+_D, _I, _W = C.c_uint32, C.c_int32, C.c_uint16
+_P, _S = C.c_void_p, C.c_wchar_p
+
+
+class _Point(C.Structure):
+    _fields_ = [("x", _I), ("y", _I)]
+
+
+class _Rect(C.Structure):
+    _fields_ = [(k, _I) for k in ("left", "top", "right", "bottom")]
+
+
+class _GUI(C.Structure):
+    _fields_ = [
+        ("size", _D), ("flags", _D), ("active", _P), ("focus", _P),
+        ("capture", _P), ("menu", _P), ("move", _P), ("caret", _P),
+        ("rect", _Rect),
+    ]
+
+
+class _Key(C.Structure):
+    _fields_ = [("vk", _W), ("scan", _W), ("flags", _D),
+                ("time", _D), ("extra", C.c_size_t)]
+
+
+class _Mouse(C.Structure):
+    _fields_ = [("dx", _I), ("dy", _I), ("data", _D), ("flags", _D),
+                ("time", _D), ("extra", C.c_size_t)]
+
+
+class _Payload(C.Union):
+    _fields_ = [("key", _Key), ("mouse", _Mouse)]
+
+
+class _Input(C.Structure):
+    _anonymous_ = ("event",)
+    _fields_ = [("kind", _D), ("event", _Payload)]
+
+
+_CTRL, _SHIFT, _ALT = 0x11, 0x10, 0x12
+_EXTENDED, _UP, _UNICODE = 1, 2, 4
+_LEFT_DOWN, _LEFT_UP, _WHEEL = 2, 4, 0x800
+_CHORDS = {
+    "new_tab": (_CTRL, ord("T")), "next_tab": (_CTRL, 9),
+    "previous_tab": (_CTRL, _SHIFT, 9), "close_tab": (_CTRL, ord("W")),
+    "location": (_CTRL, ord("L")), "zoom_in": (_CTRL, 0x6B),
+    "zoom_out": (_CTRL, 0x6D), "zoom_reset": (_CTRL, ord("0")),
+    "find": (_CTRL, ord("F")), "back": (_ALT, 0x25), "forward": (_ALT, 0x27),
+    "new_window": (_CTRL, ord("N")), "undo": (_CTRL, ord("Z")),
+    "redo": (_CTRL, ord("Y")), "select_all": (_CTRL, ord("A")),
+    "copy": (_CTRL, ord("C")), "paste": (_CTRL, ord("V")),
+    "save": (_CTRL, ord("S")), "enter": (13,), "escape": (27,), "tab": (9,),
+    "left": (0x25,), "right": (0x27,), "up": (0x26,), "down": (0x28,),
+    "space": (32,), "delete": (0x2E,), "backspace": (8,),
+}
+
+
+def _key(vk: int, scan: int = 0, flags: int = 0) -> _Input:
+    if vk in (0x25, 0x26, 0x27, 0x28, 0x2E):
+        flags |= _EXTENDED
+    return _Input(1, _Payload(key=_Key(vk, scan, flags)))
+
+
+def _mouse(flags: int, data: int = 0) -> _Input:
+    return _Input(0, _Payload(mouse=_Mouse(0, 0, data, flags)))
+
+
+def _unicode(text: str):
+    # One scalar per dispatch, keeping both halves of a surrogate pair together.
+    for char in text:
+        encoded = char.encode("utf-16-le")
+        yield [_key(0, encoded[i] | (encoded[i+1] << 8), flag)
+               for i in range(0, len(encoded), 2) for flag in (_UNICODE, _UNICODE | _UP)]
+
+
+_NOTEPAD_ID = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"
+_PACKAGED = {
+    "camera": "Microsoft.WindowsCamera_8wekyb3d8bbwe!App",
+    "settings": "windows.immersivecontrolpanel_cw5n1h2txyewy!Microsoft.Windows.ImmersiveControlPanel",
+    "terminal": "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+    "calculator": "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+}
+# CSIDLs from ShlObj. No executable search via PATH, current directory or user input.
+_PROGRAMS, _X86, _LOCAL, _WINDOWS, _SYSTEM = 38, 42, 28, 36, 37
+_ROOTS = (_PROGRAMS, _X86)
+_FIXED = {
+    "notes": ((_SYSTEM, _WINDOWS), "notepad.exe"),
+    "files": ((_WINDOWS,), "explorer.exe"),
+    "chrome": (_ROOTS, r"Google\Chrome\Application\chrome.exe"),
+    "edge": (_ROOTS, r"Microsoft\Edge\Application\msedge.exe"),
+    "firefox": (_ROOTS, r"Mozilla Firefox\firefox.exe"),
+    "editor": ((_PROGRAMS, _X86), r"Microsoft VS Code\Code.exe"),
+    "chess": ((_PROGRAMS,), r"Microsoft Games\Chess\Chess.exe"),
+}
+# User-writable locations require both an exact path and an offline trust check.
+_USER_INSTALLS = {
+    "chrome": (_FIXED["chrome"][1], "Google LLC"),
+    "edge": (_FIXED["edge"][1], "Microsoft Corporation"),
+    "firefox": (_FIXED["firefox"][1], "Mozilla Corporation"),
+    "editor": (r"Programs\Microsoft VS Code\Code.exe", "Microsoft Corporation"),
+}
+_BROWSERS = ("chrome", "edge", "firefox")
+_APPS = set(_FIXED) | set(_PACKAGED) | {"browser", "blender"}
+# Packaged app executables can live under a versioned WindowsApps directory.
+_PACKAGES = {
+    "notes": ("Microsoft.WindowsNotepad", ("notepad.exe",)),
+    "camera": ("Microsoft.WindowsCamera", ("windowscamera.exe",)),
+    "calculator": ("Microsoft.WindowsCalculator", ("calculatorapp.exe", "calculator.exe")),
+}
+_CAPABILITIES = ("active", "launch", "shortcut", "type_text", "click", "scroll", "bounds")
+_LOCK = threading.RLock()
+
+
+class _Target(NamedTuple):
+    window: int
+    pid: int
+    thread: int
+    owner: int
+    focus: int | None
+    app: str
+
+
+def _require(ok, reason="Windows operation unavailable"):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def _dll(name: str):
+    return C.WinDLL(name, winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+
+
+def _bind(dll, name, result, *args):
+    fn = getattr(dll, name)
+    fn.restype, fn.argtypes = result, args
+    return fn
+
+
+class _TrustFile(C.Structure):
+    _fields_ = [("size", _D), ("path", _S), ("file", _P), ("subject", _P)]
+
+
+class _TrustData(C.Structure):
+    _fields_ = [
+        ("size", _D), ("policy", _P), ("client", _P), ("ui", _D),
+        ("revocation", _D), ("choice", _D), ("file", C.POINTER(_TrustFile)),
+        ("action", _D), ("state", _P), ("url", _P), ("flags", _D),
+        ("context", _D), ("settings", _P),
+    ]
+
+
+class _CertPrefix(C.Structure):
+    # Only the first two fields of the borrowed CRYPT_PROVIDER_CERT are used.
+    _fields_ = [("size", _D), ("cert", _P)]
+
+
+def _publisher(path, handle):
+    """Get the organization of the actual Authenticode signer, with no UI or network."""
+    from uuid import UUID
+
+    trust = _dll("wintrust")
+    verify = _bind(trust, "WinVerifyTrust", _I, _P, _P, _P)
+    provider = _bind(trust, "WTHelperProvDataFromStateData", _P, _P)
+    signer = _bind(trust, "WTHelperGetProvSignerFromChain", _P, _P, _D, _I, _D)
+    leaf = _bind(trust, "WTHelperGetProvCertFromChain", C.POINTER(_CertPrefix), _P, _D)
+    name = _bind(_dll("crypt32"), "CertGetNameStringW", _D, _P, _D, _D, _P, _S, _D)
+    policy = UUID("00aac56b-cd44-11d0-8cc2-00c04fc295ee").bytes_le
+    file = _TrustFile(C.sizeof(_TrustFile), path, handle)
+    # WTD_UI_NONE, WTD_CHOICE_FILE, WTD_STATEACTION_VERIFY, cache-only URLs.
+    data = _TrustData(size=C.sizeof(_TrustData), ui=2, choice=1, file=C.pointer(file),
+                      action=1, flags=0x1000)
+    try:
+        _require(verify(-1, policy, C.byref(data)) == 0 and data.state,
+                 "app signature unavailable")
+        chain = provider(data.state)
+        primary = chain and signer(chain, 0, False, 0)
+        cert = primary and leaf(primary, 0)
+        _require(cert and cert.contents.size >= C.sizeof(_CertPrefix) and cert.contents.cert,
+                 "app signer unavailable")
+        buf = C.create_unicode_buffer(256)
+        # CERT_NAME_ATTR_TYPE with the organizationName OID in the subject.
+        count = name(cert.contents.cert, 3, 0, b"2.5.4.10", buf, len(buf))
+        _require(1 < count < len(buf) and count == len(buf.value) + 1,
+                 "app publisher unavailable")
+        return buf.value
+    finally:
+        data.action = 2  # WTD_STATEACTION_CLOSE, including failed verifications
+        verify(-1, policy, C.byref(data))
+
+
+@contextmanager
+def _signed_image(path, expected):
+    """Keep the checked local image open without write/delete sharing for one action."""
+    kernel = _dll("kernel32")
+    open_file = _bind(kernel, "CreateFileW", _P, _S, _D, _D, _P, _D, _D, _P)
+    final_path = _bind(kernel, "GetFinalPathNameByHandleW", _D, _P, _S, _D, _D)
+    close = _bind(kernel, "CloseHandle", _I, _P)
+    handle = open_file(path, 0x80000000, 1, None, 3, 0, None)
+    _require(handle and handle != _P(-1).value, "app file unavailable")
+    try:
+        buf = C.create_unicode_buffer(32768)
+        size = final_path(handle, buf, len(buf), 0)
+        _require(0 < size < len(buf) and buf.value.casefold() == "\\\\?\\" + path.casefold(),
+                 "redirected app path")
+        _require(_publisher(path, handle) == expected, "unexpected app publisher")
+        yield
+    finally:
+        close(handle)
+
+
+def _activate(app_id: str) -> None:
+    """Activate one package by AUMID through the documented local COM server."""
+    from uuid import UUID
+
+    ole = _dll("ole32")
+    init = _bind(ole, "CoInitializeEx", _I, _P, _D)(None, 2)
+    # RPC_E_CHANGED_MODE means the host already initialized this thread as MTA.
+    _require(init >= 0 or init == -2147417850, "COM unavailable")
+    try:
+        create = _bind(ole, "CoCreateInstance", _I, _P, _P, _D, _P, _P)
+        clsid = UUID("45ba127d-10a8-46ea-8ab7-56ea9078943c").bytes_le
+        iid = UUID("2e941141-7f97-4756-ba1d-9decde894a3d").bytes_le
+        manager = _P()
+        _require(create(clsid, None, 4, iid, C.byref(manager)) >= 0 and manager.value,
+                 "package activation unavailable")
+        table = C.cast(manager, C.POINTER(C.POINTER(_P)))[0]
+        release = C.WINFUNCTYPE(_D, _P)(table[2])
+        try:
+            activate = C.WINFUNCTYPE(_I, _P, _S, _S, _D, _P)(table[3])
+            pid = _D()
+            _require(activate(manager, app_id, None, 0, C.byref(pid)) >= 0,
+                     "packaged app unavailable")
+        finally:
+            release(manager)
+    finally:
+        if init >= 0:
+            _bind(ole, "CoUninitialize", None)()
+
+
+class _NoConsole(RuntimeError):
+    """The current Windows session cannot host the interactive smoke test."""
+
+
+class _Win32:
+    def __init__(self):
+        u, k = _dll("user32"), _dll("kernel32")
+        self._folders = {}
+        self.process = _bind(k, "GetCurrentProcessId", _D)
+        self.thread = _bind(k, "GetCurrentThreadId", _D)
+        self.console = _bind(k, "WTSGetActiveConsoleSessionId", _D)
+        self.session_id = _bind(k, "ProcessIdToSessionId", _I, _D, _P)
+        self.open_process = _bind(k, "OpenProcess", _P, _D, _I, _D)
+        self.close = _bind(k, "CloseHandle", _I, _P)
+        self.image_name = _bind(k, "QueryFullProcessImageNameW", _I, _P, _D, _S, _P)
+        self.family_name = _bind(k, "GetPackageFamilyName", _I, _P, _P, _S)
+        self.desktop = _bind(u, "GetThreadDesktop", _P, _D)
+        self.object_info = _bind(u, "GetUserObjectInformationW", _I, _P, _I, _P, _D, _P)
+        self.foreground = _bind(u, "GetForegroundWindow", _P)
+        self.gui = _bind(u, "GetGUIThreadInfo", _I, _D, _P)
+        self.tid = _bind(u, "GetWindowThreadProcessId", _D, _P, _P)
+        self.visible = _bind(u, "IsWindowVisible", _I, _P)
+        self.minimized = _bind(u, "IsIconic", _I, _P)
+        self.enabled = _bind(u, "IsWindowEnabled", _I, _P)
+        self.root = _bind(u, "GetAncestor", _P, _P, _D)
+        self.child = _bind(u, "FindWindowExW", _P, _P, _P, _S, _S)
+        self.class_name = _bind(u, "GetClassNameW", _I, _P, _S, _I)
+        self.dpi = _bind(u, "SetThreadDpiAwarenessContext", _P, _P)
+        self.frame = _bind(_dll("dwmapi"), "DwmGetWindowAttribute", _I, _P, _D, _P, _D)
+        self.hit = _bind(u, "WindowFromPhysicalPoint", _P, _Point)
+        self.move = _bind(u, "SetPhysicalCursorPos", _I, _I, _I)
+        self.cursor = _bind(u, "GetPhysicalCursorPos", _I, _P)
+        self.pressed = _bind(u, "GetAsyncKeyState", C.c_int16, _I)
+        self.inject = _bind(u, "SendInput", _D, _D, C.POINTER(_Input), _I)
+        self.folder_path = _bind(_dll("shell32"), "SHGetFolderPathW", _I, _P, _I, _P, _D, _S)
+        self.assoc = _bind(_dll("shlwapi"), "AssocQueryStringW", _I, _D, _I, _S, _S, _S, _P)
+
+    def session(self):
+        sid, current = _D(), _I()
+        name = C.create_unicode_buffer(64)
+        _require(self.session_id(self.process(), C.byref(sid)), "session query failed")
+        if sid.value in (0, 0xFFFFFFFF) or self.console() != sid.value:
+            raise _NoConsole("interactive console required")
+        desktop = self.desktop(self.thread())
+        _require(desktop and self.object_info(desktop, 6, C.byref(current), C.sizeof(current), None)
+                 and self.object_info(desktop, 2, name, C.sizeof(name), None),
+                 "desktop query failed")
+        if not current.value or name.value.casefold() != "default":
+            raise _NoConsole("interactive console required")
+
+    @contextmanager
+    def operation(self):
+        # Recheck the foreground for every scalar without re-verifying a large
+        # program on disk for every keystroke. No trust decision outlives the call.
+        with ExitStack() as stack:
+            self._files = stack
+            self._approved = set()
+            try:
+                yield self
+            finally:
+                self._approved.clear()
+                self._files = None
+
+    def approve(self, path, publisher):
+        if publisher and (path, publisher) not in self._approved:
+            try:
+                self._files.enter_context(_signed_image(path, publisher))
+            except (AttributeError, OSError):
+                raise RuntimeError("app trust check unavailable") from None
+            self._approved.add((path, publisher))
+
+    @contextmanager
+    def pixels(self):
+        previous = self.dpi(-4)  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        _require(previous, "per-monitor DPI unavailable")
+        try:
+            yield
+        finally:
+            _require(self.dpi(previous), "DPI context restore failed")
+
+    def folder(self, key):
+        if key not in self._folders:
+            buf = C.create_unicode_buffer(260)
+            _require(self.folder_path(None, key, None, 0, buf) == 0
+                     and re.match(r"^[a-zA-Z]:\\", buf.value), "local folder unavailable")
+            self._folders[key] = buf.value
+        return self._folders[key]
+
+    def paths(self, app):
+        if app == "blender":
+            base = ntpath.join(self.folder(_PROGRAMS), "Blender Foundation")
+            if os.path.isdir(base):
+                versions = [p for p in os.listdir(base) if re.fullmatch(r"Blender \d+(?:\.\d+)*", p)]
+                for p in sorted(versions, key=lambda v: tuple(map(int, v[8:].split("."))), reverse=True):
+                    yield ntpath.join(base, p, "blender.exe"), None
+            return
+        roots, suffix = _FIXED[app]
+        for key in roots:
+            yield ntpath.join(self.folder(key), suffix), None
+        if app in _USER_INSTALLS:
+            suffix, publisher = _USER_INSTALLS[app]
+            yield ntpath.join(self.folder(_LOCAL), suffix), publisher
+
+    def browser(self):
+        buf = C.create_unicode_buffer(32768)
+        size = _D(len(buf))
+        # ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE. Never execute the registry string.
+        _require(self.assoc(0x1000, 2, "https", "open", buf, C.byref(size)) == 0,
+                 "default browser unavailable")
+        for app in _BROWSERS:
+            for path, publisher in self.paths(app):
+                if path.casefold() == buf.value.casefold():
+                    self.approve(path, publisher)
+                    return app, path
+        raise RuntimeError("unsupported default browser")
+
+    def launch(self, app):
+        if app in _PACKAGED:
+            _activate(_PACKAGED[app])
+            return
+        if app == "browser":
+            _, path = self.browser()
+            _require(os.path.isfile(path), "default browser unavailable")
+        else:
+            candidate = next((pair for pair in self.paths(app) if os.path.isfile(pair[0])), None)
+            if not candidate and app == "notes":
+                self.session()
+                _activate(_NOTEPAD_ID)
+                return
+            _require(candidate, "app unavailable")
+            path, publisher = candidate
+            self.approve(path, publisher)
+        self.session()
+        subprocess.Popen([path], executable=path, cwd=ntpath.dirname(path), shell=False)
+
+    def _owner(self, hwnd):
+        pid = _D()
+        tid = self.tid(hwnd, C.byref(pid))
+        _require(tid and pid.value, "window owner unavailable")
+        return tid, pid.value
+
+    def _image(self, pid):
+        handle = self.open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        _require(handle, "process unavailable")
+        try:
+            buf = C.create_unicode_buffer(32768)
+            length = _D(len(buf))
+            _require(self.image_name(handle, 0, buf, C.byref(length)), "process unavailable")
+            return buf.value.casefold()
+        finally:
+            self.close(handle)
+
+    def _package_family(self, pid):
+        handle = self.open_process(0x1000, False, pid)
+        _require(handle, "app package unavailable")
+        try:
+            buf = C.create_unicode_buffer(128)
+            length = _D(len(buf))
+            _require(self.family_name(handle, C.byref(length), buf) == 0, "app package unavailable")
+            return buf.value.casefold()
+        finally:
+            self.close(handle)
+
+    def _identify(self, hwnd, pid):
+        path = self._image(pid)
+        cls = C.create_unicode_buffer(256)
+        _require(self.class_name(hwnd, cls, len(cls)), "window class unavailable")
+        _require(cls.value != "#32770", "dialog not supported")
+        owner = pid
+        if path == ntpath.join(self.folder(_SYSTEM), "ApplicationFrameHost.exe").casefold():
+            core = "Windows.UI.Core.CoreWindow"
+            child = self.child(hwnd, None, core, None)
+            _require(child and not self.child(hwnd, child, core, None), "ambiguous app frame")
+            _, owner = self._owner(child)
+            path = self._image(owner)
+        if path == ntpath.join(self.folder(_WINDOWS), r"ImmersiveControlPanel\SystemSettings.exe").casefold():
+            return owner, "settings"
+        store = ntpath.join(self.folder(_PROGRAMS), "WindowsApps").casefold() + "\\"
+        if path.startswith(store):
+            family = self._package_family(owner)
+            for app, (name, images) in _PACKAGES.items():
+                if family == name.casefold() + "_8wekyb3d8bbwe" and ntpath.basename(path) in images:
+                    return owner, app
+        if owner == pid:
+            for app in (*_FIXED, "blender"):
+                exe = "blender.exe" if app == "blender" else ntpath.basename(_FIXED[app][1])
+                if ntpath.basename(path) != exe.casefold():
+                    continue
+                if app == "files" and cls.value not in ("CabinetWClass", "ExploreWClass"):
+                    break
+                for candidate, publisher in self.paths(app):
+                    if path == candidate.casefold():
+                        self.approve(candidate, publisher)
+                        return owner, app
+        raise RuntimeError("unsupported foreground app")
+
+    def target(self):
+        self.session()
+        hwnd = self.foreground()
+        _require(hwnd and self.visible(hwnd) and self.enabled(hwnd)
+                 and not self.minimized(hwnd), "foreground unavailable")
+        tid, pid = self._owner(hwnd)
+        owner, app = self._identify(hwnd, pid)
+        info = _GUI(C.sizeof(_GUI))
+        _require(self.gui(0, C.byref(info)) and info.active == hwnd and not info.capture
+                 and not info.menu and not info.move and not (info.flags & 0x1E),
+                 "foreground busy")
+        if info.focus:
+            _require(self.root(info.focus, 2) == hwnd
+                     and self._owner(info.focus)[1] in (pid, owner), "foreign focus")
+        _require(self.foreground() == hwnd, "foreground changed")
+        return _Target(hwnd, pid, tid, owner, info.focus, app)
+
+    def bounds(self, target):
+        r = _Rect()
+        _require(self.frame(target.window, 9, C.byref(r), C.sizeof(r)) == 0
+                 and r.right > r.left and r.bottom > r.top, "window bounds unavailable")
+        return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+    def pointer(self):
+        pos = _Point()
+        _require(self.cursor(C.byref(pos)), "cursor unavailable")
+        return pos.x, pos.y
+
+    def guard(self, target, point=None, frame=None):
+        _require(not any(self.pressed(k) & 0x8000 for k in
+                         (_CTRL, _SHIFT, _ALT, 0x5B, 0x5C, 1, 2, 4, 5, 6)),
+                 "modifier or mouse button held")
+        _require(self.target() == target, "foreground changed")
+        if point is not None:
+            x, y = point
+            rect = self.bounds(target)
+            _require(frame is None or rect == frame, "window moved")
+            left, top, w, h = rect
+            _require(left <= x < left + w and top <= y < top + h, "outside foreground")
+            hit = self.hit(_Point(x, y))
+            _require(hit and self.root(hit, 2) == target.window
+                     and self._owner(hit)[1] in (target.pid, target.owner), "point obscured")
+        _require(self.foreground() == target.window, "foreground changed")
+        if point is not None:
+            return rect
+
+    def send(self, target, events, point=None, frame=None):
+        batch = (_Input * len(events))(*events)
+        self.guard(target, point, frame)
+        if point is not None:
+            _require(self.pointer() == point, "cursor moved")
+        sent = self.inject(len(batch), batch, C.sizeof(_Input))
+        if sent == len(batch):
+            return
+        # A chord is downs followed by matching ups in reverse order. If only a
+        # prefix landed, release just the unmatched keys on the same target.
+        # Never replay text, clicks or the missing key-down portion.
+        if 0 < sent < len(batch) and batch[0].kind == 1 and batch[0].key.vk:
+            pending = min(sent, len(batch) - sent)
+            releases = (_Input * pending)(*batch[-pending:])
+            if self.target() == target:
+                self.inject(pending, releases, C.sizeof(_Input))
+        raise RuntimeError("input incomplete or blocked")
+
+
+class Desktop:
+    """Synchronous actions on the current local desktop. Never raise or refocus windows."""
+
+    def __init__(self):
+        self._api = None
+
+    def _native(self):
+        if self._api is None:
+            _require(sys.platform == "win32", "unsupported platform")
+            try:
+                self._api = _Win32()
+            except (AttributeError, OSError):
+                raise RuntimeError("Win32 unavailable") from None
+        return self._api
+
+    def doctor(self) -> dict[str, str]:
+        with _LOCK:
+            try:
+                api = self._native()
+            except RuntimeError:
+                status = "unsupported-platform" if sys.platform != "win32" else "win32-unavailable"
+                return dict.fromkeys(_CAPABILITIES, status)
+            try:
+                api.session()
+            except (OSError, RuntimeError):
+                return dict.fromkeys(_CAPABILITIES, "interactive-console-required")
+            result = dict.fromkeys(_CAPABILITIES, "ok")
+            try:
+                with api.pixels():
+                    pass
+            except (OSError, RuntimeError):
+                result["bounds"] = result["click"] = result["scroll"] = "dpi-unavailable"
+            return result
+
+    def active(self) -> str:
+        with _LOCK:
+            try:
+                with self._native().operation() as api:
+                    return api.target().app
+            except (OSError, RuntimeError):
+                return ""
+
+    def identity(self) -> tuple:
+        """Opaque snapshot for equality checks across planner delays."""
+        with _LOCK, self._native().operation() as api:
+            target = self._target(api, "", keyboard=True)
+            _require(api.target() == target, "foreground changed")
+            return tuple(target)
+
+    def launch(self, app: str) -> None:
+        if type(app) is not str or app not in _APPS:
+            raise ValueError("unsupported app")
+        with _LOCK, self._native().operation() as api:
+            api.session()
+            try:
+                api.launch(app)
+            except OSError:
+                raise RuntimeError("launch failed") from None
+
+    @staticmethod
+    def _target(api, expected, *, keyboard=False):
+        if type(expected) is not str or expected not in (_APPS | {""}) or expected == "terminal":
+            raise ValueError("unsupported target")
+        target = api.target()
+        _require(target.app in _APPS - {"terminal", "browser"}, "unsupported target")
+        if expected == "browser":
+            expected, path = api.browser()
+            _require(target.app == expected and api._image(target.owner) == path.casefold(),
+                     "default browser mismatch")
+        _require(not expected or target.app == expected, "foreground mismatch")
+        _require(not keyboard or target.focus, "no keyboard focus")
+        return target
+
+    def shortcut(self, action: str, expected: str = "") -> None:
+        if type(action) is not str or action not in _CHORDS:
+            raise ValueError("unsupported shortcut")
+        chord = _CHORDS[action]
+        events = [_key(v) for v in chord] + [_key(v, flags=_UP) for v in reversed(chord)]
+        with _LOCK, self._native().operation() as api:
+            target = self._target(api, expected, keyboard=True)
+            api.send(target, events)
+
+    def type_text(self, text: str, expected: str = "") -> None:
+        if type(text) is not str or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]", text):
+            raise ValueError("unsupported text")
+        with _LOCK, self._native().operation() as api:
+            target = self._target(api, expected, keyboard=True)
+            for events in _unicode(text):
+                api.send(target, events)
+
+    def click(self, x: int, y: int, expected: str = "") -> None:
+        if any(type(v) is not int or not -(2**31) <= v < 2**31 for v in (x, y)):
+            raise ValueError("invalid screen coordinates")
+        with _LOCK, self._native().operation() as api, api.pixels():
+            target = self._target(api, expected)
+            frame = api.guard(target, (x, y))
+            _require(api.move(x, y), "cursor move failed")
+            api.send(target, [_mouse(_LEFT_DOWN), _mouse(_LEFT_UP)], (x, y), frame)
+
+    def scroll(self, amount: int, expected: str = "") -> None:
+        # WM_MOUSEWHEEL encodes the signed delta in a 16-bit word.
+        if type(amount) is not int or not 1 <= abs(amount) <= 273:
+            raise ValueError("invalid wheel amount")
+        with _LOCK, self._native().operation() as api, api.pixels():
+            target = self._target(api, expected)
+            api.send(target, [_mouse(_WHEEL, amount * 120)], api.pointer())
+
+    def bounds(self) -> tuple[int, int, int, int]:
+        with _LOCK, self._native().operation() as api, api.pixels():
+            target = self._target(api, "")
+            rect = api.bounds(target)
+            _require(api.target() == target, "foreground changed")
+            _require(api.bounds(target) == rect, "window moved")
+            return rect

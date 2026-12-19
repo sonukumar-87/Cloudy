@@ -35,6 +35,8 @@
   <a href="https://cloudy-for-mac.netlify.app/#four-moves"><img src="Website/assets/cloudy-guide.webp" width="850" alt="Choose a model, say “Play chess while I work,” then keep editing a poster while Cloudy plays in Apple Chess."></a>
 </p>
 
+**Trying Cloudy on Windows or Linux?** The [portable source preview](Portable/README.md) has a Python desktop window, optional local voice and a guide mode. Start with a local command. Set up a planner only if you need one. The Mac installer and benchmarks below cover macOS only.
+
 ## New in Preview 3
 
 **Start talking sooner.** With on-device recognition and spoken replies off, Cloudy received audio in **1.50 s** on the first try and **0.57 s** and **0.36 s** on two restarts. These were three starts on one Mac. Direct input can pick up more room noise.
