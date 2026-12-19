@@ -271,9 +271,12 @@ class _X11:
         return data[32:32 + length]
 
     def atom(self, name):
-        if name not in self._atoms:
-            self._atoms[name] = self._id("intern_atom", 1, len(name), name.encode("ascii"))
-        return self._atoms[name]
+        if name in self._atoms:
+            return self._atoms[name]
+        value = self._id("intern_atom", 1, len(name), name.encode("ascii"))
+        if value:  # A missing atom can appear between keystrokes.
+            self._atoms[name] = value
+        return value
 
     def _client_window(self, window):
         # File choosers and prompts can inherit the editor/browser WM_CLASS.

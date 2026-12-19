@@ -43,6 +43,8 @@ python -m cloudy_portable --run "Open calculator" --guide
 
 The window starts with the mic off. **Alt+M** toggles listening, **Alt+A** selects Act, **Alt+G** selects Guide, **Alt+B** selects Background, and **Esc** stops work. **Ctrl+L** focuses the request box. These keys work in Cloudy. To use controls while minimized, install the [optional tray menu](docs/tray.md).
 
+For one request, keep continuous listening off, bring Cloudy to the front and hold **F8** or **Hold to talk**. Start speaking when Cloudy confirms the mic has audio. Release once to submit. **Esc** cancels. The shortcut belongs to this window. The [local voice setup](docs/voice.md) includes the model and microphone checks.
+
 **Recent tasks** (Alt+R) shows the last ten results, mode, input method and elapsed time including queueing. Cloudy keeps category names in memory for this session. The list excludes request text, document names and replies.
 
 **Try Background** with a practice document. Put the caret at the end, leave the editor visible behind Cloudy, select Background, choose the document and enter **Type buy coffee**. Cloudy appends the words without foreground input, screenshots or a model. Check your document before retrying a failed edit.

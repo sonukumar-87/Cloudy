@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass
 
 from .web_requests import web_request
@@ -14,8 +15,20 @@ NAMES = {
     "calculator": "calculator", "files": "files", "file explorer": "files",
     "settings": "settings", "terminal": "terminal", "blender": "blender",
     "chess": "chess", "camera": "camera", "webcam": "camera",
-    "text editor": "editor", "editor": "editor", "notepad": "editor",
+    "text editor": "editor", "editor": "editor",
 }
+
+
+def _editor_names(platform: str) -> dict[str, str]:
+    # The Windows adapter intentionally reserves "editor" for Visual
+    # Studio Code. Its dedicated Notepad target is called "notes".
+    if platform == "win32":
+        return {"notepad": "notes", "note pad": "notes", "windows notepad": "notes",
+                "vs code": "editor", "visual studio code": "editor"}
+    return {"notepad": "editor", "note pad": "editor"}
+
+
+NAMES.update(_editor_names(sys.platform))
 APPS = frozenset(NAMES.values())
 KEYS = {
     "new_tab": ("new tab", "open a new tab", "open new tab", "open another tab",

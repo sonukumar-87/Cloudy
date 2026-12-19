@@ -10,26 +10,37 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import engine, voice
 from .commands import SHAPES, local_plan, request_shape
-from .planners import installed_models, openrouter_models, planner_for
-from .tray import QuickTray
+from .planners import _valid_model, installed_models, openrouter_models, planner_for
+from .tray import IMAGE_RECIPIENTS as _RECIPIENTS, QuickTray
 
 
 _PROVIDERS = {"Native": "native", "Ollama": "ollama", "Codex": "codex", "OpenAI": "openai",
               "OpenRouter": "openrouter"}
-_RECIPIENTS = {"ollama": "local Ollama", "codex": "OpenAI via Codex", "openai": "OpenAI",
-               "openrouter": "OpenRouter and the model provider"}
 _BG, _CARD, _INK, _MUTED = "#f2f5fa", "#ffffff", "#182540", "#52647e"
 _BLUE, _TINT, _EDGE, _GREEN = "#2855cf", "#eaf0ff", "#d9e0ed", "#087862"
 _OUTCOMES = {"guide": "Guide", "sent": "Sent", "answer": "Answer", "ask": "Your turn",
              "changed": "Target changed", "failed": "Check setup", "limit": "Limit reached",
              "stopped": "Stopped"}
-_CATEGORIES = {"window": "Window layout", "launch": "App launch", "key": "Shortcut", "type": "Typing",
+_CATEGORIES = {"window": "Window layout", "web": "Open in browser", "launch": "App launch",
+               "key": "Shortcut", "type": "Typing",
                "draw": "Drawing", "scroll": "Scrolling"}
 # Match both "mic" and "microphone", including progress text after the name.
 _MIC_STARTING = ("Preparing local speech", "Starting mic", "Reconnecting mic")
+
+
+def _web_hint(action, guide):
+    # Use the parsed route, never copy the address or query into a label.
+    if guide:
+        return "Guide only · Preview the browser request without opening it."
+    url = urlsplit(action.value)
+    search = {("www.google.com", "/search"): "Google", ("www.youtube.com", "/results"): "YouTube"}
+    service = search.get((url.hostname, url.path))
+    detail = f"Your browser sends the search to {service}." if service else "Your browser contacts the requested site."
+    return detail + " No planner or images."
 
 
 @dataclass(eq=False)
@@ -37,6 +48,9 @@ class _VoiceToken:
     # Worker callbacks can read this flag without touching Tk variables.
     guide: bool
     waiting_for_signal: bool = False
+    hold: str | int | None = None
+    handle: object = field(default=None, repr=False)
+    released: bool = False
 
 
 @dataclass(eq=False)
@@ -51,12 +65,16 @@ class _Job:
     error: str = ""
     target: object = field(default=None, repr=False)
     started: float = field(default_factory=time.monotonic)
+    in_window: bool = False
 
     def needs_minimize(self, launch_only):
         # Local instructions and the Wayland chooser don't need foreground context.
-        if self.spoken or self.target is not None:
+        if (self.spoken and not self.in_window) or self.target is not None:
             return False
-        if self.guide and (launch_only or self.provider == "native" or local_plan(self.text)):
+        plan = local_plan(self.text)
+        if plan and plan[0].kind == "web":
+            return False  # The browser receives a URL directly, including on Wayland.
+        if self.guide and (launch_only or self.provider == "native" or plan):
             return False
         return True
 
@@ -204,8 +222,10 @@ class _Preview:
         events = self.events
         self.tray_epoch = {"session": object(), "mic": object()}
         epoch = self.tray_epoch
-        self.tray = QuickTray(lambda name: events.put(("tray", epoch.get(name, epoch["session"]), name)))
+        self.tray = QuickTray(lambda name: events.put(("tray", epoch.get(name, epoch["session"]), name)),
+                              foreground=True)
         self.tray_active = True
+        self.pressed = {}
         self.background_mode = False
         self.selected_mode = tk.StringVar(root, "act")
         self.target_scan = None
@@ -222,6 +242,7 @@ class _Preview:
         self.inputs = [None]
         self.models = {}
         self.model_scan = None
+        self.catalog_note = ""
         self.provider = "native"
         self.provider_name = tk.StringVar(root, "Native")
         self.model = tk.StringVar(root)
@@ -299,6 +320,9 @@ class _Preview:
         self.run_button.grid(row=2, column=1, sticky="ew")
         self.entry.bind("<Return>", self._typed)
         self.entry.bind("<KP_Enter>", self._typed)
+        self.entry.bind("<KeyRelease>", self._refresh_hint)
+        for edit in ("<<Paste>>", "<<Cut>>", "<<PasteSelection>>"):
+            self.entry.bind(edit, lambda event: root.after_idle(self._refresh_hint))
         examples = tk.Frame(task, bg=_CARD)
         examples.grid(row=3, column=0, columnspan=2, sticky="ew")
         label(examples, "Try", self.small, _MUTED).pack(side="left", padx=(0, 6))
@@ -312,21 +336,28 @@ class _Preview:
         self.editor_row.columnconfigure(0, weight=1)
         self.editor_box = ttk.Combobox(self.editor_row, state="readonly", font=self.normal)
         self.editor_box.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.editor_box.bind("<<ComboboxSelected>>", self._refresh_hint)
         self.scan_editors = button(self.editor_row, "Find editors", self._scan_editors, _BG)
         self.scan_editors.grid(row=0, column=1)
         audio = section(2)
-        audio.columnconfigure(1, weight=1)
+        audio.columnconfigure(2, weight=1)
         self.listen = button(audio, "Listen  Alt+M", self._toggle_mic)
+        self.listen.bind("<KeyPress-space>", self._mic_shortcut)
         self.listen.grid(row=0, column=0, sticky="ew", padx=(0, 10))
-        self.device = ttk.Combobox(audio, state="readonly", values=("Default input",), font=self.normal)
+        self.hold_button = button(audio, "Hold to talk  F8", None)
+        self.hold_button.grid(row=0, column=1, padx=(0, 10))
+        self.hold_button.bind("<ButtonPress-1>", self._hold_press)
+        self.hold_button.bind("<ButtonRelease-1>", self._hold_release)
+        self.hold_button.bind("<KeyPress-space>", self._hold_key)
+        self.device = ttk.Combobox(audio, state="readonly", width=12, values=("Default input",), font=self.normal)
         self.device.current(0)
-        self.device.grid(row=0, column=1, sticky="ew", ipady=3)
+        self.device.grid(row=0, column=2, sticky="ew", ipady=3)
         self.scan = button(audio, "Find inputs", self._devices, _BG)
-        self.scan.grid(row=0, column=2, padx=(10, 0))
+        self.scan.grid(row=0, column=3, padx=(10, 0))
         self.level = ttk.Progressbar(audio, maximum=1, length=74, mode="determinate")
         self.level.grid(row=1, column=0, sticky="ew", pady=(9, 0), padx=(0, 10))
         label(audio, "", self.small, _MUTED, textvariable=self.voice_state, wraplength=400,
-              justify="left").grid(row=1, column=1, columnspan=2, sticky="ew", pady=(9, 0))
+              justify="left").grid(row=1, column=1, columnspan=3, sticky="ew", pady=(9, 0))
 
         options = section(3)
         options.columnconfigure(1, weight=1)
@@ -338,6 +369,8 @@ class _Preview:
         self.providers.bind("<<ComboboxSelected>>", self._provider)
         self.model_box = ttk.Combobox(options, textvariable=self.model, font=self.normal, width=18)
         self.model_box.grid(row=1, column=1, sticky="ew", ipady=3, pady=6)
+        self.model_box.bind("<<ComboboxSelected>>", self._refresh_hint)
+        self.model_box.bind("<KeyRelease>", self._refresh_hint)
         self.scan_models = button(options, "Find models", self._models, _BG)
         self.scan_models.grid(row=1, column=2, padx=(10, 0))
         self.image_box = tk.Checkbutton(
@@ -401,6 +434,10 @@ class _Preview:
         root.bind("<Alt-a>", lambda event: self._select_mode(False))
         root.bind("<Alt-g>", lambda event: self._select_mode(True))
         root.bind("<Alt-m>", self._mic_shortcut)
+        root.bind("<KeyPress-F8>", self._hold_key)
+        root.bind("<KeyRelease>", self._release_key)
+        root.bind("<FocusOut>", self._lost_focus)
+        root.bind("<Unmap>", self._lost_focus)
         root.bind("<Alt-b>", lambda event: self._select_mode(False, True))
         root.update_idletasks()
         root.minsize(max(root.winfo_reqwidth(), 520), root.winfo_reqheight())
@@ -446,6 +483,7 @@ class _Preview:
     def _example(self, text):
         self.entry.delete(0, "end")
         self.entry.insert(0, text)
+        self._refresh_hint()
         self._focus_request()
 
     def _scan_editors(self):
@@ -472,11 +510,12 @@ class _Preview:
             return "break"
         self.selected_mode.set("background" if background else "guide" if guide else "act")
         if self.background_mode != background or guide != self.displayed_guide:
+            self.tray_epoch.update(foreground=object(), guide=object(), background=object())
             self.guide.set(guide)
             self.background_mode = background
             self.images.set(False)
             self._reset_catalog()
-            if self.voice_token is not None:
+            if self.voice_token is not None and self.voice_token.hold is None:
                 self.voice_token.guide = guide
             if background:
                 self.examples.grid_remove()
@@ -493,14 +532,87 @@ class _Preview:
             self._mic_title()
         return "break"
 
+    def _first_press(self, event):
+        if event is None:
+            return True
+        held = event.keycode in self.pressed
+        self.pressed[event.keycode] = object()
+        return not held
+
+    def _release_key(self, event):
+        code = event.keycode
+        token = self.pressed.get(code)
+        if token is None:
+            return
+
+        # X11 auto-repeat can deliver a release/press pair in one event batch.
+        def release():
+            if self.pressed.get(code) is token:
+                self.pressed.pop(code)
+                self._end_hold(code)
+        self.root.after_idle(release)
+
+    def _lost_focus(self, event):
+        if event.widget is self.root:
+            self.pressed.clear()
+            if self.voice_token and self.voice_token.hold is not None:
+                self._mic_off("Voice request cancelled when Cloudy lost focus.")
+
+    def _hold_key(self, event):
+        # Window bindings only. Leave modified function keys and editing keys alone.
+        if event.state & (0x0001 | 0x0004 | 0x0008 | 0x0040 | 0x0080 | 0x20000):
+            return
+        if self._first_press(event):
+            self._start_mic(hold=event.keycode)
+        return "break"
+
+    def _hold_press(self, event):
+        self._start_mic(hold="button")
+        return "break"
+
+    def _hold_release(self, event):
+        if self.voice_token and self.voice_token.hold == "button":
+            if 0 <= event.x < event.widget.winfo_width() and 0 <= event.y < event.widget.winfo_height():
+                self._end_hold("button")
+            else:
+                self._mic_off("Voice request cancelled.")
+        return "break"
+
+    def _end_hold(self, source):
+        token = self.voice_token
+        if self.closed or token is None or token.hold != source or token.released:
+            return
+        # The worker may finish before end_push_to_talk returns to Tk.
+        token.released = True
+        try:
+            released = self.mic.end_push_to_talk(token.handle)
+        except Exception:
+            self._mic_off("Could not finish voice input. Hold again to retry.")
+            return
+        if not released:
+            token.released = False
+            if self.mic.is_running:
+                self._mic_off("Voice request cancelled. Hold again to retry.")
+            return  # An already closed worker can have a more specific error queued.
+        self.tray_epoch["mic"] = object()
+        self.listening = self.no_signal = False
+        self.level.configure(value=0)
+        self.voice_state.set("Finishing voice request…")
+        self.hold_button.configure(text="Finishing…", state="disabled")
+        self._mic_title()
+        self._update_tray()
+
     def _mic_shortcut(self, event=None):
-        self._toggle_mic()
+        if self._first_press(event):
+            self._toggle_mic()
         return "break"
 
     def _mic_title(self):
         # Taskbar text stays useful when typing a request minimizes the window.
         if self.stopping_mic:
             status = "Muting mic"
+        elif self.voice_token and self.voice_token.released:
+            status = "Finishing voice request"
         elif self.mic is None or not self.mic.is_running:
             status = "Mic off"
         elif self.no_signal:
@@ -514,10 +626,21 @@ class _Preview:
 
     def _update_tray(self):
         if not self.closed and self.tray_active:
+            flags = {}
+            if self.stopping_mic:
+                flags["mic_status"] = "muting"
+            elif self.voice_token and self.voice_token.released:
+                flags["mic_status"] = "finishing"
+            elif self.voice_token and self.voice_token.waiting_for_signal:
+                flags["mic_status"] = "silent" if self.no_signal else "starting"
+            if self.current and self.current.images:
+                flags["image_provider"] = self.current.provider
+            elif self.current is None and self.images.get():
+                flags["image_provider"] = self.provider
             try:
                 self.tray.update(listening=self.listening, guide=self.guide.get(),
                                  busy=bool(self.current or self.pending), recent=("",) * len(self.recent),
-                                 background=self.background_mode)
+                                 background=self.background_mode, **flags)
             except Exception:
                 self._stop_tray()
 
@@ -531,7 +654,9 @@ class _Preview:
 
     def _tray_action(self, name):
         # Tray callbacks enqueue only. All window and input changes belong to Tk.
-        if name == "background":
+        if name == "foreground":
+            self._select_mode(False)
+        elif name == "background":
             self._select_mode(False, not self.background_mode)
             if self.background_mode:
                 self._tray_action("show")
@@ -544,10 +669,11 @@ class _Preview:
             else:
                 self._focus_request()
         elif name == "mic":
-            if self.mic is None or self.listening:
+            if self.mic is None or self.listening or (self.voice_token and
+                    (self.voice_token.waiting_for_signal or self.voice_token.released)):
                 self._toggle_mic()
             else:
-                # The tray says Listen while input is starting or silent.
+                # A second Listen arrived before the worker reported startup.
                 self._tray_action("show")
         elif name == "guide":
             self._select_mode(not self.guide.get())
@@ -558,6 +684,7 @@ class _Preview:
 
     def _provider(self, event=None):
         self.model_scan = None
+        self.catalog_note = ""
         self.models[self.provider] = self.model.get()
         self.provider = _PROVIDERS[self.provider_name.get()]
         self.model.set(self.models.get(self.provider, ""))
@@ -566,8 +693,9 @@ class _Preview:
         self._settings()
 
     def _reset_catalog(self):
+        self.model_scan = None
+        self.catalog_note = ""
         if self.provider == "openrouter":
-            self.model_scan = None
             self.model_box.configure(values=())
 
     def _images_changed(self):
@@ -580,13 +708,15 @@ class _Preview:
         if self.background_mode:
             details = "Local editor only. No screenshots or planner. Switch to Act for other commands."
         elif self.launch_only and not self.guide.get():
-            details = "Wayland actions stay local. Planners and window sharing are available in Guide only."
+            details = ("Wayland uses Guide for planners and window sharing. Your browser opens links "
+                       "and sends searches to Google or YouTube.")
         elif self.provider == "native":
-            details = "Exact commands stay local. No planner, images or network requests."
+            details = ("Native uses no model or images. Your browser contacts the requested site "
+                       "or search engine (Google or YouTube).")
         else:
             recipient = _RECIPIENTS[self.provider]
-            hint = {"ollama": "Choose an installed model.", "codex": "Leave model blank for its default.",
-                    "openai": "Enter a model ID.", "openrouter": "Use OPENROUTER_API_KEY."}[self.provider]
+            hint = {"ollama": "Choose an installed model.", "codex": "Sign in to Codex. Model is optional.",
+                    "openai": "Use OPENAI_API_KEY and a model ID.", "openrouter": "Use OPENROUTER_API_KEY."}[self.provider]
             # The unchecked control itself names the destination before consent.
             if self.launch_only:
                 caption = f"Share one window with {recipient}"
@@ -595,10 +725,13 @@ class _Preview:
                 caption = f"Share active window images with {recipient}"
                 warning = "Images can include overlapping windows and private content at each step."
             state = f"Images on for {recipient}." if self.images.get() else "Images off."
-            details = f"{state} {warning}\n{context} go to {recipient}. {hint}"
+            details = f"{state} {warning}\n{context} go to {recipient}. {self.catalog_note or hint}"
+        sharing = self.current and self.current.images
+        if sharing and not self.images.get():
+            details = f"Current task · Images for {_RECIPIENTS[self.current.provider]}.\nNew requests · {details}"
         self.image_box.configure(text=caption)
         self.notice.set(details)
-        self.help.configure(fg="#934619" if self.images.get() else _MUTED)
+        self.help.configure(fg="#934619" if self.images.get() or sharing else _MUTED)
 
     def _settings(self):
         locked = bool(self.current or self.pending or self.mic)
@@ -613,23 +746,47 @@ class _Preview:
         self.image_box.configure(state="disabled" if locked or local else "normal")
         can_scan = self.provider in ("ollama", "openrouter") and self.model_scan is None
         self.scan_models.configure(state="normal" if not locked and can_scan else "disabled")
-        self.run_button.configure(text="Guide  ↵" if guide else "Run  ↵")
-        if self.background_mode:
-            hint = ("Looking for an editor…" if self.target_scan is not None else
-                    "Pick a document, then say or enter “Type …” to append without switching apps.")
-            self.run_button.configure(text="Append  ↵")
-        elif guide:
-            hint = "Show the next step without taking action."
-        elif self.launch_only:
-            hint = "Wayland can open one app or show a Cloudy drawing. Use Guide for other tasks."
-        else:
-            hint = "Typed actions minimize Cloudy and use the foreground app."
-        if self.current or self.pending:
-            hint += " Mode changes apply to new requests."
-        self.mode_hint.configure(text=hint)
+        self.run_button.configure(text="Append  ↵" if self.background_mode else "Guide  ↵" if guide else "Run  ↵")
+        self._refresh_hint()
         self.queue_size.set(f"{len(self.pending)} queued" if self.pending else "")
         self._notice()
         self._update_tray()
+
+    def _refresh_hint(self, event=None):
+        if self.closed:
+            return
+        text = self.entry.get().lstrip()
+        guide = self.guide.get()
+        if text:
+            plan, problem = self._assess(text, guide)
+            if problem:
+                hint = problem[1]
+            elif plan and plan[0].kind == "stop":
+                hint = "Stop work, clear the queue and mute the microphone."
+            elif self.background_mode:
+                hint = "Append to the selected editor without switching apps."
+            elif plan and plan[0].kind == "web":
+                hint = _web_hint(plan[0], guide)
+            elif not plan:
+                sharing = "Window images" if self.images.get() else "Text"
+                hint = f"{'Guide only' if guide else 'Act'} · {sharing} for {_RECIPIENTS[self.provider]}."
+            elif guide:
+                hint = "Show local instructions without acting or sharing images."
+            else:
+                hint = "Run the command without a planner or images."
+        elif self.background_mode:
+            hint = ("Looking for an editor…" if self.target_scan is not None else
+                    "Open a supported editor and choose Find editors." if not self.editors else
+                    "Pick a document, then say or enter “Type …” to append without switching apps.")
+        elif guide:
+            hint = "Show the next step without taking action."
+        elif self.launch_only:
+            hint = "Wayland can open an app or link, search the web or draw. Use Guide for other tasks."
+        else:
+            hint = "Act uses the foreground app. Put the target window just behind Cloudy."
+        if self.current or self.pending:
+            hint += " Mode changes apply to new requests."
+        self.mode_hint.configure(text=hint)
 
     def _models(self):
         if (self.provider not in ("ollama", "openrouter") or self.current or self.pending or self.mic
@@ -637,6 +794,8 @@ class _Preview:
                 (self.launch_only and not self.guide.get())):
             return
         self.model_scan = object()
+        self.catalog_note = "Looking for models…"
+        self._notice()
         self.scan_models.configure(state="disabled")
         visual = self.images.get()
         fetch = (lambda: openrouter_models(visual)) if self.provider == "openrouter" else installed_models
@@ -653,7 +812,10 @@ class _Preview:
         if self.mic:
             self._mic_off()
             return
-        if self.stopping_mic:
+        self._start_mic()
+
+    def _start_mic(self, *, hold=None):
+        if self.closed or self.mic is not None or self.stopping_mic:
             return
         if self.background_mode and self._selected_editor() is None:
             self._message("Pick an editor", "Choose a document before starting voice.")
@@ -664,25 +826,43 @@ class _Preview:
             return
         self.device_scan = None
         self.tray_epoch["mic"] = object()
-        token = self.voice_token = _VoiceToken(self.guide.get())
+        token = self.voice_token = _VoiceToken(self.guide.get(), hold=hold, waiting_for_signal=hold is not None)
         events = self.events
         self.voice_state.set("Preparing local speech")
-        self.listen.configure(text="Mute  Alt+M", fg=_GREEN)
+        self.listen.configure(text="Cancel  Alt+M" if hold is not None else "Mute  Alt+M", fg=_GREEN)
+        if hold is not None:
+            self.hold_button.configure(text="Release to send", fg=_GREEN)
+        else:
+            self.hold_button.configure(state="disabled")
         self.device.configure(state="disabled")
         self.scan.configure(state="disabled")
+
+        def for_turn():
+            kind = "guide_speech" if token.guide else "speech"
+
+            def finish(text):
+                if token.hold is None or token.released:
+                    events.put((kind, token, text))
+            return finish
+
         try:
             self.mic = voice.Microphone(
-                on_text=lambda text: events.put(("guide_speech" if token.guide else "speech", token, text)),
-                text_callback_for_turn=lambda: (
-                    lambda text, guide=token.guide: events.put(("guide_speech" if guide else "speech", token, text))
-                ),
+                on_text=lambda text: for_turn()(text),
+                text_callback_for_turn=for_turn,
                 on_status=lambda status: events.put(("voice", token, status)),
                 on_level=lambda level: events.put(("level", token, level)),
                 device=self.inputs[index],
             )
-            self.mic.start()
+            if hold is None:
+                self.mic.start()
+            else:
+                token.handle = self.mic.begin_push_to_talk()
+                if token.handle is None:
+                    self._mic_off("Voice input is busy. Hold again to retry.")
+                    return
         except Exception:
             self._mic_off("Voice input unavailable. Check the local speech setup.")
+            return
         self._mic_title()
         self._settings()
 
@@ -693,6 +873,8 @@ class _Preview:
         self.voice_token = None
         self.listening = self.no_signal = False
         self.level.configure(value=0)
+        self.hold_button.configure(text="Hold to talk  F8", fg=_BLUE,
+                                   state="disabled" if mic or self.stopping_mic else "normal")
         if mic:
             self.stopping_mic = True
             self.mute_token = object()
@@ -708,51 +890,65 @@ class _Preview:
         self._settings()
 
     def _typed(self, event=None):
+        if not self._first_press(event):
+            return "break"
         self.activity.select(self.result_page)
         if self._submit(self.entry.get(), False):
             self.entry.delete(0, "end")
+            self._refresh_hint()
         return "break"
 
-    def _submit(self, text, spoken, *, guide_only=False):
-        text = text.lstrip()
-        guide = guide_only or self.guide.get()
+    def _assess(self, text, guide):
+        """Local checks shared by the live hint and submission. Never probe a service here."""
         try:
             route = request_shape(text)
         except ValueError:
-            self._message("Check your request", "Use 1 to 4096 characters.")
-            return False
+            return None, ("Check your request", "Use 1 to 4096 characters.")
         plan = local_plan(text) if route == "native" else None
         if plan and plan[0].kind == "stop":
-            self._stop()
-            return True
+            return plan, None
         if self.background_mode:
             if self.one_shot and (self.current and self.current.target is not None
                                   or any(job.target is not None for job in self.pending)):
-                self._message("Finishing edit", "Wait for the change and choose the document again.")
-                return False
-            target = self._selected_editor()
-            if target is None:
-                self._message("Pick an editor", "Choose a document before appending text.")
-                return False
+                return plan, ("Finishing edit", "Wait for the change and choose the document again.")
+            if self._selected_editor() is None:
+                return plan, ("Pick an editor", "Choose a document before appending text.")
             if guide or not plan or len(plan) != 1 or plan[0].kind != "type":
-                self._message("Background", "Try “Type buy coffee”. Use Act for other desktop commands.")
-                return False
-            self.pending.append(_Job(text, spoken, "native", "", False, False, target=target))
-            self._next()
-            return True
+                return plan, ("Background", "Try “Type buy coffee”. Use Act for other desktop commands.")
+            return plan, None
         if self.launch_only and not guide and not (
                 plan and (all(step.kind == "draw" for step in plan) or
-                          (len(plan) == 1 and plan[0].kind == "launch"))):
-            self._message("Wayland", "Open one app, draw in Cloudy or choose Guide only (Alt+G).")
+                          (len(plan) == 1 and plan[0].kind in ("launch", "web")))):
+            return plan, ("Wayland", "Open an app or link, search the web, draw or choose Guide only (Alt+G).")
+        if route == "planner":
+            mute = "Mute voice input first. " if self.mic else ""
+            if self.provider == "native":
+                return None, ("Choose a planner", mute + "Use an exact command or select a planner for this request.")
+            model = self.model.get().strip()
+            if not model and self.provider != "codex":
+                return None, ("Choose a model", mute + "Enter a model name before making this request.")
+            if model and not _valid_model(model):
+                return None, ("Check the model", mute + "Use a model ID up to 160 characters with no spaces.")
+        return plan, None
+
+    def _submit(self, text, spoken, *, guide_only=False, in_window=False):
+        text = text.lstrip()
+        guide = guide_only or self.guide.get()
+        plan, problem = self._assess(text, guide)
+        if problem:
+            self._message(*problem)
             return False
-        if (route == "planner" and self.provider in ("ollama", "openai", "openrouter")
-                and not self.model.get().strip()):
-            self._message("Choose a model", "Mute voice input to edit settings, then enter a model name."
-                          if self.mic else "Enter a model name before making this request.")
-            return False
-        self.pending.append(_Job(text, spoken, self.provider, self.model.get().strip(),
-                                 not plan and self.images.get() and self.provider != "native",
-                                 guide))
+        if plan and plan[0].kind == "stop":
+            self._stop()
+            return True
+        self.model_scan = None
+        self.catalog_note = ""
+        if self.background_mode:
+            job = _Job(text, spoken, "native", "", False, False, target=self._selected_editor())
+        else:
+            job = _Job(text, spoken, self.provider, self.model.get().strip(),
+                       not plan and self.images.get(), guide, in_window=in_window)
+        self.pending.append(job)
         self._next()
         return True
 
@@ -769,7 +965,11 @@ class _Preview:
         status = "Voice request" if job.spoken else "Starting"
         if job.images:
             status += f" · Images on for {_RECIPIENTS[job.provider]}"
-        self._message(status, job.summary())
+        plan = local_plan(job.text)
+        if plan and plan[0].kind == "web":
+            self._message(status, _web_hint(plan[0], job.guide))
+        else:
+            self._message(status, job.summary())
         if job.images:
             self._clear()
         delay = 0
@@ -805,8 +1005,9 @@ class _Preview:
             self.root.deiconify()
 
     def _stop(self, event=None):
-        self.tray_epoch["session"] = object()
+        self.tray_epoch.update(session=object(), foreground=object(), guide=object(), background=object())
         self.model_scan = None
+        self.catalog_note = ""
         self.target_scan = None
         if self.current:
             self.current.cancel.set()
@@ -864,12 +1065,23 @@ class _Preview:
             self.editors = value or []
             names = tuple(f"{i+1}. {label}" for i, (_, label) in enumerate(self.editors))
             self.editor_box.configure(values=names)
-            if not self.editors:
-                self._message("No editor available", "Open a supported plain text editor and choose Find editors.")
             self._settings()
         elif kind in ("speech", "guide_speech", "voice", "level"):
             if owner is not self.voice_token or self.mic is None:
                 return
+            if owner.hold is not None:
+                # Capture closes before recognition completes. Only a matching
+                # release may commit a final, once, even if the worker has exited.
+                if kind in ("speech", "guide_speech"):
+                    if owner.released:
+                        self._mic_off()
+                        self._submit(value, True, guide_only=owner.guide or kind == "guide_speech",
+                                     in_window=True)
+                    return
+                if kind == "voice" and value in ("Transcribing push-to-talk.", "Push-to-talk finished."):
+                    return
+                if owner.released and self.mic.is_running:
+                    return
             starting = kind == "voice" and value.startswith(_MIC_STARTING)
             no_signal = kind == "voice" and value.startswith(("No microphone signal", "No mic signal"))
             if not self.mic.is_running:
@@ -914,9 +1126,11 @@ class _Preview:
             self.mute_token = None
             self.tray_epoch["mic"] = object()
             self.listen.configure(text="Listen  Alt+M", state="normal")
+            self.hold_button.configure(state="normal")
             if self.voice_state.get() == "Muting microphone…":
                 self.voice_state.set("Local speech · Microphone off")
             self._mic_title()
+            self._update_tray()
             self.device.configure(state="readonly")
             self.scan.configure(state="normal")
             self.root.after_idle(self._restore)
@@ -935,18 +1149,19 @@ class _Preview:
             if owner is self.model_scan and owner is not None:
                 self.model_scan = None
                 self.model_box.configure(values=tuple(value or ()))
-                if not self.current and not self.background_mode:
-                    if not value:
-                        self._message("No models found", "Check the OpenRouter catalog or enter an exact model ID."
-                                      if self.provider == "openrouter" else "Check that Ollama is running with a local model.")
-                    else:
-                        self._message("Models available", f"Choose from {len(value)} models in the model menu.")
+                if value:
+                    self.catalog_note = f"Choose from {len(value)} models or enter a model ID."
+                elif self.provider == "openrouter":
+                    self.catalog_note = "No models found. Enter an exact model ID or retry."
+                else:
+                    self.catalog_note = "No models found. Check that Ollama has a local model."
                 self._settings()
         elif owner is self.current and owner is not None:
             if kind == "done":
                 self.current = None
-                if (owner.target is not None and self.background_mode and
-                        (self.one_shot or not isinstance(value, engine.Result))):
+                same_editor = (owner.target is not None and self.background_mode
+                               and owner.target is self._selected_editor())
+                if same_editor and (self.one_shot or not isinstance(value, engine.Result)):
                     if self.mic is not None:
                         self._mic_off()
                     self.editor_box.set("")
@@ -965,7 +1180,7 @@ class _Preview:
                 self.recent.appendleft(f"{owner.summary()}  ·  {outcome}  ·  {seconds:.1f} s")
                 owner.text = ""
                 self._refresh_recent()
-                if self.one_shot and owner.target is not None and self.background_mode:
+                if self.one_shot and same_editor:
                     text += " Choose Find editors for the next edit."
                 if isinstance(value, engine.Result) and (owner.images or value.calls):
                     # Local verification can take extra frames. A call is not proof of delivery.

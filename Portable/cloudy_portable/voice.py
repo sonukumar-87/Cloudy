@@ -29,6 +29,11 @@ _FILES = {
 _STOP_SECONDS = 0.5
 _RESTART_SECONDS = 5.0
 _INPUT_TIMEOUT = 2.0
+_HOLD_SECONDS = 120
+_RELEASE_SECONDS = 30
+_RELEASE_TIMEOUT = "Push-to-talk timed out. Hold again to retry."
+_EMPTY_HOLD = "No audio captured. Hold until the microphone is ready, then speak."
+_NO_SPEECH = "No speech heard. Hold and speak again."
 _INPUT = threading.Lock()  # A new picker selection can create a new Microphone.
 _INPUT_RATES = (8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000)
 
@@ -282,6 +287,21 @@ def _meter(rms: float) -> float:
     return min(1.0, max(0.0, rms * 12.0))
 
 
+def _spoken_text(transcript: str) -> str:
+    """Reject empty decoder output and standalone noise annotations.
+
+    Never edit words within a command, including quoted or bracketed text.
+    """
+    words = transcript.strip()
+    if not any(ch.isalnum() for ch in words):
+        return ""
+    tags = {"[blank_audio]", "[silence]", "[noise]", "[music]", "[inaudible]",
+            "[laughter]", "(music)", "(cough)", "(coughing)", "(silence)", "(noise)"}
+    if all(part.casefold() in tags for part in words.split()):
+        return ""
+    return words
+
+
 class _InputIssue(RuntimeError):
     """Only fixed, safe messages from the capture loop reach the status line."""
 
@@ -366,10 +386,22 @@ def _input_frame(data, size, np):
     return (frame.copy() if data.shape[1] > 1 else frame), math.sqrt(best / size)
 
 
+class _Hold:
+    """One physical press. Its public token never owns the mic or any audio."""
+
+    def __init__(self):
+        self.token = object()
+        self.released = threading.Event()
+        self.callback = None
+        self.watchdog = None
+        self.deadline = None
+
+
 class _Run:
     """All transient state, including cancellation, belongs to exactly one start."""
 
-    def __init__(self):
+    def __init__(self, hold=None):
+        self.hold = hold
         self.cancel = threading.Event()
         self.events = threading.Lock()
         self._state = threading.Lock()
@@ -408,12 +440,30 @@ class _Run:
         with self._state:
             return self._pending_turn is None and not self.cancel.is_set()
 
+    def release(self, token, status) -> bool:
+        with self._state:
+            hold = self.hold
+            if not hold or token is not hold.token or self.cancel.is_set() or hold.released.is_set():
+                return False
+            hold.deadline = time.monotonic() + _RELEASE_SECONDS
+            hold.released.set()
+            hold.watchdog = threading.Timer(_RELEASE_SECONDS, self.fail, (status, _RELEASE_TIMEOUT))
+            hold.watchdog.daemon = True
+            hold.watchdog.start()
+            return True
+
     def close(self) -> bool:
         # Never wait for a callback or native inference to drop queued input.
         with self._state:
             if self.cancel.is_set():
                 return False
             self.cancel.set()
+            if self.hold:
+                self.hold.released.set()
+                self.hold.callback = None
+                if self.hold.watchdog:
+                    self.hold.watchdog.cancel()
+                    self.hold.watchdog = None
             while True:
                 try:
                     self.jobs.get_nowait()
@@ -424,6 +474,21 @@ class _Run:
         with self.events:
             if not self.cancel.is_set():
                 callback(value)
+
+    def deliver_hold(self, callback, words, status):
+        # A late timer cannot turn an already delivered final into a failure.
+        with self.events:
+            if self.cancel.is_set():
+                return
+            # Native inference can keep the watchdog thread from running.
+            # Check the deadline at delivery too, before exposing any text.
+            if self.hold.deadline is None or time.monotonic() >= self.hold.deadline:
+                if self.close():
+                    status(_RELEASE_TIMEOUT)
+                return
+            callback(words)
+            if self.close():
+                status("Push-to-talk finished.")
 
     def fail(self, callback, message):
         with self.events:
@@ -436,9 +501,10 @@ class _Run:
 
 
 class Microphone:
-    """Continuous local recognition. Callbacks run on workers and should return promptly.
+    """Continuous or held local recognition. Worker callbacks should return promptly.
 
-    text_callback_for_turn runs on the capture thread at speech onset. Its
+    text_callback_for_turn runs on the capture thread at speech onset in
+    continuous mode, or synchronously at the explicit press for a hold. Its
     returned callback receives the joined final text instead of on_text.
     """
 
@@ -462,13 +528,41 @@ class Microphone:
             return self._run is not None and not self._run.cancel.is_set()
 
     def start(self) -> None:
+        self._start(None)
+
+    def begin_push_to_talk(self) -> object | None:
+        """Start one local hold. Keep its token for key-up. Busy presses are refused."""
+        hold = _Hold()
+        return hold.token if self._start(hold) else None
+
+    def end_push_to_talk(self, token: object) -> bool:
+        """Release only the matching press. Recognition finishes asynchronously."""
+        with self._state:
+            run = self._run
+            return run is not None and run.release(token, self._on_status)
+
+    def _start(self, hold) -> bool:
         with self._state:
             if self._run is not None and not self._run.cancel.is_set():
-                return
-            run = _Run()
-            run.worker = threading.Thread(target=self._listen, args=(run,), daemon=True)
-            run.worker.start()
+                return False
+            run = _Run(hold)
             self._run = run
+        try:
+            # Freeze the mode before returning to the caller. The factory
+            # may inspect the microphone, so never invoke it under a lock.
+            if hold and self._text_callback_for_turn is not None:
+                hold.callback = self._text_callback_for_turn()
+                if not callable(hold.callback):
+                    raise TypeError("Expected a text callback")
+            with self._state:
+                if run.cancel.is_set():
+                    return False
+                run.worker = threading.Thread(target=self._listen, args=(run,), daemon=True)
+                run.worker.start()
+            return True
+        except Exception:
+            run.close()
+            raise
 
     def stop(self) -> None:
         deadline = time.monotonic() + _STOP_SECONDS
@@ -487,8 +581,17 @@ class Microphone:
             run.emit(self._on_status, "Preparing local speech")
             if run.cancel.is_set():
                 return
+            if run.hold and run.hold.released.is_set():
+                run.fail(self._on_status, _EMPTY_HOLD)
+                return
             import numpy as np
             import sounddevice as sd
+
+            # A cold model must not cost the first words of an explicit hold.
+            # Continuous capture still waits for a verified, loaded model.
+            run.capture = threading.Thread(target=self._capture, args=(run, sd, np), daemon=True)
+            if run.hold:
+                run.capture.start()
 
             # An old native inference may be winding down after a bounded stop.
             # A restart cannot use that model concurrently or open a second mic.
@@ -510,8 +613,8 @@ class Microphone:
                 if run.cancel.is_set():
                     return
                 problem = "Local recognition failed. Restart voice input."
-                run.capture = threading.Thread(target=self._capture, args=(run, sd, np), daemon=True)
-                run.capture.start()
+                if not run.hold:
+                    run.capture.start()
                 self._decode(run, np)
             finally:
                 self._engine.release()
@@ -523,9 +626,13 @@ class Microphone:
             run.close()
 
     def _capture(self, run, sd, np):
+        hold = run.hold
         try:
             deadline = time.monotonic() + _RESTART_SECONDS
             while not run.cancel.is_set():
+                if hold and hold.released.is_set():
+                    run.fail(self._on_status, _EMPTY_HOLD)
+                    return
                 if self._input.acquire(timeout=0.05):
                     break
                 if time.monotonic() >= deadline:
@@ -536,13 +643,21 @@ class Microphone:
             try:
                 if run.cancel.is_set():
                     return
-                stream, rate, retry = _open_input(sd, self._device, run.cancel)
+                # Stop also sets released. Key-up during lookup must not
+                # start a late stream or a fallback format.
+                try:
+                    stream, rate, retry = _open_input(sd, self._device, hold.released if hold else run.cancel)
+                except Exception:
+                    if hold and hold.released.is_set():
+                        run.fail(self._on_status, _EMPTY_HOLD)
+                        return
+                    raise
                 while True:
                     try:
-                        self._read(run, stream, rate, np)
-                        return
+                        frames = self._read(run, stream, rate, np)
+                        break
                     except _InputIssue as problem:
-                        if not isinstance(problem, _IdleStall) or retry is None:
+                        if hold or not isinstance(problem, _IdleStall) or retry is None:
                             run.fail(self._on_status, str(problem))
                             return
                         run.emit(self._on_status, "No microphone signal. Reconnecting to the same input.")
@@ -569,21 +684,46 @@ class Microphone:
                     stream, rate = _start_input(sd, index, requested, channels, run.cancel)
             finally:
                 self._input.release()
+            if hold and not run.cancel.is_set():
+                # The device is closed before any held result can escape.
+                run.emit(self._on_status, "Transcribing push-to-talk.")
+                if not run.submit(frames, rate, True, hold.callback):
+                    run.fail(self._on_status, "Could not finish push-to-talk. Hold again to retry.")
         except Exception:
             run.fail(self._on_status, "Could not start the microphone. Check input selection and permissions.")
 
     def _read(self, run, stream, rate, np):
         gate = _Endpoint()
+        hold = run.hold
+        remaining = 0
+        heard = False
+        samples = 0
         turn_callback = None
         frames = []
         peak = 0.0
         ticks = 0
         size = rate // 100
-        last = time.monotonic()
+        started = last = time.monotonic()
         listening = False
         silent = 0
         while not run.cancel.is_set():
-            available = stream.read_available
+            # Key-up freezes the last observed driver backlog. Drain only
+            # those samples, including a short tail. Never poll for more.
+            releasing = hold and hold.released.is_set()
+            if hold and not releasing and time.monotonic() - started >= _HOLD_SECONDS:
+                raise _InputIssue("Push-to-talk too long. Try shorter requests.")
+            if releasing:
+                if not remaining:
+                    if not stream.active or time.monotonic() - last >= _INPUT_TIMEOUT:
+                        raise _InputIssue("Microphone input was lost. Check the app before repeating your request.")
+                    if not heard:
+                        raise _InputIssue(_NO_SPEECH if frames else _EMPTY_HOLD)
+                    return frames
+                available = remaining
+            else:
+                available = stream.read_available
+                if hold and hold.released.is_set():
+                    continue
             if not stream.active or available < 0:
                 raise _InputIssue("Microphone stopped. Reconnect it or select another input.")
             if time.monotonic() - last >= _INPUT_TIMEOUT:
@@ -592,22 +732,32 @@ class Microphone:
                 if available == 0 and not gate.voiced and not any(gate.onset) and run.idle():
                     raise _IdleStall("No microphone frames arrived. Check the device and try again.")
                 raise _InputIssue("No microphone frames arrived. Check the device and try again.")
-            if available < size:
+            if not releasing and available < size:
+                remaining = available
                 run.cancel.wait(0.005)
                 continue
-            data, overflow = stream.read(size)
+            length = min(size, available)
+            remaining = available - length
+            data, overflow = stream.read(length)
             now = time.monotonic()
             if run.cancel.is_set():
                 return
             if overflow or not stream.active or now - last >= _INPUT_TIMEOUT:
                 raise _InputIssue("Microphone input was lost. Check the app before repeating your request.")
             last = now
-            frame, rms = _input_frame(data, size, np)
+            frame, rms = _input_frame(data, length, np)
             frames.append(frame)
             count, final = gate.push(rms)
+            if hold:
+                samples += length
+                if samples > rate * _HOLD_SECONDS:
+                    raise _InputIssue("Push-to-talk too long. Try shorter requests.")
+                heard = heard or gate.voiced >= 12
+                if hold.released.is_set():
+                    continue
             # Freeze the destination on the first voiced window, even if
             # recognition is still busy with an earlier turn.
-            if gate.voiced and turn_callback is None and self._text_callback_for_turn is not None:
+            if not hold and gate.voiced and turn_callback is None and self._text_callback_for_turn is not None:
                 turn_callback = self._text_callback_for_turn()
                 if not callable(turn_callback):
                     raise TypeError("Expected a text callback")
@@ -631,6 +781,9 @@ class Microphone:
                 run.emit(self._on_level, _meter(peak))
                 peak = 0.0
                 ticks = 0
+            if hold:
+                # Neither pauses nor internal inference cuts commit a hold.
+                continue
             # Only the final piece can publish. Internal cuts keep the same
             # callback, while rejected onsets and short turns release it.
             if count and not run.submit(frames[:count], rate, final, turn_callback if final else None):
@@ -676,9 +829,13 @@ class Microphone:
             if run.cancel.is_set():
                 return
             try:
-                words = self._model.recognize(signal, sample_rate=rate).strip()
+                words = _spoken_text(self._model.recognize(signal, sample_rate=rate))
             except Exception:
                 if run.cancel.is_set():
+                    return
+                if run.hold:
+                    self._model = None
+                    run.fail(self._on_status, "Could not recognize push-to-talk. Hold again to retry.")
                     return
                 errors += 1
                 if errors >= 3:
@@ -692,6 +849,12 @@ class Microphone:
                 del signal
             errors = 0
             if run.cancel.is_set():
+                return
+            if run.hold:
+                if not words:
+                    run.fail(self._on_status, _NO_SPEECH)
+                else:
+                    run.deliver_hold(self._on_text if on_text is None else on_text, words, self._on_status)
                 return
             if len(parts) >= 32 or (not words and (parts or not final)):
                 del words

@@ -10,6 +10,10 @@ from typing import Callable, NamedTuple
 
 
 _START_TIMEOUT = 1.0
+IMAGE_RECIPIENTS = {"ollama": "local Ollama", "codex": "OpenAI via Codex", "openai": "OpenAI",
+                    "openrouter": "OpenRouter and the model provider"}
+_INPUT_STATUS = {"starting": "Starting mic", "silent": "No mic signal", "muting": "Muting mic",
+                 "finishing": "Finishing voice request"}
 
 
 class _State(NamedTuple):
@@ -18,16 +22,30 @@ class _State(NamedTuple):
     busy: bool = False
     recent_count: int = 0
     background: bool = False
+    mic_status: str = ""
+    image_provider: str = ""
+
+    @property
+    def mic_label(self):
+        if self.mic_status == "muting":
+            return "Muting…"
+        if self.mic_status == "finishing":
+            return "Cancel voice request"
+        return "Mute" if self.listening or self.mic_status else "Listen"
 
     @property
     def status(self):
         parts = ["Working" if self.busy else "Ready"]
         if self.listening:
             parts.append("Listening")
+        elif self.mic_status:
+            parts.append(_INPUT_STATUS[self.mic_status])
         if self.guide:
             parts.append("Guide only")
         if self.background:
             parts.append("Background")
+        if self.image_provider:
+            parts.append("Images for " + IMAGE_RECIPIENTS[self.image_provider])
         if self.recent_count:
             parts.append(f"{self.recent_count} recent")
         return " · ".join(parts)
@@ -49,11 +67,17 @@ def _make_icon(session):
     pen.rectangle((20, 32, 43, 46), fill="white")
 
     item = pystray.MenuItem
+    modes = []
+    if session.foreground:
+        modes.append(item("Act (foreground)", session.action("foreground"),
+                          checked=lambda _: not (session.state.guide or session.state.background)))
     menu = pystray.Menu(
         item("Show Cloudy", session.action("show"), default=True),
         item(lambda _: session.state.status, None, enabled=False),
         pystray.Menu.SEPARATOR,
-        item(lambda _: "Mute" if session.state.listening else "Listen", session.action("mic")),
+        item(lambda _: session.state.mic_label, session.action("mic"),
+             enabled=lambda _: session.state.mic_status != "muting"),
+        *modes,
         item("Guide only", session.action("guide"), checked=lambda _: session.state.guide),
         item("Background", session.action("background"), checked=lambda _: session.state.background),
         item("Stop", session.action("stop")),
@@ -67,9 +91,10 @@ def _make_icon(session):
 class _Session:
     """One backend lifetime. Old callbacks stay retired across restarts."""
 
-    def __init__(self, emit, state):
+    def __init__(self, emit, state, foreground=False):
         self.emit = emit
         self.state = state
+        self.foreground = foreground
         self.ready = threading.Event()
         self.closed = threading.Event()
         self.changed = threading.Event()
@@ -125,8 +150,9 @@ class _Session:
 class QuickTray:
     """Call lifecycle methods on the owner thread. emit must only queue events."""
 
-    def __init__(self, emit: Callable[[str], None]):
+    def __init__(self, emit: Callable[[str], None], *, foreground: bool = False):
         self._emit = emit
+        self._foreground = foreground
         self._state = _State()
         self._session: _Session | None = None
 
@@ -138,7 +164,7 @@ class QuickTray:
         if sys.platform == "linux" and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
             return False
 
-        session = _Session(self._emit, self._state)
+        session = _Session(self._emit, self._state, self._foreground)
         self._session = session
         try:
             threading.Thread(target=session.run, name="CloudyTray", daemon=True).start()
@@ -150,9 +176,11 @@ class QuickTray:
         return False
 
     def update(self, listening: bool, guide: bool, busy: bool, recent: tuple[str, ...],
-               *, background: bool = False) -> None:
+               *, background: bool = False, mic_status: str = "", image_provider: str = "") -> None:
         # Never retain a request, transcript, result, or even a text preview.
-        state = _State(bool(listening), bool(guide), bool(busy), len(recent), bool(background))
+        state = _State(bool(listening), bool(guide), bool(busy), len(recent), bool(background),
+                       mic_status if not listening and mic_status in _INPUT_STATUS else "",
+                       image_provider if image_provider in IMAGE_RECIPIENTS else "")
         if state == self._state:
             return
         self._state = state

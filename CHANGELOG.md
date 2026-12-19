@@ -4,6 +4,9 @@
 
 ### On the Mac
 
+* Re-arm quieter speech after a pause. An expired partial caption can no longer interrupt work, and a late final cannot clear a newer interruption.
+* Release stale push-to-talk fragments after a failed continuation. Recover the next Apple Speech turn even when the previous final had no timing.
+
 * Use the selected microphone for recorded clips too. Check the active device after starting, reject unexpected sample formats and keep the same unprocessed input channel when two channels have similar levels. Interfaces with more than eight channels can supply audio.
 
 * Wait for incoming audio before showing Listening. When a hands-free start gets no frames, retry the same input once if available. Report a stalled stream and clear stale meter levels. Push-to-talk preserves the beginning of a short phrase.
@@ -31,6 +34,10 @@
 * Update the Parakeet installer to an available upstream revision. The four model file hashes are unchanged.
 
 ### Windows and Linux source preview
+
+* Hold F8 or the microphone button in the Cloudy window for one spoken request. Release to submit once. Discard a cancelled hold or a late result from an earlier session. Keep listening available for hands-free commands.
+* Show where a request goes before sending. The tray can return to Act directly. Old tray callbacks and key repeats can no longer switch a later request to another mode.
+* On Windows, open Notepad when asked for Notepad. Use the separate Visual Studio Code target for “VS Code”. Keep Linux’s local text editor association.
 
 * Open an explicit website or web search directly in a selected browser. Keep the address intact, avoid typing into the active field and skip both screen capture and planning. Refresh or restore a tab using the focused browser’s shortcut.
 * Count format retries as model requests without replaying desktop actions. Clarify model errors, limits and incomplete responses. Guide labels replies as advice even if a planner says it completed a task.

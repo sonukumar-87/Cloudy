@@ -10,7 +10,7 @@ from unittest.mock import Mock, call, patch
 
 # Also works with isolated unittest discovery from outside Portable.
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
-    from cloudy_portable import engine
+    from cloudy_portable import commands, engine
     from cloudy_portable.commands import Action, decode_action, local_plan, request_shape
 
 
@@ -41,6 +41,16 @@ class LocalGrammarTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(local_plan(text), (action,))
                 self.assertEqual(request_shape(text), "native")
+
+    def test_editor_aliases_follow_the_platform_adapter_in_launch_and_placement(self):
+        for platform, app in (("win32", "notes"), ("linux", "editor")):
+            with patch.dict(commands.NAMES, commands._editor_names(platform)):
+                self.assertEqual(local_plan("Open Notepad"), (Action("launch", app),))
+                self.assertEqual(local_plan("Move Note Pad to the left"), (Action("window", "left", app),))
+                if platform == "win32":
+                    self.assertEqual(local_plan("Open VS Code"), (Action("launch", "editor"),))
+                    self.assertEqual(local_plan("Open Windows Notepad"), (Action("launch", "notes"),))
+        self.assertEqual(local_plan("Open Notepad")[0].value, "notes" if sys.platform == "win32" else "editor")
 
     def test_one_unknown_clause_rejects_the_entire_chain(self):
         for text in (

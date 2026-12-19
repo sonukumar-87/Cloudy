@@ -546,6 +546,274 @@ class InputTests(unittest.TestCase):
                          [(7, 16000, 2), (7, 16000, 1), (7, 48000, 2)])
 
 
+class PushToTalkTests(unittest.TestCase):
+    """Exercise the public press/release API with fake drivers and scalar levels."""
+
+    def setUp(self):
+        self.sd = Mock(PortAudioError=OSError)
+        self.sd.query_devices.return_value = dict(index=7, hostapi=0, name="Test",
+                                                  max_input_channels=1, default_samplerate=16000)
+        self.np = SimpleNamespace(dot=lambda a, b: a * b * 160, concatenate=len)
+        modules = patch.dict(sys.modules, {"numpy": self.np, "sounddevice": self.sd})
+        modules.start()
+        self.addCleanup(modules.stop)
+        loader = patch.object(voice, "_load_model")
+        self.load = loader.start()
+        self.addCleanup(loader.stop)
+        self.model = self.load.return_value
+        self.model.recognize.return_value = "1"
+        self.events = []
+        self.mode = "Guide"
+        self.default = Mock()
+        self.mic = voice.Microphone(self.default, self.events.append, Mock(), device=7,
+                                    text_callback_for_turn=self.snapshot)
+        self.addCleanup(self.mic.stop)
+
+    def snapshot(self):
+        mode = self.mode
+        return lambda text: self.events.append((mode, text))
+
+    def feed(self, levels):
+        stream = self.sd.InputStream.return_value = Mock(active=True, samplerate=16000)
+        done = Event()
+
+        def available(driver):
+            if driver.read.call_count < len(levels):
+                return 160
+            done.set()
+            return 0
+
+        type(stream).read_available = property(available)
+        stream.read.side_effect = [(InputTests.Block(160, (r,)), False) for r in levels]
+        token = self.mic.begin_push_to_talk()
+        self.assertIsNotNone(token)
+        self.assertTrue(done.wait(2), self.events)
+        return token
+
+    def finish(self):
+        run = self.mic._run
+        for thread in (run.worker, run.capture):
+            if thread and thread.ident is not None:
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+        self.assertFalse(self.mic.is_running)
+
+    def test_press_freezes_mode_pauses_and_long_cuts_wait_for_one_release(self):
+        levels = [.02] * 1100 + [0] * 150 + [.02] * 20
+        token = self.feed(levels)
+        self.mode = "Act"
+        self.mic.start()
+        self.assertIsNone(self.mic.begin_push_to_talk())
+        self.assertFalse(self.mic.end_push_to_talk(object()))
+        self.model.recognize.assert_not_called()
+        self.assertEqual(self.events, ["Preparing local speech", "Listening"])
+        self.assertTrue(self.mic.end_push_to_talk(token))
+        self.assertFalse(self.mic.end_push_to_talk(token))
+        self.finish()
+        self.assertEqual(self.events[2:], ["Transcribing push-to-talk.", ("Guide", "1"), "Push-to-talk finished."])
+        self.model.recognize.assert_called_once_with(len(levels), sample_rate=16000)
+        self.sd.InputStream.assert_called_once()
+        self.sd.InputStream.return_value.close.assert_called_once()
+        self.default.assert_not_called()
+
+    def test_cold_model_keeps_first_word_and_releases_device_before_decode(self):
+        ready, closed = Event(), Event()
+        self.addCleanup(ready.set)
+        self.load.side_effect = lambda _: ready.wait(3) and self.model
+        token = self.feed([.02] * 12)
+        self.sd.InputStream.return_value.close.side_effect = closed.set
+        self.assertTrue(self.mic.end_push_to_talk(token))
+        self.assertTrue(closed.wait(1))
+        self.assertTrue(self.mic.is_running)
+        self.assertIsNone(self.mic.begin_push_to_talk())
+        self.model.recognize.assert_not_called()
+        ready.set()
+        self.finish()
+        self.model.recognize.assert_called_once_with(12, sample_rate=16000)
+        self.assertIn(("Guide", "1"), self.events)
+
+    def test_release_during_lookup_never_starts_late_stream(self):
+        entered, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def lookup(*args):
+            entered.set()
+            release.wait(2)
+            return self.sd.query_devices.return_value
+
+        self.sd.query_devices.side_effect = lookup
+        token = self.mic.begin_push_to_talk()
+        self.assertTrue(entered.wait(1))
+        self.assertTrue(self.mic.end_push_to_talk(token))
+        release.set()
+        self.finish()
+        self.sd.InputStream.assert_not_called()
+        self.model.recognize.assert_not_called()
+        self.assertIn("No audio", self.events[-1])
+
+    def test_release_drains_only_previously_observed_samples(self):
+        entered, release = Event(), Event()
+        self.addCleanup(release.set)
+        stream = self.sd.InputStream.return_value = Mock(active=True, samplerate=16000,
+                                                         read_available=160 * 12 + 73)
+
+        def read(size):
+            entered.set()
+            release.wait(2)
+            return InputTests.Block(size, (.02,)), False
+
+        stream.read.side_effect = read
+        token = self.mic.begin_push_to_talk()
+        self.assertTrue(entered.wait(1))
+        self.assertTrue(self.mic.end_push_to_talk(token))
+        stream.read_available = 160 * 100
+        release.set()
+        self.finish()
+        self.assertEqual([c.args[0] for c in stream.read.call_args_list], [160] * 12 + [73])
+        self.model.recognize.assert_called_once_with(13, sample_rate=16000)
+
+    def test_empty_short_and_silent_holds_never_decode(self):
+        for levels in ([], [.02] * 5, [0] * 220, [.00001] * 20):
+            with self.subTest(length=len(levels)):
+                self.events.clear()
+                token = self.feed(levels)
+                self.assertTrue(self.mic.end_push_to_talk(token))
+                self.finish()
+                self.assertTrue(self.events[-1].startswith(("No audio", "No speech")))
+                if len(levels) == 220:
+                    self.assertNotIn("Listening", self.events)
+                    self.assertTrue(any(v.startswith("No microphone signal") for v in self.events))
+        self.model.recognize.assert_not_called()
+
+    def test_stop_and_stale_release_cannot_commit_a_new_press(self):
+        first = self.feed([.02] * 20)
+        self.mic.stop()
+        self.model.recognize.assert_not_called()
+        self.mode = "Act"
+        second = self.feed([.02] * 12)
+        self.assertFalse(self.mic.end_push_to_talk(first))
+        self.assertTrue(self.mic.end_push_to_talk(second))
+        self.finish()
+        self.model.recognize.assert_called_once_with(12, sample_rate=16000)
+        self.assertEqual([e for e in self.events if isinstance(e, tuple)], [("Act", "1")])
+
+    def test_continuous_session_refuses_press_and_release(self):
+        started = Event()
+        self.sd.InputStream.return_value = Mock(active=True, samplerate=16000, read_available=0)
+        self.sd.InputStream.return_value.start.side_effect = started.set
+        self.mic.start()
+        self.assertTrue(started.wait(1))
+        self.assertIsNone(self.mic.begin_push_to_talk())
+        self.assertFalse(self.mic.end_push_to_talk(None))
+        self.assertTrue(self.mic.is_running)
+        self.mic.stop()
+        self.sd.InputStream.assert_called_once()
+
+    def test_release_timeout_retires_late_recognition(self):
+        entered, release, expired = Event(), Event(), Event()
+        self.addCleanup(release.set)
+
+        def recognize(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+            return "1"
+
+        self.model.recognize.side_effect = recognize
+        self.mic._on_status = lambda s: expired.set() if "timed out" in s else self.events.append(s)
+        token = self.feed([.02] * 20)
+        with patch.object(voice.threading, "Timer") as timer:
+            self.assertTrue(self.mic.end_push_to_talk(token))
+        self.assertTrue(entered.wait(1))
+        delay, expire, args = timer.call_args.args
+        self.assertEqual(delay, 30)
+        timer.return_value.start.assert_called_once()
+        expire(*args)
+        self.assertTrue(expired.wait(1))
+        self.assertFalse(self.mic.is_running)
+        release.set()
+        self.finish()
+        self.assertNotIn(("Guide", "1"), self.events)
+        self.assertNotIn("Push-to-talk finished.", self.events)
+
+    def test_late_text_expires_even_if_watchdog_cannot_run(self):
+        token = self.feed([.02] * 20)
+        with patch.object(voice.threading, "Timer"), patch.object(voice, "_RELEASE_SECONDS", 0):
+            self.assertTrue(self.mic.end_push_to_talk(token))
+            self.finish()
+        self.model.recognize.assert_called_once()
+        self.assertIn("timed out", self.events[-1])
+        self.assertFalse(any(isinstance(e, tuple) for e in self.events))
+
+    def test_stop_during_inference_then_new_hold_only_delivers_new_default_callback(self):
+        entered, release = Event(), Event()
+        self.addCleanup(release.set)
+        self.mic = voice.Microphone(self.default, self.events.append, Mock(), device=7)
+        self.addCleanup(self.mic.stop)
+
+        def recognize(*args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                release.wait(3)
+                return "1"
+            return "2"
+
+        self.model.recognize.side_effect = recognize
+        first = self.feed([.02] * 20)
+        self.assertTrue(self.mic.end_push_to_talk(first))
+        self.assertTrue(entered.wait(1))
+        with patch.object(voice, "_STOP_SECONDS", .01):
+            self.mic.stop()
+        second = self.feed([.02] * 20)
+        self.assertFalse(self.mic.end_push_to_talk(first))
+        self.assertTrue(self.mic.end_push_to_talk(second))
+        release.set()
+        self.finish()
+        self.default.assert_called_once_with("2")
+        self.assertEqual(self.events.count("Push-to-talk finished."), 1)
+
+    def test_input_lost_at_release_cannot_publish_previous_prefix(self):
+        token = self.feed([.02] * 20)
+        self.sd.InputStream.return_value.active = False
+        self.mic.end_push_to_talk(token)
+        self.finish()
+        self.model.recognize.assert_not_called()
+        self.assertNotIn("Push-to-talk finished.", self.events)
+
+    def test_stall_overflow_and_duration_limit_never_retry_or_send_prefix(self):
+        for fault in ("stall", "overflow", "too long"):
+            with self.subTest(fault=fault):
+                self.events.clear()
+                self.sd.reset_mock()
+                stream = self.sd.InputStream.return_value = Mock(active=True, samplerate=16000, read_available=160)
+                stream.read.side_effect = [(InputTests.Block(160, (.02,)), i == 19 and fault == "overflow")
+                                           for i in range(20)]
+                if fault == "stall":
+                    stream.read_available = 0
+                with patch.object(voice, "_INPUT_TIMEOUT", 0 if fault == "stall" else 2), \
+                     patch.object(voice, "_HOLD_SECONDS", .15 if fault == "too long" else 120):
+                    token = self.mic.begin_push_to_talk()
+                    self.finish()
+                self.assertFalse(self.mic.end_push_to_talk(token))
+                self.sd.InputStream.assert_called_once()
+                stream.close.assert_called_once()
+                self.assertIn({"stall": "No microphone frames", "overflow": "lost",
+                               "too long": "too long"}[fault], self.events[-1])
+        self.model.recognize.assert_not_called()
+
+    def test_blank_tags_and_decoder_failure_are_terminal_without_text(self):
+        for result in ("", "[BLANK_AUDIO]", "(coughing) [music]", "♪", RuntimeError("hidden")):
+            with self.subTest(result=result):
+                self.events.clear()
+                self.model.recognize.side_effect = [result]
+                token = self.feed([.02] * 18)
+                self.assertTrue(self.mic.end_push_to_talk(token))
+                self.finish()
+                self.assertNotIn("hidden", str(self.events))
+                self.assertTrue(self.events[-1].startswith(("No speech", "Could not recognize")))
+                self.assertFalse(any(isinstance(e, tuple) for e in self.events))
+        self.assertEqual(voice._spoken_text("  Type [music]  "), "Type [music]")
+
+
 class TurnCallbackTests(unittest.TestCase):
     def setUp(self):
         self.mode = "Guide"

@@ -394,7 +394,15 @@ class DesktopTests(unittest.TestCase):
 
     def test_repeated_text_stops_when_same_client_becomes_modal(self):
         x = ManagedX()
-        x.send.side_effect = lambda *_: x.props.update({201: [214]})
+        # An absent atom can be interned by the client during the action.
+        x.props[201] = [202]
+        x.atoms["_NET_WM_STATE_MODAL"] = 0
+
+        def modal(*_):
+            x.atoms["_NET_WM_STATE_MODAL"] = 214
+            x.props[201] = [214]
+
+        x.send.side_effect = modal
         with patch.object(linux, "_X11", return_value=x), self.assertRaisesRegex(
                 RuntimeError, "unsupported-window-state"):
             self.desktop.type_text("aaa", "firefox")

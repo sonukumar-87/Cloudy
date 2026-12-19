@@ -59,6 +59,18 @@ class Worker(unittest.TestCase):
         self.grab.assert_not_called()
         self.assertFalse(self.desktop.mock_calls)
 
+    def test_web_uses_browser_only_even_with_planner_and_images_selected(self):
+        self.desktop = Mock(spec=("open_web",))
+        result = self.execute("Open Chrome and search NASA satellite photos.", images=True)
+        self.assertEqual((result.outcome, result.calls, result.captures), ("sent", 0, 0))
+        self.desktop.open_web.assert_called_once()
+        self.desktop.open_web.reset_mock()
+        result = self.execute("Open example.org", images=True, guide=True)
+        self.assertEqual(result.outcome, "guide")
+        self.desktop.open_web.assert_not_called()
+        self.factory.assert_not_called()
+        self.grab.assert_not_called()
+
     def test_opt_in_image_with_stable_target(self):
         result = self.execute(provider="ollama", images=True)
         self.assertEqual((result.outcome, result.captures), ("answer", 1))
@@ -178,6 +190,7 @@ class Preview(unittest.TestCase):
         self.tk.TclError = RuntimeError
         self.tk.BooleanVar = lambda master: Variable(master, False)
         self.tk.StringVar = Variable
+        self.tk.Entry.return_value.get.return_value = ""
         for widget in (self.tk.Frame, self.tk.Label, self.tk.Button, self.tk.ttk.Combobox):
             widget.side_effect = lambda *args, **kwargs: MagicMock()
         self.root = MagicMock()
@@ -237,6 +250,151 @@ class Preview(unittest.TestCase):
         ui._close()
         self.assertFalse(ui.recent)
         self.root.destroy.assert_called_once()
+
+    def test_web_disclosure_history_and_wayland_exclude_query_and_url(self):
+        desktop = Mock(spec=("launch_only", "open_web"))
+        desktop.launch_only.return_value = True
+        ui = self.preview(desktop)
+        self.assertIn("browser", self.ui.notice.get())
+        self.assertIn("search engine", self.ui.notice.get())
+        for text, destination in (("Open example.org", "requested site"),
+                                  ("Open Chrome and search NASA satellite photos.", "Google"),
+                                  ("Search YouTube for private fixture", "YouTube")):
+            ui.entry.get.return_value = text
+            ui._refresh_hint()
+            hint = ui.mode_hint.configure.call_args.kwargs["text"]
+            self.assertIn("browser", hint)
+            self.assertIn(destination, hint)
+            self.assertNotIn("private fixture", hint)
+            self.assertTrue(ui._submit(text, False))
+            self.assertFalse(ui.current.images)
+            self.assertFalse(ui.current.needs_minimize(True))
+            gui._execute(desktop, ui.current, ui.events)
+            ui._poll()
+            self.assertIn("Open in browser", ui.recent[0])
+            self.assertIn("Sent", ui.recent[0])
+        for content in (str(ui.recent), str(ui.tray.mock_calls), str(ui.history_list.mock_calls)):
+            self.assertNotIn("NASA", content)
+            self.assertNotIn("example.org", content)
+            self.assertNotIn("private fixture", content)
+        self.assertEqual(desktop.open_web.call_count, 3)
+        desktop.launch_only.assert_called_once()
+        self.minimize.assert_not_called()
+
+    def test_web_bypasses_missing_model_and_image_opt_in_but_background_refuses(self):
+        ui = self.ui
+        ui.provider_name.set("OpenRouter")
+        ui._provider()
+        ui.images.set(True)
+        ui._images_changed()
+        self.assertTrue(ui._submit("Search Google for private fixture", False))
+        self.assertFalse(ui.current.images)
+        self.assertNotIn("image_provider", ui.tray.update.call_args.kwargs)
+        self.assertIn("Google", ui._message.call_args.args[1])
+        self.minimize.assert_not_called()
+        self.finish(ui.current)
+        ui._select_mode(False, True)
+        ui._event("editors", ui.target_scan, [(object(), "Document")])
+        ui.editor_box.current.return_value = 0
+        self.assertFalse(ui._submit("Search Google for private fixture", False))
+        self.assertIsNone(ui.current)
+
+    def test_readiness_keeps_draft_without_minimizing_or_probing(self):
+        ui = self.ui
+        ui.entry.get.return_value = "Explain this"
+        for provider, model, reason in (("Native", "", "Choose a planner"),
+                                        ("OpenAI", "", "Choose a model"),
+                                        ("OpenRouter", "bad id", "Check the model")):
+            ui.provider_name.set(provider)
+            ui._provider()
+            ui.model.set(model)
+            ui._refresh_hint()
+            ui._typed()
+            self.assertEqual(ui._message.call_args.args[0], reason)
+            self.assertEqual(ui._message.call_args.args[1], ui.mode_hint.configure.call_args.kwargs["text"])
+        ui.entry.delete.assert_not_called()
+        self.thread.assert_not_called()
+        self.background.assert_not_called()
+        self.minimize.assert_not_called()
+        self.assertFalse(ui.desktop.mock_calls)
+        self.assertFalse(ui.recent)
+        ui.entry.get.return_value = "Open notes"
+        ui._typed()
+        ui.entry.delete.assert_called_once()
+        self.assertFalse(ui.current.images)
+
+    def test_late_model_discovery_cannot_overwrite_a_result_or_new_mode(self):
+        ui = self.ui
+        ui.provider_name.set("Ollama")
+        ui._provider()
+        ui._models()
+        scan = ui.model_scan
+        ui._submit("open calculator", False)
+        self.finish(ui.current)
+        ui._message.reset_mock()
+        ui.model_box.reset_mock()
+        ui._event("models", scan, ["late"])
+        ui._message.assert_not_called()
+        ui.model_box.configure.assert_not_called()
+        ui._models()
+        scan = ui.model_scan
+        ui._select_mode(True)
+        ui._event("models", scan, [])
+        ui._message.assert_not_called()
+        self.assertNotIn("Looking for models", ui.notice.get())
+
+    def test_same_editor_required_to_clear_current_selection_after_late_edit(self):
+        ui = self.ui
+        ui.one_shot = True
+        ui._select_mode(False, True)
+        ui._event("editors", ui.target_scan, [(object(), "First")])
+        ui.editor_box.current.return_value = 0
+        self.assertTrue(ui._submit("type first", False))
+        first = ui.current
+        ui._select_mode(False)
+        ui._select_mode(False, True)
+        second = object()
+        ui._event("editors", ui.target_scan, [(second, "Second")])
+        self.finish(first)
+        self.assertIs(ui._selected_editor(), second)
+        self.assertNotIn("Find editors", ui._message.call_args.args[1])
+
+    def test_tray_foreground_selects_act_and_ignores_superseded_mode_click(self):
+        ui = self.ui
+        self.assertTrue(self.tray_factory.call_args.kwargs["foreground"])
+        emit = self.tray_factory.call_args.args[0]
+        ui._select_mode(False, True)
+        emit("foreground")
+        ui._poll()
+        self.assertEqual(ui.selected_mode.get(), "act")
+        self.assertFalse(ui.background_mode)
+        emit("foreground")
+        ui._select_mode(True)
+        ui._poll()
+        self.assertTrue(ui.guide.get())
+        emit("foreground")
+        ui._poll()
+        self.assertFalse(ui.guide.get())
+        self.mic.assert_not_called()
+        self.assertIsNone(ui.current)
+
+    def test_inflight_recipient_survives_new_mode_and_leaves_tray_on_completion(self):
+        ui = self.ui
+        ui.provider_name.set("OpenRouter")
+        ui._provider()
+        ui.model.set("fake/private-model")
+        ui.images.set(True)
+        ui._images_changed()
+        ui._submit("Explain this", True)
+        ui._select_mode(True)
+        self.assertFalse(ui.images.get())
+        self.assertIn("Current task · Images for OpenRouter and the model provider", ui.notice.get())
+        self.assertIn("Images off", ui.notice.get())
+        self.assertEqual(ui.tray.update.call_args.kwargs["image_provider"], "openrouter")
+        self.assertNotIn("private-model", repr(ui.tray.mock_calls))
+        self.finish(ui.current)
+        self.assertNotIn("image_provider", ui.tray.update.call_args.kwargs)
+        self.assertNotIn("Current task", ui.notice.get())
 
     def test_stop_error_and_duplicate_completions_are_summarized_once(self):
         ui = self.ui
@@ -576,6 +734,145 @@ class Preview(unittest.TestCase):
         self.root.title.assert_called_with("Cloudy · Listening · Act")
         self.assertTrue(ui.tray.update.call_args.kwargs["listening"])
         self.mic.assert_called_once()
+
+    def test_f8_freezes_guide_and_commits_one_final_after_worker_exit(self):
+        ui = self.ui
+        ui._select_mode(True)
+        key = Mock(keycode=74, state=0)
+        mic = self.mic.return_value
+        handle = object()
+        callbacks = []
+
+        def begin():
+            callbacks.append(self.mic.call_args.kwargs["text_callback_for_turn"]())
+            return handle
+
+        mic.begin_push_to_talk.side_effect = begin
+        press = self.keys["<KeyPress-F8>"]
+        self.assertEqual(press(key), "break")
+        press(key)
+        self.keys["<KeyRelease>"](key)
+        repeat_release = self.root.after_idle.call_args.args[0]
+        press(key)
+        repeat_release()
+        mic.end_push_to_talk.assert_not_called()
+        mic.start.assert_not_called()
+        mic.begin_push_to_talk.assert_called_once()
+        callbacks[0]("save")  # Nothing commits before a matching release.
+        ui._select_mode(False)
+        self.keys["<KeyRelease>"](key)
+        release = self.root.after_idle.call_args.args[0]
+        release()
+        release()
+        mic.end_push_to_talk.assert_called_once_with(handle)
+        self.assertFalse(ui.listening)
+        self.assertEqual(ui.tray.update.call_args.kwargs["mic_status"], "finishing")
+        notify = self.mic.call_args.kwargs["on_status"]
+        notify("Listening")
+        notify("Transcribing push-to-talk.")
+        callbacks[0]("open notes")
+        mic.is_running = False
+        notify("Push-to-talk finished.")
+        callbacks[0]("new tab")
+        ui._poll()
+        self.assertTrue(ui.current.guide and ui.current.spoken)
+        self.assertEqual(ui.current.text, "open notes")
+        self.assertIsNone(ui.mic)
+        self.assertFalse(ui.pending)
+        self.minimize.assert_not_called()
+        self.assertFalse(ui.listening)
+
+    def test_hold_button_release_uses_foreground_without_editing_draft(self):
+        ui = self.ui
+        button = ui.hold_button
+        bindings = dict(c.args for c in button.bind.call_args_list)
+        event = Mock(widget=button, x=4, y=5)
+        button.winfo_width.return_value = 100
+        button.winfo_height.return_value = 30
+        ui.entry.get.return_value = "draft"
+        bindings["<ButtonPress-1>"](event)
+        final = self.mic.call_args.kwargs["text_callback_for_turn"]()
+        self.mic.return_value.end_push_to_talk.side_effect = lambda token: (final("save"), True)[1]
+        bindings["<ButtonRelease-1>"](event)
+        ui._poll()
+        self.assertTrue(ui.current.spoken)
+        self.assertEqual(ui.current.text, "save")
+        self.minimize.assert_called_once_with(self.root)
+        ui.entry.delete.assert_not_called()
+
+    def test_hold_cancel_on_focus_loss_stop_or_drag_out_discards_final(self):
+        ui = self.ui
+        button = ui.hold_button
+        bindings = dict(c.args for c in button.bind.call_args_list)
+        for action in ("focus", "unmap", "stop", "drag"):
+            with self.subTest(action=action):
+                event = Mock(widget=button, x=-1, y=0)
+                bindings["<ButtonPress-1>"](event)
+                callback = self.mic.call_args.kwargs["text_callback_for_turn"]()
+                if action == "stop":
+                    ui._end_hold("button")
+                    callback("open notes")
+                    ui._stop()
+                elif action in ("focus", "unmap"):
+                    self.keys["<FocusOut>" if action == "focus" else "<Unmap>"](Mock(widget=self.root))
+                bindings["<ButtonRelease-1>"](event)
+                callback("open notes")
+                ui._event("muted", ui.mute_token, None)
+                ui._poll()
+                self.assertIsNone(ui.mic)
+                self.assertIsNone(ui.current)
+                self.assertFalse(ui.pending)
+        self.mic.return_value.end_push_to_talk.assert_called_once()
+        self.thread.assert_not_called()
+
+    def test_hold_respects_continuous_mic_and_modified_keys(self):
+        ui = self.ui
+        press = self.keys["<KeyPress-F8>"]
+        press(Mock(keycode=74, state=4))
+        self.mic.assert_not_called()
+        self.assertNotIn("<KeyPress-space>", self.keys)
+        ui._toggle_mic()
+        token = ui.voice_token
+        press(Mock(keycode=74, state=0))
+        ui._hold_press(None)
+        self.mic.return_value.begin_push_to_talk.assert_not_called()
+        self.assertIs(ui.voice_token, token)
+        self.background.assert_not_called()
+
+    def test_hold_failure_does_not_fall_back_to_continuous_or_submit(self):
+        ui = self.ui
+        mic = self.mic.return_value
+        mic.begin_push_to_talk.return_value = None
+        ui._hold_press(None)
+        self.assertIsNone(ui.mic)
+        ui._event("muted", ui.mute_token, None)
+        mic.begin_push_to_talk.return_value = object()
+        mic.end_push_to_talk.return_value = False
+        ui._hold_press(None)
+        ui._end_hold("button")
+        self.mic.call_args.kwargs["on_text"]("save")
+        ui._poll()
+        mic.start.assert_not_called()
+        self.assertIsNone(ui.current)
+        self.assertIsNone(ui.mic)
+
+    def test_alt_m_and_return_ignore_key_repeat_until_release(self):
+        ui = self.ui
+        toggle = self.keys["<Alt-m>"]
+        event = Mock(keycode=58)
+        toggle(event)
+        toggle(event)
+        self.assertIsNotNone(ui.mic)
+        self.keys["<KeyRelease>"](event)
+        self.root.after_idle.call_args.args[0]()
+        toggle(event)
+        self.assertIsNone(ui.mic)
+        self.mic.assert_called_once()
+        ui.entry.get.return_value = "Open notes"
+        ui._typed(Mock(keycode=36))
+        ui._typed(Mock(keycode=36))
+        self.assertFalse(ui.pending)
+        ui.entry.delete.assert_called_once()
 
     def test_reconnecting_clears_listening_until_fresh_signal(self):
         ui = self.ui

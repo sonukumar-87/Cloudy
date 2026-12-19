@@ -1,7 +1,7 @@
 # Cloudy on Linux
 
 Cloudy supports local X11 controls with an EWMH window manager. Wayland
-supports GIO launches and an independent, optional read-only Guide snapshot.
+supports GIO app and HTTPS launches and an optional read-only Guide snapshot.
 The foreground adapter uses Python 3.10+ and loads system libraries through
 `ctypes` when called. Optional background editing uses the desktop's Python
 AT-SPI bindings. Import and construction do no desktop work.
@@ -42,11 +42,26 @@ AT-SPI bindings. Import and construction do no desktop work.
   never redirects the remaining input to a new target, even within the same app.
   Input never activates a window, targets the global focus placeholder, edits
   the keymap, touches the clipboard to type or retries through global injection.
+- Transient windows, override-redirect clients, explicit non-normal window
+  types and hidden, shaded or modal clients are excluded. The adapter rechecks
+  these properties between keystrokes, even when the window ID stays the same.
+  Tab, address and navigation shortcuts including `reload` (Ctrl+R) and
+  `reopen_tab` (Ctrl+Shift+T) require a recognized foreground browser on X11.
 - `launch("browser")` uses the system HTTPS handler with no URL. Other launches
   use fixed desktop IDs in `_APPS`. Only `terminal` is launch-only and the adapter
-  excludes terminals from recognition. The adapter accepts no command, path,
-  URL or arguments. A successful launch means GIO accepted the request. Check
-  foreground identity separately before sending input.
+  excludes terminals from recognition. `launch()` accepts no command, path,
+  URL or arguments. Check foreground identity separately before sending input.
+- `open_web(url, browser=...)` is separate. For explicit user requests the
+  engine supplies one HTTPS address and a required browser slug. `browser`
+  uses the system HTTPS handler. `chrome`, `edge` and `firefox` require a
+  corresponding URI-capable desktop entry. An explicit Chrome link cannot
+  fall back to Chromium. The adapter checks for an ASCII URL of at most
+  2,048 characters with a dotted DNS name. It rejects credentials, ports,
+  IP literals, common local suffixes, raw spaces, backslashes, malformed
+  percent escapes and ASCII controls. It makes no DNS or reachability check.
+  GIO receives the original URI once, without a shell, typing or focus checks.
+  The browser and destination may receive and retain the search terms.
+  For both launch methods, success only means GIO accepted the request.
 - Invalid arguments raise `ValueError`. Missing capabilities, unsupported targets,
   changed focus and failed requests raise `RuntimeError` with fixed reasons.
   `active()` returns the empty string on an unavailable target. No titles,
@@ -111,13 +126,19 @@ enables accessibility, starts an editor or requests a permission change.
    further action. There is no retry, rollback, save or foreground fallback.
 
 The picker recognizes gedit, Xed and Mousepad by their accessibility application
-names. It requires one visible frame per editor process, one showing, editable
-multiline text area in a scroll pane and a different application with the
-only reported active window. Hidden, focused, password and terminal controls,
-ambiguous labels and selected text are excluded or rejected. Unsupported
-widget trees and desktops without reliable active-window state can yield no
-targets or an error. Names and states are application-supplied. Use only with
-trusted editors on a local, unlocked desktop.
+names. It requires a single top-level frame in the editor, one showing,
+editable multiline text area in a scroll pane and a different foreground
+application. Dialogs, alerts, file choosers, hidden, focused, password and
+terminal controls, ambiguous labels and selections can exclude a document.
+The picker can wait three times for 100 ms each for late registration.
+Native calls add their own latency. Multiple active windows always fail.
+
+When available, process IDs must agree across the pinned editor, frame and
+document and stay unchanged. If AT-SPI reports no active window, Cloudy
+requires a focused X11 client reporting Cloudy's own process ID and a known,
+different editor process ID. This covers some Tk pickers absent from AT-SPI.
+Missing evidence can leave the picker unavailable. Application-supplied names,
+states and process IDs only help on a trusted, unlocked desktop.
 
 Opening the picker reads eligible documents locally to detect later changes.
 Cloudy retains accessible object references and title and text digests while
@@ -125,8 +146,10 @@ the token lives. It checks the document again before inserting at the current
 character count, then verifies the complete original text plus the exact
 append. The limit is 1–4,096 printable Unicode characters including optional
 LF and tab, with at most 65,536 characters in the resulting document. No
-newline is added. Only AT-SPI `insertText` performs an edit. There is no
-selection replacement, clipboard access, simulated input or focus request.
+newline is added. Only AT-SPI `insertText` performs an edit, once. If the
+original text is still visible, verification can wait four times for 50 ms
+each. Any other unexpected content or lost target stops verification. There
+is no selection replacement, clipboard access, simulated input or focus request.
 
 AT-SPI checks and insertion are separate requests. Concurrent edits or focus
 changes can race the last check. Avoid editing the document concurrently.
@@ -140,7 +163,7 @@ compatibility requires separate validation on a disposable Linux desktop.
 On Linux with `XDG_SESSION_TYPE=wayland`, `Desktop.launch_only()` returns
 `True`. `doctor()["launch"]` reports the GIO probe separately. The remaining
 statuses are `wayland`, even with an XWayland display. After `launch(app)`
-returns, report **launch request sent** and stop. Never assume the app is
+or `open_web(url, browser=...)` returns, report **launch request sent** and stop. Never assume the app is
 active. `active()` returns the empty string. Identity, bounds, keystrokes,
 clicks and scrolling are unavailable. Contradictory X11 and Wayland markers
 or a missing session type fail closed. The X11 connection also rejects the
@@ -172,14 +195,21 @@ The helper requires one stream with `source_type=2` and rejects monitor position
 metadata. Missing metadata, monitor-only backends and multiple streams fail
 closed. It uses only the [portal's restricted PipeWire descriptor](https://libportal.org/method.Session.open_pipewire_remote.html).
 It prefers `pipewire-serial` and accepts an older portal's numeric node ID
-only on that one-shot connection. Node IDs can be reused. There is no
-reconnect or fallback to the default PipeWire connection or a whole-screen
-capture. A cancelled or denied request yields `portal-cancelled-or-denied`.
+only on that one-shot connection. Node IDs can be reused. The helper requests
+`node.dont-fallback` and `node.dont-reconnect` through the source element's
+`stream-properties`. An unsupported pipeline fails without a second attempt.
+The helper relies on the portal and plugin for stream routing. It never opens
+the default PipeWire connection or requests a whole-screen capture.
+A cancelled or denied request yields `portal-cancelled-or-denied`.
 Revocation observed before return discards the frame. A native helper timeout
 ends its bus connection. A revocation can race the final check.
 
-Caps limit each edge to 4096 pixels and output to 32 MiB. The frame wait is
-five seconds and the entire helper has a 90-second timeout. Some GPU buffers,
+The portal can omit the window size. The helper waits up to five seconds
+for one sample, checking session closure and stream errors between waits
+of at most 100 ms. It checks RGB8 PNG dimensions, chunk lengths, checksums
+and the presence of image data before handing the frame to the decoder.
+Caps limit each edge to 4096 pixels and output to 32 MiB. The entire helper
+has a 90-second timeout. Some GPU buffers,
 compositors or application surfaces may produce no usable frame. The adapter
 does not save screenshots or choose a replacement source.
 
@@ -240,8 +270,9 @@ defines TranslateCoordinates, GetInputFocus and SendEvent with a zero event mask
 The [XCB headers](https://xcb.freedesktop.org/manual/xproto_8h_source.html)
 and [XKB X11 API](https://xkbcommon.org/doc/current/group__x11.html) document
 the bindings. GIO documents [default handlers](https://docs.gtk.org/gio/type_func.AppInfo.get_default_for_uri_scheme.html),
-[desktop IDs](https://docs.gtk.org/gio-unix/ctor.DesktopAppInfo.new.html) and
-[launch without files](https://docs.gtk.org/gio/method.AppInfo.launch.html).
+[desktop IDs](https://docs.gtk.org/gio-unix/ctor.DesktopAppInfo.new.html),
+[launch without files](https://docs.gtk.org/gio/method.AppInfo.launch.html)
+and [launch with URIs](https://docs.gtk.org/gio/method.AppInfo.launch_uris.html).
 
 System library license references include [libxcb, X11](https://packages.fedoraproject.org/pkgs/libxcb/libxcb/),
 [libxkbcommon 1.7.0, MIT/X11 variants](https://github.com/xkbcommon/libxkbcommon/blob/xkbcommon-1.7.0/LICENSE)
@@ -273,6 +304,9 @@ It creates one temporary Tk entry, limits recognition to its random class,
 checks destination IDs against its own windows and verifies click, repeated
 typing and two separate Backspace requests. It also requests a left-half
 resize, checks the resulting X11 and Tk dimensions and verifies the pinned
-identity. On the hosted runner the dispatcher then moves the same window to the right, maximizes, restores the previous dimensions and types into the original editor. It fails if the fixture does not gain focus naturally or the window
-manager does not perform the resize.
+identity. On the hosted runner the dispatcher then moves the same window
+to the right, maximizes, restores and centers it. Both Tk and X11 must
+report the centered position with unchanged restored dimensions before
+typing into the original editor. The test fails if the fixture does not gain
+focus naturally or the window manager does not perform the resize.
 It launches no other app. The mock suite does not establish real app compatibility.

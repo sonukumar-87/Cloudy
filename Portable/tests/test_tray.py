@@ -176,6 +176,39 @@ class TrayTests(unittest.TestCase):
         background.action(icon, background)
         self.assertEqual(self.events, ["recent", "recent"])
 
+    def test_foreground_action_is_explicit_and_checked_only_in_act(self):
+        self.quick = tray.QuickTray(self.events.append, foreground=True)
+        icon = self.start()
+        item = next(i for i in icon.menu if i.value("text") == "Act (foreground)")
+        self.assertTrue(item.value("checked"))
+        for guide, background in ((True, False), (False, True)):
+            self.quick.update(False, guide, False, (), background=background)
+            self.assertFalse(item.value("checked"))
+            item.action(icon, item)
+            self.assertFalse(item.value("checked"))
+        self.assertEqual(self.events, ["foreground", "foreground"])
+        self.quick.stop()
+        item.action(icon, item)
+        self.assertEqual(len(self.events), 2)
+
+    def test_tray_uses_known_recipients_and_shows_waiting_mic_without_listening(self):
+        icon = self.start()
+        status, mic = icon.menu[1:3]
+        for phase, label, action in (("starting", "Starting mic", "Mute"),
+                                     ("silent", "No mic signal", "Mute"),
+                                     ("finishing", "Finishing voice request", "Cancel voice request"),
+                                     ("muting", "Muting mic", "Muting…")):
+            self.quick.update(False, False, True, (), mic_status=phase, image_provider="openrouter")
+            self.assertIn(label, status.value("text"))
+            self.assertNotIn("Listening", status.value("text"))
+            self.assertIn("OpenRouter and the model provider", status.value("text"))
+            self.assertEqual(mic.value("text"), action)
+            self.assertEqual(mic.value("enabled"), phase != "muting")
+        self.quick.update(False, False, False, (), mic_status="private-text", image_provider="private-text")
+        self.assertNotIn("private-text", repr(self.quick._state))
+        self.assertEqual(status.value("text"), "Ready")
+        self.assertEqual(mic.value("text"), "Listen")
+
     def test_pystray_callback_shapes(self):
         # pystray dispatches actions by positional arity. Capture names in
         # closures, never in an extra default positional parameter.
