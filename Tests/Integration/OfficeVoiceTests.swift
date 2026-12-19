@@ -9,83 +9,58 @@ import AssistantControl
 @testable import DesktopAssistant
 
 @MainActor struct OfficeVoiceTests {
-    private func unit(_ index:Int)->VoiceVector {
-        var v=[Float](repeating:0,count:256)
-        v[index]=1
-        return VoiceVector(v)!
-    }
-    private func clip(_ person:Int=0,_ end:Int?=nil,_ seconds:Double=1.5)->VoiceFeatures {
-        let v=unit(person)
-        return VoiceFeatures(whole:v,leading:v,trailing:unit(end ?? person),seconds:seconds)
-    }
-    @Test func aWakeWordDoesNotAllowSomeoneElseToIssueARequest() {
-        let focus=VoiceFocus(VoiceReference(center:unit(0),enrolled:true))
-        #expect(focus.assess("Cloudy open the new tab",features:clip(1),personal:false) == .otherSpeaker)
-        #expect(focus.assess("Cloudy open the new tab",features:clip(),personal:true) == .pass)
-        #expect(focus.assess("Could you bring me a coffee?",features:clip(),personal:true) == .conversation)
-        #expect(focus.assess("Cloudy open Notes",features:clip(0,1),personal:false) == .multipleSpeakers)
-        #expect(focus.assess("Open the new tab",features:nil,personal:false) == .unclearSpeaker)
-        #expect(focus.assess("Stop it and open Chrome",features:nil,personal:false) == .unclearSpeaker)
-        #expect(focus.assess("Stop listening",features:nil,personal:false) == .pass)
-    }
-    @Test func aMatchedButAmbiguousRequestOnlyPromptsForAnAddress() {
+    @Test func acceptedFinalInterruptsAReplyBeforeDispatchEvenWithoutAnAcceptedPreview() {
         let voice=VoiceSession()
-        voice.configureFocus(VoiceReference(center:unit(0),enrolled:true))
+        var events=[String]()
+        voice.onBarge={events.append("interrupt")}
+        voice.onWords={_,text in events.append(text)}
+        voice.reception={words,_ in
+            .init(accept:VoiceIntent.check(words,requireName:true) != .ignore,hold:false)
+        }
+
+        let request="Cloudy, explain the total"
+        voice.receiveCaption(request,final:false)
+        voice.receiveCaption(request,final:false)
+        voice.receiveCaption(request,final:true)
+        #expect(events == ["interrupt",request])
+        events.removeAll()
+        voice.receiveCaption("Explain the total",final:true)
+        #expect(events.isEmpty)
+
+        // A fast second request may have no preview or only a rejected one.
+        voice.receiveCaption(request,final:true)
+        voice.receiveCaption("Explain the total",final:false)
+        voice.receiveCaption(request,final:true)
+        #expect(events == ["interrupt",request,"interrupt",request])
+    }
+
+    @Test func bargeInCannotDeliverAcrossAStopOrInputChange() {
+        for stop in [true,false] {
+            let voice=VoiceSession()
+            var requests=[String]()
+            voice.onWords={_,text in requests.append(text)}
+            voice.onBarge={ [weak voice] in
+                if stop {voice?.stop()} else {voice?.suspendInput()}
+            }
+            voice.receiveCaption("Explain the total",final:true)
+            voice.onBarge={}
+            voice.receiveCaption("Describe the header",final:true)
+            #expect(requests == (stop ? [] : ["Describe the header"]))
+        }
+    }
+
+    @Test func anAmbiguousRequestOnlyPromptsForAnAddress() {
+        let voice=VoiceSession()
         var misses=0,dispatches=0
         voice.onMiss={misses+=1}
         voice.onWords={_,_ in dispatches+=1}
         let request="This isn't right, please resize this window"
-        voice.receiveCaption(request,final:true,features:clip(),personal:true,contextual:true)
+        voice.receiveCaption(request,final:true,personal:true,contextual:true)
         #expect(misses == 1)
-        voice.receiveCaption(request,final:true,features:clip(1),personal:true,contextual:true)
-        voice.receiveCaption("She said open Notes",final:true,features:clip(),personal:true,contextual:true)
-        voice.receiveCaption("Are we going to lunch",final:true,features:clip(),personal:true)
-        #expect(misses == 1 && dispatches == 0)
-    }
-    @Test func aSessionDoesNotLearnFromReportsOrReplaceItsReference() {
-        var focus=VoiceFocus()
-        let report=focus.learn("I told him to open Notes",features:clip(1))
-        #expect(!report)
-        let address=focus.learn("Cloudy",features:clip(1))
-        #expect(!address)
-        let fragment=focus.learn("Open Notes and",features:clip(1))
-        #expect(!fragment)
-        let deferred=focus.learn("After that open a tab",features:clip(1))
-        #expect(!deferred)
-        let mixed=focus.learn("Open a new tab",features:clip(1,0))
-        #expect(!mixed)
-        #expect(focus.reference==nil)
-        let first=focus.learn("Open the new tab",features:clip())
-        #expect(first)
-        let subsequent=focus.learn("Open Chrome",features:clip(1))
-        #expect(!subsequent)
-        #expect(focus.assess("Open Notes",features:clip(1),personal:false) == .otherSpeaker)
-        focus.changeInput()
-        #expect(focus.reference==nil)
-        var persistent=VoiceFocus(VoiceReference.enrolled([unit(0),unit(0),unit(0)]))
-        persistent.changeInput()
-        #expect(persistent.reference?.center==unit(0))
-    }
-    @Test func threeConsistentReadingsAndAnExplicitSaveAreRequired() throws {
-        let a=unit(0),b=unit(1)
-        #expect(VoiceVector([])==nil)
-        #expect(VoiceVector(Array(repeating:.infinity,count:256))==nil)
-        #expect(VoiceVector(Array(repeating:0,count:256))==nil)
-        #expect(!VoiceReference.consistent(clip(1),with:[a]))
-        #expect(!VoiceReference.consistent(clip(0,0,0.4),with:[a]))
-        #expect(VoiceReference.enrolled([a,b,a])==nil)
-        #expect(VoiceReference.enrolled([a,a])==nil)
-        let value=try #require(VoiceReference.enrolled([a,a,a]))
-        let bytes=try VoiceReferenceStore.encode(value)
-        let restored=try VoiceReferenceStore.decode(bytes)
-        #expect(restored.center==a && restored.enrolled)
-        #expect(throws:(any Error).self) {try VoiceReferenceStore.decode(Data())}
-        #expect(throws:(any Error).self) {try VoiceReferenceStore.encode(.init(center:a,enrolled:false))}
-    }
-    @Test(.enabled(if: FileManager.default.fileExists(atPath: Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc").path), "Run python3 -IB tools/fetch_speaker_model.py --fetch for voice weights"))
-    func realModelLoadsFromThePackagedResources() async throws {
-        let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
-        try await encoder.prime()
+        voice.receiveCaption(request,final:true,personal:true,contextual:true)
+        voice.receiveCaption("She said open Notes",final:true,personal:true,contextual:true)
+        voice.receiveCaption("Are we going to lunch",final:true,personal:true)
+        #expect(misses == 2 && dispatches == 0)
     }
     @Test func conversationalQuestionsAreDifferentFromRequestsToUseTheComputer() async {
         let classifier=SpeechAudience.shared
@@ -101,7 +76,7 @@ import AssistantControl
                 #expect(await classifier.soundsPersonal(phrase),Comment(rawValue:phrase))
             }
         }
-        for phrase in ["Open the new tab","Switch to my River profile","Go faster","Cloudy, get me some coffee",
+        for phrase in ["Open the new tab","Switch to my Sonu profile","Go faster","Cloudy, get me some coffee",
                        "Cloudy close this window","Open the webcam","Play chess and win","Close it and open Chrome",
                        "Open Notes and write a shopping list","After this open a tab", "Show the weather",
                        "Type are you going to lunch","Draw a cup of coffee","What time is it?","Where is my calendar?",
@@ -144,7 +119,7 @@ import AssistantControl
     /// Replay public human recordings through the same VAD entry point as the mic.
     /// A delayed callback may coalesce buffers, but must not change turn boundaries.
     @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
-    func recordedSpeechKeepsItsPauseBoundariesAcrossPacketSizes() throws {
+    func recordedSpeechKeepsItsPauseBoundariesAcrossPacketSizes() async throws {
         func replay(_ audio:Data, packets:[Int]) -> [Int] {
             let voice=VoiceSession()
             var starts=0, offsets=[Int](), delivered=Data()
@@ -174,30 +149,19 @@ import AssistantControl
             let audio=speech.withUnsafeBytes{Data($0)}+Data(count:tailSamples * MemoryLayout<Int16>.stride)
             let baseline=replay(audio,packets:[320])
             #expect((baseline.last ?? Int.max) <= speech.count + 16_000 * 126 / 100)
+            // Keep each continuous replay synchronous. Let other UI work
+            // run between the independent recording sessions.
+            await Task.yield()
             #expect(replay(audio,packets:[4000])==baseline)
+            await Task.yield()
             #expect(replay(audio,packets:[157,991,1024,3103,61])==baseline)
+            await Task.yield()
         }
     }
     /// A public, recorded, non-Mac speaker fixture exercises packetization
-    /// and matching. Text labels exercise dispatch independently of ASR.
+    /// and turn ownership. Text labels exercise dispatch independently of ASR.
     @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
-    func realRecordingsStayBoundToTheirOwnCaptionAndOneKeyboardAction() async throws {
-        let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
-        var examples=[VoiceVector]()
-        var askedAgain=0
-        for id in ["0004","0012","0013","0014","0016","0020"] {
-            if examples.count==3 {break}
-            let raw=try samples("4970-29095-"+id)
-            let segment=try #require(VoiceExcerpt(raw.map{Float($0)/32768}))
-            let info=try await encoder.extract(segment)
-            if !VoiceReference.consistent(info,with:examples) {
-                askedAgain+=1
-                continue
-            }
-            examples.append(info.whole)
-        }
-        #expect(askedAgain>0) // A 0.78 s clip cannot train an enrollment.
-        let reference=try #require(VoiceReference.enrolled(examples))
+    func realRecordingsStayBoundToTheirOwnCaptionAcrossBothVoices() async throws {
         let first=try samples("4992-41797-0004")
         let second=try samples("4970-29095-0034")
         var audio=CaptionAudio()
@@ -230,23 +194,21 @@ import AssistantControl
         _=store.set("effectSound","0")
         session.canRecord={true}
         session.connectVoicePolicy(voice,store:store)
-        voice.recognizeVoice={try await encoder.extract($0)}
-        voice.configureFocus(reference)
         var keys=[InstantCommand](),barge=0,held=0,displays=[String]()
         session.runInstant={action in keys.append(action);return .init("Shortcut sent")}
         voice.onWords={n,text in session.acceptLocalFinal(text,turn:n,store:store)}
         voice.onBarge={barge+=1}
         voice.onDisplay={_,value,_ in if !value.isEmpty {displays.append(value)}}
         voice.holdChanged={if $0 {held+=1}}
-        voice.enqueueCaption("Cloudy close the tab",final:false,audio:other)
+        voice.enqueueCaption("Cloudy open a new tab",final:false,audio:other)
         await voice.waitForCaptions()
-        #expect(barge==0 && held==0 && displays.isEmpty)
-        voice.enqueueCaption("Cloudy close the tab",final:true,audio:other)
+        #expect(barge==1 && !displays.isEmpty && keys.isEmpty)
+        voice.enqueueCaption("Cloudy open a new tab",final:true,audio:other)
         voice.enqueueCaption("Would you come over to my desk for a minute",final:true,audio:owner)
         voice.enqueueCaption("Open the new tab",final:true,audio:owner)
         await voice.waitForCaptions()
         await session.waitForTask()
-        #expect(keys == [.newTab])
+        #expect(keys == [.newTab,.newTab])
         voice.stop()
     }
     nonisolated private static var root:URL {

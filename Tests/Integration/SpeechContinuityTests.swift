@@ -1,155 +1,178 @@
 #if SWIFT_PACKAGE
+import Foundation
 import Testing
 @testable import DesktopAssistant
 
 @MainActor struct SpeechContinuityTests {
-    private typealias Frame = SpeechContinuity.Frame
-    private typealias Evidence = SpeechContinuity.Evidence
-
-    // Abstract measurements only. Each step advances the same 40 ms clock
-    // as the analyzer, including unvoiced frames and gaps between captions.
-    private let usual = Frame(db: -23, hz: 130, brightness: -3, periodicity: 0.87)
-    private let distant = Frame(db: -40, hz: 220, brightness: -8, periodicity: 0.88)
-    private let extreme = Frame(db: -23, hz: 234, brightness: -11, periodicity: 0.90)
-
-    private func advance(_ state: inout Evidence, _ frame: Frame?, _ count: Int, signal: Bool = true) {
-        for _ in 0..<count { state.advance(frame, signal: signal) }
+    private enum Event: Equatable {
+        case interrupt, hold(Bool), dispatch(Int, VoiceIntent.Directive), empty, declined
     }
 
-    private func trained() -> Evidence {
-        var state = Evidence()
-        for frame in [usual, Frame(db: -22, hz: 128, brightness: -2.5, periodicity: 0.85),
-                      Frame(db: -24, hz: 132, brightness: -3.5, periodicity: 0.89)] {
-            advance(&state, frame, 10)
-            state.finish(accepted: true)
+    /// One continuous sample clock. Bind the real caption callbacks without
+    /// starting a recognizer. Only scalar levels and fixed text enter the fixture.
+    @MainActor private final class Input {
+        let voice = VoiceSession()
+        let decoder = VoiceCaption(engine: .parakeet)
+        private var levels = SpeechLevels()
+        private(set) var cursor = 0
+        private(set) var cuts = [Int]()
+        var events = [Event]()
+
+        init() {
+            let bound = voice.bindDecoder(decoder)
+            #expect(bound)
+            voice.personalSpeech = { _ in false }
+            voice.reception = { words, background in
+                let directive = VoiceIntent.check(words, background: background)
+                return .init(accept: directive != .ignore,
+                             hold: SpokenInstruction(words).holdDuringSpeech,
+                             directive: directive)
+            }
+            voice.onBarge = { [weak self] in self?.events.append(.interrupt) }
+            voice.holdChanged = { [weak self] held in self?.events.append(.hold(held)) }
+            voice.onEmptyResult = { [weak self] in self?.events.append(.empty) }
+            voice.onDeclined = { [weak self] _, _ in self?.events.append(.declined) }
+            voice.onWords = { [weak self] turn, words in
+                guard let self, let directive = self.voice.acceptedDirective else {
+                    Issue.record("Dispatched a final without its intent")
+                    return
+                }
+                if case .task(let request) = directive { #expect(words == request) }
+                self.events.append(.dispatch(turn, directive))
+            }
         }
-        return state
-    }
 
-    @Test func onlyConsistentAcceptedTurnsBuildConfidence() {
-        var state = Evidence()
-        for _ in 0..<4 {
-            advance(&state, usual, 20)
-            state.finish(accepted: false)
-            advance(&state, usual, 3)
-            state.finish(accepted: true)
+        func feed(_ db: Double, ms: Int) {
+            let rms = pow(10.0, db / 20)
+            let limit = cursor + ms * VoiceExcerpt.rate / 1000
+            while cursor < limit {
+                let next = min(limit, cursor + voice.activity.windowSamples)
+                let reading = levels.observe(rms, samples: next - cursor, activity: voice.activity)
+                voice.observeSpeech(reading.signal, samples: cursor..<next) { self.cuts.append(next) }
+                cursor = next
+            }
         }
-        for _ in 0..<2 {
-            advance(&state, usual, 10)
-            state.finish(accepted: true)
-            advance(&state, distant, 15)
-            #expect(!state.likelyBackground)
-            state.finish(accepted: false)
-        }
-        advance(&state, usual, 10)
-        state.finish(accepted: true)
-        advance(&state, distant, 7)
-        #expect(!state.likelyBackground)
-        advance(&state, distant, 1)
-        #expect(state.likelyBackground)
-        state.finish(accepted: false)
-        #expect(!state.likelyBackground)
-        advance(&state, distant, 8)
-        #expect(state.likelyBackground)
-    }
 
-    @Test func ambiguousChangesAndWeakMeasurementsPass() {
-        for frame in [
-            Frame(db: -48, hz: 130, brightness: -3, periodicity: 0.90), // gain alone
-            Frame(db: -40, hz: 220, brightness: -3, periodicity: 0.90), // pitch alone
-            Frame(db: -40, hz: 130, brightness: -9, periodicity: 0.90), // color alone
-            Frame(db: -23, hz: 260, brightness: -12, periodicity: 0.90), // octave
-            Frame(db: -40, hz: 220, brightness: -8, periodicity: 0.52),
-            Frame(db: -23, hz: 234, brightness: -11, periodicity: 0.76),
-            Frame(db: -40, hz: 220, brightness: .nan, periodicity: 0.90)
-        ] {
-            var state = trained()
-            advance(&state, frame, 30)
-            #expect(!state.likelyBackground)
+        func endTurn(_ turn: Int, pauseMS: Int = 295) throws -> Int {
+            try #require(voice.activity.speaking == turn)
+            #expect(voice.activity.signalEnd == cursor)
+            let previous = cuts.count
+            feed(-70, ms: pauseMS)
+            try #require(cuts.count == previous + 1)
+            #expect(cuts.last == cursor && voice.activity.idle)
+            return cursor
+        }
+
+        func acceptThreeRequests() async throws {
+            feed(-70, ms: 300)
+            for (index, words) in ["Open Notes", "Open Calendar", "Open Mail"].enumerated() {
+                feed(-22, ms: 600)
+                let cut = try endTurn(index + 1)
+                decoder.update(words, true, nil, cut)
+                await voice.waitForCaptions()
+                try #require(events == [.interrupt, .dispatch(index + 1, .task(words))])
+                events.removeAll()
+            }
         }
     }
 
-    @Test func normalLevelRequiresLongerAndMoreDistinctEvidence() {
-        var state = trained()
-        advance(&state, extreme, 13)
-        #expect(!state.likelyBackground)
-        advance(&state, extreme, 1)
-        #expect(state.likelyBackground)
-        advance(&state, usual, 1)
-        #expect(!state.likelyBackground)
+    @Test(arguments: [0, 1_400, 60_000])
+    func fastQuieterFourthRequestAndBackloggedRepeats(gapMS: Int) async throws {
+        let input = Input()
+        defer { input.voice.stop() }
+        try await input.acceptThreeRequests()
+        input.feed(-70, ms: gapMS)
+        let onset = input.cursor
+        input.feed(-48, ms: 120)
+        #expect(input.voice.activity.latestStart == onset)
+        let fourth = try input.endTurn(4)
+        input.feed(-17, ms: 980)
+        let fifth = try input.endTurn(5)
+        input.feed(-43, ms: 180)
+        let sixth = try input.endTurn(6)
+
+        // All three cuts exist before the first final arrives. An old callback
+        // cannot repeat a command, but the same words at a new cut must work.
+        input.decoder.update("Open Notes", true, nil, fourth)
+        input.decoder.update("Open Mail", true, nil, fifth)
+        input.decoder.update("Open Notes", true, nil, fourth)
+        input.decoder.update("Open Notes", true, nil, sixth)
+        await input.voice.waitForCaptions()
+        #expect(input.events == [
+            .interrupt, .dispatch(4, .task("Open Notes")),
+            .interrupt, .dispatch(5, .task("Open Mail")),
+            .interrupt, .dispatch(6, .task("Open Notes"))
+        ])
     }
 
-    @Test func delayedFinalSurvivesPauseButNewTriggerStartsFresh() {
-        var state = trained()
-        advance(&state, distant, 12)
-        advance(&state, nil, 10, signal: false)
-        for _ in 0..<4 { #expect(state.likelyBackground) }
-        state.beginSignal()
-        #expect(!state.likelyBackground)
-        for _ in 0..<5 {
-            advance(&state, distant, 3)
-            advance(&state, nil, 7, signal: false)
-            #expect(!state.likelyBackground)
-        }
-        advance(&state, usual, 12)
-        #expect(!state.likelyBackground)
-        state.finish(accepted: true)
-        advance(&state, distant, 12)
-        #expect(state.likelyBackground)
+    @Test func fourthRequestCanResumeLouderAfterABreath() async throws {
+        let input = Input()
+        defer { input.voice.stop() }
+        try await input.acceptThreeRequests()
+        let onset = input.cursor
+        input.feed(-42, ms: 480)
+        let prefix = "Open Notes and"
+        let active = input.decoder.inSpeech(prefix, input.cursor)
+        try #require(active)
+        input.decoder.update(prefix, false, nil, input.cursor)
+        await input.voice.waitForCaptions()
+        input.feed(-70, ms: 1_000)
+        #expect(input.cuts.count == 3 && input.voice.activity.speaking == 4)
+        #expect(input.events == [.interrupt])
+
+        input.feed(-19, ms: 420)
+        #expect(input.voice.activity.latestStart == onset)
+        let cut = try input.endTurn(4, pauseMS: 1_250)
+        let request = "Open Notes and open Calendar"
+        input.decoder.update(request, true, nil, cut)
+        await input.voice.waitForCaptions()
+        #expect(input.events == [.interrupt, .dispatch(4, .task(request))])
     }
 
-    @Test func freshForegroundOverridesOlderVotesEvenWithoutAPause() {
-        var state = trained()
-        advance(&state, distant, 30)
-        #expect(state.likelyBackground)
-        advance(&state, Frame(db: -22, hz: 220, brightness: -8, periodicity: 0.88), 1)
-        #expect(!state.likelyBackground)
-        advance(&state, usual, 12)
-        advance(&state, distant, 10)
-        #expect(!state.likelyBackground)
-        advance(&state, distant, 15)
-        #expect(state.likelyBackground)
+    @Test func delayedEmptyCannotReleaseANewerStopOrInterruptTwice() async throws {
+        let input = Input()
+        defer { input.voice.stop() }
+        try await input.acceptThreeRequests()
+        input.feed(-32, ms: 360)
+        let missing = try input.endTurn(4)
+        input.feed(-44, ms: 180)
+        let active = input.decoder.inSpeech("Stop", input.cursor)
+        try #require(active)
+        input.decoder.update("Stop", false, nil, input.cursor)
+        await input.voice.waitForCaptions()
+        #expect(input.events == [.interrupt, .hold(true)])
+
+        input.decoder.empty(missing)
+        input.decoder.update("Open Mail", true, nil, missing)
+        input.decoder.update("Stop", false, nil, input.cursor)
+        await input.voice.waitForCaptions()
+        #expect(input.events == [.interrupt, .hold(true), .empty])
+        let stop = try input.endTurn(5)
+        input.decoder.update("Stop", true, nil, stop)
+        input.decoder.update("Stop", true, nil, stop)
+        await input.voice.waitForCaptions()
+        #expect(input.events == [.interrupt, .hold(true), .empty, .dispatch(5, .cancel), .hold(false)])
+
+        input.events.removeAll()
+        input.feed(-24, ms: 240)
+        let next = try input.endTurn(6)
+        input.decoder.update("Open Calendar", true, nil, next)
+        await input.voice.waitForCaptions()
+        #expect(input.events == [.interrupt, .dispatch(6, .task("Open Calendar"))])
     }
 
-    @Test func sparseTriggersCannotPoolIntoACommandOrReference() {
-        var state = trained()
-        for _ in 0..<4 {
-            advance(&state, distant, 2)
-            advance(&state, nil, 4, signal: false)
-        }
-        #expect(!state.likelyBackground)
-        state.finish(accepted: true)
-        advance(&state, distant, 10)
-        #expect(state.likelyBackground)
-    }
-
-    @Test func staleTurnAndIdleReferenceExpireIndependently() {
-        var state = trained()
-        advance(&state, distant, 10)
-        advance(&state, nil, 25, signal: false)
-        #expect(!state.likelyBackground)
-        advance(&state, distant, 10)
-        #expect(state.likelyBackground)
-        advance(&state, nil, 1_500, signal: false)
-        advance(&state, distant, 15)
-        #expect(!state.likelyBackground)
-    }
-
-    @Test func repeatedRejectionOrAcceptedChangeAllowsRecovery() {
-        var state = trained()
-        for _ in 0..<2 {
-            advance(&state, distant, 12)
-            #expect(state.likelyBackground)
-            state.finish(accepted: false)
-        }
-        advance(&state, distant, 12)
-        #expect(!state.likelyBackground)
-
-        state = trained()
-        advance(&state, distant, 12)
-        state.finish(accepted: true)
-        advance(&state, distant, 12)
-        #expect(!state.likelyBackground)
+    @Test func conversationDoesNotInterruptOrBlockTheNextQuietCommand() async throws {
+        let input = Input()
+        defer { input.voice.stop() }
+        try await input.acceptThreeRequests()
+        input.feed(-16, ms: 900)
+        let fourth = try input.endTurn(4)
+        input.voice.receiveCaption("Are we going to lunch", final: true, personal: true, endingAt: fourth)
+        input.feed(-42, ms: 200)
+        let fifth = try input.endTurn(5)
+        input.decoder.update("Open Notes", true, nil, fifth)
+        await input.voice.waitForCaptions()
+        #expect(input.events == [.declined, .interrupt, .dispatch(5, .task("Open Notes"))])
     }
 }
 #endif

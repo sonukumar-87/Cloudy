@@ -281,8 +281,6 @@ struct PreferencesView: View {
                         if mic { microphoneRow }
                         if ask {
                             SetupVoiceView(session:session,store:store)
-                            if !session.usesLiveAPI(store) && !session.usesHostedVoice(store) {LiveRecognitionPreference(session:session)}
-                            VoiceFocusView(session:session,profile:store.profile)
                             item("addressVoice")
                         }
                         Text(hosted
@@ -441,6 +439,7 @@ private struct SettingControl: View {
         switch row.id {
         case "agent", "effort", "motion", "effectSound", "motionFX": return ""
         case "transcribe": return "Used only for “Dictate into draft”."
+        case "addressVoice": return "Anyone can say the name. You can still say “stop” or “cancel” without it."
         case "speed": return ""
         case "directory": return store.folder.path
         default: return row.hint

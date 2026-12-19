@@ -11,7 +11,7 @@ final class MicTrace: @unchecked Sendable {
     static let shared = MicTrace()
     static let file:URL = {
         let build = Bundle.main.bundleURL.deletingLastPathComponent()
-        let folder = build.lastPathComponent == "Build" ? build.appendingPathComponent("Diagnostics") :
+        let folder = build.lastPathComponent == "Build" && !InstallLocations.packaged ? build.appendingPathComponent("Diagnostics") :
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Cloudy")
         return folder.appendingPathComponent("Cloudy-mic.log")
     }()
@@ -38,9 +38,17 @@ final class MicTrace: @unchecked Sendable {
             do {try self.open(); self.append(line)} catch {self.stream = nil}
         }
     }
-    func end() {
+    func beginLocalCheck(requireName:Bool) {
         queue.async {
-            self.append("session_end")
+            do {
+                try self.open()
+                self.append("check_start requireName=\(requireName) source=parakeet")
+            } catch {self.stream=nil}
+        }
+    }
+    func end(check:Bool=false) {
+        queue.async {
+            self.append(check ? "check_end" : "session_end")
             try? self.stream?.close()
             self.stream = nil
         }
@@ -174,8 +182,10 @@ struct MicChooser:View {
     @State private var routes:[MicrophoneRoute] = []
     var compactTitle:String?
     private var title: String {
-        compactTitle ?? routes.first(where: { $0.uid == choice })?.title ??
-            routes.first(where: { $0.builtIn })?.title ?? "Automatic"
+        if !choice.isEmpty {
+            return routes.first(where: { $0.uid == choice })?.title ?? "Microphone unavailable"
+        }
+        return compactTitle ?? routes.first(where: { $0.builtIn })?.title ?? "Automatic"
     }
     var body:some View {
         Menu {
@@ -244,6 +254,7 @@ struct MicrophoneStatus: View {
     private var signal: String {
         if session.switchingInput { return "Switching input" }
         if !session.autoAsk { return "Recording" }
+        if session.listeningStatus == "Starting mic" { return "Starting mic" }
         if session.listeningStatus.hasPrefix("No mic signal") { return "No mic signal" }
         return session.speaking ? "Hearing you" : "Listening"
     }

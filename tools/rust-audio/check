@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+src="$PWD/tools/rust-audio"
+out="$PWD/.build/rust-audio"
+mkdir -p "$out"
+export TMPDIR="$out/"
+rustc="${RUSTC:-rustc}"
+"$rustc" --edition=2021 --test "$src/lib.rs" -O -o "$out/unit"
+"$out/unit"
+"$rustc" --edition=2021 --crate-name cloudy_pcm --crate-type=staticlib -C panic=abort -O "$src/lib.rs" -o "$out/libcloudy_pcm.a"
+swiftc -O -I "$src" "$src/Compare.swift" "$out/libcloudy_pcm.a" -o "$out/compare"
+"$out/compare"
+args=(-Xswiftc -DCLOUDY_RUST_AUDIO -Xswiftc -I -Xswiftc "$src" -Xlinker "$out/libcloudy_pcm.a")
+case "${1:-test}" in
+    build) tools/swift-local build --scratch-path "$out/swift" -c release --product DesktopAssistant "${args[@]}" ;;
+    test) tools/swift-local test --scratch-path "$out/swift" --jobs 3 --no-parallel --disable-xctest --enable-swift-testing --filter 'VoiceContinuityTests|LocalSpeechTests' "${args[@]}" ;;
+    *) echo 'usage: tools/rust-audio/check [build|test]' >&2;exit 2 ;;
+esac

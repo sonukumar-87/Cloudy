@@ -5,6 +5,19 @@ import AssistantSystem
 import ServiceManagement
 import SwiftUI
 
+extension Notification.Name {
+    static let restartCloudyWelcome = Notification.Name("Cloudy.RestartWelcome")
+}
+
+enum WelcomeProgress {
+    static func key(for profile:UUID)->String { "tour.cloud.page.v3." + profile.uuidString }
+    static func start(profile:UUID,restart:Bool,defaults:UserDefaults = .standard)->Int {
+        let key=key(for:profile)
+        if restart {defaults.set(0,forKey:key)}
+        return defaults.integer(forKey:key)
+    }
+}
+
 // The raw values are saved destinations, independent of the order of the tour.
 // Keep v2 entry points 0...5 intact, including the original practice page.
 private enum TourPage: Int, CaseIterable, Identifiable {
