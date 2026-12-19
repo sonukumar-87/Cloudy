@@ -52,6 +52,8 @@ Download the matching checksum and [compare the SHA-256 digest](docs/local-setup
 
 **Start by typing.** The Mac practice walkthrough and the Windows and Linux built-in commands work without a microphone, API key or model download. The Windows and Linux downloads bundle the optional speech dependencies. Parakeet v3 is a separate download of about 670 MB. Mac users can use installed Apple Speech or [set up Parakeet][local] with Python 3.12 and uv.
 
+**New in Preview 5** · A blank reply after an action can trigger one fresh screen check without repeating the input. Mac shows microphone startup and signal loss. Windows checks for unresponsive windows before sending input. Linux launches apps with their own system libraries and adds single-window Guide to the Wayland package.
+
 ### Windows and Linux
 
 1. In **Set up**, keep **Native** and try the example under **Try it**. In the main window, choose **Guide only**, type **Open calculator** and press **Enter** to see the step without opening an app. Select **Act** and submit again to run it.

@@ -237,7 +237,7 @@ async function checkStory(page) {
                           '.platform.linux .package','.linux .checksum','.linux .file-links a:last-child',
                           '.setup details:nth-of-type(1) summary','.setup details:nth-of-type(2) summary',
                           '.setup details:nth-of-type(3) summary','.setup details:nth-of-type(4) summary',
-                          '.setup .developer summary','.watch-film']) {
+                          '.setup .release-fixes summary','.setup .developer summary','.watch-film']) {
     await page.keyboard.press('Tab');
     assert(await page.locator(selector).evaluate(el => el === document.activeElement), 'Expected focus on ' + selector);
   }

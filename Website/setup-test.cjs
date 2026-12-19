@@ -99,7 +99,8 @@ const sizes=[[320,568],[360,780],[390,844],[430,900],[568,320],[667,375],[744,11
     };
     await check('start');
     for(const summary of await page.locator('.setup summary').all())await summary.click();
-    assert.equal(await page.locator('.setup details[open]').count(),5);
+    assert.equal(await page.locator('.setup details[open]').count(),6);
+    assert.equal(await page.locator('.setup .release-fixes p').count(),4);
     const faq=await page.locator('.setup').innerText();
     for(const label of ['Practice → Try an example','Fully local','Smart routing','Download Qwen only · 967 MB','Download Qwen and Stockfish · 1.05 GB',
                         'Screen recording','Accessibility','Control the pointer and keyboard','Input monitoring',
