@@ -37,7 +37,7 @@ import Observation
     var onChange:()->Void={}
     var running:Int {tasks.filter(\.active).count}
     private(set) var watchMotion:Bool
-    var route:AgentRoute {AgentRoute(store:store,profiles:profiles,custom:profiles.selected)}
+    var route:AgentRoute {AgentRoute(store:store,profiles:profiles)}
     var selectedName:String {profiles.selected?.name ?? "OpenAI"}
     var destination:String {
         if let pinned {return "Window · "+pinned.name}

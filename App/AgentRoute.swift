@@ -38,9 +38,17 @@ import Accelerate
     // Keep the task's original endpoint, but consult the live policy at each
     // dispatch and again after any suspension for credential retrieval.
     func checkDispatch() throws {
+        profiles.reloadIfChanged()
         try Self.requireProvider(custom,localOnly:profiles.localOnly)
         if let custom, !profiles.entries.contains(custom) {throw WindowPlanError.missing}
         guard eligibleModel else {throw ComposerFailure.model}
+    }
+
+    // Refresh before capturing the main destination. A later helper lookup
+    // cannot fix a stale nil selection, which would route to the OpenAI API.
+    init(store:SettingsStore,profiles:AgentProfiles) {
+        profiles.reloadIfChanged()
+        self.init(store:store,profiles:profiles,custom:profiles.selected)
     }
 
     init(store:SettingsStore,profiles:AgentProfiles,custom:AgentProfile?) {
