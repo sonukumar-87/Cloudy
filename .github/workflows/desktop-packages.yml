@@ -93,7 +93,17 @@ jobs:
         if: runner.os == 'Linux'
         env:
           CLOUDY_PORT_SMOKE: '1'
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x900x24 -nolisten tcp" python -IB ci/native.py package
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/cloudy-linux-package.log"
+          if ! xvfb-run --auto-servernum --server-args="-screen 0 1280x900x24 -nolisten tcp" python -IB ci/native.py package 2>&1 | tee "$log"; then
+            # Surface the inner exception in the check summary even if a subprocess wrapped it.
+            grep -E '(^[a-zA-Z_.]+(Error|Exception):|^ERROR:|^\[PYI-.*ERROR)' "$log" |
+              grep -v 'CalledProcessError:' | tail -5 | while IFS= read -r reason; do
+                printf '::error title=Linux package::%s\n' "${reason//%/%25}"
+              done
+            exit 1
+          fi
       - name: Check package names and compute SHA-256
         shell: bash
         env:
