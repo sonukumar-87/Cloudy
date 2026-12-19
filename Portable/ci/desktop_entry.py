@@ -31,7 +31,7 @@ def _imports():
     import websocket
     import pystray
     from PIL import Image, ImageDraw, ImageGrab, ImageTk
-    from cloudy_portable import live_input, openai_speech, replies, speech_options
+    from cloudy_portable import live_input, openai_speech, replies, speech_options, voice
 
     onnxruntime.disable_telemetry_events()
     if not (callable(onnx_asr.load_model) and callable(sounddevice.RawInputStream)
@@ -39,6 +39,9 @@ def _imports():
             and callable(pystray.Icon) and "CPUExecutionProvider" in onnxruntime.get_available_providers()):
         raise RuntimeError("Missing frozen desktop components")
     root = Path(sys._MEIPASS)
+    weights = {name for name in voice._FILES if name.endswith(".onnx")}
+    if any(path.name in weights for path in root.rglob("*.onnx")):
+        raise RuntimeError("Model weights must be installed separately")
     with Image.open(root / "cloudy_portable" / "CloudMark.png") as image:
         image.verify()
     for name in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY.md",
@@ -68,7 +71,6 @@ def _setup(adapter):
         # Use the real widgets without starting the system tray or choosing
         # Finish (which would persist the user's onboarding preference).
         app = _Preview(root, adapter)
-        app._open_setup()
         complete = False
 
         def ready(widget):
@@ -76,10 +78,16 @@ def _setup(adapter):
 
         def check():
             nonlocal complete
-            if app.voice_options is None:
-                if ready(app.entry) and ready(app.setup.tabs) and app.setup.tabs.tabs():
-                    app.setup._voice_options()
-            elif ready(app.voice_options.apply_button):
+            if app.setup is None:
+                if ready(app.entry) and ready(app.setup_button):
+                    app.setup_button.invoke()
+            elif app.voice_options is None:
+                if ready(app.setup.tabs):
+                    if app.setup.tabs.index("current") != 2:
+                        app.setup.tabs.select(2)  # Listening
+                    elif ready(app.setup.voice_options):
+                        app.setup.voice_options.invoke()
+            elif not app.setup.window.winfo_viewable() and ready(app.voice_options.apply_button):
                 if (app.logo is None or app.mic is not None or app.listening or app.spoken_replies.is_playing
                         or app.current or app.pending or app.setup.installing or app.images.get()):
                     raise RuntimeError("Unexpected setup state")
