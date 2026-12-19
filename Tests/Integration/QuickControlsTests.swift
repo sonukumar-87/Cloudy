@@ -5,6 +5,62 @@ import AssistantCore
 @testable import DesktopAssistant
 
 @MainActor struct QuickControlsTests {
+    private struct DisclosureCredentials: AgentCredentialStore {
+        func save(_ value: String, for id: AgentCredentialID, replacing previous: AgentCredentialID?) {}
+        func load(_ id: AgentCredentialID) throws -> String {
+            Issue.record("Recipient disclosure must not read credentials")
+            throw CredentialIssue.unavailable
+        }
+        func remove(_ id: AgentCredentialID) throws { throw CredentialIssue.unavailable }
+    }
+
+    private func disclosureFixture() throws -> (QuickDestination, AgentProfiles) {
+        let defaults = PlannerMemoryDefaults()
+        let store = SettingsStore(defaults: defaults)
+        let profiles = AgentProfiles(owner: store.profile, defaults: defaults, credentials: DisclosureCredentials())
+        let session = ComposerSession()
+        let directory = try #require(URL(string: "memory://quick-disclosure"))
+        session.hub = AgentHub(store: store, directory: directory, profiles: profiles)
+        return (QuickDestination(store: store, session: session), profiles)
+    }
+
+    @Test(arguments: [CompatibleEndpoint.openRouterBaseURL, "https://openrouter.ai:443/api/v1",
+                      "HTTPS://OPENROUTER.AI:443/api/v1/"])
+    func disclosureNamesOpenRouterDespiteCustomNickname(_ base: String) async throws {
+        let (controls, profiles) = try disclosureFixture()
+        let profile = AgentProfile(name: "Desk helper", baseURL: base, model: "vendor/vision")
+        try await profiles.save(profile, newKey: "fixture")
+        try #require(profiles.choose(profile, localOnly: false))
+        #expect(controls.disclosure == "Screen and app text may go to OpenRouter and its provider")
+        try #require(controls.store.set("speechInput", "GPT Live"))
+        #expect(controls.disclosure.hasSuffix("OpenRouter and its provider · Audio to OpenAI"))
+    }
+
+    @Test(arguments: ["https://openrouter.ai.invalid/api/v1", "https://api.openrouter.ai/api/v1",
+                      "https://openrouter.ai:8443/api/v1", "https://openrouter.ai/custom/v1",
+                      "https://openrouter.ai/API/v1"])
+    func disclosureKeepsOtherCompatibleRecipients(_ base: String) async throws {
+        let (controls, profiles) = try disclosureFixture()
+        let profile = AgentProfile(name: "Desk helper", baseURL: base, model: "openrouter/example")
+        try await profiles.save(profile, newKey: "fixture")
+        try #require(profiles.choose(profile, localOnly: false))
+        #expect(controls.disclosure == "Screen and app text may go to Desk helper")
+    }
+
+    @Test func disclosurePreservesTextOnlyAndLocalOnlyRestrictions() async throws {
+        let (controls, profiles) = try disclosureFixture()
+        let text = AgentProfile(name: "Desk helper", baseURL: "https://openrouter.ai:443/api/v1",
+                                model: "vendor/text", vision: false)
+        let local = AgentProfile(name: "Local helper", baseURL: "http://127.0.0.1:11434/v1", model: "local")
+        try await profiles.save(text, newKey: "fixture")
+        try await profiles.save(local, newKey: nil)
+        #expect(!profiles.choose(text, localOnly: false))
+        profiles.select(text.id)
+        #expect(controls.disclosure == "App text may go to OpenRouter and its provider")
+        try #require(profiles.setLocalOnly(true))
+        #expect(controls.disclosure == "Local only · Local helper")
+    }
+
     @Test func switchingFromMenuPersistsAndPreservesUnsubmittedText() {
         let defaults=PlannerMemoryDefaults()
         let store=SettingsStore(defaults:defaults)

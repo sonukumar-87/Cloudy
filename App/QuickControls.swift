@@ -103,8 +103,11 @@ struct QuickDrafts {
         let replies=store.enabled("spokenStatus") && session.usesReplyAPI(store)
         let audio=(sendsAudio ? " · Audio to OpenAI":"")+(replies ? " · Reply text to OpenAI":"")
         if profile?.runsLocally == true {return hub.selectedName+audio}
-        let target=profile == .codex ? "ChatGPT via Codex":
-            profile?.baseURL == ModelService.router.base ? "OpenRouter and its provider":hub.selectedName
+        let target:String
+        if profile == .codex {target="ChatGPT via Codex"}
+        else if let profile,(try? CompatibleEndpoint(baseURL:profile.baseURL).isOpenRouter) == true {
+            target="OpenRouter and its provider"
+        } else {target=hub.selectedName}
         return (profile?.vision == false ? "App text may go to ":"Screen and app text may go to ")+target+audio
     }
     static func preview(_ raw:String,mode:String,pinned:Bool=false)->String {
