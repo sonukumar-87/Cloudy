@@ -24,7 +24,7 @@ _BG, _CARD, _INK, _MUTED = "#f2f5fa", "#ffffff", "#182540", "#52647e"
 _BLUE, _TINT, _EDGE, _GREEN = "#2855cf", "#eaf0ff", "#d9e0ed", "#087862"
 _OUTCOMES = {"guide": "Guide", "sent": "Sent", "answer": "Answer", "ask": "Your turn",
              "changed": "Target changed", "failed": "Check setup", "limit": "Limit reached",
-             "stopped": "Stopped", "timeout": "Timed out"}
+             "stopped": "Stopped", "timeout": "Timed out", "unverified": "Check result"}
 _CATEGORIES = {"window": "Window layout", "web": "Open in browser", "launch": "App launch",
                "key": "Shortcut", "type": "Typing",
                "draw": "Drawing", "scroll": "Scrolling"}
@@ -279,7 +279,10 @@ class _Preview:
         self._windows_window = None
         self._start_timer = self._restore_timer = None
         self.inputs = [None]
-        self.models = {}
+        # Only OpenRouter has separate input-filtered catalogs. Keep both
+        # selections and the last successful lists local to this window.
+        self.models: dict[tuple[str, bool], str] = {}
+        self.router_catalogs: dict[bool, tuple[str, ...]] = {}
         self.model_scan = None
         self.catalog_note = ""
         self.provider = "native"
@@ -490,7 +493,7 @@ class _Preview:
         self._refresh_saved()
         # Tk variables also cover menu paste, mouse edits and programmatic changes.
         self.draft.trace_add("write", lambda *_: self._refresh_hint(draft=self.draft.get()))
-        self.model.trace_add("write", lambda *_: self._refresh_hint())
+        self.model.trace_add("write", self._model_changed)
         self._message("Ready", "F6 moves between request, setup and result. Shift+F6 goes back. "
                       "Alt+A selects Act, Alt+G Guide only and Alt+B Background. Examples fill the request box. "
                       "Esc stops work, clears the queue and mutes the microphone.")
@@ -858,24 +861,58 @@ class _Preview:
             self._close()
 
     def _provider(self, event=None):
-        self.model_scan = None
-        self.catalog_note = ""
-        self.models[self.provider] = self.model.get()
         self.provider = _PROVIDERS[self.provider_name.get()]
-        self.model.set(self.models.get(self.provider, ""))
-        self.model_box.configure(values=())
         self.images.set(False)
+        self.model_box.configure(values=())
+        self.model.set(self.models.get((self.provider, False), ""))
+        self._reset_catalog()
         self._settings()
+
+    def _model_changed(self, *_):
+        if self.closed:
+            return
+        visual = self.provider == "openrouter" and self.images.get()
+        self.models[self.provider, visual] = self.model.get()
+        self._refresh_hint()
+        if self.provider == "openrouter":
+            if self.model_scan is None and self.model.get().strip():
+                self.catalog_note = ""
+            self._notice()
+
+    def _router_mismatch(self, model):
+        visual = self.images.get()
+        return (model in self.router_catalogs.get(not visual, ())
+                and model not in self.router_catalogs.get(visual, ()))
 
     def _reset_catalog(self):
         self.model_scan = None
         self.catalog_note = ""
         if self.provider == "openrouter":
-            self.model_box.configure(values=())
+            visual = self.images.get()
+            self.model_box.configure(values=self.router_catalogs.get(visual, ()))
+            # An unlisted manual ID may work in either mode. Never carry a
+            # catalog choice across modes without matching input evidence.
+            choice = self.models.get(("openrouter", visual)) or self.model.get()
+            if self._router_mismatch(choice.strip()):
+                choice = ""
+            self.model.set(choice)
 
     def _images_changed(self):
         self._reset_catalog()
         self._settings()
+
+    def _router_note(self, hint):
+        visual = self.images.get()
+        kind = "image" if visual else "text"
+        model = self.model.get().strip()
+        if not model:
+            return self.catalog_note or f"Choose a model for {kind} input or enter an ID. {hint}"
+        if self._router_mismatch(model):
+            return f"Choose a model listed for {kind} input or use Find models."
+        note = self.catalog_note or hint
+        if model not in self.router_catalogs.get(visual, ()):
+            return f"Manual ID · {kind.capitalize()} support unknown. {note}"
+        return note
 
     def _notice(self):
         context = "Unmatched requests" if self.launch_only else "Unmatched requests and app context"
@@ -900,7 +937,8 @@ class _Preview:
                 caption = f"Share active window images with {recipient}"
                 warning = "Images can include overlapping windows and private content at each step."
             state = f"Images on for {recipient}." if self.images.get() else "Images off."
-            details = f"{state} {warning}\n{context} go to {recipient}. {self.catalog_note or hint}"
+            note = self._router_note(hint) if self.provider == "openrouter" else self.catalog_note or hint
+            details = f"{state} {warning}\n{context} go to {recipient}. {note}"
         sharing = self.current and self.current.images
         if sharing and not self.images.get():
             details = f"Current task · Images for {_RECIPIENTS[self.current.provider]}.\nNew requests · {details}"
@@ -978,13 +1016,34 @@ class _Preview:
                 or self.background_mode or self.model_scan is not None or
                 (self.launch_only and not self.guide.get())):
             return
-        self.model_scan = object()
+        visual = self.images.get()
+        # Each scan gets a fresh token, even on repeated scans of the same list.
+        self.model_scan = (self.provider, visual)
         self.catalog_note = "Looking for models…"
         self._notice()
         self.scan_models.configure(state="disabled")
-        visual = self.images.get()
         fetch = (lambda: openrouter_models(visual)) if self.provider == "openrouter" else installed_models
         _background(self.events, "models", self.model_scan, fetch)
+
+    def _router_results(self, value):
+        # A failed lookup gives no new evidence. An empty list is a successful
+        # response with no matching models, and supersedes the old list.
+        if value is None:
+            self.catalog_note = "Couldn’t refresh models. Retry or enter an exact model ID."
+            return
+        visual = self.images.get()
+        model = self.model.get().strip()
+        listed = model in self.router_catalogs.get(visual, ())
+        choices = self.router_catalogs[visual] = tuple(value)
+        self.model_box.configure(values=choices)
+        kind = "image" if visual else "text"
+        if model not in choices and (listed or self._router_mismatch(model)):
+            self.model.set("")
+            self.catalog_note = f"Previous model no longer listed for {kind} input. Choose another or enter an ID."
+        elif choices:
+            self.catalog_note = f"Choose from {len(choices)} models for {kind} input or enter an ID."
+        else:
+            self.catalog_note = f"No models listed for {kind} input. Enter an ID or retry."
 
     def _devices(self):
         if self.mic or self.stopping_mic or self.device_scan is not None:
@@ -1009,6 +1068,10 @@ class _Preview:
         if not 0 <= index < len(self.inputs):
             self.voice_state.set("Select a microphone first.")
             return
+        if self.provider == "openrouter" and self.model_scan is not None:
+            # A late catalog must not change the model during a voice turn.
+            self.model_scan = None
+            self.catalog_note = ""
         self.device_scan = None
         self.tray_epoch["mic"] = object()
         token = self.voice_token = _VoiceToken(self.guide.get(), hold=hold, waiting_for_signal=hold is not None)
@@ -1116,6 +1179,9 @@ class _Preview:
                 return None, ("Choose a model", mute + "Enter a model name before making this request.")
             if model and not _valid_model(model):
                 return None, ("Check the model", mute + "Use a model ID up to 160 characters with no spaces.")
+            if self.provider == "openrouter" and self._router_mismatch(model):
+                kind = "image" if self.images.get() else "text"
+                return None, ("Check the model", mute + f"Choose an OpenRouter model listed for {kind} input.")
         return plan, None
 
     def _submit(self, text, spoken, *, guide_only=False, in_window=False):
@@ -1229,14 +1295,13 @@ class _Preview:
 
     def _stop(self, event=None):
         self.tray_epoch.update(session=object(), foreground=object(), guide=object(), background=object())
-        self.model_scan = None
-        self.catalog_note = ""
         self.target_scan = None
         if self.current:
             self.current.cancel.set()
         self.pending.clear()
         self._clear()
         self.images.set(False)
+        self._reset_catalog()
         self._mic_off()
         if self.current and not self.current.dispatched and self.current.minimize_deadline is not None:
             # A queued window check has no worker that could acknowledge Stop.
@@ -1395,13 +1460,14 @@ class _Preview:
         elif kind == "models":
             if owner is self.model_scan and owner is not None:
                 self.model_scan = None
-                self.model_box.configure(values=tuple(value or ()))
-                if value:
-                    self.catalog_note = f"Choose from {len(value)} models or enter a model ID."
+                if owner != (self.provider, self.images.get()):
+                    self._reset_catalog()
                 elif self.provider == "openrouter":
-                    self.catalog_note = "No models found. Enter an exact model ID or retry."
+                    self._router_results(value)
                 else:
-                    self.catalog_note = "No models found. Check that Ollama has a local model."
+                    self.model_box.configure(values=tuple(value or ()))
+                    self.catalog_note = (f"Choose from {len(value)} models or enter a model ID." if value else
+                                         "No models found. Check that Ollama has a local model.")
                 self._settings()
         elif owner is self.current and owner is not None:
             if kind == "done":
@@ -1418,7 +1484,9 @@ class _Preview:
                 if owner.error:
                     status, text = "Drawing unavailable", owner.error
                 elif owner.cancel.is_set():
-                    status, text = "Stopped", "Task stopped."
+                    possible_edit = (isinstance(value, engine.Result) and value.typing_started
+                                     or owner.target is not None and owner.dispatched)
+                    status, text = "Stopped", engine.EDIT_WARNING if possible_edit else "Task stopped."
                 elif isinstance(value, engine.Result):
                     status, text = _OUTCOMES.get(value.outcome, "Finished"), value.text
                 else:

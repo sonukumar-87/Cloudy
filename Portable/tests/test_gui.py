@@ -735,6 +735,23 @@ class Preview(unittest.TestCase):
             "Voice  ·  Act  ·  2 local steps  ·  Stopped",
         ])
 
+    def test_late_stop_shows_edit_warning_but_never_saves_the_text(self):
+        ui = self.ui
+        ui._submit("type private-content", False)
+        job = ui.current
+        job.cancel.set()
+        ui._event("done", job, gui.engine.Result("sent", 1, 0, 0, "private-reply", typing_started=True))
+        ui._message.assert_called_with("Stopped", gui.engine.EDIT_WARNING)
+        self.assertIn("Typing  ·  Stopped  ·  ", ui.recent[0])
+        self.assertNotIn("private-", str(ui.recent))
+
+    def test_unverified_outcome_is_visible_in_history(self):
+        ui = self.ui
+        ui._submit("new tab", False)
+        ui._event("done", ui.current, gui.engine.Result("unverified", 1, 0, 0, "Check the tab"))
+        ui._message.assert_called_with("Check result", "Check the tab")
+        self.assertIn("Check result", ui.recent[0])
+
     def test_timeout_label_in_result_and_recent_excludes_request_and_reply(self):
         ui = self.ui
         ui._submit("type fixture-content", False)
@@ -1776,6 +1793,177 @@ class Preview(unittest.TestCase):
         ui.model_box.reset_mock()
         ui._event("models", stale, ["provider/late"])
         ui.model_box.configure.assert_not_called()
+
+    def router_setup(self):
+        self.ui.provider_name.set("OpenRouter")
+        self.ui._provider()
+        self.background.assert_not_called()
+        return self.ui
+
+    def router_scan(self, result):
+        ui = self.ui
+        ui._models()
+        self.assertIsNotNone(ui.model_scan)
+        with patch.object(gui, "openrouter_models", return_value=result) as catalog:
+            response = self.background.call_args.args[-1]()
+            catalog.assert_called_once_with(ui.images.get())
+        ui._event("models", ui.model_scan, response)
+
+    def toggle_images(self, enabled):
+        self.ui.images.set(enabled)
+        self.ui._images_changed()
+
+    def test_openrouter_text_and_vision_choices_survive_toggles_and_provider_switch(self):
+        ui = self.router_setup()
+        self.router_scan(["vendor/text", "vendor/both"])
+        ui.model.set("vendor/text")
+        self.edit_draft("Explain this")
+        self.toggle_images(True)
+        self.assertEqual(ui.model.get(), "")
+        ui.run_button.configure.assert_called_with(text="Run  ↵", state="disabled")
+        self.assertFalse(ui._submit("Explain this", False))
+        self.assertIn("image input", ui.notice.get())
+        self.router_scan(["vendor/vision", "vendor/both"])
+        self.assertFalse(ui.model.get())
+        ui.model.set("vendor/vision")
+        self.toggle_images(False)
+        self.assertEqual(ui.model.get(), "vendor/text")
+        ui.model_box.configure.assert_any_call(values=("vendor/text", "vendor/both"))
+        self.toggle_images(True)
+        self.assertEqual(ui.model.get(), "vendor/vision")
+        ui.provider_name.set("Ollama")
+        ui._provider()
+        self.assertFalse(ui.model.get())
+        ui.model.set("local/manual")
+        ui.provider_name.set("OpenRouter")
+        ui._provider()
+        self.assertFalse(ui.images.get())
+        self.assertEqual(ui.model.get(), "vendor/text")
+        self.toggle_images(True)
+        self.assertEqual(ui.model.get(), "vendor/vision")
+        self.assertEqual(self.background.call_count, 2)
+        self.thread.assert_not_called()
+        self.assertTrue(ui._submit("Explain this", False))
+        job = ui.current
+        ui._select_mode(True)
+        self.assertFalse(ui.images.get())
+        self.assertEqual(ui.model.get(), "vendor/text")
+        self.assertEqual((job.model, job.images, job.guide), ("vendor/vision", True, False))
+        self.assertIn("Current task · Images for OpenRouter", ui.notice.get())
+
+    def test_openrouter_refresh_removes_catalog_choice_only_on_success(self):
+        ui = self.router_setup()
+        self.router_scan(["vendor/text"])
+        ui.model.set("vendor/text")
+        self.toggle_images(True)
+        self.router_scan(["vendor/vision"])
+        ui.model.set("vendor/vision")
+        self.router_scan(None)
+        self.assertIn("refresh", ui.notice.get())
+        self.assertEqual(ui.model.get(), "vendor/vision")
+        self.router_scan(["vendor/other"])
+        self.assertFalse(ui.model.get())
+        self.assertIn("no longer listed", ui.notice.get())
+        self.assertFalse(ui._submit("Explain this", True))
+        self.toggle_images(False)
+        self.assertEqual(ui.model.get(), "vendor/text")
+        self.router_scan([])
+        self.assertFalse(ui.model.get())
+        self.toggle_images(True)
+        self.assertFalse(ui.model.get())
+        self.thread.assert_not_called()
+
+    def test_openrouter_manual_id_kept_with_unknown_support_until_listed(self):
+        ui = self.router_setup()
+        ui.model.set("custom/private")
+        self.router_scan(["vendor/text"])
+        self.assertEqual(ui.model.get(), "custom/private")
+        self.assertIn("Text support unknown", ui.notice.get())
+        self.toggle_images(True)
+        self.router_scan(["vendor/vision"])
+        self.assertEqual(ui.model.get(), "custom/private")
+        self.assertIn("Image support unknown", ui.notice.get())
+        self.assertIn("Images on for OpenRouter and the model provider", ui.notice.get())
+        self.assertNotIn("custom/private", ui.notice.get())
+        self.assertNotIn("custom/private", repr(ui.tray.mock_calls))
+        self.assertTrue(ui._submit("Explain this", False))
+        self.assertEqual((ui.current.model, ui.current.images), ("custom/private", True))
+        self.finish(ui.current)
+        self.router_scan(["custom/private"])
+        self.assertEqual(ui.model.get(), "custom/private")
+        self.assertNotIn("support unknown", ui.notice.get())
+
+    def test_openrouter_manual_vision_id_can_be_reviewed_as_text_until_quit(self):
+        ui = self.router_setup()
+        self.toggle_images(True)
+        ui.model.set("private/custom")
+        self.toggle_images(False)
+        self.assertEqual(ui.model.get(), "private/custom")
+        self.assertIn("Text support unknown", ui.notice.get())
+        self.assertFalse(ui.images.get())
+        self.background.assert_not_called()
+        ui._close()
+        fresh = self.preview(Mock(spec=()))
+        fresh.provider_name.set("OpenRouter")
+        fresh._provider()
+        self.assertFalse(fresh.model.get())
+        fresh.images.set(True)
+        fresh._images_changed()
+        self.assertFalse(fresh.model.get())
+        self.background.assert_not_called()
+
+    def test_openrouter_known_wrong_input_cannot_bypass_typed_or_voice_checks(self):
+        ui = self.router_setup()
+        self.router_scan(["vendor/text", "vendor/both"])
+        self.toggle_images(True)
+        self.router_scan(["vendor/both"])
+        ui.model.set(" vendor/text ")
+        self.edit_draft("Explain this")
+        ui.run_button.configure.assert_called_with(text="Run  ↵", state="disabled")
+        self.assertFalse(ui._submit("Explain this", False))
+        self.assertFalse(ui._submit("Explain this", True))
+        self.minimize.assert_not_called()
+        self.assertTrue(ui._submit("Open example.org", False))
+        self.assertFalse(ui.current.images)
+        self.finish(ui.current)
+        ui.model.set("vendor/both")
+        self.assertTrue(ui._submit("Explain this", True))
+        self.assertTrue(ui.current.images)
+
+    def test_openrouter_late_scans_cannot_change_input_or_locked_voice_model(self):
+        ui = self.router_setup()
+        ui._models()
+        old_text = ui.model_scan
+        self.toggle_images(True)
+        ui._models()
+        vision = ui.model_scan
+        ui._event("models", old_text, ["vendor/text"])
+        self.assertIs(ui.model_scan, vision)
+        ui._event("models", vision, ["vendor/vision"])
+        ui.model.set("vendor/vision")
+        ui._models()
+        refresh = ui.model_scan
+        ui._event("models", vision, [])
+        self.assertIs(ui.model_scan, refresh)
+        self.assertEqual(ui.model.get(), "vendor/vision")
+        ui._toggle_mic()
+        self.background.reset_mock()
+        ui._models()
+        ui._event("models", refresh, ["vendor/replacement"])
+        self.assertEqual(ui.model.get(), "vendor/vision")
+        self.assertTrue(ui.images.get())
+        self.background.assert_not_called()
+        ui._stop()
+        self.assertFalse(ui.images.get())
+        self.assertFalse(ui.model.get())
+        ui._event("muted", ui.mute_token, None)
+        ui._select_mode(False, True)
+        self.background.reset_mock()
+        ui._models()
+        ui._select_mode(False)
+        ui.launch_only = True
+        ui._models()
+        self.background.assert_not_called()
 
     def test_own_overlay_only_and_clear(self):
         for shape in ("star", "circle", "check", "arrow"):

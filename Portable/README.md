@@ -80,7 +80,8 @@ The [optional tray menu](docs/tray.md) offers **Show Cloudy**, **Listen** or **M
 | --- | --- |
 | **Guide** or **Step shown** in Recent | Cloudy provided a preview without sending a desktop action. |
 | **Sent** | Cloudy dispatched the request. Check the result in the app. |
-| **Stopped** | Cancellation was requested. Check whether the last step finished. |
+| **Check result** | Cloudy could not confirm that a step worked. For example, it leaves a tab open if it cannot tell whether the previous tab switch happened. |
+| **Stopped** | Cancellation was requested. If typing had begun, check the document before trying again. The editor may already contain part of the text. |
 | **Timed out** | The engine reached its three-minute time limit. Check the app before retrying to avoid repeating a change. The CLI reports `timeout` and exits with status 1. |
 | **Limit reached** | The engine used its 24 steps. Review progress before continuing. |
 
@@ -159,11 +160,13 @@ You can browse without a key. To send a planner request, set `OPENROUTER_API_KEY
 
 1. Choose **OpenRouter** under **Planner** in Act or Guide. On Wayland, choose **Guide only** first. Mute the mic and let queued work finish to unlock planner settings.
 2. Type a model ID, or choose **Find models** and select an ID. Only **Find models** contacts the public catalog. It sends no API key, request text or screenshot.
-3. The list defaults to models advertising text input and output. To find models with image input and text output, enable image sharing for the named recipient and choose **Find models** again. Check the selected model before submitting.
+3. The list defaults to models advertising text input and output. To find models with image input and text output, enable image sharing for the named recipient and choose **Find models** again. Cloudy remembers text and image choices separately during this session. If the catalog conflicts with a selection, choose a matching model. For a manual ID outside both lists, Cloudy cannot verify support. A listing does not confirm account access.
 
 For a CLI request, use `--run` with `--provider openrouter --model MODEL_ID`. Replace `MODEL_ID` with the chosen ID. Add `--guide` for guidance without actions and `--visual` only if you intend to share images.
 
 ### Window images
+
+For a visual scroll, Cloudy compares the next frame with the previous one on your computer. It looks for movement in the requested direction in the same window. If the view has not settled, it can check once more without sending the failed frames to the planner or scrolling again. A resize, a static page or an unrelated repaint is not proof that a scroll worked. Native and text-only requests never switch on capture to check a scroll.
 
 Window images require Pillow from the optional packages. Check the recipient named beside the sharing option before enabling it. On Windows and X11, each visual planning step can share visible pixels, including overlapping windows. On Wayland, visual Guide asks you to choose one window. Close sensitive content before sharing.
 

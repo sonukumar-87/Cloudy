@@ -49,6 +49,12 @@
 
 ### Windows and Linux source preview
 
+* Stop typing between complete characters on Windows and X11. If a stop or timeout may have left a partial edit, Cloudy tells you to check the editor before trying again.
+* Do not close a tab after an unverified tab change. Window focus alone cannot identify the selected tab.
+* Check visual scrolling against actual vertical page movement. A resize or unrelated repaint cannot confirm it. Reuse frames already requested for the task and never resend a scroll to verify it.
+* Keep separate OpenRouter model choices for text and images. Clear incompatible catalog selections, label manual IDs and leave automatic image sharing off.
+* Exercise cancellation during editor input on hosted Windows and Ubuntu desktops.
+
 * Keep a chain of commands on the original window. If focus moves to another window of the same app, stop before sending the next shortcut. Accept confirmed new windows and intentional app launches.
 * Make Stop interrupt blocked planner reads, avoid retries after the task deadline and release the Wayland share helper on cancellation. A timeout now has its own status.
 * Recover from a local speech decoder that misses its deadline. Discard late callbacks and learn a quieter room between requests. A stuck native inference call can still require an app restart.
