@@ -10,6 +10,7 @@ import Foundation
     typealias Factory = @MainActor (@escaping Consent, @escaping Preview) -> LiveTranscription
 
     var output: (String, Bool, VoiceExcerpt?, Int) -> Void = { _, _, _, _ in }
+    var empty: (Int) -> Void = { _ in }
     var failure: (String) -> Void = { _ in }
 
     @MainActor private final class Turn {
@@ -19,7 +20,7 @@ import Foundation
         var voiceEnd: Int
         var excerptEnd: Int
         var excerpt: VoiceExcerpt?
-        var preview: String?
+        var preview: (words: String, excerpt: VoiceExcerpt?, end: Int)?
         var result: String?
         var sealed = false
         let packets = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(700))
@@ -74,7 +75,9 @@ import Foundation
             return self.permitted()
         }, { [weak self, weak turn] words in
             guard let self, let turn, self.active === turn, self.permitted() else { return }
-            turn.preview = words
+            // A preceding commit can delay publication while this turn
+            // keeps growing. Keep the words with their own speaker evidence.
+            turn.preview = (words, turn.excerpt, turn.voiceEnd)
             self.publish()
         })
         let stream = turn.packets.stream
@@ -153,6 +156,19 @@ import Foundation
         turn.cancel()
     }
 
+    // Stop current retires both committed requests still awaiting replies
+    // and the open turn. Leave the session usable for the next onset.
+    func retireSpeech(through end: Int) {
+        guard !stopped else { return }
+        through = max(through, end)
+        let retired = turns.prefix { $0.start < end && $0.copied <= end }
+        turns.removeFirst(retired.count)
+        for turn in retired { turn.cancel() }
+        // A retained successor may already have finished out of order.
+        // Its worker will not call complete again to unblock the queue.
+        if !retired.isEmpty { publish() }
+    }
+
     private func complete(_ turn: Turn, text: String) {
         guard !stopped, turn.sealed, turn.result == nil,
               turns.contains(where: { $0 === turn }), permitted() else { return }
@@ -165,12 +181,22 @@ import Foundation
         // that can synchronously stop the decoder or start another turn.
         while let turn = turns.first, let text = turn.result, permitted() {
             turns.removeFirst()
-            if !text.isEmpty { output(text, true, turn.excerpt, turn.voiceEnd) }
+            // Silence has a position in the turn queue. Report its actual
+            // pause cut, including the quiet tail, even if a later turn
+            // completed first. Dropping it could join two separate requests.
+            if text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+                empty(turn.copied)
+            } else {
+                output(text, true, turn.excerpt, turn.voiceEnd)
+            }
         }
         if let turn = active, turns.first === turn, let preview = turn.preview, permitted() {
             turn.preview = nil
-            if !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                output(preview, false, turn.excerpt, turn.voiceEnd)
+            // Match the local decoder's one-second limit. An old preview
+            // cannot shorten a later breath or hold the current action.
+            if turn.voiceEnd - preview.end < VoiceExcerpt.rate,
+               !preview.words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                output(preview.words, false, preview.excerpt, preview.end)
             }
         }
     }
@@ -217,6 +243,7 @@ import Foundation
 
     func stop() {
         cancelAll()
+        empty = { _ in }
         output = { _, _, _, _ in }
         failure = { _ in }
     }
