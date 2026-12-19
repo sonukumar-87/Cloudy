@@ -269,6 +269,7 @@ import Observation
     var relayout: () -> Void = {}
     var focusID = 0
     var currentMotion = "Balanced"
+    var quickDrafts=QuickDrafts()
     private let personalActivity = RecentWork()
     var activity:RecentWork {hub?.activity ?? personalActivity}
     private var generation = UUID() {
@@ -1280,6 +1281,9 @@ import Observation
     @ObservationIgnored private var waitForTurn:AsyncStream<Void>?
     @ObservationIgnored private var allowTurn:AsyncStream<Void>.Continuation?
     @ObservationIgnored private var returnToTask:((String?)->Void)?
+    // Follow-up children are single-use. A press declined before its first
+    // buffer cannot have lost words from a partially spoken request.
+    @ObservationIgnored private var capturedFollowUp = false
     @ObservationIgnored private var followUpWatch:Task<Void,Never>?
     private var releasingHold:Bool {
         heldRelease != nil || releasedWhileOpening
@@ -1359,9 +1363,7 @@ import Observation
     private func missedFollowUp(_ mic:ComposerSession,store:SettingsStore) {
         guard currentMic===mic || nextMic===mic else {return}
         let declined=nextMic===mic
-        // Only the current capture can have lost a continuation. An
-        // unopened queued press must leave its predecessor alone.
-        if !declined,unfinished != nil {clearPhrase()}
+        if !declined,mic.capturedFollowUp,unfinished != nil {clearPhrase()}
         let message=mic.notice.isEmpty ? "Hold again to speak" : mic.notice
         releaseFollowUp(mic)
         advanceHold()
@@ -1427,6 +1429,7 @@ import Observation
         held=HeldUtterance(target:hub?.pinned)
         mode = .recording
         bindLiveVoice(VoiceSession(),store:store)
+        capturedFollowUp = returnToTask != nil
         source.begin(id)
         return id
     }
@@ -3746,6 +3749,7 @@ import Observation
                     if generation==id {stop()}
                     return
                 }
+                capturedFollowUp = returnToTask != nil
                 var buffered:VoicePacketBuffer?
                 if waiting,let liveSample {
                     // Stage only this press's packets in the usual bounded

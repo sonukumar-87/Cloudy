@@ -25,6 +25,66 @@ import AssistantCore
         #expect(controls.canToggle)
     }
 
+    @Test func savedRequestsRequireReviewAndNeverReplaceEditsOrReplayWork() throws {
+        let store=SettingsStore(defaults:PlannerMemoryDefaults()),session=ComposerSession()
+        let controls=QuickDestination(store:store,session:session)
+        let draft="Type May and June, 2026"
+        session.draft=draft
+        #expect(controls.pinDraft() == .saved)
+        #expect(controls.pinDraft() == .alreadySaved)
+        let item=try #require(controls.saved.first)
+        #expect(controls.choose("Guide"))
+        session.draft="A newer draft"
+        #expect(!controls.recall(item.id))
+        #expect(session.draft=="A newer draft")
+        session.draft=""
+        #expect(controls.recall(item.id))
+        #expect(session.draft==draft && store.value("workMode")=="Guide")
+        #expect(!session.busy && session.activity.entries.isEmpty)
+        controls.unpin(item.id)
+        #expect(session.draft==draft && controls.saved.isEmpty)
+        session.draft=""
+        #expect(!controls.recall(item.id))
+    }
+
+    @Test func savedRequestsAreBoundedPrivateToTheActivePlannerAndTransient() throws {
+        var shelf=QuickDrafts()
+        let profile=UUID(),another=UUID()
+        for text in ["", "   ", "\0", "API key: example", String(repeating:"a",count:4097)] {
+            #expect(shelf.add(text,for:profile) == .invalid)
+        }
+        for n in 0..<QuickDrafts.limit {
+            #expect(shelf.add("Draft \(n)",for:profile) == .saved)
+        }
+        #expect(shelf.add("Draft 0",for:profile) == .alreadySaved)
+        #expect(shelf.add("One more",for:profile) == .full)
+        let first=try #require(shelf.entries(for:profile).first)
+        #expect(first.text=="Draft 5")
+        shelf.remove(first.id,for:another)
+        #expect(shelf.entries(for:profile).count==6)
+        #expect(shelf.entries(for:another).isEmpty)
+        #expect(shelf.add("New provider",for:another) == .saved)
+        #expect(shelf.entries(for:profile).isEmpty)
+        #expect(QuickDrafts().entries(for:another).isEmpty)
+    }
+
+    @Test func pinningCannotAccessTheCurrentUtteranceOrInterruptWork() throws {
+        let controls=QuickDestination(store:SettingsStore(defaults:PlannerMemoryDefaults()),session:ComposerSession())
+        controls.session.draft="Type a draft"
+        #expect(controls.pinDraft() == .saved)
+        let first=try #require(controls.saved.first)
+        controls.session.draft=""
+        for mode in [ComposerSession.Mode.acting,.recording,.transcribing] {
+            controls.session.mode=mode
+            #expect(controls.saved.isEmpty)
+            #expect(controls.pinDraft() == .unavailable)
+            #expect(!controls.recall(first.id))
+            controls.unpin(first.id)
+        }
+        controls.session.mode = .draft
+        #expect(controls.recall(first.id))
+    }
+
     @Test func activeTrafficCannotBeRetargeted() {
         let controls=QuickDestination(store:SettingsStore(defaults:PlannerMemoryDefaults()),session:ComposerSession())
         controls.session.checkingMicrophone=true

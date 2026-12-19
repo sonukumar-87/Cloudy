@@ -3,6 +3,35 @@ import SwiftUI
 import AssistantCore
 import AssistantShortcutKit
 
+/// Explicit drafts stay in this process. A recall restores text for review.
+/// It never replays input, inherits a window, or starts a model on its own.
+struct QuickDrafts {
+    struct Item:Identifiable,Equatable {
+        let id=UUID()
+        let text:String
+    }
+    enum Result:Equatable {case saved,alreadySaved,full,invalid,unavailable}
+    static let limit=6
+    private var scope:UUID?
+    private var items=[Item]()
+
+    func entries(for scope:UUID)->[Item] {self.scope==scope ? items:[]}
+    mutating func add(_ raw:String,for scope:UUID)->Result {
+        guard !raw.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              raw.count<=4096,raw.utf8.count<=16384,!raw.utf8.contains(0),
+              LogRedactor.clean(raw)==raw else {return .invalid}
+        if self.scope != scope {items.removeAll();self.scope=scope}
+        guard !items.contains(where:{$0.text==raw}) else {return .alreadySaved}
+        guard items.count<Self.limit else {return .full}
+        items.insert(.init(text:raw),at:0)
+        return .saved
+    }
+    mutating func remove(_ id:UUID,for scope:UUID) {
+        guard self.scope==scope else {return}
+        items.removeAll{$0.id==id}
+    }
+}
+
 /// The menu and the setup screen use the same persisted modes and session-only pin.
 @MainActor struct QuickDestination {
     let store: SettingsStore
@@ -27,6 +56,24 @@ import AssistantShortcutKit
     var canType:Bool {
         session.mayChangeVoiceInput && !session.agentActive && session.pausedRequest==nil &&
         session.reviewPill==nil && (session.hub==nil || hub != nil)
+    }
+    private var draftScope:UUID {hub?.route.context ?? store.profile}
+    var saved:[QuickDrafts.Item] {
+        guard canType else {return []}
+        return session.quickDrafts.entries(for:draftScope)
+    }
+    @discardableResult func pinDraft()->QuickDrafts.Result {
+        guard canType else {return .unavailable}
+        return session.quickDrafts.add(session.draft,for:draftScope)
+    }
+    @discardableResult func recall(_ id:UUID)->Bool {
+        guard canType,session.draft.isEmpty,let value=saved.first(where:{$0.id==id}) else {return false}
+        session.draft=value.text
+        return true
+    }
+    func unpin(_ id:UUID) {
+        guard canType else {return}
+        session.quickDrafts.remove(id,for:draftScope)
     }
     var dictating:Bool {session.mode == .recording && !session.autoAsk && !session.recordingHostedRequest}
     var voiceOn:Bool {
@@ -91,6 +138,8 @@ import AssistantShortcutKit
     @State private var picking=false
     @State private var problem=false
     @State private var preview=false
+    @State private var savedOpen=false
+    @State private var shelfHint:String?
     @FocusState private var typing:Bool
     private var controls:QuickDestination {.init(store:store,session:session)}
     private var mode:String {store.value("workMode")}
@@ -136,7 +185,9 @@ import AssistantShortcutKit
         }
         .tint(tint)
         .onChange(of:session.draft.isEmpty) { _,empty in if empty {preview=false} }
-        .onChange(of:session.busy) { _,busy in if busy {preview=false} }
+        .onChange(of:session.busy) { _,busy in if busy {preview=false;savedOpen=false} }
+        .onChange(of:session.draft) { _,_ in shelfHint=nil }
+        .onChange(of:controls.canType) { _,ok in if !ok {savedOpen=false;shelfHint=nil} }
         .onChange(of:controls.canPick) { _,ok in if !ok {picking=false} }
         .onChange(of:mode) { _,_ in picking=false;problem=false }
         .onAppear {typing=controls.canType}
@@ -162,8 +213,17 @@ import AssistantShortcutKit
     @ViewBuilder private var ask:some View {
         @Bindable var input=session
         HStack(spacing:8) {
-            Image(systemName:"sparkle").foregroundStyle(tint)
             if controls.canType {
+                Button {
+                    withAnimation(motion) {savedOpen.toggle();shelfHint=nil}
+                } label:{
+                    Image(systemName:controls.saved.isEmpty ? "bookmark":"bookmark.fill")
+                        .frame(width:21,height:26).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(savedOpen || !controls.saved.isEmpty ? tint:Color.secondary)
+                .accessibilityIdentifier("quick.saved")
+                .accessibilityLabel(savedOpen ? "Hide saved requests":"Save or reuse a request")
+                .help("Save or reuse a request until you quit Cloudy")
                 TextField("Ask Cloudy to do something",text:$input.draft)
                     .textFieldStyle(.plain).focused($typing)
                     .onSubmit {if canSend {send(.text)}}
@@ -202,12 +262,62 @@ import AssistantShortcutKit
                 .buttonStyle(.link).disabled(!controls.canType || session.draft.isEmpty)
                 .help("Preview the route locally without sending or acting")
         }.font(.caption).foregroundStyle(.secondary)
+        if savedOpen,controls.canType {savedRequests}
         if preview,controls.canType,!session.draft.isEmpty {
             Text(QuickDestination.preview(session.draft,mode:mode,pinned:controls.hub?.pinned != nil)+" Nothing sent or run.")
                 .font(.callout).fixedSize(horizontal:false,vertical:true)
                 .padding(9).frame(maxWidth:.infinity,alignment:.leading)
                 .background(tint.opacity(0.10),in:RoundedRectangle(cornerRadius:10))
         }
+    }
+
+    private var savedRequests:some View {
+        let items=controls.saved
+        return VStack(alignment:.leading,spacing:7) {
+            HStack(spacing:6) {
+                Text("Saved until quit").font(.callout.weight(.semibold))
+                Text("\(items.count)/\(QuickDrafts.limit)").foregroundStyle(.secondary).monospacedDigit()
+                Spacer()
+                Button("Pin draft") {
+                    withAnimation(motion) {
+                        switch controls.pinDraft() {
+                        case .saved:shelfHint="Pinned. Your draft is unchanged."
+                        case .alreadySaved:shelfHint="That request is already pinned."
+                        case .full:shelfHint="Remove one request to make room."
+                        case .invalid:shelfHint="Use a shorter request without credentials."
+                        case .unavailable:shelfHint="Finish your current request first."
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .disabled(session.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("quick.pin")
+            }
+            Text(shelfHint ?? (items.isEmpty ? "Type a request, then pin it for later." :
+                session.draft.isEmpty ? "Choose one to edit before sending." : "Clear the draft to load another request."))
+                .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            ForEach(items) {item in
+                HStack(spacing:8) {
+                    Button {
+                        if controls.recall(item.id) {
+                            withAnimation(motion) {savedOpen=false;preview=false}
+                            typing=true
+                        }
+                    } label:{
+                        Text(verbatim:item.text).lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).disabled(!session.draft.isEmpty)
+                    Button {
+                        withAnimation(motion){controls.unpin(item.id);shelfHint=nil}
+                    } label:{Image(systemName:"minus.circle").frame(width:22,height:22)}
+                    .accessibilityLabel("Remove saved request")
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+            }
+        }.font(.caption).padding(10).frame(maxWidth:.infinity,alignment:.leading)
+            .background(tint.opacity(0.09),in:RoundedRectangle(cornerRadius:12))
+            .transition(.opacity)
     }
 
     private var microphone:some View {
@@ -225,6 +335,7 @@ import AssistantShortcutKit
             .accessibilityLabel("Microphone").accessibilityValue(controls.voiceOn ? "On":"Off")
             .accessibilityIdentifier("quick.voice")
             .help(controls.voiceOn ? "Microphone active" : "Start voice input")
+            .onHover {inside in if inside && controls.canToggle && !controls.voiceOn {session.prepareVoiceInput(store)}}
     }
 
     private var modes:some View {

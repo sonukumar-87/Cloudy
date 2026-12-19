@@ -16,12 +16,12 @@ import Testing
         private var fuse:Task<Void,Never>?
         private enum Failure:Error {case incompleteRequest}
 
-        init(timeout:Duration = .seconds(2)) throws {
+        init(timeout:Duration = .seconds(2),startupTimeout:Duration?=nil) throws {
             let input=Pipe(),output=Pipe()
             self.input=input
             self.output=output
             pipe=SpeechPipe(writer:input.fileHandleForWriting,reader:output.fileHandleForReading,
-                            timeout:timeout)
+                            timeout:timeout,startupTimeout:startupTimeout)
             try #require(fcntl(input.fileHandleForReading.fileDescriptor,F_SETFL,O_NONBLOCK) != -1)
             try #require(fcntl(output.fileHandleForWriting.fileDescriptor,F_SETNOSIGPIPE,1) != -1)
             fuse=Task { @MainActor [weak self] in
@@ -136,6 +136,24 @@ import Testing
         } catch is CancellationError {}
         #expect(began.duration(to:.now) < .seconds(1))
         _=try await peer.checkClosed()
+    }
+
+    @Test func coldStartCanTakeLongerThanThePerUtteranceWatchdog() async throws {
+        let peer=try Peer(timeout:.milliseconds(90),startupTimeout:.seconds(2))
+        defer {peer.close()}
+        let starting=Task {try await peer.pipe.request()}
+        try await Task.sleep(for:.milliseconds(240))
+        try peer.send(Data("PAR3".utf8))
+        _=try await starting.value
+        try #require(peer.pipe.available)
+        // A stalled utterance must not inherit the cold model load allowance.
+        let began=ContinuousClock.now
+        do {
+            _=try await peer.pipe.request(Data([0,0]))
+            Issue.record("Expected the hot request to time out")
+        } catch SpeechPipe.Failure.timeout {}
+        #expect(began.duration(to:.now)<(.seconds(1)))
+        #expect(!peer.pipe.available)
     }
 
     @Test func fragmentedRepliesAndLargeWritesKeepTheWarmPipeAligned() async throws {

@@ -38,6 +38,7 @@ final class SpeechPipe:@unchecked Sendable {
     private let process:Process?
     private let writer:FileHandle,reader:FileHandle
     private let timeout:Duration
+    private let startupTimeout:Duration
     private let lock=NSLock()
     private var state=State.cold
     private var released=false // Only the exchange queue or deinit touches the handles.
@@ -54,16 +55,20 @@ final class SpeechPipe:@unchecked Sendable {
         process=worker
         writer=input.fileHandleForWriting
         reader=output.fileHandleForReading
+        // Match the installer's allowance for loading the model from disk.
+        // A warm decoder keeps its smaller deadline for each utterance.
+        startupTimeout = .seconds(30)
         timeout = .seconds(10)
     }
     #if SWIFT_PACKAGE
     // A test peer owns the opposite ends. Exercise the real handshake and
     // exchange queue without launching a recognizer or storing a fixture.
-    init(writer:FileHandle,reader:FileHandle,timeout:Duration) {
+    init(writer:FileHandle,reader:FileHandle,timeout:Duration,startupTimeout:Duration?=nil) {
         process=nil
         self.writer=writer
         self.reader=reader
         self.timeout=timeout
+        self.startupTimeout=startupTimeout ?? timeout
     }
     #endif
 
@@ -127,8 +132,9 @@ final class SpeechPipe:@unchecked Sendable {
         return result
     }
     private func exchange(_ pcm:Data?)throws->String {
-        let deadline=ContinuousClock.now.advanced(by:timeout)
-        switch lock.withLock({state}) {
+        let phase=lock.withLock {state}
+        let deadline=ContinuousClock.now.advanced(by:phase == .cold ? startupTimeout:timeout)
+        switch phase {
         case .closed:throw Failure.closed
         case .cold:
             guard pcm == nil else {throw Failure.closed}

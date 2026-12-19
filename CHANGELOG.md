@@ -4,6 +4,11 @@
 
 ### On the Mac
 
+* Pin up to six drafts in Quick Controls, reopen them to edit and send only when ready. Pinned drafts disappear when Cloudy quits.
+* Keep an unfinished phrase if a second push-to-talk attempt ends before it captures audio. Allow the local decoder extra time on its first start while keeping shorter deadlines on subsequent turns.
+* Use a working Codex installation when the first one cannot launch. Keep replies that arrive before the CLI acknowledges a turn and ignore messages for a different turn.
+* Recheck the exact provider, model and key after edits. A late result from a cancelled test cannot authorize a different key.
+
 * Re-arm quieter speech after a pause. An expired partial caption can no longer interrupt work, and a late final cannot clear a newer interruption.
 * Release stale push-to-talk fragments after a failed continuation. Recover the next Apple Speech turn even when the previous final had no timing.
 
