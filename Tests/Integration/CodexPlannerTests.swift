@@ -231,6 +231,86 @@ import AssistantCore
         event("turn/completed",["turn":["id":"turn","status":"completed"]])
     }
 
+    private func awaitingTurn(workerTurn:Int = 0) throws -> CodexExchange {
+        let input = TextTrial(model:"codex-default",text:"Fixture",speed:"Standard",effort:"low",
+                              agentInstructions:AgentLoop.instructions)
+        var wire = try CodexExchange(input,workerTurn:workerTurn)
+        let base = 5 * workerTurn
+        _ = wire.beginOnWarmServer()
+        _ = try wire.receive(reply(base+2,["account":["type":"chatgpt"]]))
+        _ = try wire.receive(reply(base+3,started))
+        return wire
+    }
+
+    @Test func fastTurnCanFinishBeforeAcknowledgmentWithoutSpeculativeOutput() throws {
+        for withStart in [false,true] {
+            var wire = try awaitingTurn(workerTurn:3)
+            if withStart { _ = try wire.receive(event("turn/started")) }
+            let other = event("item/completed",["turnId":"old","item":["type":"agentMessage",
+                "phase":"final_answer","id":"stale","text":"press #9\n"]])
+            for notification in [other,item(phase:"commentary",id:"c"),chunk("ignore",id:"c"),
+                                 item(),chunk("press #1\n"),item("press #1\n"),completed] {
+                _ = try wire.receive(notification)
+                #expect(wire.takeOutput() == nil && !wire.done)
+            }
+            let requests = try wire.receive(reply(19,["turn":["id":"turn"]]))
+            #expect(requests.isEmpty && wire.done && wire.text == "press #1\n")
+            #expect(wire.takeOutput() == "press #1\n")
+            #expect(wire.takeOutput() == nil && wire.interrupt == nil)
+        }
+    }
+
+    @Test func earlyCommandStreamsOnceAtAcknowledgmentAndStillNeedsAuthoritativeEnd() throws {
+        var wire = try awaitingTurn()
+        _ = try wire.receive(item())
+        _ = try wire.receive(chunk("press #1\ntext café"))
+        #expect(wire.takeOutput() == nil)
+        _ = try wire.receive(reply(4,["turn":["id":"turn"]]))
+        #expect(wire.takeOutput() == "press #1\n")
+        #expect(wire.takeOutput() == nil && !wire.done)
+        _ = try wire.receive(item("press #1\ntext café"))
+        #expect(wire.takeOutput() == "text café\n")
+        _ = try wire.receive(completed)
+        #expect(wire.done && wire.takeOutput() == nil)
+    }
+
+    @Test func failedOrUnrelatedEarlyTurnCannotReleaseBufferedActions() throws {
+        var pending = try awaitingTurn()
+        _ = try pending.receive(item("press #1\n"))
+        var denied = pending, other = pending, expired = pending, failed = pending
+        _ = try denied.receive(event("error",["error":["code":"model_not_found"]]))
+        #expect(throws:CodexFailure.accountDefault) {
+            _ = try denied.receive(reply(4,["turn":["id":"turn"]]))
+        }
+        _ = try other.receive(reply(4,["turn":["id":"different"]]))
+        #expect(other.text.isEmpty && other.takeOutput() == nil)
+        #expect(throws:CodexFailure.login(.signedOut)) {
+            _ = try expired.receive(["id":4,"error":["code":"token_expired"]])
+        }
+        #expect(throws:CodexFailure.failed) {
+            _ = try failed.receive(reply(4,["turn":["id":"turn","status":"interrupted"]]))
+        }
+        #expect(denied.takeOutput() == nil && expired.takeOutput() == nil && failed.takeOutput() == nil)
+        let badEnd:JSON = ["id":"turn","status":"completed","error":["code":"invalid_token"]]
+        _ = try pending.receive(event("turn/completed",["turn":badEnd]))
+        #expect(throws:CodexFailure.login(.signedOut)) {
+            _ = try pending.receive(reply(4,["turn":["id":"turn"]]))
+        }
+        #expect(!pending.done && pending.takeOutput() == nil)
+    }
+
+    @Test func earlyNotificationBacklogIsBoundedAndCannotHideTools() throws {
+        var pending = try awaitingTurn()
+        var tool = pending
+        _ = try tool.receive(event("item/started",["item":["type":"commandExecution","id":"x"]]))
+        _ = try tool.receive(item("press #1\n"))
+        #expect(throws:CodexFailure.tool) { _ = try tool.receive(reply(4,["turn":["id":"turn"]])) }
+        #expect(tool.takeOutput() == nil)
+        for _ in 0..<128 { _ = try pending.receive(chunk("x")) }
+        #expect(throws:ComposerFailure.tooLarge) { _ = try pending.receive(chunk("y")) }
+        #expect(pending.takeOutput() == nil)
+    }
+
     @Test func planRejectionStopsOnlyTheMatchingTurnAndNeverReleasesQueuedCommands() throws {
         let body = #"{"type":"error","status":400,"error":{"code":"model_not_found","message":"private detail","subreason":"chatgpt_account_model_not_supported"}}"#
         let denied:JSON = ["message":body]
@@ -584,6 +664,55 @@ import AssistantCore
         }
     }
 
+    private actor InterruptedStartup: CodexWorker {
+        let entered:AsyncStream<Void>.Continuation
+        let gate:AsyncStream<Void>
+        private(set) var runs = 0
+        var running:Bool {false}
+        init(entered:AsyncStream<Void>.Continuation,gate:AsyncStream<Void>) {
+            self.entered = entered
+            self.gate = gate
+        }
+        func prime() async throws {
+            entered.yield(())
+            for await _ in gate {break}
+            // Simulate EOF racing a cancellation during initialize.
+            throw CodexFailure.interrupted
+        }
+        func finish() {}
+        func run(_ trial:TextTrial,model:String?,delta:ComposerSession.Delta?) async throws -> (String,Bool) {
+            runs += 1
+            throw CodexFailure.failed
+        }
+    }
+
+    @Test func cancelledWarmCheckoutWinsOverStartupFailureAndNextCheckoutIsFresh() async throws {
+        let (events,entered) = AsyncStream<Void>.makeStream()
+        let (gate,release) = AsyncStream<Void>.makeStream()
+        let interrupted = InterruptedStartup(entered:entered,gate:gate)
+        let next = FixtureWorker()
+        var made = 0
+        let pool = CodexWorkerPool {
+            made += 1
+            if made == 1 {return interrupted}
+            return next
+        }
+        let request = Task { @MainActor in
+            pool.prewarm()
+            return try await pool.run(trial(),model:"chosen",delta:nil)
+        }
+        defer {entered.finish();release.finish();request.cancel();pool.discardIdle()}
+        for await _ in events {break}
+        request.cancel()
+        release.finish()
+        await #expect(throws:CancellationError.self) { _ = try await request.value }
+        #expect(made == 1)
+        #expect(await interrupted.runs == 0)
+        let result = try await pool.run(trial(),model:"chosen",delta:nil)
+        #expect(result == "reply" && made == 2)
+        #expect(await next.models == ["chosen"])
+    }
+
     @Test func completionOnlyCheckoutDoesNotMuteTheNextStreamingTurn() async throws {
         let worker=FixtureWorker()
         let pool=CodexWorkerPool {worker}
@@ -857,6 +986,85 @@ import AssistantCore
         #expect(CodexLogin.parse(Data("Logged in using an API key".utf8), exit: 0) == .apiKey)
         #expect(CodexLogin.parse(Data("Not logged in".utf8), exit: 1) == .signedOut)
         #expect(CodexLogin.parse(Data("Logged in using ChatGPT".utf8), exit: 1) == .unknown)
+    }
+
+    @Test func brokenNpmInstallDoesNotMaskBundledCodex() async throws {
+        let bundle = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+        let launcher = URL(fileURLWithPath:"/fixture/npm/bin/codex.js",isDirectory:false)
+        let paths = ["/fixture/bin/codex","/fixture/link/codex",bundle]
+        let candidates = CodexPlanner.nativeCandidates(paths,resolve:{ url in
+            paths.prefix(2).contains(url.path) ? launcher : url
+        },executable:{ url in
+            url.path.hasPrefix("/fixture/npm/vendor/") || url.path == bundle
+        })
+        try #require(candidates.count == 2)
+        #expect(candidates[0].path.hasSuffix("/codex/codex"))
+        #expect(candidates[1].path == bundle && !candidates.contains(launcher))
+        let (chosen,state) = try await CodexStartup.choose(candidates,budget:.seconds(8)) { url,_ in
+            let broken = url == candidates[0]
+            let output = broken ? "Missing native dependency" : "Logged in using ChatGPT"
+            return try CodexLogin.checkedStatus(Data(output.utf8),exit:broken ? 1 : 0)
+        }
+        #expect(chosen.path == bundle && state == .ready)
+        #expect(CodexStartup.ordered(candidates,preferred:chosen) == [chosen])
+        // Removing a formerly selected app must never revive a cached path.
+        #expect(CodexStartup.ordered([candidates[0]],preferred:chosen) == [candidates[0]])
+    }
+
+    @Test func explicitLoginResultsAndRefusalsNeverSelectAnotherInstallation() async throws {
+        let first = URL(fileURLWithPath:"/fixture/first",isDirectory:false)
+        let other = URL(fileURLWithPath:"/fixture/other",isDirectory:false)
+        let cases:[(String,Int32,CodexLogin)] = [("Not logged in",1,.signedOut),
+            ("Logged in using an API key",1,.apiKey),("Unknown account",0,.unknown),
+            ("Logged in with ChatGPT",0,.ready)]
+        for (line,exit,expected) in cases {
+            let (url,state) = try await CodexStartup.choose([first,other],budget:.seconds(8)) { _,_ in
+                try CodexLogin.checkedStatus(Data(line.utf8),exit:exit)
+            }
+            #expect(url == first && state == expected)
+        }
+        for reason:CodexFailure in [.login(.apiKey),.login(.signedOut),.model,.accountDefault,.tool,.failed] {
+            await #expect(throws:reason) {
+                _ = try await CodexStartup.choose([first,other],budget:.seconds(12)) { url,_ in
+                    if url == first {throw reason}
+                    return true
+                }
+            }
+        }
+    }
+
+    @Test func unusableHandshakeAdvancesOnlyWithinStartupBudget() async throws {
+        let first = URL(fileURLWithPath:"/fixture/old",isDirectory:false)
+        let second = URL(fileURLWithPath:"/fixture/new",isDirectory:false)
+        for issue:CodexFailure in [.launch,.interrupted,.timeout,.incompatible] {
+            let (winner,deadline) = try await CodexStartup.choose([first,second],budget:.seconds(12)) { url,end in
+                if url == first {throw issue}
+                return end
+            }
+            #expect(winner == second && deadline <= ContinuousClock.now.advanced(by:.seconds(12)))
+        }
+        await #expect(throws:CodexFailure.timeout) {
+            _ = try await CodexStartup.choose([first,second],budget:.zero) { _,_ in true }
+        }
+        await #expect(throws:CodexFailure.missing) {
+            _ = try await CodexStartup.choose([],budget:.seconds(8)) { _,_ in true }
+        }
+    }
+
+    @Test func cancellationWinsOverFailedStartupBeforeAnySecondCandidate() async throws {
+        let first = URL(fileURLWithPath:"/fixture/first",isDirectory:false)
+        let second = URL(fileURLWithPath:"/fixture/second",isDirectory:false)
+        let lookup = Task {
+            try await CodexStartup.choose([first,second],budget:.seconds(8)) { url,_ in
+                if url == first {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    throw CodexFailure.interrupted
+                }
+                Issue.record("A cancelled search started another CLI")
+                return true
+            }
+        }
+        await #expect(throws:CancellationError.self) { _ = try await lookup.value }
     }
 
     @Test func handshakeAndInlineImagesUseAccountDefault() throws {

@@ -13,14 +13,29 @@ import Observation
     static let modelKey = "Cloudy.codexModel"
 
     static func models() async throws -> CodexModels {
-        try await CodexProcess().models()
+        try await CodexServer(preferred: preferredCLI).models()
     }
 
     static func status() async -> String {
         await CodexAvailability.probe().message
     }
 
-    fileprivate static let pool = CodexWorkerPool { CodexProcess() }
+    // Remember only the alternate executable from a successful local check.
+    // A new check always starts in the original search order.
+    private static var preferredCLI: URL?
+    fileprivate static let pool = CodexWorkerPool { CodexServer(preferred: preferredCLI) }
+    fileprivate static func checkLogin() async throws -> CodexLogin {
+        let snapshot = pool.login
+        let (state, alternate) = try await CodexServer(preferred:nil).login()
+        try Task.checkCancellation()
+        guard snapshot === pool.login else {return snapshot.failure ?? .unknown}
+        let selected = state == .ready ? alternate : nil
+        if preferredCLI != selected {
+            preferredCLI = selected
+            pool.discardIdle()
+        }
+        return state
+    }
     static func discardIdle() { pool.discardIdle() }
     static func prewarm() { pool.prewarm() }
     static func run(_ trial: TextTrial, delta: ComposerSession.Delta?) async throws -> String {
@@ -40,13 +55,27 @@ import Observation
                         home + "/.local/bin/codex", home + "/.npm-global/bin/codex"]
     }
 
-    fileprivate nonisolated static func executable() throws -> URL {
+    fileprivate nonisolated static func executables() -> [URL] {
         let paths = candidates(path: ProcessInfo.processInfo.environment["PATH"] ?? "", home: NSHomeDirectory())
+        return nativeCandidates(paths, resolve: { $0.resolvingSymlinksInPath() }) { url in
+            FileManager.default.isExecutableFile(atPath: url.path) &&
+            (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }
+    }
+
+    nonisolated static func nativeCandidates(_ paths:[String], resolve:(URL) -> URL,
+                                            executable:(URL) -> Bool) -> [URL] {
+        var seen = Set<String>(), result = [URL]()
+        func add(_ url:URL) {
+            if url.pathExtension.lowercased() != "js", seen.insert(url.path).inserted, executable(url) {
+                result.append(url)
+            }
+        }
         for path in paths {
-            let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            let url = resolve(URL(fileURLWithPath:path,isDirectory:false))
             // npm installs often expose a JS launcher. Resolve the bundled
             // native executable directly so the sandbox never needs a shell.
-            if url.pathExtension == "js" {
+            if url.pathExtension.lowercased() == "js" {
                 let root = url.deletingLastPathComponent().deletingLastPathComponent()
                 #if arch(arm64)
                 let target = "aarch64-apple-darwin"
@@ -58,15 +87,47 @@ import Observation
                 for base in [root, root.appendingPathComponent("node_modules/@openai/" + platform),
                              root.deletingLastPathComponent().appendingPathComponent(platform)] {
                     let binary = base.appendingPathComponent("vendor/" + target + "/codex/codex")
-                    if FileManager.default.isExecutableFile(atPath: binary.path) {
-                        return binary.resolvingSymlinksInPath()
-                    }
+                    add(resolve(binary))
                 }
                 continue
             }
-            if FileManager.default.isExecutableFile(atPath: url.path),
-               (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-                return url
+            add(url)
+        }
+        return result
+    }
+}
+
+/// Only startup may advance to another native install. A reported account
+/// state is conclusive. No model selection or user input belongs here.
+enum CodexStartup {
+    static func ordered(_ candidates:[URL], preferred:URL?) -> [URL] {
+        guard let preferred, let index = candidates.firstIndex(of:preferred) else {return candidates}
+        return Array(candidates[index...])
+    }
+
+    static func choose<T:Sendable>(_ candidates:[URL], budget:Duration,
+                                  attempt:@Sendable (URL,ContinuousClock.Instant) async throws -> T)
+        async throws -> (URL,T) {
+        try Task.checkCancellation()
+        guard !candidates.isEmpty else {throw CodexFailure.missing}
+        let end = ContinuousClock.now.advanced(by:budget)
+        for (index,url) in candidates.enumerated() {
+            try CodexExchange.checkDeadline(end)
+            let remaining = candidates.count - index
+            // Unused startup time belongs to the remaining candidates.
+            let now = ContinuousClock.now
+            let until = remaining == 1 ? end : now.advanced(by:now.duration(to:end) / remaining)
+            do {
+                // Transfer ownership of a successfully initialized child.
+                // The caller must be able to close it even if cancelled now.
+                return (url,try await attempt(url,until))
+            } catch let failure as CodexFailure {
+                try Task.checkCancellation()
+                guard remaining > 1 else {throw failure}
+                switch failure {
+                case .launch, .interrupted, .timeout, .incompatible: continue
+                default: throw failure
+                }
             }
         }
         throw CodexFailure.missing
@@ -77,9 +138,9 @@ import Observation
 /// be warmed. Account, model, instructions and images belong to run().
 protocol CodexWorker: Actor {
     func prime() async throws
-    var running: Bool { get }
+    var running: Bool { get async }
     func run(_ trial:TextTrial, model:String?, delta:ComposerSession.Delta?) async throws -> (String,Bool)
-    func finish()
+    func finish() async
 }
 
 @MainActor final class CodexWorkerPool {
@@ -169,7 +230,8 @@ protocol CodexWorker: Actor {
             return reply
         } catch {
             worker.stop()
-            if version == generation, !Task.isCancelled, case CodexFailure.login(let reason) = error {
+            try Task.checkCancellation()
+            if version == generation, case CodexFailure.login(let reason) = error {
                 rejectLogin(reason)
             }
             throw error
@@ -200,7 +262,7 @@ protocol CodexWorker: Actor {
     var message:String {checking ? "Checking Codex…" : result?.message ?? "Checking Codex…"}
     func allows(_ id:UUID?) -> Bool {id != AgentProfile.codex.id || ready}
     static func probe() async -> Result {
-        do {return .known(try await CodexProcess().login())}
+        do {return .known(try await CodexPlanner.checkLogin())}
         catch let issue as CodexFailure {return .unavailable(issue)}
         catch {return .known(.unknown)}
     }
@@ -240,6 +302,14 @@ enum CodexLogin: String, Sendable {
     case apiKey = "Codex is using an API key. Run codex login in Terminal, choose ChatGPT, then click Check again."
     case signedOut = "Run codex login in Terminal, sign in with ChatGPT, then click Check again in Cloudy."
     case unknown = "Couldn’t verify ChatGPT sign-in. Run codex login status in Terminal, then click Check again."
+
+    static func checkedStatus(_ data:Data,exit:Int32) throws -> Self {
+        let state = parse(data,exit:exit)
+        // A broken installation can exit before reporting a login state.
+        // A real signed-out or API-key result is conclusive, even on exit 1.
+        if exit != 0 && state == .unknown {throw CodexFailure.incompatible}
+        return state
+    }
 
     // Never surface raw stderr, which can include account details.
     static func parse(_ data: Data, exit: Int32) -> Self {
@@ -324,6 +394,8 @@ struct CodexExchange {
     private var pending = 1
     private var thread: String?
     private var turn: String?
+    private var beforeAck = [Object]()
+    private var beforeAckBytes = 0
     private var message: String?
     private var ignored = Set<String>()
     private var messageEnded = false
@@ -460,9 +532,19 @@ struct CodexExchange {
         case 4:
             guard let info = result["turn"] as? Object, let id = info["id"] as? String,
                   !id.isEmpty, turn == nil || turn == id else { throw CodexFailure.incompatible }
+            try checkTurn(info)
             turn = id
             return []
         default: throw CodexFailure.incompatible
+        }
+    }
+
+    private func checkTurn(_ info:Object) throws {
+        if let error = info["error"], !(error is NSNull) {
+            throw CodexFailure.rejection(error,hasOverride:model != nil)
+        }
+        if let status = info["status"] as? String, status == "failed" || status == "interrupted" {
+            throw CodexFailure.failed
         }
     }
 
@@ -491,6 +573,15 @@ struct CodexExchange {
             guard let result = frame["result"] as? Object else { throw CodexFailure.failed }
             let requests = try response(result)
             pending += 1
+            if pending == 5, !beforeAck.isEmpty {
+                let events = beforeAck
+                beforeAck = []
+                for event in events {
+                    // Reapply the normal thread, turn, item and phase checks.
+                    // No output escapes between buffered events.
+                    _ = try accept(event)
+                }
+            }
             return requests
         }
         guard let method = frame["method"] as? String else { throw CodexFailure.incompatible }
@@ -500,14 +591,27 @@ struct CodexExchange {
         let info = p["turn"] as? Object
         let eventTurn = (info?["id"] ?? p["turnId"]) as? String
         if method == "turn/started", turn == nil, let eventTurn { turn = eventTurn }
+        if pending == 4, let eventTurn, turn == nil || turn == eventTurn,
+           ["item/started","item/agentMessage/delta","item/completed","turn/completed","error"].contains(method) {
+            // Fast servers can notify before replying to turn/start. Never
+            // infer a turn ID from an item or keep an echoed prompt here.
+            if let item = p["item"] as? Object, let kind = item["type"] as? String,
+               kind == "userMessage" || kind == "reasoning" {return []}
+            guard beforeAck.count < 128 else {throw ComposerFailure.tooLarge}
+            let size = try JSONSerialization.data(withJSONObject:frame).count
+            beforeAckBytes += size
+            guard beforeAckBytes <= 12 * 1024 * 1024 else {throw ComposerFailure.tooLarge}
+            beforeAck.append(frame)
+            return []
+        }
         guard let turn, eventTurn == turn else { return [] }
+        guard !done else {throw CodexFailure.incompatible}
         switch method {
         case "error": throw CodexFailure.rejection(p["error"],hasOverride:model != nil)
         case "turn/completed":
-            if info?["status"] as? String == "failed" {
-                throw CodexFailure.rejection(info?["error"],hasOverride:model != nil)
-            }
-            guard pending == 5, info?["status"] as? String == "completed" else { throw CodexFailure.failed }
+            guard let info else {throw CodexFailure.incompatible}
+            try checkTurn(info)
+            guard pending == 5, info["status"] as? String == "completed" else { throw CodexFailure.failed }
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ComposerFailure.noOutput }
             // Deltas may be only a prefix. The final message supplies the authoritative text.
             guard messageEnded else { throw CodexFailure.interrupted }
@@ -778,9 +882,64 @@ struct CodexPipe {
     }
 }
 
+/// Each candidate gets its own child and pipes. A failed startup is closed
+/// before another candidate can be considered, even during cancellation.
+private actor CodexServer: CodexWorker {
+    private let preferred:URL?
+    private var active:CodexProcess?
+    init(preferred:URL?) {self.preferred = preferred}
+
+    func login() async throws -> (CodexLogin,URL?) {
+        try Task.checkCancellation()
+        let candidates = CodexPlanner.executables()
+        do {
+            let (url,state) = try await CodexStartup.choose(candidates,budget:.seconds(8)) { url,until in
+                try await CodexProcess().login(url,until:until)
+            }
+            try Task.checkCancellation()
+            return (state,url == candidates.first ? nil : url)
+        } catch CodexFailure.incompatible {
+            return (.unknown,nil)
+        }
+    }
+
+    func prime() async throws {
+        try Task.checkCancellation()
+        let candidates = CodexStartup.ordered(CodexPlanner.executables(),preferred:preferred)
+        let (_,server) = try await CodexStartup.choose(candidates,budget:.seconds(12)) { url,until in
+            let child = CodexProcess()
+            try await child.prime(url,until:until)
+            return child
+        }
+        active = server
+        if Task.isCancelled {
+            await finish()
+            throw CancellationError()
+        }
+    }
+
+    var running:Bool {
+        get async { await active?.running ?? false }
+    }
+    func finish() async {
+        await active?.finish()
+        active = nil
+    }
+    func models() async throws -> CodexModels {
+        let end = ContinuousClock.now.advanced(by:.seconds(12))
+        try await prime()
+        guard let active else {throw CodexFailure.interrupted}
+        return try await active.models(until:end)
+    }
+    func run(_ trial:TextTrial,model:String?,delta:ComposerSession.Delta?) async throws -> (String,Bool) {
+        guard let active else {throw CodexFailure.interrupted}
+        return try await active.run(trial,model:model,delta:delta)
+    }
+}
+
 /// A private child per concurrent worker, with bounded, nonblocking pipes. The actor
 /// keeps JSON encoding, image conversion and pipe work off the main actor.
-private actor CodexProcess: CodexWorker {
+private actor CodexProcess {
     private let child = Process()
     private let input = Pipe()
     private let output = Pipe()
@@ -827,7 +986,6 @@ private actor CodexProcess: CodexWorker {
         let reader = output.fileHandleForReading.fileDescriptor
         guard fcntl(writer, F_SETNOSIGPIPE, 1) != -1, fcntl(writer, F_SETFL, O_NONBLOCK) != -1,
               fcntl(reader, F_SETFL, O_NONBLOCK) != -1 else { throw CodexFailure.launch }
-        deadline = clock.now.advanced(by: .seconds(status ? 8 : 90))
         do { try child.run() } catch { throw CodexFailure.launch }
     }
 
@@ -875,9 +1033,10 @@ private actor CodexProcess: CodexWorker {
         }
     }
 
-    func login() async throws -> CodexLogin {
-        try Task.checkCancellation()
-        try launch(CodexPlanner.executable(), status: true)
+    func login(_ cli:URL,until:ContinuousClock.Instant) async throws -> CodexLogin {
+        deadline = until
+        try check()
+        try launch(cli, status: true)
         defer { close() }
         try? input.fileHandleForWriting.close()
         while try await readMore(limit: 32_768) {}
@@ -885,7 +1044,8 @@ private actor CodexProcess: CodexWorker {
             try check()
             try await Task.sleep(for: .milliseconds(8))
         }
-        return CodexLogin.parse(wire.buffer, exit: child.terminationStatus)
+        try check()
+        return try CodexLogin.checkedStatus(wire.buffer,exit:child.terminationStatus)
     }
 
     func finish() {close()}
@@ -905,30 +1065,43 @@ private actor CodexProcess: CodexWorker {
     }
 
     var running: Bool { !closed && child.isRunning }
-    func prime() async throws {
-        // Resolve the native binary off the UI thread, once per child.
-        try Task.checkCancellation()
-        try launch(CodexPlanner.executable(),status:false)
-        deadline=clock.now.advanced(by:.seconds(12))
+    func prime(_ cli:URL,until:ContinuousClock.Instant) async throws {
+        deadline = until
+        try check()
+        var initialized = false
+        defer { if !initialized {close()} }
+        try launch(cli,status:false)
         try await send(CodexExchange.handshake)
         while true {
             let response = try await nextFrame()
-            guard let id=response["id"] else {continue}
-            guard id as? Int == 1,response["method"]==nil,response["result"] != nil,response["error"]==nil
-                else {throw CodexFailure.incompatible}
+            guard let id=response["id"] else {
+                try CodexExchange.checkAccountUpdate(response)
+                continue
+            }
+            guard response["method"] == nil else {throw CodexFailure.tool}
+            guard id as? Int == 1 else {throw CodexFailure.incompatible}
+            if let error = response["error"] {
+                let issue = CodexFailure.rejection(error,hasOverride:false)
+                if issue != .failed {throw issue}
+                throw CodexFailure.incompatible
+            }
+            guard response["result"] is CodexExchange.Object else {throw CodexFailure.incompatible}
             try await send(["method":"initialized","params":CodexExchange.Object()])
+            try check()
+            initialized = true
             return
         }
     }
-    func models() async throws -> CodexModels {
+    func models(until end:ContinuousClock.Instant) async throws -> CodexModels {
         defer { close() }
-        try await prime()
+        deadline = end
         var discovery = CodexModelDiscovery()
         if let first = discovery.request { try await send(first) }
         while discovery.request != nil {
             let frame = try await nextFrame()
             if let next = try discovery.receive(frame) { try await send(next) }
         }
+        try check()
         return discovery.models
     }
 
@@ -947,8 +1120,9 @@ private actor CodexProcess: CodexWorker {
             // every RPC above, including the authoritative item and turn end.
             if let delta, let part = session.takeOutput() {
                 let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+                let due = deadline
                 try await MainActor.run {
-                    try Task.checkCancellation()
+                    try CodexExchange.checkDeadline(due)
                     delta(part, elapsed)
                 }
             }

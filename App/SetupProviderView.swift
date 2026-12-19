@@ -306,7 +306,7 @@ struct SetupProviderView: View {
     @ViewBuilder private var openAISetup: some View {
         hint("OpenAI receives your requests and screen images.")
         if profiles?.localOnly == false {
-            KeyPane(profile: store.profile, model: store.value("agent"))
+            KeyPane(profile: store.profile, model: store.value("agent"), provider: profiles?.selectedID)
                 .id(store.profile)
             if profiles?.selectedID == nil { hint("Change the model in Settings → General.") }
         } else {
