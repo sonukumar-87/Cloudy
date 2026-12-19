@@ -82,6 +82,15 @@ class _Job:
     process: int | None = None
     group: list[str] | None = None
     slot: int = 0
+    edit_done: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
+    suppress_reply: bool = field(default=False, init=False)
+
+    def finish(self, events, result):
+        # Publish completion before notifying Tk. Stop can run between these
+        # two operations, or while the notification is still in the queue.
+        if self.target is not None:
+            self.edit_done.set()
+        events.put(("done", self, result))
 
     def needs_minimize(self, launch_only):
         # Local instructions and the Wayland chooser don't need foreground context.
@@ -184,6 +193,35 @@ def _editor_api():
     return api
 
 
+def _append_edit(job, text):
+    changed = engine.Result("changed", 0, 0, 0, "The selected editor changed or closed. Choose it again.")
+    try:
+        editor = _editor_api()
+        # A picker pin can expire between Run and the worker's first turn.
+        pid = editor.process_key(job.target)
+        if job.process is not None and (type(pid) is not int or pid != job.process):
+            return changed
+    except ValueError:
+        return changed
+    except Exception:
+        return "Could not start background editing. Check the editor setup."
+    if job.cancel.is_set():
+        return None
+    try:
+        editor.append(job.target, text)
+    except Exception as error:
+        # Only explicit adapter codes establish that no insert was sent.
+        # Never copy native error text into results or infer success on timeout.
+        if isinstance(error, RuntimeError) and len(error.args) == 1 and type(error.args[0]) is str:
+            if error.args[0] == "background-changed":
+                return changed
+            if error.args[0] in ("background-invalid", "background-busy"):
+                return "Could not start the edit. Check the request and selected editor."
+        return engine.Result("unverified", 0, 0, 0,
+                             "Could not verify the edit. Check the document before retrying.")
+    return engine.Result("sent", 1, 0, 0, "Appended text in the selected editor.")
+
+
 def _execute(desktop, job, events):
     """Worker boundary. Only plain data crosses into Tk's event loop."""
     planner = None
@@ -201,14 +239,7 @@ def _execute(desktop, job, events):
             if job.guide or not plan or len(plan) != 1 or plan[0].kind != "type":
                 result = "Background accepts only a single Type request."
                 return
-            try:
-                editor = _editor_api()
-                if job.cancel.is_set():
-                    return
-                editor.append(job.target, plan[0].value)
-                result = engine.Result("sent", 1, 0, 0, "Appended text in the selected editor.")
-            except Exception:
-                result = "Check the selected document before retrying. The change could not be verified."
+            result = _append_edit(job, plan[0].value)
             return
         use_planner = request_shape(job.text) == "planner" and job.provider != "native"
         if use_planner:
@@ -234,7 +265,7 @@ def _execute(desktop, job, events):
                 planner.close()
             except Exception:
                 result = "Planner cleanup failed. Check the active app before retrying."
-        events.put(("done", job, result))
+        job.finish(events, result)
 
 
 def _background(events, kind, token, function):
@@ -1643,7 +1674,7 @@ class _Preview:
         self._start_timer = self.root.after(delay, lambda: self._start(job))
 
     def _start(self, job):
-        if self.closed or job is not self.current or job.dispatched:
+        if self.closed or job is not self.current or job.dispatched or job.edit_done.is_set():
             return
         self._start_timer = None
         if job.cancel.is_set():
@@ -1682,9 +1713,9 @@ class _Preview:
             worker.dispatched = True
             try:
                 threading.Thread(target=_execute, args=(self.desktop, worker, self.events), daemon=True).start()
-            except RuntimeError:
+            except (RuntimeError, OSError):
                 worker.dispatched = False
-                self.events.put(("done", worker, "Could not start the task worker."))
+                worker.finish(self.events, "Could not start the task worker.")
 
     def _schedule_restore(self):
         if self.restore and not self.closed and self._restore_timer is None:
@@ -1758,6 +1789,10 @@ class _Preview:
         self._drop_staged()
         for job in (self.current, *self._peers):
             if job is None:
+                continue
+            if job.edit_done.is_set():
+                # Keep the worker's result and pin. Stop still mutes any reply.
+                job.suppress_reply = True
                 continue
             job.cancel.set()
             if job.target is not None and job.dispatched:
@@ -2025,7 +2060,9 @@ class _Preview:
                 same_editor = (owner.target is not None and self.background_mode
                                and owner.target is self._selected_editor())
                 last_in_group = owner.group is not None and self.current is None
-                if ((same_editor and (self.one_shot or not isinstance(value, engine.Result)))
+                reusable = (not self.one_shot and not owner.cancel.is_set()
+                            and isinstance(value, engine.Result) and value.outcome == "sent")
+                if ((same_editor and not reusable)
                         or last_in_group and self.background_mode and
                         any(token is owner.target for token, _ in self.editors)):
                     if self.mic is not None:
@@ -2048,8 +2085,7 @@ class _Preview:
                         self.slow_next = True
                 else:
                     outcome, text = "failed", value or "Couldn’t finish the request."
-                if text == engine.EDIT_WARNING or (owner.group is not None and owner.dispatched
-                                                   and outcome != "sent"):
+                if text == engine.EDIT_WARNING or (owner.target is not None and outcome == "unverified"):
                     self._review_edit = True
                     self.edit_notice.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
                 status = _OUTCOMES[outcome]
@@ -2076,12 +2112,15 @@ class _Preview:
                         status = "Editing"
                     elif any(v != _OUTCOMES["sent"] for v in owner.group):
                         status = "Check editors"
+                        if _OUTCOMES["failed"] in owner.group:
+                            text += "\nEdits marked “Check setup” could not start."
                         text += "\nCheck each document before retrying."
                     else:
                         status = "Edits complete"
                     text += "\nChoose Find editors to refresh the list."
                 self._message(status, text)
-                if not owner.cancel.is_set() and not self.current and status != "Check editors":
+                if (not owner.cancel.is_set() and not owner.suppress_reply
+                        and not self.current and status != "Check editors"):
                     self._speak_status(outcome)
                 self._next()
             elif not owner.cancel.is_set():

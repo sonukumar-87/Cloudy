@@ -90,11 +90,12 @@ class BackgroundGroups(unittest.TestCase):
             start()
         return start
 
-    def complete(self, index):
+    def complete(self, index, *, poll=True):
         worker = self.case.thread.call_args_list[index].kwargs
         self.assertIs(worker["target"], gui._execute)
         worker["target"](*worker["args"])
-        self.ui._poll()
+        if poll:
+            self.ui._poll()
 
     def assert_finished(self, jobs, outcomes):
         ui = self.ui
@@ -263,12 +264,101 @@ class BackgroundGroups(unittest.TestCase):
             self.assertEqual(ui.tray.update.call_args.kwargs["attention"], "edit")
             self.assertEqual(ui._message.call_args.args[0], "Check editors")
 
+    def test_stop_before_poll_preserves_verified_leader_and_peer_and_cancels_the_rest(self):
+        for system in ("win32", "linux"):
+            with self.subTest(system=system), self.preview(system):
+                ui = self.ui
+                jobs = self.stage()
+                self.run_edits()
+                self.complete(2, poll=False)
+                self.complete(0, poll=False)
+                self.assertFalse(ui.recent)
+                with patch.object(self.api, "cancel_pending", wraps=self.api.cancel_pending) as revoke:
+                    ui._stop()
+                    self.assertCountEqual(revoke.call_args_list, [call(self.tokens[i]) for i in (1, 3)])
+                self.assertEqual([job.cancel.is_set() for job in jobs], [False, True, False, True])
+                ui._poll()
+                self.assertIs(ui.current, jobs[1])
+                self.complete(3)
+                self.complete(1)
+                self.assert_finished(jobs, ["Sent", "Stopped", "Sent", "Stopped"])
+                self.assertEqual(self.append.call_count, 2)
+                self.assertEqual(len(ui.recent), 4)
+
+    def test_stop_when_worker_is_about_to_post_does_not_revoke_verified_append(self):
+        with self.preview("win32"):
+            ui = self.ui
+            jobs = self.stage(1)
+            self.run_edits()
+            posting = threading.Event()
+            release = threading.Event()
+
+            class Mailbox:
+                def put(self, event):
+                    posting.set()
+                    if release.wait(5):
+                        ui.events.put(event)
+
+            worker = RealThread(target=gui._execute, args=(ui.desktop, jobs[0], Mailbox()))
+            worker.start()
+            try:
+                self.assertTrue(posting.wait(5))
+                ui._stop()
+                self.assertFalse(ui.recent)
+                self.assertEqual(self.api.process_key(self.tokens[0]), 101)
+            finally:
+                release.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+            ui._poll()
+            self.assert_finished(jobs, ["Sent"])
+            self.assertFalse(ui._review_edit)
+
+    def test_pin_revoked_after_run_before_dispatch_changes_only_that_slot(self):
+        with self.preview("win32"):
+            jobs = self.stage(2)
+            self.run_edits()
+            self.api.cancel_pending(self.tokens[1])
+            self.complete(1)
+            self.complete(0)
+            self.append.assert_called_once_with(self.tokens[0], self.words[0])
+            self.assert_finished(jobs, ["Sent", "Target changed"])
+            self.assertFalse(self.ui._review_edit)
+
+    def test_stop_keeps_queued_startup_failure_changed_target_unverified_and_success_distinct(self):
+        with self.preview():
+            ui = self.ui
+            jobs = self.stage()
+            self.case.thread.return_value.start.side_effect = [None, RuntimeError("FixtureError"), None, None]
+            self.append.side_effect = [
+                RuntimeError("background-unverified"), None, RuntimeError("background-changed")
+            ]
+            self.run_edits()
+            for i in (3, 0, 2):
+                self.complete(i, poll=False)
+            with patch.object(ui, "_speak_status") as speak:
+                ui._stop()
+                ui._poll()
+                speak.assert_not_called()
+            self.assertEqual(self.append.call_count, 3)
+            self.assert_finished(jobs, ["Sent", "Check setup", "Target changed", "Check result"])
+            self.assertEqual([task.outcome for task in ui.tray.update.call_args.kwargs["recent"]],
+                             ["changed", "sent", "unverified", "failed"])
+            self.assertTrue(ui._review_edit)
+            status, details = ui._message.call_args.args
+            self.assertEqual(status, "Check editors")
+            self.assertIn("could not start", details)
+            self.assertNotIn("Fixture", details)
+
     def test_thread_construction_failure_retires_every_slot_and_unlocks_setup(self):
         with self.preview("win32"):
             ui = self.ui
             jobs = self.stage()
             self.case.thread.side_effect = RuntimeError("FixtureError")
-            self.run_edits()
+            start = self.run_edits()
+            ui._stop()
+            start()  # A failed startup has a terminal result even before Tk polls it.
+            self.assertEqual(self.case.thread.call_count, 4)
             ui._poll()
             self.append.assert_not_called()
             self.assert_finished(jobs, ["Check setup"] * 4)
@@ -296,11 +386,11 @@ class BackgroundGroups(unittest.TestCase):
                 self.complete(i)
             self.assertEqual(self.append.call_args_list,
                              [call(self.tokens[i], self.words[i]) for i in (2, 3, 1)])
-            self.assert_finished(jobs, ["Check setup", "Sent", "Check setup", "Sent"])
+            self.assert_finished(jobs, ["Check setup", "Sent", "Check result", "Sent"])
             status, details = ui._message.call_args.args
             self.assertEqual(status, "Check editors")
             self.assertTrue(ui._review_edit)
-            self.assertIn("1. Check setup  ·  2. Sent  ·  3. Check setup  ·  4. Sent", details)
+            self.assertIn("1. Check setup  ·  2. Sent  ·  3. Check result  ·  4. Sent", details)
             self.assertNotIn("Fixture", details)
             self.assertEqual(len(ui.recent), 4)
 

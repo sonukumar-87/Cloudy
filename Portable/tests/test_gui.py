@@ -2174,6 +2174,51 @@ class Preview(unittest.TestCase):
         self.assertNotIn("private", repr(ui.tray.mock_calls))
         self.assertFalse(ui.desktop.mock_calls)
 
+    def test_background_failure_clears_reusable_target_and_keeps_adapter_details_private(self):
+        ui = self.ui
+        ui.one_shot = False
+        ui._select_mode(False, True)
+        for error, status in ((RuntimeError("background-changed"), "Target changed"),
+                              (RuntimeError("background-unverified"), "Check result"),
+                              (TimeoutError("private timeout"), "Check result"),
+                              (RuntimeError("private failure"), "Check result")):
+            with self.subTest(status=status, error=error), patch.object(gui, "_editor_api") as api:
+                if ui.target_scan is None:
+                    ui._scan_editors()
+                token = object()
+                ui._event("editors", ui.target_scan, [(token, "private editor")])
+                ui.editor_box.current.return_value = 0
+                self.assertTrue(ui._submit("Type private words", False))
+                api.return_value.append.side_effect = error
+                gui._execute(ui.desktop, ui.current, ui.events)
+                ui._poll()
+                api.return_value.append.assert_called_once_with(token, "private words")
+                self.assertFalse(ui.editors)
+                self.assertEqual(ui._message.call_args.args[0], status)
+                self.assertIn(status, ui.recent[0])
+                self.assertNotIn("private", repr((ui._message.call_args, ui.recent, ui.tray.mock_calls)))
+                if status == "Check result":
+                    self.assertTrue(ui._review_edit)
+                    ui._acknowledge_edit()
+
+    def test_stop_after_single_append_before_poll_keeps_success_without_a_late_reply(self):
+        ui = self.ui
+        ui._select_mode(False, True)
+        token = object()
+        ui._event("editors", ui.target_scan, [(token, "Fixture")])
+        ui.editor_box.current.return_value = 0
+        self.assertTrue(ui._submit("Type sample", False))
+        ui._start(ui.current)
+        with patch.object(gui, "_editor_api") as api, patch.object(ui, "_speak_status") as speak:
+            gui._execute(ui.desktop, ui.current, ui.events)
+            ui._stop()
+            ui._poll()
+            api.return_value.append.assert_called_once_with(token, "sample")
+            api.return_value.cancel_pending.assert_not_called()
+            speak.assert_not_called()
+        self.assertIn("Sent", ui.recent[0])
+        self.assertFalse(ui._review_edit)
+
     def test_no_cross_mode_fallback_or_late_picker_results(self):
         ui = self.ui
         self.keys["<Alt-b>"](None)
