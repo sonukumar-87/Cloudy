@@ -7,6 +7,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+import threading
 import unittest
 from unittest.mock import Mock, patch
 import zipfile
@@ -15,6 +16,7 @@ import zipfile
 CI = Path(__file__).resolve().parent
 build = runpy.run_path(str(CI.parent / "package.py"))
 native = runpy.run_path(str(CI / "native.py"))
+background = runpy.run_path(str(CI / "native_background.py"))
 
 
 class ArchiveTests(unittest.TestCase):
@@ -162,6 +164,65 @@ class FirstRunLayoutTests(unittest.TestCase):
                 centers(first + end, [3, 3])
 
 
+class ParallelFixtureTests(unittest.TestCase):
+    def setUp(self):
+        self.bg = Mock()
+        self.first, self.second = object(), object()
+        self.a, self.b = os.getpid() + 1, os.getpid() + 2
+        self.bg.process_key.side_effect = {self.first: self.a, self.second: self.b}.__getitem__
+        self.rows = [(self.second, "second"), (self.first, "first")]
+        self.expected = {"first": (self.a, "alpha"), "second": (self.b, "beta")}
+
+    def test_reordered_picker_parallel_delivery_and_focus_monitor(self):
+        together = threading.Barrier(2, timeout=3)
+        writes = []
+
+        def append(token, text):
+            together.wait()
+            writes.append((token, text))
+
+        self.bg.append.side_effect = append
+        check = Mock()
+        background["_parallel"](self.bg, self.rows, self.expected, check)
+        self.assertCountEqual(writes, [(self.first, "alpha"), (self.second, "beta")])
+        self.assertGreaterEqual(check.call_count, 2)
+
+    def test_same_pid_swapped_targets_or_missing_rows_stop_before_writing(self):
+        for rows, keys in ((self.rows[:1], (self.b,)), (self.rows, (self.a, self.b)),
+                           (self.rows, (self.b, self.b)), (self.rows, (None, self.a))):
+            self.bg.process_key.side_effect = keys
+            with self.assertRaises(AssertionError):
+                background["_parallel"](self.bg, rows, self.expected, Mock())
+        self.bg.append.assert_not_called()
+
+    def test_lost_focus_and_worker_failure_cannot_pass_or_repeat(self):
+        with self.assertRaisesRegex(AssertionError, "focus lost"):
+            background["_parallel"](self.bg, self.rows, self.expected, Mock(side_effect=AssertionError("focus lost")))
+        self.bg.append.assert_not_called()
+        self.bg.append.side_effect = RuntimeError("unconfirmed")
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            background["_parallel"](self.bg, self.rows, self.expected, Mock())
+        self.assertEqual(self.bg.append.call_count, 2)
+
+    def test_linux_child_needs_hosted_x11_and_uses_fresh_bus(self):
+        runner = background["LinuxParallelBackground"]("test_private_bus_and_real_gtk_editors")
+        env = dict(CLOUDY_PORT_SMOKE="1", RUNNER_ENVIRONMENT="github-hosted", XDG_SESSION_TYPE="x11",
+                   DISPLAY=":98", XAUTHORITY="fixture", DBUS_SESSION_BUS_ADDRESS="old", AT_SPI_BUS_ADDRESS="old")
+        with patch.object(sys, "platform", "linux"), patch.object(subprocess, "run") as run:
+            for change in ({"CLOUDY_PORT_SMOKE": ""}, {"RUNNER_ENVIRONMENT": "self-hosted"},
+                           {"XAUTHORITY": ""}, {"XDG_SESSION_TYPE": "wayland"}, {"DISPLAY": "remote:1"}):
+                with patch.dict(os.environ, env | change, clear=True), self.assertRaises(RuntimeError):
+                    runner.test_private_bus_and_real_gtk_editors()
+            run.assert_not_called()
+            with patch.dict(os.environ, env, clear=True):
+                runner.test_private_bus_and_real_gtk_editors()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][:4], ["dbus-run-session", "--", "/usr/bin/python3", "-IB"])
+            self.assertTrue(run.call_args.kwargs["check"])
+            self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", run.call_args.kwargs["env"])
+            self.assertNotIn("AT_SPI_BUS_ADDRESS", run.call_args.kwargs["env"])
+
+
 class NativeGateTests(unittest.TestCase):
     def test_native_runner_discovers_one_setup_test_without_loading_tk_or_cloudy(self):
         with patch.dict(sys.modules, {"tkinter": None, "cloudy_portable": None}), \
@@ -230,8 +291,11 @@ class NativeGateTests(unittest.TestCase):
             events.append(check)
 
         for platform, expected in (
-            ("linux", ["start", ("test_linux.py", "LinuxSmoke"), gui, setup, speech, "end"]),
-            ("win32", [("test_windows.py", "NativeSmoke"), gui, setup, speech, ("test_windows_background.py", "NativeBackground")]),
+            ("linux", ["start", ("test_linux.py", "LinuxSmoke"), gui, setup, speech,
+                       ("native_background.py", "LinuxParallelBackground", "ci"), "end"]),
+            ("win32", [("test_windows.py", "NativeSmoke"), gui, setup, speech,
+                       ("test_windows_background.py", "NativeBackground"),
+                       ("native_background.py", "WindowsParallelBackground", "ci")]),
         ):
             events = []
             with self.subTest(platform=platform), patch.dict(os.environ, env, clear=True), \
@@ -278,7 +342,7 @@ class NativeGateTests(unittest.TestCase):
     def test_windows_job_names_each_required_check_and_keeps_the_same_gates(self):
         env = {"CLOUDY_PORT_SMOKE": "1", "RUNNER_ENVIRONMENT": "github-hosted"}
         for name, cases in (("editor", ["NativeSmoke"]), ("controls", ["GuiLifecycleSmoke", "FirstRunSmoke", "VoiceOptionsSmoke"]),
-                            ("background", ["NativeBackground"])):
+                            ("background", ["NativeBackground", "WindowsParallelBackground"])):
             with patch.dict(os.environ, {}, clear=True), patch.object(sys, "platform", "win32"), \
                     patch.dict(native["main"].__globals__, _run=Mock()):
                 run = native["main"].__globals__["_run"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes as C
 import sys
+import threading
 from typing import NamedTuple
 
 from . import windows as win
@@ -27,14 +28,34 @@ class _Pin(NamedTuple):
     length: int
 
 
-# Keys are picker-issued objects, never caller-supplied HWNDs. Retain no label,
-# document text or append payload. The foreground adapter shares this lock.
+# Never retain labels, document text or append payloads. Only picker refreshes
+# serialize with each other. No worker holds the registry lock over a Win32 call.
+_scan = threading.Lock()
+_state = threading.Lock()
 _issued: dict[object, _Pin] = {}
+_busy: dict[int, object] = {}
+_MAX_JOBS = 4
 
 
 def _check(ok):
     if not ok:
         raise RuntimeError(_UNAVAILABLE)
+
+
+def process_key(token) -> int:
+    """Read the picker-pinned PID without probing the desktop on the UI thread."""
+    with _state:
+        pin = _issued.get(token) if type(token) is object else None
+        if pin is None or type(pin.pid) is not int or pin.pid <= 0:
+            raise ValueError(_UNAVAILABLE)
+        return pin.pid
+
+
+def cancel_pending(token) -> None:
+    """Revoke this selection before dispatch. A sent edit cannot be recalled."""
+    if type(token) is object:
+        with _state:
+            _issued.pop(token, None)
 
 
 class _Editor:
@@ -185,7 +206,13 @@ class _Editor:
         _check(self._notepad(pin.window) == (pin.thread, pin.pid) and self._process(pin.pid) == pin.created)
         _check(self._document(pin.window, pin.thread, pin.pid) == pin.edit)
         _check(self._end(pin.edit, units) == pin.length)
+        self.api.session()
+        _check(self.api._owner(pin.edit) == (pin.thread, pin.pid))
         self._inactive(pin.window)
+        # A picker refresh or Stop may have revoked this worker's token while
+        # we were waiting for the other process. Never queue a delayed write.
+        with _state:
+            _check(_issued.get(_busy.get(pin.pid)) == pin)
         # The only mutation. EM_REPLACESEL with an empty selection at EOF
         # inserts one undoable string, without selecting or replacing a range.
         self._message(pin.edit, _EM_REPLACESEL, payload)
@@ -197,9 +224,10 @@ class _Editor:
 
 def targets() -> list[tuple[object, str]]:
     """Explicit picker refresh. Return only verified, distinguishable editors."""
-    with win._LOCK:
-        prior = {pin: token for token, pin in _issued.items()}
-        _issued.clear()
+    with _scan:
+        with _state:
+            before = _issued.copy()
+            changed = set(_busy)
         try:
             editor = _Editor()
             with editor.api.operation():
@@ -212,17 +240,30 @@ def targets() -> list[tuple[object, str]]:
                         continue
                     key = title.casefold()
                     candidates[key] = None if key in candidates else (pin, title)
-                result = []
-                for item in candidates.values():
-                    if item is not None:
-                        pin, title = item
-                        token = prior.get(pin, object())
-                        _issued[token] = pin
-                        result.append((token, "Notepad · " + title))
-                return result
         except (OSError, AttributeError, RuntimeError, C.ArgumentError):
-            _issued.clear()
+            with _state:
+                _issued.clear()
             raise RuntimeError(_UNAVAILABLE) from None
+        with _state:
+            # A scan can straddle a delivery, a timeout or cancellation. For
+            # those PIDs only an already verified, still-current pin can survive.
+            changed.update(_busy)
+            changed.update(pin.pid for token, pin in before.items() if _issued.get(token) != pin)
+            current = {pin: token for token, pin in _issued.items()}
+            result = []
+            _issued.clear()
+            for item in candidates.values():
+                if item is None:
+                    continue
+                pin, title = item
+                token = current.get(pin)
+                if token is None:
+                    if pin.pid in changed:
+                        continue
+                    token = object()
+                _issued[token] = pin
+                result.append((token, "Notepad · " + title))
+            return result
 
 
 def append(token, text: str) -> None:
@@ -231,15 +272,27 @@ def append(token, text: str) -> None:
            and text.isprintable())
     units = len(text.encode("utf-16-le")) // 2
     _check(units <= _MAX_APPEND)
-    with win._LOCK:
-        pin = _issued.pop(token, None)
-        _check(pin is not None)
-        try:
-            editor = _Editor()
-            with editor.api.operation():
-                editor.api.session()
-                updated = editor.append(pin, text, units)
-            _issued[token] = updated
-        except (OSError, AttributeError, RuntimeError, C.ArgumentError):
-            # A timeout after delivery has an unknown outcome. Never retry.
-            raise RuntimeError(_UNAVAILABLE) from None
+    with _state:
+        pin = _issued.get(token)
+        _check(pin is not None and type(pin.pid) is int and pin.pid > 0)
+        _check(pin.pid not in _busy and len(_busy) < _MAX_JOBS)
+        _busy[pin.pid] = token
+    completed = False
+    try:
+        # Each worker owns its bindings, process handles and operation stack.
+        editor = _Editor()
+        with editor.api.operation():
+            editor.api.session()
+            updated = editor.append(pin, text, units)
+        completed = True
+    except (OSError, AttributeError, RuntimeError, C.ArgumentError):
+        # A timeout after delivery has an unknown outcome. Never retry.
+        raise RuntimeError(_UNAVAILABLE) from None
+    finally:
+        with _state:
+            del _busy[pin.pid]
+            if _issued.get(token) == pin:
+                if completed:
+                    _issued[token] = updated
+                else:
+                    del _issued[token]

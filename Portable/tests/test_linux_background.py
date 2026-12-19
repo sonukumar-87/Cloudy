@@ -1,9 +1,11 @@
 """Synthetic accessibility objects only. No desktop, native module or session bus."""
 
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import os
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -65,14 +67,24 @@ def document(value="αβ"):
     return Node("TEXT", states=("EDITABLE", "MULTI_LINE"), value=value)
 
 
+def application(pid, name, frame):
+    app = Node("APPLICATION", frame, name=name)
+    pending = [app]
+    while pending:
+        node = pending.pop()
+        node.get_process_id = lambda: pid
+        pending.extend(node.children)
+    return app
+
+
 class BackgroundTests(unittest.TestCase):
     def setUp(self):
         self.doc = document()
         self.pane = Node("SCROLL_PANE", self.doc)
         self.frame = Node("FRAME", Node("PANEL", self.pane), name="Sample.txt")
-        self.app = Node("APPLICATION", self.frame, name="gedit")
+        self.app = application(101, "gedit", self.frame)
         self.front = Node("FRAME", states=("ACTIVE",))
-        self.other = Node("APPLICATION", self.front, name="Other")
+        self.other = application(201, "Other", self.front)
         self.desktop = Node("DESKTOP", self.app, self.other)
         self.api = SimpleNamespace(Registry=SimpleNamespace(getDesktop=lambda _: self.desktop))
         for prefix, names in (
@@ -98,6 +110,185 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(self.doc.inserts, [])
         return token
 
+    def add_editor(self, pid, title):
+        doc = document()
+        frame = Node("FRAME", Node("SCROLL_PANE", doc), name=title)
+        self.desktop.children.append(application(pid, "gedit", frame))
+        return doc
+
+    def test_process_key_is_local_positive_and_only_for_live_pins(self):
+        token = self.pick()
+        with patch.object(bg, "_api", side_effect=AssertionError("unexpected bus probe")), \
+                patch.object(self.app, "get_process_id", side_effect=AssertionError("unexpected PID probe")):
+            self.assertEqual(bg.process_key(token), 101)
+            for bad in (object(), 101, [], None, bg._Token()):
+                with self.assertRaises(ValueError):
+                    bg.process_key(bad)
+        bg.append(token, "!")
+        with self.assertRaises(ValueError):
+            bg.process_key(token)
+        fresh = bg.targets()[0][0]
+        self.assertEqual(bg.process_key(fresh), 101)
+        bg.cancel_pending(fresh)
+        bg.cancel_pending(fresh)
+        with self.assertRaises(ValueError):
+            bg.process_key(fresh)
+        with self.assertRaises(RuntimeError):
+            bg.append(fresh, "never")
+        self.assertEqual(len(self.doc.inserts), 1)
+
+    def test_missing_invalid_and_foreground_pids_never_offer_targets(self):
+        for node in (self.app, self.frame, self.doc):
+            with patch.object(node, "get_process_id", None):
+                self.assertEqual(bg.targets(), [])
+        for bad in (False, True, -1, 0, "101"):
+            with patch.object(self.app, "get_process_id", return_value=bad), self.assertRaises(RuntimeError):
+                bg.targets()
+        with patch.object(self.app, "get_process_id", return_value=201):
+            self.assertEqual(bg.targets(), [])
+        with patch.object(self.other, "get_process_id", None), self.assertRaises(RuntimeError):
+            bg.targets()
+        self.assertEqual(self.doc.reads, 0)
+
+    def test_four_independent_instances_overlap_readback_and_reject_a_fifth(self):
+        docs = [self.doc] + [self.add_editor(pid, f"{pid}.txt") for pid in range(102, 106)]
+        tokens = [token for token, _ in bg.targets()]
+        self.assertEqual([bg.process_key(token) for token in tokens], list(range(101, 106)))
+        self.desktop.children.reverse()
+        # Force all four AT-SPI clients to report the old text once. Each
+        # worker must release the shared registry before its polling interval.
+        waiting = threading.Barrier(5, timeout=3)
+        release = threading.Event()
+
+        def pause(_):
+            waiting.wait()
+            release.wait(3)
+
+        for doc in docs[:4]:
+            doc.on_insert = lambda doc=doc: setattr(doc, "value", "αβ")
+        with patch.object(bg.time, "sleep", side_effect=pause), ThreadPoolExecutor(4) as pool:
+            jobs = [pool.submit(bg.append, token, str(i)) for i, token in enumerate(tokens[:4])]
+            try:
+                waiting.wait()
+                self.assertEqual(bg.targets(), [(tokens[4], "gedit — 105.txt")])
+                with self.assertRaisesRegex(RuntimeError, "background-busy"):
+                    bg.append(tokens[4], "never")
+                self.assertFalse(docs[4].inserts)
+                for i, doc in enumerate(docs[:4]):
+                    doc.value = "αβ" + str(i)
+            finally:
+                release.set()
+            for job in jobs:
+                self.assertIsNone(job.result(timeout=3))
+        for i, doc in enumerate(docs[:4]):
+            self.assertEqual(doc.inserts, [(2, str(i), 1)])
+        bg.append(tokens[4], "ok")
+        self.assertEqual(docs[4].value, "αβok")
+
+    def test_same_pid_and_token_cannot_race_a_native_insert(self):
+        second = self.add_editor(101, "Different.txt")
+        first, other = [token for token, _ in bg.targets()]
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked():
+            entered.set()
+            release.wait(3)
+
+        self.doc.on_insert = blocked
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(bg.append, first, "!")
+            try:
+                self.assertTrue(entered.wait(3))
+                for token in (first, other):
+                    self.assertEqual(bg.process_key(token), 101)
+                    with self.assertRaisesRegex(RuntimeError, "background-busy"):
+                        bg.append(token, "never")
+                bg.cancel_pending(first)
+            finally:
+                release.set()
+            with self.assertRaisesRegex(RuntimeError, "background-unverified"):
+                job.result(timeout=3)
+        self.assertEqual(self.doc.inserts, [(2, "!", 1)])
+        self.assertFalse(second.inserts)
+        with self.assertRaises(ValueError):
+            bg.process_key(first)
+        bg.append(other, "ok")
+        self.assertEqual(second.value, "αβok")
+
+    def test_cancel_during_last_read_prevents_write_without_blocking_another_pid(self):
+        second = self.add_editor(102, "Different.txt")
+        first, other = [token for token, _ in bg.targets()]
+        original = self.doc.getText
+
+        def interrupt(*args):
+            text = original(*args)
+            if self.doc.reads == 3:
+                bg.cancel_pending(first)
+            return text
+
+        self.doc.getText = interrupt
+        with self.assertRaisesRegex(RuntimeError, "background-changed"):
+            bg.append(first, "never")
+        self.assertFalse(self.doc.inserts)
+        bg.append(other, "ok")
+        self.assertEqual(second.value, "αβok")
+        self.assertEqual(self.doc.reads, 3)
+        fresh = bg.targets()[0][0]
+        self.assertIsNot(fresh, first)
+        bg.append(fresh, "!")
+        self.assertEqual(self.doc.value, "αβ!")
+
+    def test_cancelling_waiter_does_not_need_the_busy_native_registry(self):
+        second = self.add_editor(102, "Other.txt")
+        first, other = [token for token, _ in bg.targets()]
+        entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
+        access = bg._native_for
+
+        def blocked():
+            entered.set()
+            release.wait(3)
+
+        def observe(token):
+            if token is other:
+                waiting.set()
+            return access(token)
+
+        self.doc.on_editable = blocked
+        with patch.object(bg, "_native_for", side_effect=observe), ThreadPoolExecutor(2) as pool:
+            running = pool.submit(bg.append, first, "a")
+            try:
+                self.assertTrue(entered.wait(2))
+                blocked_job = pool.submit(bg.append, other, "b")
+                self.assertTrue(waiting.wait(2))
+                bg.cancel_pending(other)
+                with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
+                    blocked_job.result(timeout=1)
+                self.assertFalse(running.done())
+                self.assertEqual(second.reads, 1)  # Only the picker's read.
+            finally:
+                release.set()
+            self.assertIsNone(running.result(timeout=2))
+        self.assertEqual(self.doc.value, "αβa")
+        self.assertFalse(second.inserts)
+
+    def test_focus_during_readback_stops_only_the_new_foreground_process(self):
+        second = self.add_editor(102, "Other.txt")
+        first, other = [token for token, _ in bg.targets()]
+        self.doc.on_insert = lambda: setattr(self.doc, "value", "αβ")
+
+        def switch_focus(_):
+            self.front.flags.discard("ACTIVE")
+            self.frame.flags.add("ACTIVE")
+            self.doc.value = "αβ!"
+            bg.append(other, "ok")
+
+        with patch.object(bg.time, "sleep", side_effect=switch_focus), \
+                self.assertRaisesRegex(RuntimeError, "^background-unverified$"):
+            bg.append(first, "!")
+        self.assertEqual(self.doc.inserts, [(2, "!", 1)])
+        self.assertEqual(second.value, "αβok")
+        self.assertIn("ACTIVE", self.frame.flags)
+
     def test_picker_waits_for_registration_but_append_does_not_retry(self):
         partial = Node("DESKTOP", self.other)
         registry = Mock(side_effect=[partial, partial, self.desktop, partial])
@@ -112,7 +303,7 @@ class BackgroundTests(unittest.TestCase):
 
     def test_late_duplicate_is_ambiguous_before_any_read(self):
         clone = Node("FRAME", Node("SCROLL_PANE", document()), name="sample.txt")
-        self.desktop.children.append(Node("APPLICATION", clone, name="gedit"))
+        self.desktop.children.append(application(102, "gedit", clone))
         registry = Mock(side_effect=[Node("DESKTOP", self.other), self.desktop])
         self.api.Registry.getDesktop = registry
         with patch.object(bg.time, "sleep") as pause, self.assertRaisesRegex(RuntimeError, "background-unavailable"):
@@ -120,11 +311,23 @@ class BackgroundTests(unittest.TestCase):
         pause.assert_called_once()
         self.assertEqual(self.doc.reads, 0)
 
+    def test_duplicate_instance_labels_exclude_only_the_ambiguous_pins(self):
+        other = self.add_editor(102, "Unique.txt")
+        first, second = [token for token, _ in bg.targets()]
+        duplicate = self.add_editor(103, "sample.TXT")
+        self.assertEqual(bg.targets(), [(second, "gedit — Unique.txt")])
+        with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
+            bg.append(first, "never")
+        bg.append(second, "ok")
+        self.assertEqual(other.value, "αβok")
+        self.assertEqual((self.doc.reads, duplicate.reads), (1, 0))
+        self.assertFalse(self.doc.inserts or duplicate.inserts)
+
     def test_unusable_editor_does_not_hide_an_independent_document(self):
         doc = document("selected")
         doc.selection = 1
         frame = Node("FRAME", Node("SCROLL_PANE", doc), name="Other.txt")
-        self.desktop.children.insert(0, Node("APPLICATION", frame, name="mousepad"))
+        self.desktop.children.insert(0, application(102, "mousepad", frame))
         bg.append(self.pick(), "!")
         self.assertEqual(self.doc.value, "αβ!")
         self.assertEqual(doc.inserts, [])
@@ -166,6 +369,8 @@ class BackgroundTests(unittest.TestCase):
     def test_absent_accessible_foreground_requires_controller_and_distinct_editor_pid(self):
         self.front.flags.remove("ACTIVE")
         with patch.object(bg, "_controller_active", return_value=True), patch.object(os, "getpid", return_value=99):
+            for node in (self.app, self.frame, self.doc):
+                del node.get_process_id
             self.assertEqual(bg.targets(), [])
             for node in (self.app, self.frame, self.doc):
                 node.get_process_id = Mock(return_value=99)
@@ -200,7 +405,7 @@ class BackgroundTests(unittest.TestCase):
     def test_picker_tokens_are_stable_and_only_the_chosen_editor_changes(self):
         doc = document("other")
         frame = Node("FRAME", Node("SCROLL_PANE", doc), name="Second.txt")
-        self.desktop.children.append(Node("APPLICATION", frame, name="Mousepad"))
+        self.desktop.children.append(application(102, "Mousepad", frame))
         first, second = bg.targets()
         self.desktop.children.reverse()
         self.assertEqual(bg.targets(), [second, first])
@@ -298,7 +503,7 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(bg.targets(), [])
         self.pane.children.pop()
         frame = Node("FRAME", Node("SCROLL_PANE", document()), name="Sample.txt")
-        self.desktop.children.append(Node("APPLICATION", frame, name="gedit"))
+        self.desktop.children.append(application(102, "gedit", frame))
         with self.assertRaises(RuntimeError):
             bg.targets()
         self.assertEqual(self.doc.reads, 0)
