@@ -4,14 +4,14 @@ Open Cloudy after following the [install guide](README.md#install-cloudy). The b
 
 ## First launch
 
-**Using the DMG?** The [Apple silicon preview](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.3) runs on macOS 26 or later. Drag Cloudy into Applications, eject the image and open that copy. Apple hasn’t verified this preview. macOS blocked it in our install check. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or use the developer build below. Keep Cloudy open for global shortcuts. Only the developer build includes the optional login helper.
+**Using the DMG?** The [Apple silicon preview](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.4) runs on macOS 26 or later. Drag Cloudy into Applications, eject the image and open that copy. Apple hasn’t verified this preview. macOS may block it on first launch. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or use the developer build below. Keep Cloudy open for global shortcuts. Only the developer build includes the optional login helper.
 
 Open **Cloudy → Welcome and practice…**. To preview the interface without a model or microphone, choose **Practice → Try an example**. For real requests, choose **Model** and check the **Main bar** line to see which planner is active. To change it later, finish active jobs, stop listening and open **Settings → Agents → Models**.
 
 | Choice | What happens |
 | --- | --- |
 | ChatGPT plan | When **ChatGPT signed in** appears, click **ChatGPT plan** and look for **Codex in use**. Requests and applicable screen context go to OpenAI under your plan limits. There is no API fallback for planning. |
-| Fully local | Open **Fully local**. Choose **Download Qwen only · 967 MB** in the development build, or **Download Qwen and Stockfish · 1.05 GB** for chess. For offline use, check that the main bar names the built-in Qwen model. A custom server on this Mac can forward requests. |
+| Fully local | Open **Fully local**. Choose **Download Qwen only · 967 MB** or **Download Qwen and Stockfish · 1.05 GB** for chess. For offline use, check that the main bar names the built-in Qwen model. A custom server on this Mac can forward requests. |
 | OpenAI API key | From a local setup, choose **OpenAI API key → Use for main bar**. This turns off **Local only**. Enter your key, click **Test**, then **Save** after the test passes. The test contacts OpenAI to check model access. Cloudy saves the key in Keychain. |
 | Other providers | Connect a [compatible server](#other-providers). Fetch the model list or enter an exact model ID. The main bar requires a model that accepts images. |
 
@@ -32,6 +32,8 @@ If Codex shows signed out, sign in with ChatGPT through Codex or run `codex logi
 Cloudy checks for an exact shortcut, window command or control first. A request like `Type "Check tickets" into Body` can run and verify locally in a background window with a single matching empty field. A warm Qwen can handle a short launch request, a shortcut question or a choice among named controls. A choice must match what Cloudy can verify on the Mac.
 
 If Qwen is still starting, times out or gives an uncertain answer, the selected main planner can take over. Visual questions, multi-step changes and confirmation of some actions may send your request, screenshots and window text to that provider. Smart routing does not start downloads, select a different hosted model or switch a Codex subscription to a paid API. API usage depends on the provider you selected. An explicitly configured request-only helper yields to built-in Qwen while Smart routing is active.
+
+A step completed entirely on this Mac uses no hosted planner tokens. That can reduce Codex plan usage or API charges. Speech services and connected apps may still use the network.
 
 For offline work, enable **Local only**. Use on-device speech input and replies too. Smart routing stays inactive while this setting is on.
 
@@ -70,9 +72,9 @@ Open **Settings → Voice → Listen with** while the mic is off. Voice recognit
 * **GPT Live · API** streams detected speech, potentially including other people, to OpenAI. It requires confirmation and a separately billed OpenAI API key. Private mode limits screen sharing only. **Local only** disables hosted speech.
 * **Recorded clip · API** switches the mic to individual recordings. It is available when hosted access is enabled and the main bar uses a planner other than Codex. Tapping the mic again or releasing the held shortcut sends the recording to OpenAI for billed transcription and can submit the task. Press Escape to discard the recording.
 
-**Optional local transcription.** You can skip this if you use Apple Speech. In the Mac development build, choose **Settings → Voice → Download Parakeet**. The panel links to Python 3.12 and uv. It checks the installed model before making it available. You can cancel or retry at any time.
+**Optional local transcription.** You can skip this if you use Apple Speech. Choose **Settings → Voice → Download Parakeet**. The panel links to Python 3.12 and uv. It checks the installed model before making it available. You can cancel or retry at any time.
 
-**Terminal setup for Preview 3.** To add [Parakeet](tools/local-speech/NOTICE.md) to the DMG copy, install Python 3.12 and `uv` first. Run these commands after moving Cloudy to Applications. The first downloads the runtime and model to `~/Library/Application Support/Cloudy/LocalSpeech`. The second checks the installation. Reopen Cloudy after it passes.
+**Optional terminal setup.** To add [Parakeet](tools/local-speech/NOTICE.md) to the DMG copy, install Python 3.12 and `uv` first. Run these commands after moving Cloudy to Applications. The first downloads the runtime and model to `~/Library/Application Support/Cloudy/LocalSpeech`. The second checks the installation. Reopen Cloudy after it passes.
 
 ```sh
 python3 -IB /Applications/Cloudy.app/Contents/Resources/setup-local-speech --download
@@ -110,7 +112,7 @@ If a typed task fails, its draft comes back. An independent spoken request can s
 
 Spoken replies are off by default. Stop listening. In **Settings → Voice**, turn on **Speak brief replies** and choose **System voice** under **Reply voice**. Cloudy prepares the Mac voice in the background when live listening begins. The first reply can still take a moment. With hosted access enabled, **GPT Realtime · API** sends brief reply text to OpenAI and is billed separately. If it is unavailable, Cloudy can use **System voice**.
 
-For either **GPT Live · API** or **GPT Realtime · API**, confirm **Use paid API**. If there is no saved OpenAI key, choose **Add key** in Voice, enter the key, click **Test**, then **Save**. You can do this with **ChatGPT plan** selected. In the development build, choose **GPT Realtime 2.1 mini** or **GPT Realtime 2.1**, then a voice. The key test checks that the selected recognition and reply models are listed. It does not send a test recording or synthesize speech.
+For either **GPT Live · API** or **GPT Realtime · API**, confirm **Use paid API**. If there is no saved OpenAI key, choose **Add key** in Voice, enter the key, click **Test**, then **Save**. You can do this with **ChatGPT plan** selected. Choose **GPT Realtime 2.1 mini** or **GPT Realtime 2.1**, then a voice. The key test checks that the selected recognition and reply models are listed. It does not send a test recording or synthesize speech.
 
 ## In a shared office
 
@@ -145,7 +147,7 @@ The screen agent can request a new menu search if a command is missing. Search o
 
 Open **Settings → Agents → Models → Fully local**. Expand **Advanced model settings** on the Models tab to see the **Local only** switch and **Main bar** picker. Cloudy starts the selected built-in model automatically. A missing or stalled local model produces a setup message or error. There is no paid fallback.
 
-1. For a new setup, choose **Download Qwen only · 967 MB** or **Download Qwen and Stockfish · 1.05 GB**. Preview 3 has the combined option. If one component is already installed, the button offers only the missing one. The download requires internet access. The DMG copy keeps the files in `~/Library/Application Support/Cloudy/LocalModels`. For the Terminal build, keep `Build/LocalModels` beside the app. The [local setup guide](docs/local-setup.md) also covers verification and the optional second model.
+1. For a new setup, choose **Download Qwen only · 967 MB** or **Download Qwen and Stockfish · 1.05 GB**. If one component is already installed, the button offers only the missing one. The download requires internet access. The DMG copy keeps the files in `~/Library/Application Support/Cloudy/LocalModels`. For the Terminal build, keep `Build/LocalModels` beside the app. The [local setup guide](docs/local-setup.md) also covers verification and the optional second model.
 2. Stop listening and finish running tasks before switching **Main bar**. **Qwen3.5 0.8B · On this Mac** is the default. The optional **Qwen3.5 0.8B · Uncensored** community model has a separate installer for developer builds. Both take text and images and use 8-bit weights. The switch changes planning. Parakeet or Apple Speech handles local voice recognition. Stockfish handles supported Apple Chess games.
 3. To try the built-in model offline, confirm **Qwen3.5 0.8B · On this Mac** and **Local only**. In **Guide**, open a sample document and type “Where do I change the font?” Check the answer against the app. A menu shortcut alone can succeed without calling the model. Websites and connected apps may still need internet access. See [measured results and limits](BENCHMARKS.md).
 4. Turning off **Local only** allows hosted providers and keeps the current local planner selected. Choose the planner you want and confirm the **Main bar** line before sending a request.

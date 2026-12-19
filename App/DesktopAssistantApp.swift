@@ -11,8 +11,8 @@ import AVFoundation
 private struct LoginAgent: HelperRegistrationService {
     private var service: SMAppService { .agent(plistName: HelperChannel.plistName) }
 
-    var status: SMAppService.Status { service.status }
-    var hasAgent: Bool { HelperChannel.embeddedAgentPresent }
+    var status: SMAppService.Status { InstallLocations.preview ? .notFound : service.status }
+    var hasAgent: Bool { !InstallLocations.preview && HelperChannel.embeddedAgentPresent }
 
     func register() async throws {
         try await HelperChannel.verifyEmbeddedHelper()
@@ -29,7 +29,16 @@ struct HelperSetup: View {
     let model: HelperSettings
     let shortcuts: ShortcutController
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if InstallLocations.preview {
+            Label("Keep Cloudy open to use your shortcut. This preview doesn’t launch after you quit.", systemImage:"keyboard")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false, vertical:true)
+        } else {
+            signedControls
+        }
+    }
+
+    private var signedControls: some View {
         VStack(alignment:.leading,spacing:8) {
             HStack(spacing:10) {
                 if model.busy { ProgressView().controlSize(.small) }
@@ -87,6 +96,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     private let dockMotion = DockMotion()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var windows: [String:NSWindow] = [:]
+    private let quickPopover = NSPopover()
     private var effects: Any?
     private var previousApp:NSRunningApplication?
     private var activationObserver:Any?
@@ -95,6 +105,28 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     private var wakeObserver:NSObjectProtocol?
 
     static func main() {
+        #if CLOUDY_PREVIEW
+        // A distributor can verify the actual executable from the mounted
+        // DMG without registering shortcuts or opening a person's profile.
+        if Array(CommandLine.arguments.dropFirst()) == ["--verify-installation"] {
+            let app = Bundle.main
+            let key = "CloudyReleaseChannel"
+            let defaults = ModelDefaults.current
+            guard app.object(forInfoDictionaryKey:key) as? String == "preview",
+                  let manifest = InstallLocations.current.manifest,
+                  SpeechSetup().helper != nil,
+                  !defaults.agent.isEmpty, !defaults.voice.isEmpty, !defaults.transcription.isEmpty,
+                  ["CloudMark","MoonMark","CloudReactions","MoonReactions"].allSatisfy({
+                      app.url(forResource:$0,withExtension:"png") != nil
+                  }), ["cloudy-mcp","setup-local-speech","cloudy-windows.mjs"].allSatisfy({
+                      app.url(forResource:$0,withExtension:nil) != nil
+                  }) else { print("Cloudy preview resources are incomplete."); exit(1) }
+            do { try PackagedModelInstaller.verifyResources(manifest) }
+            catch { print("Cloudy local model setup is incomplete."); exit(1) }
+            print("Cloudy preview resources verified.")
+            return
+        }
+        #endif
         let app = NSApplication.shared
         let delegate = DesktopAssistantApp()
         app.setActivationPolicy(.regular)
@@ -298,7 +330,10 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     private func showTour(restart: Bool = false) {
         guard !session.busy else { return }
         session.hide()
-        let page = restart ? 0 : UserDefaults.standard.integer(forKey:"tour.cloud.page.v3." + preferences.profile.uuidString)
+        let page = WelcomeProgress.start(profile:preferences.profile,restart:restart)
+        if restart,windows["welcome"] != nil {
+            NotificationCenter.default.post(name:.restartCloudyWelcome,object:preferences.profile)
+        }
         let intro = Welcome(preferences:preferences,helper:helper,shortcuts:shortcuts,session:session,startAt:page) { [weak self] in
             guard let self else { return }
             UserDefaults.standard.set(true,forKey:tourDone)
@@ -480,6 +515,16 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             session.notice = "Start live voice to create the microphone log."
         }
     }
+    // present() takes focus from the app a desktop task is controlling.
+    private var canPresentActivity: Bool {
+        !session.agentActive && !session.busy && !session.preparingVoice && !session.autoAsk
+    }
+    @objc private func recentActivity() {
+        guard canPresentActivity else { return }
+        present("activity","Recent Activity",size:.init(width:550,height:510),
+                view:RecentWorkView(work:session.activity, session:session))
+        windows["activity"]?.contentMinSize = .init(width:470,height:320)
+    }
     @objc private func voiceCheck() {
         guard !session.busy else { return }
         #if CLOUDY_MEASURE
@@ -504,6 +549,10 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         for item in menu.items where item.target === self {
+            if item.action == #selector(recentActivity) {
+                item.isHidden = !canPresentActivity
+                continue
+            }
             if item.action == #selector(dictate) {
                 item.isHidden = !session.allowsHostedRequests
                 continue
@@ -517,14 +566,75 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             item.title = name + (key.map { "    " + $0 } ?? "")
         }
     }
+    @objc private func quickPanel() {
+        guard let button=statusItem.button else {return}
+        if quickPopover.isShown {quickPopover.performClose(nil);return}
+        if NSApp.currentEvent?.type == .rightMouseUp || NSApp.currentEvent?.modifierFlags.contains(.control)==true {
+            actions().popUp(positioning:nil,at:.init(x:0,y:button.bounds.minY),in:button)
+            return
+        }
+        showQuickControls()
+    }
+
+    @objc private func openQuickControls() {
+        DispatchQueue.main.async { [weak self] in self?.showQuickControls() }
+    }
+
+    private func showQuickControls() {
+        guard let button=statusItem.button,!quickPopover.isShown else {return}
+        rememberForeground()
+        preferences.reload()
+        let height=QuickControls.panelHeight(screen:button.window?.screen?.visibleFrame.height ?? 660,
+                                            recent:session.activity.entries.count,running:session.hub?.running ?? 0,
+                                            pinned:session.hub?.pinned != nil || preferences.value("workMode")=="Private")
+        let key=shortcuts.active ? shortcuts.plan[.reveal]?.display:nil
+        let view=QuickControls(session:session,store:preferences,shortcut:key,height:height) { [weak self] in
+            self?.quickAction($0)
+        }
+        quickPopover.behavior = .transient
+        quickPopover.animates = preferences.enabled("motionFX") && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        quickPopover.contentViewController=NSHostingController(rootView:view)
+        quickPopover.contentSize=NSSize(width:374,height:height)
+        quickPopover.show(relativeTo:button.bounds,of:button,preferredEdge:.minY)
+    }
+
+    private func quickAction(_ action:QuickControls.Action) {
+        let controls=QuickDestination(store:preferences,session:session)
+        // Dismiss before restoring the foreground app or reading its screen.
+        quickPopover.performClose(nil)
+        switch action {
+        case .text:
+            guard controls.canType,controls.readyTarget,!session.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {return}
+            let text=session.draft
+            if !shortcuts.panel.isVisible {reveal()}
+            session.showOptions(false)
+            session.draft=text
+            session.yieldFocus()
+            session.send(preferences)
+        case .voice:
+            guard controls.canToggle else {return}
+            voice()
+        case .show:reveal()
+        case .settings:settings()
+        case .history:recentActivity()
+        case .agents:agents()
+        case .check:voiceCheck()
+        case .permissions:permissions()
+        case .welcome:openTour()
+        case .quit:NSApp.terminate(nil)
+        }
+    }
+
     private func actions() -> NSMenu {
         let menu = NSMenu()
         menu.delegate = self
+        menu.addItem(item("Quick Controls", #selector(openQuickControls)))
         menu.addItem(item("Show Cloudy", #selector(reveal)))
         menu.addItem(item("Stop", #selector(stop)))
         menu.addItem(.separator())
         menu.addItem(item("Welcome and practice…", #selector(openTour)))
         menu.addItem(item("Agents & MCP…", #selector(agents)))
+        menu.addItem(item("Recent Activity…", #selector(recentActivity)))
         menu.addItem(item("Settings…", #selector(settings), ","))
         menu.addItem(item("Permissions…", #selector(permissions)))
         menu.addItem(.separator())
@@ -573,6 +683,8 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         NSApp.windowsMenu = window
         statusItem.button?.image = MarkArt.menu ?? NSImage(systemSymbolName: "cloud.fill", accessibilityDescription: "Cloudy")
         statusItem.button?.setAccessibilityLabel("Cloudy")
-        statusItem.menu = actions()
+        statusItem.button?.target=self
+        statusItem.button?.action = #selector(quickPanel)
+        statusItem.button?.sendAction(on:[.leftMouseUp,.rightMouseUp])
     }
 }

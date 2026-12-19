@@ -1,6 +1,8 @@
 import AssistantCore
 import SwiftUI
 import ImageIO
+import AppKit
+import QuartzCore
 
 /// The shared material is drawn in the whole window so the colors continue
 /// behind the sidebar and through the grouped controls.
@@ -34,11 +36,98 @@ private struct Reaction {
     var scale: Double = 1
 }
 
+/// Keep the idle loop entirely in the compositor. A repeating animation on the
+/// entire SwiftUI label kept flushing the window even with no input. The
+/// surrounding button still owns hover, accessibility and one-shot reactions.
+private struct FloatingCompanion: NSViewRepresentable {
+    let image: CGImage
+    let dark: Bool
+
+    final class Artwork: NSView {
+        private let avatar = CALayer()
+        private let stars = (0..<3).map { _ in CAShapeLayer() }
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            layer?.masksToBounds = false
+            avatar.minificationFilter = .trilinear
+            avatar.contentsGravity = .resizeAspect
+            avatar.bounds = CGRect(x: 0, y: 0, width: 92, height: 92)
+            avatar.shadowOpacity = 0.24
+            avatar.shadowRadius = 8
+            avatar.shadowOffset = CGSize(width: 0, height: -6)
+            layer?.addSublayer(avatar)
+            for (i,star) in stars.enumerated() {
+                let side: CGFloat = [11,7,13][i]
+                let path = CGMutablePath()
+                let mid = CGPoint(x: side/2, y: side/2)
+                let top = CGPoint(x: mid.x, y: side)
+                path.move(to: top)
+                for tip in [CGPoint(x: side, y: mid.y), CGPoint(x: mid.x, y: 0),
+                            CGPoint(x: 0, y: mid.y), top] {
+                    path.addQuadCurve(to: tip, control: mid)
+                }
+                path.closeSubpath()
+                star.path = path
+                star.bounds = CGRect(origin: .zero, size: CGSize(width: side,height: side))
+                star.position = CGPoint(x: [7,16,112][i], y: [58,73,41][i])
+                star.contentsScale = 3
+                layer?.addSublayer(star)
+            }
+        }
+
+        required init?(coder: NSCoder) { nil }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func display(_ image: CGImage, dark: Bool) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            let previous = avatar.contents
+            if let previous, (previous as AnyObject) !== image {
+                let dissolve = CATransition()
+                dissolve.type = .fade
+                dissolve.duration = 0.11
+                avatar.add(dissolve,forKey: "expression")
+            }
+            avatar.contents = image
+            avatar.position = CGPoint(x: dark ? 59 : 62.6, y: dark ? 49.5 : 51)
+            avatar.shadowColor = (dark ? NSColor(srgbRed: 0.086, green: 0.063, blue: 0.212, alpha: 1)
+                                       : NSColor(srgbRed: 0.569, green: 0.459, blue: 0.620, alpha: 1)).cgColor
+            let glow = dark ? NSColor(srgbRed: 1, green: 0.92, blue: 0.675, alpha: 1) : .white
+            for star in stars { star.fillColor = glow.cgColor }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            for layer in [avatar] + stars { layer.removeAllAnimations() }
+            guard window != nil else { return }
+            func breathe(_ layer: CALayer, _ path: String, from: Double, to: Double) {
+                let pulse = CABasicAnimation(keyPath: path)
+                pulse.fromValue = from
+                pulse.toValue = to
+                pulse.duration = 2.9
+                pulse.repeatCount = .infinity
+                pulse.autoreverses = true
+                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                layer.add(pulse,forKey: path)
+            }
+            breathe(avatar,"transform.translation.y",from: 0,to: 2.5)
+            for (i,star) in stars.enumerated() {
+                breathe(star,"opacity",from: i == 0 ? 1 : 0.56,to: i == 0 ? 0.56 : 1)
+                breathe(star,"transform.scale",from: i == 0 ? 1 : 0.72,to: i == 0 ? 0.72 : 1)
+            }
+        }
+    }
+    func makeNSView(context: Context) -> Artwork { Artwork(frame: CGRect(x:0,y:0,width:122,height:96)) }
+    func updateNSView(_ view: Artwork, context: Context) { view.display(image,dark:dark) }
+}
+
 struct CloudCompanion: View {
     let reaction: Int
     let animated: Bool
     @Environment(\.colorScheme) private var scheme
-    @State private var drift = false
     @State private var hover = false
     @State private var playing: CompanionReaction?
     private static func frames(_ name:String) -> [CGImage] {
@@ -59,28 +148,30 @@ struct CloudCompanion: View {
 
     var body: some View {
         let dark = scheme == .dark
+        let frames = dark ? Self.moons : Self.clouds
         ZStack {
-            ForEach(0..<3,id:\.self) { i in
-                Image(systemName:"sparkle").font(.system(size:[11,7,13][i]))
-                    .foregroundStyle(Color(rgb:dark ? 0xffebac : 0xffffff))
-                    .opacity(animated && drift == (i == 0) ? 0.56 : 1)
-                    .scaleEffect(animated && drift == (i == 0) ? 0.72 : 1)
-                    .offset(x:[-54,-45,51][i],y:[-10,-25,7][i])
-            }
             Group {
-                let frames = dark ? Self.moons : Self.clouds
-                if frames.count == CompanionReaction.allCases.count {
-                    Image(decorative:frames[pose.rawValue],scale:3).resizable().interpolation(.high)
-                        .frame(width:92,height:92)
-                        .offset(x:dark ? -2 : 1.6,y:dark ? -1.5 : -3)
+                if frames.count == CompanionReaction.allCases.count, animated {
+                    FloatingCompanion(image: frames[pose.rawValue], dark: dark)
+                        .frame(width: 122, height: 96).allowsHitTesting(false)
                 } else {
-                    Image(systemName:dark ? "moon.stars.fill" : "cloud.fill").font(.system(size:51))
+                    ZStack {
+                        ForEach(0..<3,id:\.self) { i in
+                            Image(systemName:"sparkle").font(.system(size:[11,7,13][i]))
+                                .foregroundStyle(Color(rgb:dark ? 0xffebac : 0xffffff))
+                                .offset(x:[-54,-45,51][i],y:[-10,-25,7][i])
+                        }
+                        if frames.count == CompanionReaction.allCases.count {
+                            Image(decorative:frames[pose.rawValue],scale:3).resizable().interpolation(.high)
+                                .frame(width:92,height:92)
+                                .offset(x:dark ? -2 : 1.6,y:dark ? -1.5 : -3)
+                                .shadow(color:Color(rgb:dark ? 0x161036 : 0x91759e).opacity(0.24),radius:8,y:6)
+                        } else {
+                            Image(systemName:dark ? "moon.stars.fill" : "cloud.fill").font(.system(size:51))
+                        }
+                    }
                 }
             }
-            .id((dark ? 12 : 0) + pose.rawValue).transition(.opacity)
-            .animation(animated ? .easeInOut(duration:0.11) : nil,value:pose)
-            .shadow(color:Color(rgb:dark ? 0x161036 : 0x91759e).opacity(0.24),radius:8,y:6)
-            .offset(y:animated && drift ? -2.5 : 0)
             .rotationEffect(.degrees(animated && hover ? -4 : 0))
             .keyframeAnimator(initialValue:Reaction(),trigger:animated ? reaction : 0) { content, r in
                 content.scaleEffect(r.scale).rotationEffect(.degrees(r.tilt)).offset(y:r.y)
@@ -106,8 +197,6 @@ struct CloudCompanion: View {
             do { try await Task.sleep(for:.seconds(2.8)) } catch { return }
             playing = nil
         }
-        .onAppear { drift = true }
-        .animation(animated ? .easeInOut(duration:2.9).repeatForever(autoreverses:true) : nil,value:drift)
         .accessibilityHidden(true)
     }
 }

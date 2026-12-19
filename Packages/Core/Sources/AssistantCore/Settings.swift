@@ -21,8 +21,13 @@ public struct ModelDefaults: Decodable, Sendable {
     public let efforts: [String]
     public let fast: Bool
     public static let current: Self = {
-        guard let url = Bundle.main.url(forResource: "ModelDefaults", withExtension: "json")
-                ?? Bundle.module.url(forResource: "ModelDefaults", withExtension: "json"),
+        let bundled = Bundle.main.url(forResource: "ModelDefaults", withExtension: "json")
+        #if CLOUDY_STANDALONE
+        let resource = bundled
+        #else
+        let resource = bundled ?? Bundle.module.url(forResource: "ModelDefaults", withExtension: "json")
+        #endif
+        guard let url = resource,
               let data = try? Data(contentsOf: url),
               let model = try? JSONDecoder().decode(Self.self, from: data)
         else { return Self(agent: "", voice: "", transcription: "", fastModels: [], ultraModels: [], efforts: [], fast: false) }

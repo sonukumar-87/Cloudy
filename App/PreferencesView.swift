@@ -11,6 +11,29 @@ extension EnvironmentValues {
     }
 }
 
+extension QuickDestination {
+    enum GeneralResetResult: Equatable { case completed, unavailable, shortcutFailure }
+
+    // General includes both the work mode and voice routes. A shortcut
+    // helper round trip can outlive the idle session that requested reset.
+    func resetGeneral(restoreShortcuts: @MainActor () async -> Bool) async -> GeneralResetResult {
+        guard available else { return .unavailable }
+        let owner = store.profile, source = hub, pin = hub?.pinned
+        let mode = store.value("workMode")
+        guard await restoreShortcuts() else { return .shortcutFailure }
+        store.reload()
+        guard available, store.profile == owner, source === hub, hub?.pinned == pin,
+              store.value("workMode") == mode else { return .unavailable }
+        store.reset(.general)
+        session.stopVoiceReply()
+        if mode != store.value("workMode") {
+            hub?.pinned = nil
+            session.resetDestination()
+        }
+        return .completed
+    }
+}
+
 struct PreferencesView: View {
     @Bindable var store: SettingsStore
     let helper: HelperSettings
@@ -23,7 +46,8 @@ struct PreferencesView: View {
     @State private var query = ""
     @State private var scrollPosition = ScrollPosition(edge:.top)
     @State private var reset = false
-    @State private var resetIssue = false
+    @State private var resetIssue: String?
+    private var destination: QuickDestination { .init(store: store, session: session) }
     @Environment(ShortcutController.self) private var shortcuts
     @State private var folderIssue: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -88,17 +112,28 @@ struct PreferencesView: View {
         }
         .confirmationDialog("Reset \(page.rawValue) settings?", isPresented:$reset) {
             Button("Restore defaults",role:.destructive) {
-                let target = page
+                guard page == .general else { store.reset(page); return }
                 Task {
-                    if target == .general, !(await shortcuts.restoreDefaults()) { resetIssue = true; return }
-                    store.reset(target)
+                    let result = await destination.resetGeneral { await shortcuts.restoreDefaults() }
+                    switch result {
+                    case .completed: break
+                    case .shortcutFailure: resetIssue = shortcuts.notice ?? "Wait for the helper to finish, then try again."
+                    case .unavailable:
+                        resetIssue = "The session changed. Shortcuts may have reset. Finish work and stop listening before trying again."
+                    }
                 }
             }
             Button("Cancel",role:.cancel) {}
-        } message: { Text("Only this section will change. Your API key and files will stay on this Mac.") }
-        .alert("Couldn’t reset shortcuts", isPresented:$resetIssue) {
-            Button("OK") { resetIssue = false }
-        } message: { Text(shortcuts.notice ?? "Wait for the helper to finish, then try again.") }
+        } message: {
+            if page == .general && store.value("workMode") != "Foreground" {
+                Text("Work mode will return to Automatic and any pinned window will be unpinned. Your API key and files will stay on this Mac.")
+            } else {
+                Text("Only this section will change. Your API key and files will stay on this Mac.")
+            }
+        }
+        .alert("Couldn’t reset General settings", isPresented: Binding(get: { resetIssue != nil }, set: { if !$0 { resetIssue = nil } })) {
+            Button("OK") { resetIssue = nil }
+        } message: { Text(resetIssue ?? "") }
         .alert("Recording folder",isPresented: Binding(get:{ folderIssue != nil },set:{ if !$0 { folderIssue = nil } })) {
             Button("OK") { folderIssue = nil }
         } message: { Text(folderIssue ?? "") }
@@ -218,14 +253,16 @@ struct PreferencesView: View {
         let audio = searching || voice
         let appearance = searching || (!voice && page == .appearance)
         let hosted = session.allowsHostedRequests
-        let showOpenAI = general && hosted && (searching || session.hub?.profiles.selected == nil)
+        let showOpenAI = general && hosted && session.hub?.profiles.selected == nil
+        let codex = general && session.hub?.profiles.selected == .codex && session.hub?.profiles.localOnly == false
+            && matches("General Codex model ChatGPT plan CLI model GPT-6.1 Terra GPT-6.3 Astra account default")
         let account = showOpenAI && matches("General OpenAI API key account profile test replace remove Keychain")
         let shortcut = general && matches("General keyboard shortcut open Cloudy hotkey")
         let keyboard = general && matches("Advanced keyboard shortcuts and background helper open stop login items after quit")
         let models = showOpenAI ? matchingRows(["agent","speed"]) : []
-        let advanced = general ? matchingRows(hosted ? ["effort","customEffort","steps","localFast"] : ["steps","localFast"]) : []
+        let advanced = general ? matchingRows(hosted ? ["effort","customEffort","steps","localFast","saveHistory"] : ["steps","localFast","saveHistory"]) : []
         let mic = audio && matches("Voice microphone review access")
-        let ask = audio && matches("Voice live speech Parakeet GPT Live input output spoken reply replies OpenAI language recognition dictation English India Hands-free voice Ask after a pause auto ask focus match speaker require Cloudy name office background people learn my voice local keychain")
+        let ask = audio && matches("Voice Apple speech Automatic NVIDIA Parakeet download install GPT Live input output spoken reply replies Realtime model mini Marin Cedar System voice OpenAI API key language recognition dictation English India Hands-free voice Ask after a pause auto ask listening nearby voices wake word wake name require Cloudy before requests local keychain")
         let transcription = audio && hosted ? matchingRows(["transcribe"]) : []
         let style = appearance ? matchingRows(["theme","compactTask","motionFX","effectSound"]) : []
         let placement = appearance ? matchingRows(["offset","motion"]) : []
@@ -234,13 +271,16 @@ struct PreferencesView: View {
         let access = searching && matches("Permissions microphone access accessibility screen recording privacy")
         let agents=general && session.hub != nil && matches("Agents windows background multitask local server model Ollama Qwen LM Studio API provider key MCP video recent motion Codex ChatGPT CLI Guide Private mode")
         let basics = account || shortcut || !models.isEmpty || agents
-        let empty = !basics && !keyboard && advanced.isEmpty && !mic && !ask && transcription.isEmpty
+        let empty = !codex && !basics && !keyboard && advanced.isEmpty && !mic && !ask && transcription.isEmpty
             && style.isEmpty && placement.isEmpty && !sample && !cursor && !access
 
         return ScrollView {
             VStack(alignment:.leading,spacing:14) {
                 if empty { ContentUnavailableView.search(text:term).frame(minHeight:200) }
                 if access { Button("Review permissions",action:permissions).buttonStyle(SoftButton()) }
+                if codex, let hub = session.hub {
+                    CodexModelPicker(hub: hub, session: session).padding(.vertical,9).modifier(SoftCard())
+                }
                 if agents {
                     SetupModeView(session:session,store:store).padding(.vertical,9).modifier(SoftCard())
                 }
@@ -313,6 +353,7 @@ struct PreferencesView: View {
                 if !searching && !voice {
                     Button("Reset \(page.rawValue)…") { reset = true }
                         .buttonStyle(SoftButton()).padding(.bottom,10)
+                        .disabled(page == .general && !destination.available)
                 }
             }.padding(.horizontal,10).padding(.top,4).padding(.bottom,22)
                 .frame(maxWidth:.infinity,alignment:.leading)
@@ -682,45 +723,52 @@ enum LiveSpeechLocale {
     }
 }
 
-private struct LiveRecognitionPreference:View {
+/// Shared by Welcome and Voice settings. Keep the language control available
+/// in Automatic even when the English preference currently selects Parakeet.
+struct LiveRecognitionPreference:View {
     let session:ComposerSession
-    @AppStorage(LocalSpeechEngine.key) private var recognitionEngine=LocalSpeechEngine.automatic.rawValue
+    let usesApple:Bool
     @AppStorage(LiveSpeechLocale.key) private var selected=""
     @State private var choices:[VoiceCaption.Recognition]=[]
     @State private var current:VoiceCaption.Recognition?
-    @State private var loaded=false
+    @State private var loadedFor:Locale?
+    private var requested:Locale {LiveSpeechLocale.preferred(selected)}
     var body:some View {
-        if LocalSpeechEngine.resolved(recognitionEngine,locale:LiveSpeechLocale.preferred(selected),installed:LocalSpeechEngine.installed) == .apple {
         VStack(alignment:.leading,spacing:5) {
-            Picker("Apple language",selection:$selected) {
-                Text("Automatic").tag("")
+            Picker("Preferred language",selection:$selected) {
+                Text("Mac language").tag("")
                 if !selected.isEmpty && !choices.contains(where:{$0.locale.identifier==selected}) {
-                    Text("Unavailable · "+selected).tag(selected)
+                    Text(Locale.current.localizedString(forIdentifier:selected) ?? selected).tag(selected)
                 }
                 ForEach(choices,id:\.locale.identifier) { choice in
                     Text(choice.localeLabel).tag(choice.locale.identifier)
                 }
-            }.disabled(session.autoAsk || session.preparingVoice || !loaded)
+            }.disabled(!session.mayChangeVoiceInput || loadedFor != requested)
                 .accessibilityIdentifier("voice.liveLanguage")
-            if let current {
-                Text(current.modelLabel+" · "+current.localeLabel+" · On device")
-                    .font(.callout).foregroundStyle(.secondary)
-            } else if loaded {
-                Text("Install a speech language in macOS to use live voice.").font(.callout)
+            if usesApple {
+                if loadedFor != requested {
+                    Text("Checking installed languages…").font(.callout)
+                } else if let current {
+                    Text(current.summary(for:requested)).font(.callout)
+                        .foregroundStyle(current.changesLanguage(from:requested) ? Color.primary : Color.secondary)
+                        .fixedSize(horizontal:false,vertical:true)
+                } else {
+                    Text(choices.isEmpty ? "Install a speech language in macOS to use Apple recognition." :
+                         "No matching Apple speech model. Choose an installed language.").font(.callout)
+                }
             }
         }
-        .task(id:selected) {
-            let locale=LiveSpeechLocale.preferred(selected)
+        .task(id:requested) {
+            let locale=requested
             let dictation=await DictationTranscriber.installedLocales
             let speech=await SpeechTranscriber.installedLocales
-            let available=Set(dictation+speech)
-            let resolved=await VoiceCaption.installedRecognition(locale:locale)
-            guard !Task.isCancelled else {return}
-            choices=available.map {VoiceCaption.Recognition(model:dictation.contains($0) ? .dictation:.speech,locale:$0)}
-                .sorted{$0.localeLabel.localizedStandardCompare($1.localeLabel) == .orderedAscending}
+            let resolved=await VoiceCaption.installedRecognition(locale:locale,dictation:dictation,speech:speech)
+            guard !Task.isCancelled,locale == requested else {return}
+            choices=Set(dictation+speech).map {
+                VoiceCaption.Recognition(model:dictation.contains($0) ? .dictation:.speech,locale:$0)
+            }.sorted{$0.localeLabel.localizedStandardCompare($1.localeLabel) == .orderedAscending}
             current=resolved
-            loaded=true
-        }
+            loadedFor=locale
         }
     }
 }

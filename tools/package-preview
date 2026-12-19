@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Build the Apple silicon test release. No network calls or Apple account needed.
+
+This is an ad hoc, unnotarized
+preview. It uses in-process shortcuts while open. It deliberately omits the
+login item, which requires an Apple signing team for both peers.
+"""
+from pathlib import Path
+import argparse, hashlib, json, os, plistlib, re, runpy, shutil, subprocess, sys, tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT/'tools'
+CFG = ROOT/'Configuration'
+OUT = ROOT/'.build'/'Distribution'
+APP = 'Cloudy.app'
+VERSION = '0.1.0'
+REVISION = 4
+STEM = 'Cloudy-{}-preview.{}-arm64'.format(VERSION, REVISION)
+TARGET = 'local.desktopassistant.app'
+REQUIRED = ['LICENSE','LICENSE-MIT','LICENSE-APACHE','THIRD_PARTY.md']
+ART = ['Assistant.icns','CloudMark.png','MoonMark.png','CloudReactions.png','MoonReactions.png']
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+def cmd(*args):
+    return subprocess.run([str(a) for a in args],check=True,cwd=ROOT)
+
+def compiled():
+    scratch = OUT/'Swift'
+    toolchain = Path('/Library/Developer/CommandLineTools')
+    require((toolchain/'usr/bin/swift').is_file(), 'Install Apple Command Line Tools to build this preview.')
+    os.environ['DEVELOPER_DIR'] = str(toolchain)
+    os.environ['SDKROOT'] = str(toolchain/'SDKs/MacOSX.sdk')
+    # Do not ship the source checkout path or resolve resources through the build directory.
+    cmd(TOOLS/'swift-local','build','--scratch-path',scratch,'--jobs','4','-c','release',
+        '--product','DesktopAssistant','-Xswiftc','-DCLOUDY_STANDALONE',
+        '-Xswiftc','-DCLOUDY_PREVIEW','-Xswiftc','-gnone',
+        '-Xswiftc','-file-prefix-map','-Xswiftc',str(ROOT)+'=.',
+        '-Xswiftc','-debug-prefix-map','-Xswiftc',str(ROOT)+'=.')
+    return scratch/'release/DesktopAssistant'
+
+def put(src,dest,executable=False):
+    require(src.is_file() and not src.is_symlink(), 'Missing or linked source: '+src.name)
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    shutil.copyfile(src,dest)
+    dest.chmod(0o755 if executable else 0o644)
+
+def materialize_manifest(path):
+    """Generate the runtime manifest from the exact same pins as the CLI installer."""
+    source = runpy.run_path(str(TOOLS/'setup-local-models'))
+    entries = []
+    for folder in ['Qwen','Stockfish-19']:
+        is_qwen = folder == 'Qwen'
+        files = source['qwen_files']() if is_qwen else source['STOCKFISH']
+        aliases = source['library_links'](files)
+        downloads = []
+        members = {}
+        for name,sha in sorted(files.items()):
+            if is_qwen and name in source['MODELS']:
+                downloads.append(dict(file=name,url=source['HF']+name,
+                                      size=source['MODELS'][name],sha256=sha))
+            elif is_qwen and name in source['TEXT_FILES']:
+                f=path/name
+                f.parent.mkdir(exist_ok=True,parents=True)
+                f.write_bytes(source['source_bytes'](name))
+                require(hashlib.sha256(f.read_bytes()).hexdigest()==sha,'Template digest changed: '+name)
+            else:
+                require(not is_qwen or name.startswith('llama-b13368/'),'Unexpected runtime dependency')
+                members[name] = name if is_qwen else 'stockfish/'+name
+        url,size,digest = source['LLAMA_ARCHIVE' if is_qwen else 'STOCKFISH_ARCHIVE']
+        downloads.append(dict(url=url,size=size,sha256=digest,members=members))
+        entries.append(dict(folder=folder,files=files,aliases=aliases,downloads=downloads,
+                            executables=sorted(set(files).intersection(source['PROGRAMS']))))
+    (path/'manifest.json').write_text(json.dumps({'components':entries},sort_keys=True,indent=2)+'\n')
+
+def bundle(destination, binary):
+    resources = destination/'Contents/Resources'
+    exe = destination/'Contents/MacOS/Cloudy'
+    put(binary, exe, True)
+    cmd('/usr/bin/strip', '-S','-x',exe)
+    xml=(CFG/'App-Info.plist').read_text()
+    for k,v in dict(EXECUTABLE_NAME='Cloudy',PRODUCT_NAME='Cloudy',PRODUCT_BUNDLE_IDENTIFIER=TARGET,
+                    MARKETING_VERSION=VERSION,CURRENT_PROJECT_VERSION=str(REVISION),
+                    MACOSX_DEPLOYMENT_TARGET='26.0').items():
+        xml=xml.replace('$('+k+')',v)
+    require('$(' not in xml, 'Unresolved build setting')
+    info=plistlib.loads(xml.encode())
+    info['CloudyReleaseChannel']='preview'
+    info['NSHumanReadableCopyright']=next(line for line in (ROOT/'LICENSE').read_text().splitlines()
+                                          if line.startswith('Copyright '))
+    (destination/'Contents/Info.plist').write_bytes(plistlib.dumps(info,fmt=plistlib.FMT_BINARY))
+    for item in ART:
+        put(ROOT/'App/Resources'/item,resources/item)
+    put(ROOT/'Packages/Core/Sources/AssistantCore/Resources/ModelDefaults.json',resources/'ModelDefaults.json')
+    put(TOOLS/'cloudy-mcp',resources/'cloudy-mcp',True)
+    for item in ['CloudyWindowNotices.txt','cloudy-windows.mjs']:
+        put(TOOLS/'WindowMCP'/item,resources/item)
+    for item in REQUIRED:
+        put(ROOT/item,resources/'Licenses'/item)
+    put(TOOLS/'WindowMCP/OpenSkydive-LICENSE',resources/'Licenses/OpenSkydive-LICENSE')
+    materialize_manifest(resources/'local-models')
+    put(TOOLS/'setup-local-speech',resources/'setup-local-speech',True)
+    for name in ['NOTICE.md','requirements.txt','recognize.py','start']:
+        put(TOOLS/'local-speech'/name, resources/'local-speech'/name, name=='start')
+    cmd('/usr/bin/codesign','--force','--sign','-','--options','runtime',
+        '--timestamp=none','--entitlements',CFG/'App.entitlements',destination)
+    verify(destination)
+
+def verify(app):
+    cmd('/usr/bin/codesign','--verify','--deep','--strict',app)
+    signature=subprocess.check_output(['/usr/bin/codesign','-dvv',str(app)],stderr=subprocess.STDOUT)
+    require(b'Signature=adhoc' in signature and b'Authority=' not in signature and b'runtime' in signature,
+            'Expected the ad hoc preview, without a development certificate.')
+    ent=plistlib.loads(subprocess.check_output(['/usr/bin/codesign','-d','--xml','--entitlements','-',str(app)],
+                                              stderr=subprocess.DEVNULL))
+    require(ent==plistlib.loads((CFG/'App.entitlements').read_bytes()),'Incorrect preview capabilities')
+    info=plistlib.loads((app/'Contents/Info.plist').read_bytes())
+    require(info['CFBundleIdentifier']==TARGET and info['CloudyReleaseChannel']=='preview','Wrong app')
+    require(info['CFBundleShortVersionString']==VERSION and info['CFBundleVersion']==str(REVISION),
+            'The app version must match the disk image name')
+    binary=app/'Contents/MacOS/Cloudy'
+    require(subprocess.check_output(['/usr/bin/lipo','-archs',binary]).strip()==b'arm64','Expected Apple silicon')
+    for p in app.rglob('*'):
+        require(not p.is_symlink(),'Unexpected link in app')
+        if not p.is_file():
+            continue
+        require(p.name not in {'.DS_Store','Team.local.xcconfig','.env'} and
+                p.suffix not in {'.provisionprofile','.mobileprovision','.p12','.key','.gguf','.onnx','.log'},
+                'Unexpected file in app: '+p.name)
+        b=p.read_bytes()
+        require(all(token not in b for token in [os.fsencode(ROOT),os.fsencode(Path.home())])
+                and not re.search(rb'-----BEGIN [^\r\n]+KEY-----|github_pat_[a-zA-Z0-9_]{24,}', b),
+                'Review embedded path or key in '+p.name)
+
+    with tempfile.TemporaryDirectory(dir=OUT) as home:
+        result=subprocess.run([binary,'--verify-installation'],capture_output=True,timeout=20,cwd=home,
+                              env=dict(HOME=home,CFFIXED_USER_HOME=home,TMPDIR=home,PATH='/usr/bin:/bin'))
+        require(result.returncode==0 and result.stdout.strip()==b'Cloudy preview resources verified.',
+                'Cloudy could not load all bundled resources from this installation.')
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--manifest-only',action='store_true')
+    p.add_argument('--app-only',action='store_true')
+    args=p.parse_args()
+    require(OUT.resolve()==OUT,'Use a project-local distribution directory')
+    OUT.mkdir(parents=True,exist_ok=True)
+    os.environ.update(TMPDIR=str(OUT),PYTHONDONTWRITEBYTECODE='1',COPYFILE_DISABLE='1')
+    if args.manifest_only:
+        materialize_manifest(OUT/'local-models')
+        return
+    cmd(sys.executable,'-IB',TOOLS/'verify_project.py')
+    for n in REQUIRED:
+        require((ROOT/n).is_file(),'Build the preview from the Cloudy release checkout with its license files.')
+    binary=compiled()
+    with tempfile.TemporaryDirectory(prefix='fresh-',dir=OUT) as temp:
+        stage=Path(temp)/'Cloudy'
+        stage.mkdir()
+        app=stage/APP
+        bundle(app,binary)
+        if args.app_only:
+            target=OUT/APP
+            require(not target.exists() and not target.is_symlink(),'Choose a clean app staging directory')
+            app.rename(target)
+            print('Verified',target)
+            return
+        (stage/'Applications').symlink_to('/Applications')
+        dmg=Path(temp)/(STEM+'.dmg')
+        cmd('/usr/bin/hdiutil','create','-fs','HFS+','-volname','Cloudy','-format','UDZO',
+            '-imagekey','zlib-level=9','-srcfolder',stage,dmg)
+        cmd('/usr/bin/hdiutil','verify',dmg)
+        digest=hashlib.sha256(dmg.read_bytes()).hexdigest()
+        dmg.replace(OUT/dmg.name)
+        (OUT/(dmg.name+'.sha256')).write_text(digest+'  '+dmg.name+'\n')
+        print('Unnotarized preview',OUT/dmg.name,digest)
+
+if __name__=='__main__':
+    main()

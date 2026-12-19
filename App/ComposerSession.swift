@@ -270,6 +270,7 @@ import Observation
     var relayout: () -> Void = {}
     var focusID = 0
     var currentMotion = "Balanced"
+    var quickDrafts=QuickDrafts()
     private let personalActivity = RecentWork()
     var activity:RecentWork {hub?.activity ?? personalActivity}
     private var generation = UUID() {
