@@ -114,6 +114,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             let defaults = ModelDefaults.current
             guard app.object(forInfoDictionaryKey:key) as? String == "preview",
                   let manifest = InstallLocations.current.manifest,
+                  SpeechSetup().helper != nil,
                   !defaults.agent.isEmpty, !defaults.voice.isEmpty, !defaults.transcription.isEmpty,
                   ["CloudMark","MoonMark","CloudReactions","MoonReactions"].allSatisfy({
                       app.url(forResource:$0,withExtension:"png") != nil
@@ -279,6 +280,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         session.settings = { [weak self] in self?.settings() }
         session.agents = { [weak self] in self?.agents() }
         session.permissions = { [weak self] in self?.permissions() }
+        session.showVoiceCheck = { [weak self] in self?.voiceCheck() }
         hub.foregroundPID = { [weak self] in
             let pid=NSWorkspace.shared.frontmostApplication?.processIdentifier
             guard pid==ProcessInfo.processInfo.processIdentifier else {return pid}
@@ -328,7 +330,10 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     private func showTour(restart: Bool = false) {
         guard !session.busy else { return }
         session.hide()
-        let page = restart ? 0 : UserDefaults.standard.integer(forKey:"tour.cloud.page.v3." + preferences.profile.uuidString)
+        let page = WelcomeProgress.start(profile:preferences.profile,restart:restart)
+        if restart,windows["welcome"] != nil {
+            NotificationCenter.default.post(name:.restartCloudyWelcome,object:preferences.profile)
+        }
         let intro = Welcome(preferences:preferences,helper:helper,shortcuts:shortcuts,session:session,startAt:page) { [weak self] in
             guard let self else { return }
             UserDefaults.standard.set(true,forKey:tourDone)
@@ -527,7 +532,9 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         #else
         let size = CGSize(width:520,height:570)
         #endif
-        if !shortcuts.panel.isVisible {reveal()}
+        // Opening the diagnostic from setup must preserve the user's page
+        // and draft, and must not bring up the composer over their guide.
+        if !shortcuts.panel.isVisible,windows["welcome"]==nil,windows["settings"]==nil {reveal()}
         present("voicecheck","Voice check",size:size,view:VoiceCheck(profile:preferences.profile,session:session,preferences:preferences))
     }
     #if DEBUG

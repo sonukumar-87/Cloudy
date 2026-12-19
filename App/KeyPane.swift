@@ -5,6 +5,7 @@ import SwiftUI
 protocol KeyPaneStore: Actor {
     func state() async -> KeyState
     func test(candidate: String?, model: String) async throws -> ModelAccess
+    func models(candidate: String?) async throws -> ModelCatalog
     func save(_ value: String) async throws
     func remove() async throws
 }
@@ -16,6 +17,7 @@ extension CredentialVault: KeyPaneStore {}
         let profile: UUID
         let model: String
         let provider: UUID?
+        var speechModels: [String] = []
     }
     enum Action { case test, save, remove, refresh }
 
@@ -72,10 +74,26 @@ extension CredentialVault: KeyPaneStore {}
                 try Task.checkCancellation()
                 switch request {
                 case .test:
-                    let result = try await vault.test(candidate: candidate.isEmpty ? nil : candidate, model: scope.model)
+                    let draftKey = candidate.isEmpty ? nil : candidate
+                    let result: ModelAccess
+                    let detail: String
+                    if scope.speechModels.isEmpty {
+                        result = try await vault.test(candidate: draftKey, model: scope.model)
+                        detail = result.message
+                    } else {
+                        // One catalog request checks both independently selected routes.
+                        let list = try await vault.models(candidate: draftKey)
+                        result = list.access
+                        if result.authenticated {
+                            let missing = scope.speechModels.filter { !list.ids.contains($0) }
+                            detail = missing.isEmpty
+                                ? "Key accepted. Listed for speech · " + scope.speechModels.joined(separator: ", ") + "."
+                                : "Key accepted. Missing from the model list · " + missing.joined(separator: ", ") + "."
+                        } else { detail = result.message }
+                    }
                     try Task.checkCancellation()
                     if result.authenticated && !candidate.isEmpty { verified = scope }
-                    notice = result.message + (verified != nil ? " Save to keep it on this Mac." : "")
+                    notice = detail + (verified != nil ? " Save to keep it on this Mac." : "")
                     // Testing a typed draft did not change the stored key.
                     if !candidate.isEmpty { return }
                 case .save:
@@ -120,7 +138,7 @@ extension CredentialVault: KeyPaneStore {}
         self.speech = speech
         self.compact = compact
         vault = CredentialVault(profile: profile)
-        scope = .init(profile: profile, model: model, provider: provider)
+        scope = .init(profile: profile, model: model, provider: provider, speechModels: speech?.modelIDs ?? [])
     }
 
     private var status: String {
@@ -174,7 +192,8 @@ extension CredentialVault: KeyPaneStore {}
                 }
                 Text(status).font(.system(size:12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal:false,vertical:true).accessibilityIdentifier("key.status")
-                Text("Test contacts OpenAI to check model access. It sends no audio or screen content.")
+                Text(speech == nil ? "Test contacts OpenAI to check model access. It sends no audio or screen content."
+                     : "Test checks the model list only. It sends no audio and does not start a paid session.")
                     .font(.system(size:11.5)).foregroundStyle(.secondary)
             }
         }

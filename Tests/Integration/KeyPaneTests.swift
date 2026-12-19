@@ -7,11 +7,35 @@ import Testing
 @MainActor struct KeyPaneTests {
     private let scope = KeyPaneState.Scope(profile: UUID(), model: "fixture", provider: nil)
 
+    @Test func speechKeyTestChecksBothRoutesWithOneLookupAndExpiresOnModelChange() async throws {
+        let vault=Store(access:.otherModels)
+        let pane=KeyPaneState()
+        let use=try #require(SpeechKeyUse(live:true,clip:false,replies:true,replyModel:.standard))
+        var voice=scope
+        voice.speechModels=use.modelIDs
+        pane.edit("fixture")
+        await pane.perform(.test,scope:voice,vault:vault)?.value
+        #expect(await vault.speechChecks == 1)
+        #expect(pane.canSave(voice))
+        #expect(pane.notice?.contains("Missing from the model list") == true)
+        #expect(pane.notice?.contains(RealtimeReplyModel.standard.rawValue) == true)
+        #expect(pane.notice?.contains(LiveTranscription.modelID) == false)
+        voice.speechModels=[LiveTranscription.modelID,RealtimeReplyModel.mini.rawValue]
+        #expect(!pane.canSave(voice))
+        await pane.perform(.test,scope:voice,vault:vault)?.value
+        #expect(pane.notice?.contains("Listed for speech") == true)
+        #expect(pane.notice?.contains(LiveTranscription.modelID) == true)
+        #expect(pane.notice?.contains(RealtimeReplyModel.mini.rawValue) == true)
+        #expect(await vault.speechChecks == 2)
+        #expect(SpeechKeyUse(live:false,clip:true,replies:false,clipID:"clip-test")?.modelIDs == ["clip-test"])
+    }
+
     // Suspend one operation until explicitly released, even if the caller
     // cancels. This models a late provider reply or a storage call in progress.
     private actor Store: KeyPaneStore {
         private var stored: KeyState
         private let access: ModelAccess
+        private(set) var speechChecks = 0
         private var failure: CredentialIssue?
         private var signal: AsyncStream<Void>.Continuation?
         private var gate: CheckedContinuation<Void, Never>?
@@ -49,6 +73,10 @@ import Testing
         func test(candidate: String?, model: String) async throws -> ModelAccess {
             await pause()
             return access
+        }
+        func models(candidate: String?) async throws -> ModelCatalog {
+            speechChecks += 1
+            return ModelCatalog(ids:[LiveTranscription.modelID,RealtimeReplyModel.mini.rawValue],access:access)
         }
         func save(_ value: String) async throws {
             await pause()

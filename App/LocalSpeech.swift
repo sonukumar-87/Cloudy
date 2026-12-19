@@ -5,11 +5,19 @@ enum LocalSpeechEngine:String {
     case automatic, parakeet, apple
     static let key="Cloudy.localRecognitionEngine"
     static var directory:URL {InstallLocations.current.speechFolder}
-    static var installed:Bool { installed(in: directory) }
+    static var installed:Bool { ready(in: directory) }
+
+    static func ready(in root:URL) -> Bool {
+        SpeechSetupLocks(directory:root).ready { installed(in:root) }
+    }
+
     // Older verified installations have no marker. Only an incomplete update opts out.
     static func setupPending(in root: URL) -> Bool {
         FileManager.default.fileExists(atPath: root.appendingPathComponent(".setup-pending").path)
     }
+
+    // Metadata only. The installer uses this while holding the writer locks.
+    // Decoder selection and worker checkout must use ready(in:) instead.
     static func installed(in root: URL) -> Bool {
         !setupPending(in: root) &&
             FileManager.default.isExecutableFile(atPath:root.appendingPathComponent("start").path) &&
@@ -143,13 +151,21 @@ final class SpeechPipe:@unchecked Sendable {
             guard fcntl(writer.fileDescriptor,F_SETNOSIGPIPE,1) != -1 else {throw Failure.closed}
             try configure(writer.fileDescriptor)
             try configure(reader.fileDescriptor)
-            if let process {
-                guard let directory=process.currentDirectoryURL,
-                      !LocalSpeechEngine.setupPending(in:directory) else {throw Failure.closed}
+            func start() throws {
                 try check(deadline)
-                try process.run()
+                try process?.run()
+                guard try read(4,until:deadline)==Data("PAR3".utf8) else {throw Failure.protocolError}
             }
-            guard try read(4,until:deadline)==Data("PAR3".utf8) else {throw Failure.protocolError}
+            if let process {
+                guard let directory=process.currentDirectoryURL else {throw Failure.closed}
+                // Selection may have happened before setup started. Keep the
+                // shared locks through the worker's model-loading handshake.
+                try SpeechSetupLocks(directory:directory).withReader(checking:{
+                    LocalSpeechEngine.installed(in:directory)
+                },start)
+            } else {
+                try start()
+            }
             try lock.withLock {
                 guard state != .closed else {throw Failure.closed}
                 state = .ready
@@ -157,6 +173,12 @@ final class SpeechPipe:@unchecked Sendable {
             return ""
         case .ready:
             guard process?.isRunning != false else {throw Failure.closed}
+            // A parked process also receives a new handshake on checkout.
+            // Do not perform filesystem checks on individual audio frames.
+            if pcm == nil,let process {
+                guard let directory=process.currentDirectoryURL,
+                      LocalSpeechEngine.ready(in:directory) else {throw Failure.closed}
+            }
         }
         guard let pcm else {return ""}
         guard !pcm.isEmpty,pcm.count<=512000,pcm.count%2==0 else {throw Failure.protocolError}
@@ -211,7 +233,7 @@ final class SpeechPipe:@unchecked Sendable {
     // Start only the local process. Its first exchange has no audio.
     // A click while it starts checks out that same serialized pipe.
     func prewarm() {
-        guard warming==nil,!hasIdleWorker,LocalSpeechEngine.installed(in:directory) else {return}
+        guard warming==nil,!hasIdleWorker,LocalSpeechEngine.ready(in:directory) else {return}
         clear()
         let pipe=SpeechPipe(directory:directory)
         launches+=1
@@ -264,8 +286,12 @@ final class SpeechPipe:@unchecked Sendable {
     }
 
     func open() -> LocalCaptionStream {
+        guard LocalSpeechEngine.ready(in:directory) else {
+            clear()
+            return LocalCaptionStream(decode:{_ in throw SpeechPipe.Failure.closed})
+        }
         let pipe:SpeechPipe
-        if let current=idle,hasIdleWorker || warming != nil,LocalSpeechEngine.installed(in:directory) {
+        if let current=idle,hasIdleWorker || warming != nil {
             idle=nil
             warming=nil
             expiry?.cancel()
@@ -280,7 +306,7 @@ final class SpeechPipe:@unchecked Sendable {
         return LocalCaptionStream(decode:{try await pipe.request($0)},shutdown:{pipe.stop()},
                                   park:{ [weak self] in
             guard let self,self.generation==epoch,pipe.available,
-                  LocalSpeechEngine.installed(in:self.directory) else {pipe.stop();return}
+                  LocalSpeechEngine.ready(in:self.directory) else {pipe.stop();return}
             self.clear()
             self.storeIdle(pipe)
         })
@@ -503,8 +529,9 @@ final class SpeechPipe:@unchecked Sendable {
         // Change both edges in memory on this single retry. A short isolated
         // word benefits from extra context. Do not wait on the microphone,
         // replay a preview, or change the original signal and final cursors.
-        let lead=rate*(brief ? 300 : 200)/1000
-        let tail=rate*(brief ? 600 : 350)/1000
+        let clipped=brief && item.range.count<rate/2
+        let lead=rate*(clipped ? 300 : 200)/1000
+        let tail=rate*(clipped ? 600 : 350)/1000
         guard item.range.count+lead+tail<=rate*16 else {return nil}
         if brief {
             let supported=Self.supportsShortRetry(in:item.range,onset:item.turn.signalStart,
@@ -539,7 +566,24 @@ final class SpeechPipe:@unchecked Sendable {
             padded.append(boosted)
         } else {padded.append(pcm)}
         padded.append(Data(count:tail*2))
+        // The int8 model can stay blank when the first voiced sample
+        // shifts by only a few milliseconds relative to the feature frames.
+        // Dither this temporary, speech-verified retry only. Keep the raw
+        // recording, VAD input, caption boundaries and ordinary path intact.
+        if !clipped { Self.ditherRetry(&padded, brief:brief) }
         return padded
+    }
+    static func ditherRetry(_ pcm:inout Data,brief:Bool) {
+        let amplitude=brief ? 64:16
+        var state:UInt32=751
+        pcm.withUnsafeMutableBytes { bytes in
+            let samples=bytes.bindMemory(to:Int16.self)
+            for index in samples.indices {
+                state = state &* 1664525 &+ 1013904223
+                let offset=(Int(state>>16)-32768)*amplitude/32768
+                samples[index]=Int16(clamping:Int(Int16(littleEndian:samples[index]))+offset).littleEndian
+            }
+        }
     }
     private func isStale(_ item:Job)->Bool {
         latestSignalEnd-item.range.upperBound>=rate

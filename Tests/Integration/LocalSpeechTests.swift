@@ -728,6 +728,19 @@ import Testing
         #expect(misses == (recover ? []:[4*word.count]))
     }
 
+    @Test(arguments:[true,false]) func retryDitherIsBoundedAndReproducible(brief:Bool) {
+        let samples=[Int16.min,Int16.max]+Array(repeating:Int16(0),count:1024)
+        let original=samples.withUnsafeBytes{Data($0)}
+        var first=original,second=original
+        LocalCaptionStream.ditherRetry(&first,brief:brief)
+        LocalCaptionStream.ditherRetry(&second,brief:brief)
+        #expect(first==second && first != original && first.count==original.count)
+        let changed=first.withUnsafeBytes { Array($0.bindMemory(to:Int16.self)) }
+        let limit=brief ? 64:16
+        #expect(zip(samples,changed).allSatisfy { abs(Int($0)-Int($1))<=limit })
+        #expect(changed.dropFirst(2).contains(where:{$0>0}) && changed.dropFirst(2).contains(where:{$0<0}))
+    }
+
     @Test func silentSplitNeverGainsASecondChanceFromPreviousWords() async throws {
         let calls=Mutex(0)
         let stream=LocalCaptionStream(decode:{pcm in
@@ -874,7 +887,12 @@ import Testing
     @Test func emptyFinalReleasesItsPreviewWithoutExecutingIt() async throws {
         let decoder=LocalCaptionStream(decode:{pcm in
             guard let pcm else {return ""}
-            return pcm.last == 0 ? "…" : "Open"
+            // A dithered retry can end with a negative, near-zero
+            // sample. Check the whole tail for speech, not its sign byte.
+            let silent=pcm.suffix(1600).withUnsafeBytes { bytes in
+                bytes.bindMemory(to:Int16.self).allSatisfy { abs(Int(Int16(littleEndian:$0)))<=64 }
+            }
+            return silent ? "…" : "Open"
         })
         let caption=VoiceCaption(engine:.parakeet,injected:decoder)
         let session=VoiceSession()

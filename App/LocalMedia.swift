@@ -502,6 +502,20 @@ final class VoiceRecorder: @unchecked Sendable {
     private(set) var echoEnabled = false
     private var builtIn=false
 
+    enum DeviceError: LocalizedError, Equatable {
+        case unavailable
+        var errorDescription: String? {
+            "Selected microphone unavailable. Reconnect it or choose a different input in Settings → Voice."
+        }
+    }
+
+    // Check both device discovery and the route actually bound by the audio unit.
+    // Automatic can pick another input at startup. A restart must stay on the same mic.
+    static func requireRoute(preferred:String, actual:String?, reconnecting:Bool) throws {
+        if preferred.isEmpty && !reconnecting {return}
+        guard !preferred.isEmpty,preferred == actual else {throw DeviceError.unavailable}
+    }
+
     enum StartMode:Equatable {
         case reuse, echo, direct
         static func choose(live:Bool,prepared:Bool,builtIn:Bool,allowDirect:Bool)->Self {
@@ -518,11 +532,7 @@ final class VoiceRecorder: @unchecked Sendable {
         let worker = hardware.run {
             if live {MicTrace.shared.event("input_dequeued")}
             let target = MicrophoneRoute.preferred(preferred)
-            // Automatic may pick a built-in device. An explicitly selected
-            // clip source must never silently fall back to a different mic.
-            if (reconnecting || (!live && !preferred.isEmpty)) && target.uid != preferred {
-                throw ComposerFailure.paused
-            }
+            try requireRoute(preferred:preferred,actual:target.uid,reconnecting:reconnecting)
             if live {MicTrace.shared.event("input_selected")}
             let route = live ? VoiceRouteKey.current(target) : nil
             let parked=live ? stopped.take(reconnecting ? nil:route) : nil
@@ -552,9 +562,11 @@ final class VoiceRecorder: @unchecked Sendable {
                 try recorder.start(live:live,target:target,direct:mode == .direct)
             }
             if recorder.echoEnabled {recorder.configured=route}
-            if reconnecting && recorder.selectedDevice != preferred {
+            do {
+                try requireRoute(preferred:preferred,actual:recorder.selectedDevice,reconnecting:reconnecting)
+            } catch {
                 recorder.abortStart()
-                throw ComposerFailure.paused
+                throw error
             }
             if Task.isCancelled {
                 recorder.abortStart()

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare Cloudy's local Parakeet recognition files without using personal audio."""
-import argparse, hashlib, os, shutil, subprocess, sys, tempfile
+import argparse, fcntl, hashlib, os, shutil, stat, subprocess, sys, tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -61,7 +62,13 @@ def check_templates(folder):
     return None
 
 
+def validate_marker():
+    if PENDING.is_symlink() or (PENDING.exists() and not PENDING.is_file()):
+        sys.exit("Unexpected speech setup marker")
+
+
 def check():
+    validate_marker()
     if PENDING.exists():
         sys.exit("Local speech setup did not finish. Run --download again.")
     for name,expected in FILES.items():
@@ -121,29 +128,60 @@ def install():
     PENDING.unlink()
 
 
+@contextmanager
+def writer_lock(path,fd=None):
+    # The GUI passes a duplicate of its open file description. Re-taking
+    # the same flock is harmless and rejects a competing independent open.
+    if fd is None:
+        fd=os.open(path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+    else:
+        try:
+            if fd<3:
+                sys.exit("Invalid speech setup lock.")
+            os.set_inheritable(fd,False)
+        except (OSError,OverflowError):
+            sys.exit("Invalid speech setup lock.")
+    try:
+        info=os.fstat(fd)
+        try:
+            expected=path.lstat()
+        except FileNotFoundError:
+            sys.exit("Invalid speech setup lock.")
+        if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info,expected):
+            sys.exit("Invalid speech setup lock.")
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Local speech setup is already running.")
+        yield
+    finally:
+        # LOCK_UN would also release the GUI's lock before its offline probe.
+        os.close(fd)
+
+
 def main():
     args=argparse.ArgumentParser(description=__doc__)
     action=args.add_mutually_exclusive_group(required=True)
     action.add_argument("--download",action="store_true")
     action.add_argument("--check",action="store_true")
-    download=args.parse_args().download
+    args.add_argument("--install-lock-fd",type=int,help=argparse.SUPPRESS)
+    options=args.parse_args()
+    if not options.download and options.install_lock_fd is not None:
+        args.error("--install-lock-fd requires --download")
     for path in (MODEL,WORK,SPEECH/"tmp",SPEECH/"runtime"):
         if path.resolve()!=path:
             sys.exit("Expected regular Cloudy speech directories")
-        if download:
-            path.mkdir(parents=True,exist_ok=True)
-    if PENDING.is_symlink() or (PENDING.exists() and not PENDING.is_file()):
-        sys.exit("Unexpected speech setup marker")
-    if download:
-        # Only one writer may clear the pending marker.
-        import fcntl
-        with os.fdopen(os.open(WORK/"setup.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600),"r+b") as lock:
-            try:
-                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError:
-                sys.exit("Local speech setup is already running.")
+    if options.download:
+        if options.install_lock_fd is None:
+            WORK.mkdir(parents=True,exist_ok=True)
+        with writer_lock(WORK/"cloudy-install.lock",options.install_lock_fd), writer_lock(WORK/"setup.lock"):
+            validate_marker()
+            for path in (MODEL,SPEECH/"tmp",SPEECH/"runtime"):
+                path.mkdir(parents=True,exist_ok=True)
             install()
     else:
+        # Swift already owns both locks while checking. A standalone check
+        # also works with an older install that has no setup directory.
         check()
     print("Verified Parakeet TDT v3 int8 and offline runtime.")
 

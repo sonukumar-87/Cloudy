@@ -16,6 +16,9 @@ enum LocalModelInstallation: Equatable {
             }
         }
 
+        /// A first install can omit chess. Never widen a stale, smaller request.
+        var choices: [Self] { self == .both ? [.qwen, .both] : [self] }
+
         var arguments: [String] {
             switch self {
             case .both: ["--download", "--with-stockfish"]
@@ -57,16 +60,22 @@ enum LocalModelInstallation: Equatable {
             self = .unverified(.qwen)
             return false
         }
+        // The user explicitly skipped Stockfish. Its absence isn't a
+        // failed download and shouldn't offer a retry or block Qwen.
+        if download == .qwen, qwen, exitStatus == 0 {
+            self = .idle
+            return true
+        }
         if let missing = Download.missing(qwen: qwen, stockfish: stockfish) {
             self = .missing(missing)
             // A combined install publishes Qwen before it attempts Stockfish.
-            return missing == .stockfish && (download == .both || (download == .qwen && exitStatus == 0))
+            return missing == .stockfish && download == .both
         }
         guard exitStatus == 0 else {
             self = .unverified(download)
             return false
         }
-        self = download == .qwen ? .idle : .installedStockfish
+        self = .installedStockfish
         return download != .stockfish
     }
 }
@@ -156,7 +165,7 @@ enum LocalModelInstallation: Equatable {
     func install(_ requested: LocalModelInstallation.Download, session: ComposerSession) {
         // A stale Stockfish button must never turn into a full model download.
         guard let hub = session.hub, hub.owner == hub.store.profile,
-              session.mayChangeDestination, hub.running == 0, download == requested else { return }
+              session.mayChangeDestination, hub.running == 0, download?.choices.contains(requested) == true else { return }
         // The user may start work or switch providers while the download runs.
         let mayWarm: @MainActor () -> Bool = { [weak session, weak hub] in
             guard let session, let hub, session.hub === hub, hub.owner == hub.store.profile else { return false }

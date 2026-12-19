@@ -4,6 +4,26 @@ import Testing
 @testable import DesktopAssistant
 
 struct ChessRecoveryTests {
+    @Test func firstInstallCanSkipChessWithoutAdvertisingAFailedDownload() {
+        typealias Download = LocalModelInstallation.Download
+        #expect(Download.both.choices == [.qwen, .both])
+        #expect(Download.qwen.choices == [.qwen])
+        #expect(Download.stockfish.choices == [.stockfish])
+        #expect(Download.both.choices.first?.arguments == ["--download"])
+        var setup = LocalModelInstallation.downloading(.qwen)
+        let warm = setup.finish(exitStatus: 0, qwen: true, stockfish: false)
+        #expect(warm && setup == .idle)
+        #expect(setup.next(qwen: true, stockfish: false) == .stockfish)
+        #expect(!setup.title(for: .stockfish).contains("Retry"))
+    }
+
+    @Test func optingOutOfChessDoesNotMakeFailedQwenUsable() {
+        var setup = LocalModelInstallation.downloading(.qwen)
+        let warm = setup.finish(exitStatus: 1, qwen: true, stockfish: false)
+        #expect(!warm && setup == .unverified(.qwen))
+        #expect(setup.next(qwen: true, stockfish: false) == .qwen)
+    }
+
     @Test(arguments: [Int32(0), Int32(1)])
     func missingEngineKeepsQwenAndRequiresAnExplicitRetry(_ exitStatus: Int32) {
         var setup = LocalModelInstallation.idle

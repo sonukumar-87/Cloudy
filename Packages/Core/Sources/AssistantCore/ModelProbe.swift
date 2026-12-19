@@ -137,6 +137,10 @@ public struct ModelCatalog: Sendable {
 
 extension CredentialVault {
     public func models() async throws -> ModelCatalog {
-        try await ModelProbe.fetch(load(),model:"")
+        try await models(candidate:nil)
+    }
+    public func models(candidate:String?) async throws -> ModelCatalog {
+        let key = try candidate ?? load()
+        return try await ModelProbe.fetch(key,model:"")
     }
 }

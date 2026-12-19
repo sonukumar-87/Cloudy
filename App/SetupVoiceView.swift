@@ -23,10 +23,15 @@ struct LocalVoiceSelection {
 struct SpeechKeyUse:Equatable {
     let input:String?
     let replies:Bool
-    init?(live:Bool,clip:Bool,replies:Bool) {
+    let modelIDs:[String]
+    init?(live:Bool,clip:Bool,replies:Bool,
+          clipID:String = ModelDefaults.current.transcription,
+          replyModel:RealtimeReplyModel = .mini) {
         guard live || clip || replies else {return nil}
         input=live ? "GPT Live" : clip ? "Recorded clip" : nil
         self.replies=replies
+        modelIDs = [live ? LiveTranscription.modelID : clip ? clipID : nil,
+                    replies ? replyModel.rawValue : nil].compactMap { $0 }
     }
     func status(_ state:KeyState?)->String {
         let issue:String
@@ -48,6 +53,15 @@ struct SpeechKeyUse:Equatable {
     }
 }
 
+enum ReplyActivation: Equatable {
+    case off, system, confirmPaid
+
+    @MainActor static func choice(enabling: Bool, store: SettingsStore, session: ComposerSession) -> Self {
+        if !enabling { return .off }
+        return session.usesReplyAPI(store) ? .confirmPaid : .system
+    }
+}
+
 @MainActor struct SetupVoiceView: View {
     let session:ComposerSession
     let store:SettingsStore
@@ -57,11 +71,13 @@ struct SpeechKeyUse:Equatable {
     @AppStorage(LiveSpeechLocale.key) private var locale=""
     @State private var requested:String?
     @State private var failed=false
+    @State private var installation=SpeechInstallation.shared
+    @State private var showPrerequisites=false
     private var colors:SurfaceColors {SurfaceColors(scheme)}
     private var hosted:Bool {session.permitsSpeechAPI(store)}
     private var idle:Bool {session.mayChangeVoiceInput}
     private var spoken:Bool {store.enabled("spokenStatus")}
-    private var installed:Bool {LocalSpeechEngine.installed}
+    private var installed:Bool {installation.installed}
     private var local:LocalVoiceSelection {
         LocalVoiceSelection(localEngine,locale:LiveSpeechLocale.preferred(locale),installed:installed)
     }
@@ -72,24 +88,28 @@ struct SpeechKeyUse:Equatable {
     }
     private var apiUse:SpeechKeyUse? {
         SpeechKeyUse(live:session.usesLiveAPI(store),clip:session.usesHostedVoice(store),
-                     replies:spoken && session.usesReplyAPI(store))
+                     replies:spoken && session.usesReplyAPI(store),
+                     clipID:store.value("transcribe"),replyModel:RealtimeReplyOptions(store).model)
     }
     @ViewBuilder private var recognitionDetail:some View {
         if session.usesLiveAPI(store) {
-            hint("GPT Live streams speech to OpenAI. API charges apply.")
+            hint("GPT Live Transcribe streams detected speech to OpenAI. Your API account pays for audio.")
         } else if session.usesHostedVoice(store) {
             hint("Stop recording to send a clip to OpenAI. API charges apply. Escape discards it.")
         } else {
             if store.value("speechInput") != "On this Mac" {
                 hint("Your saved API input is inactive. Cloudy listens on this Mac.")
             }
-            if local.decoder == .parakeet {
-                hint(installed ? "NVIDIA Parakeet v3 listens on this Mac. It detects 25 languages automatically, including English." :
-                     "Parakeet is missing. Select Apple Speech or reinstall the local model.")
+            if local.decoder == .parakeet && installed {
+                hint(local.choice == .automatic
+                     ? "Automatic is using NVIDIA Parakeet v3 on this Mac."
+                     : "NVIDIA Parakeet v3 detects the language on this Mac.")
+            } else if local.choice == .automatic {
+                hint("Automatic is using Apple Speech. When Parakeet is installed, Automatic uses it for English.")
             }
-            if InstallLocations.packaged && !installed {
-                hint("Optional Parakeet requires Python 3.12 and uv. Run this command in Terminal\n\(LocalVoiceSelection.setupCommand(bundle: Bundle.main.bundleURL))")
-                    .textSelection(.enabled)
+            if !installed { localInstallation }
+            else if local.choice != .automatic, local.decoder != .parakeet {
+                hint("Parakeet v3 is ready. Choose it in Listen with to switch.")
             }
             if local.showsLanguage {
                 LiveRecognitionPreference(session:session,usesApple:local.decoder == .apple)
@@ -110,7 +130,7 @@ struct SpeechKeyUse:Equatable {
                 } else {failed=true}
             })) {
                 Text("Automatic").tag(LocalSpeechEngine.automatic.rawValue)
-                Text(installed ? "NVIDIA Parakeet v3":"NVIDIA Parakeet v3 · Missing").tag("parakeet").disabled(!installed)
+                Text(installed ? "Parakeet v3 · Recommended":"Parakeet v3 · Download below").tag("parakeet").disabled(!installed)
                 Text("Apple Speech").tag("apple")
                 if hosted {
                     Divider()
@@ -121,10 +141,27 @@ struct SpeechKeyUse:Equatable {
             .disabled(!idle).accessibilityIdentifier("setup.speechInput")
             ListeningNotice()
             recognitionDetail
+            if apiUse?.input == nil {
+                Button(action: session.showVoiceCheck) {
+                    Label("Check this microphone",systemImage:"waveform.badge.magnifyingglass")
+                }
+                .buttonStyle(.link).disabled(!idle || session.busy || installation.isBusy || (!installed && local.choice == .parakeet))
+                .accessibilityIdentifier("setup.voiceCheck")
+            }
             Divider()
-            Toggle(isOn:Binding(get:{spoken},set:{save("spokenStatus",$0 ? "1":"0")})) {
+            Toggle(isOn:Binding(get:{spoken},set:{ enabled in
+                guard idle || !enabled else {return}
+                switch ReplyActivation.choice(enabling:enabled, store:store, session:session) {
+                case .off: save("spokenStatus","0")
+                case .system: save("spokenStatus","1")
+                case .confirmPaid: requested="Realtime API"
+                }
+            })) {
                 label("Speak brief replies","speaker.wave.2")
-            }.toggleStyle(.switch).accessibilityIdentifier("setup.spokenStatus")
+            }.toggleStyle(.switch).disabled(!idle && !spoken).accessibilityIdentifier("setup.spokenStatus")
+            if !spoken && !idle {
+                hint("Stop listening before turning on spoken replies so Cloudy can prepare echo cancellation.")
+            }
             if spoken {
                 Picker(selection:Binding(get:{session.usesReplyAPI(store) ? "Realtime API":"On this Mac"},set:{ option in
                     if option=="Realtime API" {if hosted {requested=option}}
@@ -135,7 +172,8 @@ struct SpeechKeyUse:Equatable {
                 } label:{label("Reply voice","text.bubble")}
                 .accessibilityIdentifier("setup.speechReply")
                 if session.usesReplyAPI(store) {
-                    hint("OpenAI receives brief reply text. API charges apply. System voice reads the reply if Realtime is unavailable.")
+                    replyChoices
+                    hint("OpenAI receives up to 100 characters to speak. API charges apply. If unavailable, your Mac reads the reply.")
                     if let note=session.lastVoiceFallback?.message(for:store.profile) {
                         hint(note).accessibilityIdentifier("setup.voiceFallback")
                     }
@@ -148,12 +186,21 @@ struct SpeechKeyUse:Equatable {
             if hosted,let apiUse {
                 Divider()
                 hint("Hosted speech needs an OpenAI API key and is billed separately from ChatGPT.")
-                KeyPane(profile:store.profile,model:store.value("agent"),compact:true,speech:apiUse)
+                KeyPane(profile:store.profile,model:apiUse.modelIDs.first ?? "",compact:true,speech:apiUse)
                     .id(store.profile)
             } else if hosted && session.hub?.profiles.selected == .codex {
                 hint("ChatGPT covers Codex tasks. Voice options marked API require a separate OpenAI API key.")
             } else if session.hub?.profiles.localOnly == true {
-                hint("Local only is on. Audio stays on this Mac.")
+                DisclosureGroup("Use GPT Live or an OpenAI voice") {
+                    VStack(alignment:.leading,spacing:8) {
+                        hint("Local only is on. Turn it off to show API choices. Your planner stays the same. GPT Live and spoken replies each need your own OpenAI API key.")
+                        Button("Turn off Local only") {
+                            guard canUnlock,let hub=session.hub else {return}
+                            failed = !hub.profiles.setLocalOnly(false)
+                            if !failed { session.resetDestination() }
+                        }.disabled(!canUnlock).accessibilityIdentifier("setup.enableAPIChoices")
+                    }.padding(.top,6)
+                }.font(.callout)
             }
             if failed {Text("Couldn’t save this choice. Try again.").font(.callout).foregroundStyle(.red)}
         }
@@ -161,15 +208,31 @@ struct SpeechKeyUse:Equatable {
         .padding(14)
         .background(colors.panel.opacity(scheme == .dark ? 0.48 : 0.72),in:RoundedRectangle(cornerRadius:16))
         .overlay(RoundedRectangle(cornerRadius:16).strokeBorder(colors.rule))
-        .frame(maxWidth:520,alignment:.leading)
+        .frame(maxWidth:.infinity,alignment:.leading)
+        .onAppear { installation.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
+            installation.refresh()
+        }
         .confirmationDialog(requested=="Realtime API" ? "Send reply text to OpenAI?" :
             requested=="GPT Live" ? "Stream speech to OpenAI?" : "Send recordings to OpenAI?",
             isPresented:Binding(get:{requested != nil},set:{if !$0 {requested=nil}}),
             titleVisibility:.visible,presenting:requested) { option in
             Button("Use paid API") {
-                guard hosted,option=="Realtime API" || idle,
+                guard hosted,idle || (option=="Realtime API" && spoken),
                       option != "OpenAI" || session.allowsHostedRequests else {return}
-                save(option=="Realtime API" ? "speechReply":"speechInput",option)
+                if option == "Realtime API" {
+                    save("speechReply",option)
+                    if !failed {save("spokenStatus","1")}
+                } else {
+                    save("speechInput",option)
+                }
+            }
+            if option == "Realtime API" && !spoken {
+                Button("Use system voice") {
+                    guard idle else {return}
+                    save("speechReply","On this Mac")
+                    if !failed {save("spokenStatus","1")}
+                }
             }
             Button("Cancel",role:.cancel) {}
         } message:{option in
@@ -180,6 +243,63 @@ struct SpeechKeyUse:Equatable {
         }
         .onChange(of:store.profile) {_,_ in requested=nil}
         .onChange(of:hosted) {_,enabled in if !enabled {requested=nil;session.stopVoiceReply()} }
+    }
+    private var canUnlock:Bool {
+        idle && session.mayChangeDestination && session.hub?.owner == store.profile &&
+            session.hub?.running == 0 && session.hub?.profiles.localOnly == true
+    }
+
+    @ViewBuilder private var replyChoices: some View {
+        let options=RealtimeReplyOptions(store)
+        Picker(selection:Binding(get:{options.model},set:{save("replyModel",$0.rawValue)})) {
+            Text("GPT Realtime 2.1 mini").tag(RealtimeReplyModel.mini)
+            Text("GPT Realtime 2.1").tag(RealtimeReplyModel.standard)
+        } label:{ label("Reply model","waveform.circle") }.accessibilityIdentifier("setup.replyModel")
+        Picker(selection:Binding(get:{options.voice},set:{save("replyVoice",$0.rawValue)})) {
+            ForEach(RealtimeVoice.allCases,id:\.rawValue) { Text($0.rawValue.capitalized).tag($0) }
+        } label:{ label("Voice","person.wave.2") }.accessibilityIdentifier("setup.replyVoice")
+    }
+
+    private var localInstallation: some View {
+        VStack(alignment:.leading,spacing:8) {
+            Label("NVIDIA Parakeet v3",systemImage:"waveform")
+                .font(.system(.body,design:.rounded,weight:.semibold))
+            hint("Recommended for local speech. The model is about 670 MB, plus its runtime. You can use Apple Speech without it.")
+            if let message=installation.message {
+                HStack {
+                    if installation.isBusy {ProgressView().controlSize(.small)}
+                    hint(message)
+                }.accessibilityIdentifier("setup.installStatus")
+            }
+            HStack(spacing:12) {
+                if installation.isBusy {
+                    Button("Cancel download") {installation.cancel()}
+                } else {
+                    Button("Download Parakeet") {
+                        guard idle else {return}
+                        SpeechStandby.shared.discard()
+                        installation.install()
+                    }.buttonStyle(SoftButton(primary:true)).disabled(!idle || !installation.available)
+                        .accessibilityIdentifier("setup.downloadSpeech")
+                    Button("Check again") {installation.refresh()}.buttonStyle(.link)
+                }
+            }
+            DisclosureGroup("Python 3.12 and uv required",isExpanded:$showPrerequisites) {
+                VStack(alignment:.leading,spacing:6) {
+                    hint("Install the tools first, then retry. Downloads come from the Python package index and Hugging Face.")
+                    HStack {
+                        Link("Get Python 3.12",destination:URL(string:"https://www.python.org/downloads/macos/")!)
+                        Link("Install uv",destination:URL(string:"https://docs.astral.sh/uv/getting-started/installation/")!)
+                    }
+                    if InstallLocations.packaged {
+                        hint("Or use Terminal with the included installer")
+                        Text(LocalVoiceSelection.setupCommand(bundle:Bundle.main.bundleURL))
+                            .font(.system(.caption,design:.monospaced)).textSelection(.enabled)
+                    }
+                }.padding(.top,4)
+            }.font(.callout)
+        }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
+            .background(colors.accent.opacity(0.08),in:RoundedRectangle(cornerRadius:12))
     }
     private func save(_ key:String,_ value:String) {
         failed = !store.set(key,value)

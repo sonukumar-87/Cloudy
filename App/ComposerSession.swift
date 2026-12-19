@@ -259,6 +259,7 @@ import Observation
         if let hub {contextProfile=hub.route.context}
     }
     var permissions: () -> Void = {}
+    var showVoiceCheck: () -> Void = {}
     var fixPermission: (Capability) -> Void = {_ in}
     var microphoneAccess: () -> Void = {}
     let access = PermissionCoordinator()
@@ -548,6 +549,7 @@ import Observation
     // Capturing or cancelling a turn must not start the speech service. Keep
     // the actual playback instance so a stop also revokes a queued utterance.
     @ObservationIgnored private var playbackSpeaker:AVSpeechSynthesizer?
+    @ObservationIgnored var playSystemReply: ((String) -> Void)?
     private var speaker:AVSpeechSynthesizer {
         if let playbackSpeaker {return playbackSpeaker}
         let speaker=AVSpeechSynthesizer()
@@ -917,9 +919,15 @@ import Observation
             if store.enabled("spokenStatus") {
                 // VoiceSession releases the live preview as the final
                 // callback returns. Respect a new utterance or profile.
-                let epoch=generation,profile=store.profile
-                Task { @MainActor [weak self] in
-                    guard let self,epoch==generation,profile==store.profile,autoAsk,canRecord() else {return}
+                if autoAsk {
+                    let epoch=generation,profile=store.profile
+                    Task { @MainActor [weak self] in
+                        guard let self,epoch==generation,profile==store.profile,autoAsk,canRecord() else {return}
+                        speakVoiceReply(reply,store:store)
+                    }
+                } else {
+                    // The held mic has already been detached for this turn.
+                    // A new key-down will interrupt playback as usual.
                     speakVoiceReply(reply,store:store)
                 }
             }
@@ -3539,13 +3547,16 @@ import Observation
         guard route != .silent else {return}
         stopVoiceReply()
         if route == .mac {
+            if let playSystemReply {playSystemReply(line);return}
             speaker.speak(AVSpeechUtterance(string:line))
             return
         }
-        hostedReplies.play(line,profile:profile,allowed:{ [weak self] in
+        let options=RealtimeReplyOptions(store)
+        hostedReplies.play(line,profile:profile,options:options,allowed:{ [weak self] in
             guard let self else {return false}
             return generation==turn && canSpeakVoiceReply && canRecord() &&
-                usesReplyAPI(store) && store.profile==profile && store.enabled("spokenStatus")
+                usesReplyAPI(store) && store.profile==profile && store.enabled("spokenStatus") &&
+                RealtimeReplyOptions(store) == options
         },fallback:{ [weak self] reason in
             guard let self else {return}
             let utterance=AVSpeechUtterance(string:line)
@@ -3662,6 +3673,11 @@ import Observation
                 return
             }
             if !clip {
+                if !liveAPI, LocalSpeechEngine.current(LiveSpeechLocale.preferred()) == .parakeet,
+                   !LocalSpeechEngine.installed {
+                    voiceFailure("Open Settings → Voice to install Parakeet or choose Apple Speech.")
+                    return
+                }
                 for item in [Capability.microphone,.accessibility,.screen,.monitoring,.posting] where access.inspect(item) != .authorized {
                     voiceFailure("Allow "+item.title+" to use the voice assistant.",permission:item)
                     return

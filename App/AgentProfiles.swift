@@ -142,14 +142,15 @@ final class AgentProfiles {
 
     private func commitSelection(_ id: UUID?, localOnly enabled: Bool) -> Bool {
         guard localOnly != enabled || selectedID != id else { return true }
-        if localOnly && !enabled {
-            // Clear both legacy and current paid routes while the local gate
-            // is still closed. Only a new choice in Voice can re-enable them.
+        if !enabled && (localOnly || selectedID == AgentProfile.codex.id) {
+            // Clear inactive speech choices before opening their gate. Local only
+            // blocks all paid speech. Codex blocks only clips and legacy replies.
             guard let settings = speechSettings else { return false }
             settings.reload()
-            guard settings.profile == owner,
-                  settings.set("speechInput", "On this Mac"),
-                  settings.set("speechReply", "On this Mac") else { return false }
+            guard settings.profile == owner else { return false }
+            for key in ["speechInput", "speechReply"] where localOnly || settings.value(key) == "OpenAI" {
+                guard settings.set(key, "On this Mac") else { return false }
+            }
         }
         selectedID = id
         localOnly = enabled
@@ -158,8 +159,9 @@ final class AgentProfiles {
     }
 
     private func selectOnDevice() {
-        if selected?.runsLocally == true && selected?.vision == true {return}
-        selectedID=localHelpers.first(where:\.vision)?.id
+        if let selected, selected.runsLocally && selected.vision { return }
+        // Prefer built-in Qwen over a custom server that merely came first on reload.
+        selectedID = includesLocalModel ? AgentProfile.onDevice.id : localHelpers.first(where: \.vision)?.id
     }
 
     // Another settings window may have removed a profile since this view opened.
@@ -181,19 +183,22 @@ final class AgentProfiles {
             return valid
         }
         entries.append(contentsOf:installed)
-        localOnly=snapshot.localOnly ?? includesLocalModel
         selectedID = entries.first { $0.id == snapshot.selectedID }?.id
-        // A missing selection must not turn a saved pairing into consent
-        // for the default OpenAI provider. Older snapshots have no opt-in.
-        smartRouting = snapshot.smartRouting == true && includesLocalModel && selectedID == snapshot.selectedID
+        // Hosted access with no saved ID is an explicit OpenAI choice. A saved
+        // ID that no longer resolves must never turn into that choice.
+        let missingSelection = snapshot.selectedID != nil && selectedID == nil
+        localOnly = missingSelection || (snapshot.localOnly ?? includesLocalModel)
+        smartRouting = snapshot.smartRouting == true && includesLocalModel && !missingSelection
         if localOnly {selectOnDevice()}
         localHelperID = localHelpers.first { $0.id == snapshot.localHelperID }?.id
     }
 
     private func persist() {
         if localOnly {selectOnDevice()}
+        // Even without built-ins, keep a recovered lock across subsequent saves.
+        // An unmanaged store's default false still carries no hosted opt-in.
         let snapshot = Snapshot(entries: entries.filter{!AgentProfile.reservedIDs.contains($0.id)}, selectedID: selectedID,
-                                localHelperID: localHelperID,localOnly:includesLocalModel ? localOnly:nil,
+                                localHelperID: localHelperID, localOnly: (includesLocalModel || localOnly) ? localOnly : nil,
                                 smartRouting: includesLocalModel ? smartRouting : nil)
         if let data = try? JSONEncoder().encode(snapshot) {
             lastRead = data

@@ -36,6 +36,30 @@ extension LocalModelServer {
     }
 }
 
+/// Show the transfer size before downloading. The planning model works
+/// independently of the optional chess engine.
+struct LocalDownloadButtons: View {
+    let runtime: LocalModelServer
+    let download: LocalModelInstallation.Download
+    let start: (LocalModelInstallation.Download) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if download == .both {
+                Text("Qwen plans tasks on this Mac. Add Stockfish if you play chess.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if download == .stockfish {
+                Text("Stockfish is optional and only used for chess.").font(.callout).foregroundStyle(.secondary)
+            }
+            ForEach(download.choices, id: \.self) { choice in
+                Button(runtime.installTitle(for: choice)) { start(choice) }
+                    .buttonStyle(SoftButton(primary: choice == .qwen))
+                    .accessibilityIdentifier("setup.download." + String(describing: choice))
+            }
+        }
+    }
+}
+
 /// Shared by Welcome and Agents. The parent supplies the card surface and scrolling.
 @MainActor
 struct SetupProviderView: View {
@@ -147,10 +171,10 @@ struct SetupProviderView: View {
                          : "Local only is off. Hosted providers are allowed.")
                     if expanded != .local, let runtime = profiles.selected?.runtime {
                         if let notice = runtime.installationNotice { hint(notice) }
-                        if runtime.offersQwenRepair {
+                        if expanded == nil, profiles.localOnly, let download = runtime.download {
+                            downloads(runtime, download)
+                        } else if runtime.offersQwenRepair {
                             hint("Open Fully local to verify and repair Qwen.")
-                        } else if runtime.download == .stockfish {
-                            hint("Open Fully local to download Stockfish for chess.")
                         }
                     }
                     if let current = profiles.selected, current.runsLocally && !current.managedQwen {
@@ -158,7 +182,9 @@ struct SetupProviderView: View {
                     }
                 }
             }
-            accountStatus
+            if expanded == .codex || (expanded == nil && selection == .codex) {
+                accountStatus
+            }
             if hub != nil && !canChange && profiles?.selected != .codex {hint("Finish active tasks and stop listening to change models.")}
             if let section=expanded {
                 VStack(alignment:.leading,spacing:9) {
@@ -253,6 +279,13 @@ struct SetupProviderView: View {
         .accessibilityIdentifier("setup."+section.rawValue)
     }
 
+    private func downloads(_ runtime: LocalModelServer, _ next: LocalModelInstallation.Download) -> some View {
+        LocalDownloadButtons(runtime: runtime, download: next) { requested in
+            guard canChange else { return }
+            runtime.install(requested, session: session)
+        }.disabled(!canChange)
+    }
+
     @ViewBuilder private var localSetup: some View {
         if localModels.isEmpty {
             hint("Add a local model that accepts images to use it on the main bar.")
@@ -273,10 +306,7 @@ struct SetupProviderView: View {
             if let runtime = model.runtime {
                 if let notice = runtime.installationNotice { hint(notice) }
                 if let download = runtime.download {
-                    Button(runtime.installTitle(for: download)) {
-                        guard canChange else { return }
-                        runtime.install(download, session: session)
-                    }.buttonStyle(SoftButton())
+                    downloads(runtime, download)
                 } else if !runtime.installed && !runtime.installing {
                     hint(InstallLocations.packaged ? "The model installer is unavailable. Check your Cloudy installation or add another local model." : "Run tools/setup-local-models --download in the Cloudy project or add your own local model.")
                 }
@@ -286,6 +316,10 @@ struct SetupProviderView: View {
             }
         }
         Button("Add a local model…") { edit(nil) }.buttonStyle(SoftButton())
+        HStack(spacing: 16) {
+            Link("Get Ollama", destination: URL(string: "https://ollama.com/download/mac")!)
+            Link("Get LM Studio", destination: URL(string: "https://lmstudio.ai/download")!)
+        }.font(.callout)
     }
 
     @ViewBuilder private var codexSetup: some View {
@@ -300,6 +334,7 @@ struct SetupProviderView: View {
         } else if loginStatus != nil {
             hint("Install the Codex CLI if needed. Run this in Terminal and sign in with ChatGPT.")
             Text("codex login").font(.body.monospaced()).textSelection(.enabled)
+            Link("Get Codex CLI", destination: URL(string: "https://developers.openai.com/codex/cli/")!)
         }
     }
 

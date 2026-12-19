@@ -226,10 +226,10 @@ import AssistantCore
             } else if let runtime=hub.profiles.selected?.runtime {
                 if let notice = runtime.installationNotice { hint(notice) }
                 if let download = runtime.download {
-                    Button(runtime.installTitle(for: download)) {
+                    LocalDownloadButtons(runtime: runtime, download: download) { requested in
                         guard canManageModels, hub.profiles.selected?.runtime === runtime else { return }
-                        runtime.install(download, session: session)
-                    }.buttonStyle(SoftButton(primary:true))
+                        runtime.install(requested, session: session)
+                    }
                 } else if runtime.status=="Setup needed" {
                     hint(InstallLocations.packaged ? "The model installer is unavailable. Check your Cloudy installation or add another local model." : "Run tools/setup-local-models --download in the Cloudy project or add a local vision model below.")
                 } else {

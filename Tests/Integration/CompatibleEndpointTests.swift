@@ -179,7 +179,7 @@ struct CompatibleEndpointTests {
         let ids = try await Mock.run(.catalog(body)) { try await endpoint.models(key: nil, requiresImages: true) }
         #expect(ids.isEmpty)
         for key in [nil, ""] {
-            await Mock.run(.stream(delta + done)) {
+            _ = await Mock.run(.stream(delta + done)) {
                 await #expect(throws: Failure.access) {
                     try await endpoint.stream(key: key, model: "vendor/manual", instructions: "", input: "Hi", images: []) { _ in }
                 }

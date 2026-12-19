@@ -126,16 +126,17 @@ Pick a window in **Settings → Agents → Background**. For voice control, choo
 
 ## Choose a model
 
-In **Welcome → Model**, check the **Main bar** line to see which model is active.
+In **Welcome → Model**, check **Main bar** to see which planner will handle requests. Pick the microphone and voice separately under **Voice**. Reopen the tour from **Cloudy → Welcome and practice**.
 
 <p align="center">
-  <a href="Website/assets/cloudy-settings.webp"><img src="Website/assets/cloudy-settings.webp" width="444" alt="Cloudy settings showing ChatGPT plan, OpenAI API key, Other providers and Fully local, with Fully local selected"></a>
-  <br><sub>Model picker in Settings. Some labels differ in Preview 3.</sub>
+  <a href="Website/assets/model-setup.png"><img src="Website/assets/model-setup.png" width="48%" alt="Cloudy model setup with separate downloads for Qwen alone or Qwen with the optional chess engine"></a>
+  <a href="Website/assets/voice-setup.png"><img src="Website/assets/voice-setup.png" width="48%" alt="Cloudy voice setup showing local Parakeet, microphone selection and spoken replies"></a>
+  <br><sub>Mac development build. Preview 3 has the earlier setup screens.</sub>
 </p>
 
 | Option | How to start |
 | --- | --- |
-| **Fully local** | [Download Qwen and Stockfish][local] (1.05 GB). Qwen3.5 0.8B handles requests. Stockfish plays chess. No subscription or key needed. |
+| **Fully local** | Download **Qwen only** (967 MB) or [Qwen and Stockfish][local] (1.05 GB) for chess. Preview 3 offers the combined download. No subscription or key needed. |
 | **ChatGPT plan** | Sign in to the [Codex CLI](https://developers.openai.com/codex/cli/) with ChatGPT. Click **Check again**, choose **ChatGPT plan** and look for **Codex in use**. Plan limits apply. |
 | **Existing local server** | Start Ollama, LM Studio or llama.cpp. Choose **Fully local → Add a local model…**. Use **Fetch models** and [check image support](Website/assets/add-model.png). |
 | **API key** | Choose **OpenAI API key → Use for main bar** or **Other providers → Add model…**. Check the [provider][providers] before entering a key. Charges can apply. |
@@ -144,9 +145,16 @@ In **Welcome → Model**, check the **Main bar** line to see which model is acti
 
 ### Live voice and replies
 
-In **Settings → Voice**, set **Listen with** to **Automatic**. Cloudy uses [Parakeet v3][speech] for English if installed, and Apple Speech otherwise. For spoken answers, enable **Speak brief replies** and choose **System voice**.
+In the Mac development build, open **Welcome → Voice** or **Settings → Voice**. Leave listening off if you prefer typing.
 
-**Voice options marked API cost extra**, even with a ChatGPT plan. They require separate consent and an OpenAI API key. Check both **Listen with** and **Reply voice** when switching models.
+| What you want | Choose |
+| --- | --- |
+| Local speech input | **Download Parakeet** for NVIDIA Parakeet v3, our recommended local recognizer. Allow about 670 MB for the model plus its runtime. Expand **Python 3.12 and uv required** for installation links. With **Automatic**, English uses Parakeet when installed and Apple Speech otherwise. [Manual setup][speech] |
+| Check the mic | Pick a microphone and use **Check this microphone** before giving Cloudy control. Automatic prefers the built-in input. If you choose a specific device, reconnect it or change the selection if it disappears. |
+| Read short replies aloud | Stop listening, enable **Speak brief replies** and choose **System voice**. For a hosted voice, select **GPT Realtime · API**, a reply model and a voice. |
+| Stream speech to OpenAI | Turn off **Local only**, choose **GPT Live** under **Listen with** and confirm the paid option. To send a clip only when you finish recording, use the recorded option instead. |
+
+**API speech costs extra**, including with a ChatGPT plan. Both input and replies need your explicit choice and an OpenAI API key. **Test** checks whether the selected models are listed for that key. It sends no speech and does not confirm that a live session will work.
 
 ## What leaves your Mac
 

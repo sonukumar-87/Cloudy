@@ -511,6 +511,21 @@ import AssistantControl
 }
 
 @MainActor struct VoiceContinuityTests {
+    @Test func namedMicrophonesCannotFallBackEvenAtInitialLiveStart() throws {
+        try VoiceRecorder.requireRoute(preferred:"",actual:"built-in",reconnecting:false)
+        for reconnecting in [false,true] {
+            try VoiceRecorder.requireRoute(preferred:"headset",actual:"headset",reconnecting:reconnecting)
+            for actual in ["built-in", "", nil] {
+                #expect(throws:VoiceRecorder.DeviceError.unavailable) {
+                    try VoiceRecorder.requireRoute(preferred:"headset",actual:actual,reconnecting:reconnecting)
+                }
+            }
+        }
+        #expect(throws:VoiceRecorder.DeviceError.unavailable) {
+            try VoiceRecorder.requireRoute(preferred:"",actual:"",reconnecting:true)
+        }
+    }
+
     /// PCM level fixtures only. The sink records exactly what the decoder
     /// would have received by the time a pause was requested.
     @MainActor private final class PacketFixture {

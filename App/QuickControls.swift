@@ -124,8 +124,29 @@ struct QuickDrafts {
         if session.autoAsk {return session.recognitionTitle}
         if session.usesLiveAPI(store) {return "GPT Live · OpenAI API"}
         if session.usesHostedVoice(store) {return "OpenAI · audio clip"}
-        return LocalSpeechEngine.current(LiveSpeechLocale.preferred()) == .parakeet ?
-            "Parakeet · On this Mac":"Apple Speech · On this Mac"
+        let installed=SpeechInstallation.shared.installed
+        let chosen=UserDefaults.standard.string(forKey:LocalSpeechEngine.key) ?? ""
+        return Self.localSpeechName(chosen,locale:LiveSpeechLocale.preferred(),installed:installed)
+    }
+    static func localSpeechName(_ chosen:String,locale:Locale,installed:Bool)->String {
+        guard LocalSpeechEngine.resolved(chosen,locale:locale,installed:installed) == .parakeet else {
+            return "Apple Speech · On this Mac"
+        }
+        return installed ? "Parakeet · On this Mac" : "Parakeet missing · Open Voice"
+    }
+    var status:String {
+        if session.checkingMicrophone {return "Voice check"}
+        if session.preparingVoice {return "Starting mic"}
+        if session.autoAsk,session.listeningStatus.hasPrefix("No mic signal") {return "No mic signal"}
+        if session.followUpMic != nil {return "Follow-up"}
+        if dictating {return "Dictating"}
+        if session.pausedRequest != nil {return "Paused"}
+        if session.agentActive {return "Working"}
+        if session.autoAsk {return session.listeningStatus}
+        if session.recordingHostedRequest {return "Recording"}
+        if session.busy {return "Busy"}
+        let n=hub?.running ?? 0
+        return n>0 ? "\(n) active":"Ready"
     }
     var disclosure:String {
         guard let hub else {return "Planner unavailable"}
@@ -186,19 +207,7 @@ struct QuickDrafts {
     private var canSend:Bool {
         controls.canType && controls.readyTarget && !session.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
     }
-    private var status:String {
-        if session.checkingMicrophone {return "Voice check"}
-        if session.preparingVoice {return "Starting mic"}
-        if session.followUpMic != nil {return "Follow-up"}
-        if controls.dictating {return "Dictating"}
-        if session.pausedRequest != nil {return "Paused"}
-        if session.agentActive {return "Working"}
-        if session.autoAsk {return "Listening"}
-        if session.recordingHostedRequest {return "Recording"}
-        if session.busy {return "Busy"}
-        let n=controls.hub?.running ?? 0
-        return n>0 ? "\(n) active":"Ready"
-    }
+    private var status:String {controls.status}
     var body:some View {
         VStack(spacing:0) {
             header.padding(.horizontal,16).padding(.vertical,12)
@@ -228,7 +237,7 @@ struct QuickDrafts {
         .onChange(of:controls.canType) { _,ok in if !ok {savedOpen=false;shelfHint=nil} }
         .onChange(of:controls.canPick) { _,ok in if !ok {picking=false} }
         .onChange(of:mode) { _,_ in picking=false;problem=false }
-        .onAppear {typing=controls.canType}
+        .onAppear {typing=controls.canType;SpeechInstallation.shared.refresh()}
     }
     private var header:some View {
         HStack(spacing:8) {
@@ -238,7 +247,7 @@ struct QuickDrafts {
                 HStack(spacing:6) {
                     Text("Cloudy").font(.system(size:18,weight:.semibold,design:.rounded))
                     Circle().fill(controls.voiceOn ? Color.orange:tint).frame(width:5,height:5)
-                    Text(status).font(.caption.weight(.medium)).contentTransition(.opacity)
+                    Text(status).font(.caption.weight(.medium)).lineLimit(1).contentTransition(.opacity)
                 }
                 Text(controls.speechName).foregroundStyle(.secondary).font(.caption).lineLimit(1).minimumScaleFactor(0.85)
             }

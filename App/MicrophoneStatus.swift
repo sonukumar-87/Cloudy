@@ -182,8 +182,10 @@ struct MicChooser:View {
     @State private var routes:[MicrophoneRoute] = []
     var compactTitle:String?
     private var title: String {
-        compactTitle ?? routes.first(where: { $0.uid == choice })?.title ??
-            routes.first(where: { $0.builtIn })?.title ?? "Automatic"
+        if !choice.isEmpty {
+            return routes.first(where: { $0.uid == choice })?.title ?? "Microphone unavailable"
+        }
+        return compactTitle ?? routes.first(where: { $0.builtIn })?.title ?? "Automatic"
     }
     var body:some View {
         Menu {

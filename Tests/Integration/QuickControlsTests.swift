@@ -17,6 +17,27 @@ import AssistantCore
         func remove(_ id: AgentCredentialID) throws { throw CredentialIssue.unavailable }
     }
 
+    @Test func localInputDescriptionDistinguishesMissingAndAutomatic() {
+        let locale=Locale(identifier:"en-IN")
+        #expect(QuickDestination.localSpeechName("parakeet",locale:locale,installed:false).contains("missing"))
+        #expect(QuickDestination.localSpeechName("automatic",locale:locale,installed:false).contains("Apple Speech"))
+        #expect(QuickDestination.localSpeechName("automatic",locale:locale,installed:true).contains("Parakeet"))
+        #expect(QuickDestination.localSpeechName("apple",locale:locale,installed:true).contains("Apple Speech"))
+    }
+
+    @Test func menuReflectsLossAndRecoveryOfMicrophoneFrames() throws {
+        let (controls,_)=try disclosureFixture()
+        let input=VoiceSession()
+        controls.session.bindLiveVoice(input,store:controls.store,checkAccess:{_ in nil})
+        defer { controls.session.unbindLiveVoice(); controls.hub?.shutdown() }
+        input.onDisplay("No mic signal","",false)
+        #expect(controls.status == "No mic signal")
+        input.onDisplay("Listening","",false)
+        #expect(controls.status == "Listening")
+        input.onDisplay("Transcribing","",false)
+        #expect(controls.status == "Transcribing")
+    }
+
     private func disclosureFixture() throws -> (QuickDestination, AgentProfiles) {
         let defaults = PlannerMemoryDefaults()
         let store = SettingsStore(defaults: defaults)
