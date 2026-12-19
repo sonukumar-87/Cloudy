@@ -214,28 +214,55 @@ final class VoiceSample: @unchecked Sendable {
     private var volume: Double = 0
     private let rate: UInt32
     private let processed:Bool
+    private var selectedChannel:Int?
     init(rate: UInt32,processed:Bool = false) { self.rate = rate;self.processed = processed }
     var level: Double { lock.withLock { volume } }
+    fileprivate static func supports(_ format:AVAudioFormat)->Bool {
+        let hz=format.sampleRate
+        return (8000...192000).contains(hz) && hz.rounded()==hz && format.channelCount>0 &&
+            format.commonFormat == .pcmFormatFloat32 && !format.isInterleaved
+    }
     func append(_ buffer: AVAudioPCMBuffer) {
-        guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { return }
-        // A multi-input audio interface can have a silent first channel.
-        var input = channels[0]
-        var best:Float = -1
-        if !processed && buffer.format.channelCount > 1 {
-            for ch in 0..<min(8,Int(buffer.format.channelCount)) {
-                var peak:Float = 0
-                for i in stride(from:0,to:Int(buffer.frameLength),by:4) {
-                    peak = max(peak,abs(channels[ch][i]))
-                }
-                if peak > best { best = peak; input = channels[ch] }
+        // A route change can invalidate the tap after installation. Rejected
+        // callbacks must not wake startup or keep the packet watchdog alive.
+        let format=buffer.format, frames=Int(buffer.frameLength)
+        guard frames>0,format.sampleRate==Double(rate),Self.supports(format),
+              buffer.stride==1,let channels=buffer.floatChannelData else {return}
+        let count=Int(format.channelCount)
+        appendFrames(frames) {
+            guard !processed,count>1 else {
+                selectedChannel=nil
+                return UnsafePointer(channels[0])
             }
+            // Compare whole-buffer energy across all discrete inputs. Keep
+            // the current channel until another has over twice its power.
+            var best=0
+            var strongest:Float=0, current:Float=0
+            for ch in 0..<count {
+                let data=channels[ch]
+                var energy:Float=0
+                for i in 0..<frames {
+                    let value=data[i]
+                    if value.isFinite {energy += min(1,value*value)}
+                }
+                if ch==selectedChannel {current=energy}
+                if energy>strongest {strongest=energy;best=ch}
+            }
+            if let selectedChannel,selectedChannel<count,strongest<=2*current {
+                return UnsafePointer(channels[selectedChannel])
+            }
+            selectedChannel = strongest>0 ? best : nil
+            return UnsafePointer(channels[best])
         }
-        appendMono(input,frames:Int(buffer.frameLength))
     }
     func appendMono(_ input:UnsafePointer<Float>,frames:Int) {
+        appendFrames(frames) {input}
+    }
+    private func appendFrames(_ frames:Int,source:()->UnsafePointer<Float>) {
         guard frames>0 else {return}
         let ready = lock.withLock {
             guard !ended else { return false }
+            let input=source()
             let n = min(frames, max(0, Int(rate) * (rolling ? 3 : 45) - pcm.count))
             if rolling && n < frames { overrun = true }
             #if CLOUDY_RUST_AUDIO
@@ -490,8 +517,12 @@ final class VoiceRecorder: @unchecked Sendable {
         try Task.checkCancellation()
         let worker = hardware.run {
             if live {MicTrace.shared.event("input_dequeued")}
-            let target = live ? MicrophoneRoute.preferred(preferred) : MicrophoneRoute(MicrophoneRoute.defaultID)
-            if reconnecting && target.uid != preferred {throw ComposerFailure.paused}
+            let target = MicrophoneRoute.preferred(preferred)
+            // Automatic may pick a built-in device. An explicitly selected
+            // clip source must never silently fall back to a different mic.
+            if (reconnecting || (!live && !preferred.isEmpty)) && target.uid != preferred {
+                throw ComposerFailure.paused
+            }
             if live {MicTrace.shared.event("input_selected")}
             let route = live ? VoiceRouteKey.current(target) : nil
             let parked=live ? stopped.take(reconnecting ? nil:route) : nil
@@ -593,43 +624,51 @@ final class VoiceRecorder: @unchecked Sendable {
                 MicTrace.shared.event("echo_fallback",(error as NSError).code)
                 abortStart()
                 engine = AVAudioEngine()
-                try choose(target)
             }
         }
+        // Both the unprocessed fallback and recorded clips use this graph.
+        try choose(target)
         try beginCapture(live:live,target:target)
     }
     private func beginCapture(live:Bool,target:MicrophoneRoute) throws {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate >= 8000, format.sampleRate <= 192000, format.channelCount > 0,
-              format.commonFormat == .pcmFormatFloat32, !format.isInterleaved else { throw ComposerFailure.paused }
+        guard VoiceSample.supports(format) else {throw ComposerFailure.paused}
         try Task.checkCancellation()
         let clip = VoiceSample(rate: UInt32(format.sampleRate),processed:input.isVoiceProcessingEnabled)
         // Let the engine pick its current native format. Pinning a stale
         // format across a route change raises an Objective-C exception.
         input.installTap(onBus:0,bufferSize:1024,format:nil,block:Self.receiver(clip))
         let actual=input.outputFormat(forBus:0)
-        guard actual.sampleRate==format.sampleRate,actual.channelCount>0,
-              actual.commonFormat == .pcmFormatFloat32,!actual.isInterleaved else {
+        guard actual.sampleRate==format.sampleRate,VoiceSample.supports(actual) else {
             input.removeTap(onBus:0)
             throw ComposerFailure.paused
         }
         sample = clip
         if live {MicTrace.shared.event("input_starting")}
         do {try engine.start()} catch {abortStart();throw error}
+        let route:MicrophoneRoute
         if live {
-            let route = MicrophoneRoute.active(input,requested:target)
+            route = MicrophoneRoute.active(input,requested:target)
             if route.id != target.id && target.id != MicrophoneRoute.defaultID {
                 abortStart()
                 throw ComposerFailure.paused
             }
-            inputTitle = route.title
-            selectedDevice = route.uid
             let echo = input.isVoiceProcessingEnabled && !input.isVoiceProcessingBypassed
             echoEnabled = echo
             MicTrace.shared.route(route.id,category:route.type,hz:Int(format.sampleRate),channels:Int(format.channelCount),
                                   echo:echo,muted:echo && input.isVoiceProcessingInputMuted)
+        } else {
+            // No voice-processing aggregate for a clip. Verify the actual
+            // audio unit after start, including a possible device ID reuse.
+            route = MicrophoneRoute(input.auAudioUnit.deviceID)
+            guard route.id==target.id,route.uid==target.uid else {
+                abortStart()
+                throw ComposerFailure.paused
+            }
         }
+        inputTitle = route.title
+        selectedDevice = route.uid
     }
     private nonisolated static func receiver(_ sample: VoiceSample) -> AVAudioNodeTapBlock {
         { buffer, _ in sample.append(buffer) }

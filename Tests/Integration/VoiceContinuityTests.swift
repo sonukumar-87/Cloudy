@@ -4,6 +4,7 @@ import Foundation
 import CoreMedia
 import os
 import AVFoundation
+import AudioToolbox
 import AssistantControl
 @testable import AssistantCore
 @testable import DesktopAssistant
@@ -1249,6 +1250,61 @@ import AssistantControl
         stopped.finishInput()
         let ready=await opening.value
         #expect(!ready)
+    }
+
+    @Test(arguments:[3,9])
+    func discreteMicFollowsClearChangesButKeepsNearTies(_ count:Int) throws {
+        let layout=try #require(AVAudioChannelLayout(layoutTag:kAudioChannelLayoutTag_DiscreteInOrder | UInt32(count)))
+        let format=AVAudioFormat(standardFormatWithSampleRate:48000,channelLayout:layout)
+        let block=try #require(AVAudioPCMBuffer(pcmFormat:format,frameCapacity:480))
+        block.frameLength=480
+        let channels=try #require(block.floatChannelData)
+        for ch in 0..<count {channels[ch].update(repeating:0,count:480)}
+        let sample=VoiceSample(rate:48000)
+        func check(_ first:Float,_ last:Float,expected:Float) throws {
+            channels[0].update(repeating:first,count:480)
+            channels[count-1].update(repeating:last,count:480)
+            sample.append(block)
+            let packet=try #require(sample.nextBlock())
+            #expect(packet.1==48000)
+            #expect(packet.0==level(480,Int16(expected*32767)))
+        }
+        try check(0,-0.25,expected:-0.25)
+        // Voice processing owns channel zero, even if another input is louder.
+        let processed=VoiceSample(rate:48000,processed:true)
+        processed.append(block)
+        #expect(processed.nextBlock()?.0==level(480,0))
+        try check(0.26,-0.25,expected:-0.25)
+        try check(0.25,-0.26,expected:-0.26)
+        try check(0.5,-0.25,expected:0.5)
+        try check(0.25,-0.26,expected:0.25)
+        try check(0,-0.25,expected:-0.25)
+    }
+
+    @Test(arguments:[44100,48000])
+    func invalidTapBuffersCannotSignalReadinessOrPolluteValidPCM(_ rate:Int) async throws {
+        func block(_ hz:Int,_ type:AVAudioCommonFormat = .pcmFormatFloat32,
+                   interleaved:Bool=false) throws -> AVAudioPCMBuffer {
+            let format=try #require(AVAudioFormat(commonFormat:type,sampleRate:Double(hz),
+                channels:interleaved ? 2 : 1,interleaved:interleaved))
+            let buffer=try #require(AVAudioPCMBuffer(pcmFormat:format,frameCapacity:160))
+            buffer.frameLength=160
+            buffer.floatChannelData?[0].update(repeating:0.125,count:160*buffer.stride)
+            buffer.int16ChannelData?[0].update(repeating:4095,count:160)
+            return buffer
+        }
+        let sample=VoiceSample(rate:UInt32(rate))
+        let wrongClock=try block(rate==48000 ? 44100 : 48000)
+        let interleaved=try block(rate,interleaved:true)
+        let integer=try block(rate,.pcmFormatInt16)
+        for rejected in [wrongClock,interleaved,integer] {sample.append(rejected)}
+        let ready=await sample.waitForFrames(timeout:.zero)
+        #expect(!ready && sample.level==0 && sample.nextBlock()==nil)
+        sample.append(try block(rate))
+        sample.append(wrongClock)
+        let packet=try #require(sample.nextBlock())
+        #expect(packet.1==UInt32(rate) && packet.0==level(160,4095))
+        #expect(sample.nextBlock()==nil && !sample.lostAudio)
     }
 
     @Test @concurrent nonisolated func silentFirstChannelAndContinuousInput() async throws {

@@ -4,6 +4,8 @@
 
 ### On the Mac
 
+* Use the selected microphone for recorded clips too. Check the active device after starting, reject unexpected sample formats and keep the same unprocessed input channel when two channels have similar levels. Interfaces with more than eight channels can supply audio.
+
 * Wait for incoming audio before showing Listening. When a hands-free start gets no frames, retry the same input once if available. Report a stalled stream and clear stale meter levels. Push-to-talk preserves the beginning of a short phrase.
 
 * Open Quick Controls from the Cloudy menu bar icon. Type a request, start voice, preview the route locally or select Automatic, Background, Guide or Private. Right-click the icon for the classic commands.
