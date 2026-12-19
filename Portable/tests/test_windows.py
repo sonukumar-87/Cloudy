@@ -1,4 +1,4 @@
-"""Portable tests use fake Win32 exports. Only the opt-in child creates a window."""
+"""Portable mocks, a Windows-only ABI check and an opt-in disposable window."""
 
 import ctypes as C
 from contextlib import contextmanager
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -17,6 +18,14 @@ _path = Path(__file__).resolve().parents[1] / "cloudy_portable" / "windows.py"
 _spec = importlib.util.spec_from_file_location("_windows_backend", _path)
 w = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(w)
+
+# Use the real planner-free command path for the handoff tests. All native
+# exports and launchers below are fakes, even when this runs on Windows.
+sys.path.insert(0, str(_path.parents[1]))
+try:
+    from cloudy_portable.engine import Engine
+finally:
+    sys.path.pop(0)
 
 
 def fake_api():
@@ -84,6 +93,34 @@ def fake_api():
 
 
 class Platform(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows system DLLs")
+    def test_native_exports_and_current_worker_without_desktop_access(self):
+        # No session, foreground, process image, keyboard or window queries.
+        # Windows CI can catch missing exports even on a service runner.
+        api = w._Win32()
+        self.assertEqual(api.process(), os.getpid())
+        self.assertEqual(api.thread(), threading.get_native_id())
+        # Exercise the actual Windows calling convention and INPUT array stride.
+        # This callback is the only destination, never user32.SendInput.
+        batches = []
+
+        @C.WINFUNCTYPE(api.inject.restype, *api.inject.argtypes)
+        def sink(count, records, stride):
+            batches.append((stride, [(records[i].key.vk, records[i].key.scan,
+                                      records[i].key.flags) for i in range(count)]))
+            return count
+
+        desktop = w.Desktop()
+        desktop._api = fake_api()
+        desktop._api.inject = sink
+        desktop.shortcut("left", "notes")
+        desktop.type_text("\U0001F642", "notes")
+        self.assertEqual(batches, [
+            (C.sizeof(w._Input), [(0x25, 0, 1), (0x25, 0, 3)]),
+            (C.sizeof(w._Input), [(0, 0xD83D, 4), (0, 0xD83D, 6),
+                                  (0, 0xDE42, 4), (0, 0xDE42, 6)]),
+        ])
+
     def test_inert_construction_and_unsupported_platform(self):
         with patch.object(w, "_Win32") as factory, patch.object(w.sys, "platform", "other"):
             d = w.Desktop()
@@ -538,6 +575,132 @@ class Windows(unittest.TestCase):
             self.d.launch("terminal")
             activate.assert_called_once_with("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
 
+    def test_default_launch_does_not_send_repeated_commands_to_previous_browser(self):
+        previous = r"C:\Program Files\Mozilla Firefox\firefox.exe"
+        other_install = r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
+        self.a.image = previous
+        arrivals = iter((other_install, self.a.default))
+        sent = []
+
+        def wait(delay=0):
+            # The engine polls active() during launch. Simulate two unrelated
+            # windows before the requested browser actually becomes foreground.
+            if delay:
+                self.a.image = next(arrivals, self.a.default)
+            return False
+
+        def inject(n, group, stride):
+            sent.append((self.a.image, [e.key.vk for e in group if not e.key.flags & 2]))
+            return n
+
+        stop = Mock()
+        stop.wait.side_effect = wait
+        self.a.inject.side_effect = inject
+        with patch.object(w.subprocess, "Popen") as start, patch.object(w.os.path, "isfile", return_value=True):
+            result = Engine(self.d, settle=0).run(
+                "open browser then new tab then next tab then previous tab", stop)
+        self.assertEqual((result.outcome, result.actions, result.calls), ("sent", 4, 0))
+        start.assert_called_once()
+        self.assertEqual(sent, [(self.a.default, chord) for chord in
+                                ([17, ord("T")], [17, 9], [17, 16, 9])])
+
+    def test_terminal_launch_is_observable_but_never_an_input_target(self):
+        self.a.image = (r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1_x64__8wekyb3d8bbwe"
+                        r"\WindowsTerminal.exe")
+        self.assertEqual(self.d.active(), "")
+        self.a.family = "Microsoft.WindowsTerminal_8wekyb3d8bbwe"
+        self.assertEqual(self.d.active(), "terminal")
+        with patch.object(w, "_activate") as activate:
+            result = Engine(self.d, settle=0).run("open terminal")
+            activate.assert_called_once_with("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
+            self.assertEqual((result.outcome, result.actions), ("sent", 1))
+        for method, args in ((self.d.type_text, ("x",)), (self.d.shortcut, ("enter",)),
+                             (self.d.click, (0, 0)), (self.d.scroll, (1,)),
+                             (self.d.identity, ()), (self.d.bounds, ())):
+            with self.assertRaises(RuntimeError):
+                method(*args)
+        self.a.move.assert_not_called()
+        self.a.inject.assert_not_called()
+
+    def test_keyboard_rejects_disabled_focus_and_held_action_key(self):
+        self.a.enabled = lambda handle: handle != self.a.focus
+        with self.assertRaises(RuntimeError):
+            self.d.type_text("sample", "notes")
+        self.a.enabled = lambda handle: True
+        self.a.pressed = lambda vk: -32768 if vk == ord("S") else 0
+        with self.assertRaises(RuntimeError):
+            self.d.shortcut("save", "notes")
+        self.a.inject.assert_not_called()
+
+    def test_focus_switch_in_last_keyboard_check_stops_remaining_text(self):
+        def pressed(key):
+            if key == w._CTRL and self.a.inject.call_count:
+                self.a.focus += 1
+            return 0
+
+        self.a.pressed = pressed
+        with self.assertRaisesRegex(RuntimeError, "keyboard focus changed"):
+            self.d.type_text("ab", "notes")
+        self.a.inject.assert_called_once()
+        self.assertEqual(self.a.inject.call_args.args[1][0].key.scan, ord("a"))
+
+    def test_browser_handoff_pins_confirmed_window_until_first_input(self):
+        self.a.image = self.a.default
+        with patch.object(w.os.path, "isfile", return_value=True), patch.object(w.subprocess, "Popen"):
+            self.d.launch("browser")
+        self.a.focus = None
+        self.assertEqual(self.d.active(), "")
+        self.a.focus = 100
+        self.assertEqual(self.d.active(), "chrome")
+        for attr in ("hwnd", "pid", "focus"):
+            with self.subTest(changed=attr), patch.object(self.a, attr, getattr(self.a, attr) + 1):
+                with self.assertRaises(RuntimeError):
+                    self.d.shortcut("new_tab", "chrome")
+        self.a.inject.assert_not_called()
+        self.d.shortcut("new_tab", "chrome")
+        # A successful tab change may legitimately move focus inside the app.
+        self.a.focus += 1
+        self.d.shortcut("location", "chrome")
+        self.assertEqual(self.a.inject.call_count, 2)
+
+    def test_launch_guard_expires_is_worker_local_and_new_launch_supersedes_it(self):
+        with patch.object(w.os.path, "isfile", return_value=True), \
+             patch.object(w.subprocess, "Popen"), patch.object(w, "time") as clock:
+            clock.monotonic.return_value = 10
+            self.d.launch("chrome")
+            self.assertEqual(self.d.active(), "")
+            with self.assertRaises(RuntimeError):
+                self.d.shortcut("enter")
+            other = []
+            thread = threading.Thread(target=lambda: other.append(self.d.active()))
+            thread.start()
+            thread.join(2)
+            self.assertEqual(other, ["notes"])
+            self.assertEqual(self.d.active(), "")
+            clock.monotonic.return_value = 16
+            self.assertEqual(self.d.active(), "notes")
+            self.d.launch("browser")
+            self.d.launch("notes")
+            self.assertEqual(self.d.active(), "notes")
+            self.a.inject.assert_not_called()
+
+    def test_no_key_replay_when_browser_never_takes_focus(self):
+        self.a.image = r"C:\Program Files\Mozilla Firefox\firefox.exe"
+        stop = Mock()
+        polls = []
+
+        def wait(delay=0):
+            if delay:
+                polls.append(delay)
+            return len(polls) >= 3
+
+        stop.wait.side_effect = wait
+        with patch.object(w.subprocess, "Popen") as start, patch.object(w.os.path, "isfile", return_value=True):
+            result = Engine(self.d, settle=0).run("open browser then new tab", stop)
+        self.assertEqual(result.outcome, "stopped")
+        start.assert_called_once()
+        self.a.inject.assert_not_called()
+
     def test_missing_app_and_blender_version(self):
         with patch.object(w.os.path, "isfile", return_value=False):
             with self.assertRaises(RuntimeError):
@@ -574,6 +737,7 @@ def _smoke_child():
     translate = w._bind(u, "TranslateMessage", i, p)
     dispatch = w._bind(u, "DispatchMessageW", C.c_ssize_t, p)
     get_text = w._bind(u, "GetWindowTextW", i, p, s, i)
+    send_message = w._bind(u, "SendMessageW", C.c_ssize_t, p, d, C.c_size_t, C.c_ssize_t)
     msg = (C.c_size_t * 16)()
 
     def pump():
@@ -617,18 +781,32 @@ def _smoke_child():
         pump()
         identity = desktop.identity()
         desktop.bounds()
-        sample = "Cloudy \u03a9"
-        desktop.type_text(sample, expected="notes")
         buf = C.create_unicode_buffer(64)
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            pump()
-            if desktop.identity() != identity:
-                raise RuntimeError("smoke target changed")
-            get_text(edit, buf, len(buf))
-            if buf.value == sample:
-                return
-        raise RuntimeError("disposable edit did not receive sample")
+
+        def expect_edit(text, caret):
+            # Wait for the child to consume the input. Never re-send it.
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                pump()
+                if desktop.identity() != identity:
+                    raise RuntimeError("smoke target changed")
+                get_text(edit, buf, len(buf))
+                selection = send_message(edit, 0x00B0, 0, 0)  # EM_GETSEL on our own EDIT
+                if buf.value == text and selection == (caret | (caret << 16)):
+                    return
+            raise RuntimeError("disposable edit content or caret mismatch")
+
+        desktop.type_text("Cloudy \u03a9", expected="notes")
+        expect_edit("Cloudy \u03a9", 8)
+        for caret in (7, 6):
+            desktop.shortcut("left", expected="notes")
+            expect_edit("Cloudy \u03a9", caret)
+        desktop.type_text("!", expected="notes")
+        expect_edit("Cloudy! \u03a9", 7)
+        desktop.shortcut("backspace", expected="notes")
+        expect_edit("Cloudy \u03a9", 6)
+        desktop.shortcut("delete", expected="notes")
+        expect_edit("Cloudy\u03a9", 6)
     finally:
         destroy(window)
 

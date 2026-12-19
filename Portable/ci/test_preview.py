@@ -1,5 +1,6 @@
 """Packaging and CI safety checks. No imports of Cloudy and no display access."""
 
+from contextlib import contextmanager
 import io
 import os
 from pathlib import Path
@@ -79,6 +80,48 @@ class ArchiveTests(unittest.TestCase):
 
 
 class NativeGateTests(unittest.TestCase):
+    def test_lifecycle_follows_input_on_the_same_disposable_desktop(self):
+        env = {"CLOUDY_PORT_SMOKE": "1", "RUNNER_ENVIRONMENT": "github-hosted"}
+        gui = ("test_native_desktop_sequence.py", "GuiLifecycleSmoke")
+
+        @contextmanager
+        def manager():
+            events.append("start")
+            try:
+                yield
+            finally:
+                events.append("end")
+
+        def run(module, case):
+            events.append((module, case))
+            return True
+
+        for platform, expected in (
+            ("linux", ["start", ("test_linux.py", "LinuxSmoke"), gui, "end"]),
+            ("win32", [("test_windows.py", "NativeSmoke"), gui, ("test_windows_background.py", "NativeBackground")]),
+        ):
+            events = []
+            with self.subTest(platform=platform), patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, "platform", platform), \
+                    patch.dict(native["main"].__globals__, _window_manager=manager, _run=run):
+                native["main"]()
+                self.assertEqual(events, expected)
+
+    def test_only_windows_input_probe_may_skip_for_no_desktop(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(sys, "platform", "win32"), \
+                patch.object(unittest, "TestLoader") as loader, patch.object(unittest, "TextTestRunner") as runner, \
+                patch("builtins.print") as warning:
+            loader.return_value.errors = []
+            loader.return_value.discover.return_value.countTestCases.return_value = 1
+            result = runner.return_value.run.return_value
+            result.wasSuccessful.return_value = True
+            result.skipped = [(None, "no input desktop")]
+            native["_checks"]("test_windows.py", "NativeSmoke")
+            runner.return_value.run.assert_called_once()
+            warning.assert_called_once()
+            with self.assertRaisesRegex(RuntimeError, "unexpected native smoke skip"):
+                native["_run"]("test_native_desktop_sequence.py", "GuiLifecycleSmoke")
+
     def test_needs_hosted_runner_and_opt_in(self):
         for env in ({}, {"CLOUDY_PORT_SMOKE": "1"}, {"RUNNER_ENVIRONMENT": "github-hosted"},
                     {"RUNNER_ENVIRONMENT": "self-hosted", "CLOUDY_PORT_SMOKE": "1"}):

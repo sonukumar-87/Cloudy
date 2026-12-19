@@ -4,5 +4,6 @@ numpy>=2.0,<3
 onnxruntime>=1.22,<2
 onnx-asr==0.13.0
 sounddevice>=0.5,<1
-# Window images only
+# Optional tray menu and window images
 Pillow>=11.2
+pystray>=0.19.5,<1

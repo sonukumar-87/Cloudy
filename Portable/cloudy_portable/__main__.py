@@ -25,7 +25,8 @@ def main(argv=None):
     modes.add_argument("--doctor", action="store_true", help="Check local components without recording.")
     modes.add_argument("--plan", metavar="REQUEST", help="Print local routing only. No actions or model calls.")
     modes.add_argument("--run", metavar="REQUEST", help="Run one request from this terminal.")
-    parser.add_argument("--provider", choices=("native", "codex", "ollama", "openai"), default="native")
+    parser.add_argument("--provider", choices=("native", "codex", "ollama", "openai", "openrouter"),
+                        default="native")
     parser.add_argument("--model", default="", help="Planner model ID. Optional for Codex.")
     parser.add_argument("--visual", action="store_true", help="Share visible window pixels, including overlapping content, with the selected planner.")
     parser.add_argument("--guide", action="store_true", help="Explain the first step without acting.")

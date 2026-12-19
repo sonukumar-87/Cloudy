@@ -47,6 +47,7 @@ struct SetupProviderView: View {
         let id = UUID()
         let hub: AgentHub
         let profile: AgentProfile?
+        let preset: ModelService
     }
 
     @Environment(\.colorScheme) private var scheme
@@ -132,7 +133,7 @@ struct SetupProviderView: View {
                 option(.openAI,"OpenAI API key","key.fill",0xd88b3e,
                        "Use a key saved in Keychain.","Billed by OpenAI")
                 option(.other,"Other providers","square.grid.2x2.fill",0x518bd0,
-                       "Connect a compatible model.","Your chosen provider")
+                       "Use OpenRouter or a compatible service.","Your chosen provider")
                 option(.local,"Fully local","laptopcomputer",0x329d90,
                        "Use Qwen, Ollama or LM Studio.","Block hosted providers")
             }
@@ -183,7 +184,7 @@ struct SetupProviderView: View {
         }
         .sheet(item: $editor) { item in
             if item.hub === hub {
-                AgentEditor(hub: item.hub, session: session, saved: item.profile)
+                AgentEditor(hub: item.hub, session: session, saved: item.profile, preset: item.preset)
                     .disabled(!canChange)
                     .safeAreaInset(edge: .top) {
                         if !canChange {
@@ -315,6 +316,12 @@ struct SetupProviderView: View {
     }
 
     @ViewBuilder private var otherSetup: some View {
+        if profiles?.localOnly == false {
+            Button("Add OpenRouter…") { edit(nil, preset: .router) }
+                .buttonStyle(SoftButton(primary: true))
+                .accessibilityIdentifier("setup.other.addOpenRouter")
+            hint("Browse OpenRouter’s public models without a key. You’ll need an OpenRouter API key to save and use a model.")
+        }
         hint("Choose a provider, then fetch models or enter a model ID. The main bar needs a model that accepts images.")
         hint("Hosted providers can receive task text and screen images and may charge for use.")
         if let profiles, profiles.localOnly {
@@ -367,9 +374,10 @@ struct SetupProviderView: View {
         session.resetDestination()
     }
 
-    private func edit(_ model: AgentProfile?) {
+    private func edit(_ model: AgentProfile?, preset: ModelService = .ollama) {
         guard canChange, let hub else { return }
-        editor = Editor(hub: hub, profile: model)
+        guard !hub.profiles.localOnly || (model?.runsLocally ?? preset.local) else { return }
+        editor = Editor(hub: hub, profile: model, preset: preset)
     }
 
     private func hint(_ text: String) -> some View {

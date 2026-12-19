@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from contextlib import ExitStack, contextmanager
 from typing import NamedTuple
 
@@ -54,6 +55,8 @@ class _Input(C.Structure):
 
 
 _CTRL, _SHIFT, _ALT = 0x11, 0x10, 0x12
+# Modifiers, Windows keys and pointer buttons that can change an action.
+_BLOCKING_KEYS = (_CTRL, _SHIFT, _ALT, 0x5B, 0x5C, 1, 2, 4, 5, 6)
 _EXTENDED, _UP, _UNICODE = 1, 2, 4
 _LEFT_DOWN, _LEFT_UP, _WHEEL = 2, 4, 0x800
 _CHORDS = {
@@ -122,6 +125,9 @@ _PACKAGES = {
     "notes": ("Microsoft.WindowsNotepad", ("notepad.exe",)),
     "camera": ("Microsoft.WindowsCamera", ("windowscamera.exe",)),
     "calculator": ("Microsoft.WindowsCalculator", ("calculatorapp.exe", "calculator.exe")),
+    # Recognition lets the engine confirm activation. The input gate still
+    # excludes Terminal, even for an empty expected slug.
+    "terminal": ("Microsoft.WindowsTerminal", ("windowsterminal.exe",)),
 }
 _CAPABILITIES = ("active", "launch", "shortcut", "type_text", "click", "scroll", "bounds")
 _LOCK = threading.RLock()
@@ -134,6 +140,12 @@ class _Target(NamedTuple):
     owner: int
     focus: int | None
     app: str
+
+
+class _BrowserLaunch(NamedTuple):
+    path: str
+    expires: float
+    confirmed: _Target | None = None
 
 
 def _require(ok, reason="Windows operation unavailable"):
@@ -386,6 +398,8 @@ class _Win32:
             self.approve(path, publisher)
         self.session()
         subprocess.Popen([path], executable=path, cwd=ntpath.dirname(path), shell=False)
+        if app == "browser" or app in _BROWSERS:
+            return path.casefold()
 
     def _owner(self, hwnd):
         pid = _D()
@@ -448,6 +462,17 @@ class _Win32:
                         return owner, app
         raise RuntimeError("unsupported foreground app")
 
+    def _focus(self, hwnd, pid, owner):
+        info = _GUI(C.sizeof(_GUI))
+        _require(self.gui(0, C.byref(info)) and info.active == hwnd and not info.capture
+                 and not info.menu and not info.move and not (info.flags & 0x1E),
+                 "foreground busy")
+        if info.focus:
+            _require(self.enabled(info.focus) and self.visible(info.focus)
+                     and self.root(info.focus, 2) == hwnd
+                     and self._owner(info.focus)[1] in (pid, owner), "foreign focus")
+        return info.focus
+
     def target(self):
         self.session()
         hwnd = self.foreground()
@@ -455,15 +480,9 @@ class _Win32:
                  and not self.minimized(hwnd), "foreground unavailable")
         tid, pid = self._owner(hwnd)
         owner, app = self._identify(hwnd, pid)
-        info = _GUI(C.sizeof(_GUI))
-        _require(self.gui(0, C.byref(info)) and info.active == hwnd and not info.capture
-                 and not info.menu and not info.move and not (info.flags & 0x1E),
-                 "foreground busy")
-        if info.focus:
-            _require(self.root(info.focus, 2) == hwnd
-                     and self._owner(info.focus)[1] in (pid, owner), "foreign focus")
+        focus = self._focus(hwnd, pid, owner)
         _require(self.foreground() == hwnd, "foreground changed")
-        return _Target(hwnd, pid, tid, owner, info.focus, app)
+        return _Target(hwnd, pid, tid, owner, focus, app)
 
     def bounds(self, target):
         r = _Rect()
@@ -476,10 +495,7 @@ class _Win32:
         _require(self.cursor(C.byref(pos)), "cursor unavailable")
         return pos.x, pos.y
 
-    def guard(self, target, point=None, frame=None):
-        _require(not any(self.pressed(k) & 0x8000 for k in
-                         (_CTRL, _SHIFT, _ALT, 0x5B, 0x5C, 1, 2, 4, 5, 6)),
-                 "modifier or mouse button held")
+    def guard(self, target, point=None, frame=None, keys=()):
         _require(self.target() == target, "foreground changed")
         if point is not None:
             x, y = point
@@ -490,13 +506,22 @@ class _Win32:
             hit = self.hit(_Point(x, y))
             _require(hit and self.root(hit, 2) == target.window
                      and self._owner(hit)[1] in (target.pid, target.owner), "point obscured")
+        # A process or publisher check can take time. Sample physical keys late
+        # and never synthesize a key-up for an already held shortcut key.
+        _require(not any(self.pressed(k) & 0x8000 for k in _BLOCKING_KEYS + keys),
+                 "key or mouse button held")
+        if point is None:
+            _require(target.focus and self._focus(target.window, target.pid, target.owner) == target.focus,
+                     "keyboard focus changed")
         _require(self.foreground() == target.window, "foreground changed")
         if point is not None:
             return rect
 
     def send(self, target, events, point=None, frame=None):
         batch = (_Input * len(events))(*events)
-        self.guard(target, point, frame)
+        keys = tuple(e.key.vk for e in events if e.kind == 1 and e.key.vk
+                     and not e.key.flags & _UP and e.key.vk not in _BLOCKING_KEYS)
+        self.guard(target, point, frame, keys)
         if point is not None:
             _require(self.pointer() == point, "cursor moved")
         sent = self.inject(len(batch), batch, C.sizeof(_Input))
@@ -518,6 +543,9 @@ class Desktop:
 
     def __init__(self):
         self._api = None
+        # Engine.run is synchronous. Never carry one worker's pending launch
+        # over to a different worker using the same Desktop.
+        self._worker = threading.local()
 
     def _native(self):
         if self._api is None:
@@ -551,7 +579,7 @@ class Desktop:
         with _LOCK:
             try:
                 with self._native().operation() as api:
-                    return api.target().app
+                    return self._observed(api).app
             except (OSError, RuntimeError):
                 return ""
 
@@ -567,16 +595,37 @@ class Desktop:
             raise ValueError("unsupported app")
         with _LOCK, self._native().operation() as api:
             api.session()
+            self._worker.browser = None
             try:
-                api.launch(app)
+                browser_path = api.launch(app)
             except OSError:
                 raise RuntimeError("launch failed") from None
+            if browser_path:
+                # Cover the engine's four-second focus poll and first action
+                # without sleeping here or ever forcing a window to the front.
+                self._worker.browser = _BrowserLaunch(browser_path, time.monotonic() + 5)
 
-    @staticmethod
-    def _target(api, expected, *, keyboard=False):
+    def _observed(self, api):
+        pending = getattr(self._worker, "browser", None)
+        if pending and time.monotonic() >= pending.expires:
+            self._worker.browser = pending = None
+        target = api.target()
+        if pending:
+            # The engine accepts any browser slug after a generic launch. An
+            # already open browser, even a different install of the same app,
+            # must not satisfy that poll or take the first shortcut.
+            _require(target.app in _BROWSERS and target.focus
+                     and api._image(target.owner) == pending.path, "browser launch pending")
+            if pending.confirmed is None:
+                self._worker.browser = pending._replace(confirmed=target)
+            else:
+                _require(target == pending.confirmed, "launched browser focus changed")
+        return target
+
+    def _target(self, api, expected, *, keyboard=False):
         if type(expected) is not str or expected not in (_APPS | {""}) or expected == "terminal":
             raise ValueError("unsupported target")
-        target = api.target()
+        target = self._observed(api)
         _require(target.app in _APPS - {"terminal", "browser"}, "unsupported target")
         if expected == "browser":
             expected, path = api.browser()
@@ -586,19 +635,26 @@ class Desktop:
         _require(not keyboard or target.focus, "no keyboard focus")
         return target
 
+    @contextmanager
+    def _input(self):
+        with _LOCK, self._native().operation() as api:
+            yield api
+            # A successful shortcut can itself change focus, e.g. a new tab.
+            self._worker.browser = None
+
     def shortcut(self, action: str, expected: str = "") -> None:
         if type(action) is not str or action not in _CHORDS:
             raise ValueError("unsupported shortcut")
         chord = _CHORDS[action]
         events = [_key(v) for v in chord] + [_key(v, flags=_UP) for v in reversed(chord)]
-        with _LOCK, self._native().operation() as api:
+        with self._input() as api:
             target = self._target(api, expected, keyboard=True)
             api.send(target, events)
 
     def type_text(self, text: str, expected: str = "") -> None:
         if type(text) is not str or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]", text):
             raise ValueError("unsupported text")
-        with _LOCK, self._native().operation() as api:
+        with self._input() as api:
             target = self._target(api, expected, keyboard=True)
             for events in _unicode(text):
                 api.send(target, events)
@@ -606,7 +662,7 @@ class Desktop:
     def click(self, x: int, y: int, expected: str = "") -> None:
         if any(type(v) is not int or not -(2**31) <= v < 2**31 for v in (x, y)):
             raise ValueError("invalid screen coordinates")
-        with _LOCK, self._native().operation() as api, api.pixels():
+        with self._input() as api, api.pixels():
             target = self._target(api, expected)
             frame = api.guard(target, (x, y))
             _require(api.move(x, y), "cursor move failed")
@@ -616,7 +672,7 @@ class Desktop:
         # WM_MOUSEWHEEL encodes the signed delta in a 16-bit word.
         if type(amount) is not int or not 1 <= abs(amount) <= 273:
             raise ValueError("invalid wheel amount")
-        with _LOCK, self._native().operation() as api, api.pixels():
+        with self._input() as api, api.pixels():
             target = self._target(api, expected)
             api.send(target, [_mouse(_WHEEL, amount * 120)], api.pointer())
 

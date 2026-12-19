@@ -6,30 +6,67 @@ import math
 import queue
 import sys
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import engine, voice
 from .commands import SHAPES, local_plan, request_shape
-from .planners import installed_models, planner_for
+from .planners import installed_models, openrouter_models, planner_for
+from .tray import QuickTray
 
 
-_PROVIDERS = {"Native": "native", "Ollama": "ollama", "Codex": "codex", "OpenAI": "openai"}
+_PROVIDERS = {"Native": "native", "Ollama": "ollama", "Codex": "codex", "OpenAI": "openai",
+              "OpenRouter": "openrouter"}
 _BG, _CARD, _INK, _MUTED = "#f2f5fa", "#ffffff", "#182540", "#52647e"
 _BLUE, _TINT, _EDGE, _GREEN = "#2855cf", "#eaf0ff", "#d9e0ed", "#087862"
+_OUTCOMES = {"guide": "Guide", "sent": "Sent", "answer": "Answer", "ask": "Your turn",
+             "changed": "Target changed", "failed": "Check setup", "limit": "Limit reached",
+             "stopped": "Stopped"}
+_CATEGORIES = {"launch": "App launch", "key": "Shortcut", "type": "Typing",
+               "draw": "Drawing", "scroll": "Scrolling"}
+
+
+@dataclass(eq=False)
+class _VoiceToken:
+    # Worker callbacks can read this flag without touching Tk variables.
+    guide: bool
 
 
 @dataclass(eq=False)
 class _Job:
-    text: str
+    text: str = field(repr=False)
     spoken: bool
     provider: str
-    model: str
+    model: str = field(repr=False)
     images: bool
     guide: bool
     cancel: threading.Event = field(default_factory=threading.Event)
     error: str = ""
+    target: object = field(default=None, repr=False)
+    started: float = field(default_factory=time.monotonic)
+
+    def needs_minimize(self, launch_only):
+        # Local instructions and the Wayland chooser don't need foreground context.
+        if self.spoken or self.target is not None:
+            return False
+        if self.guide and (launch_only or self.provider == "native" or local_plan(self.text)):
+            return False
+        return True
+
+    def summary(self):
+        # Never interpolate a command, target, model, transcript or reply into history.
+        plan = local_plan(self.text)
+        if not plan:
+            category = "Planner request" if self.provider != "native" else "Other request"
+        elif len(plan) > 1:
+            category = f"{len(plan)} local steps"
+        else:
+            category = _CATEGORIES.get(plan[0].kind, "Local request")
+        source = "Voice" if self.spoken else "Typed"
+        mode = "Background" if self.target is not None else "Guide" if self.guide else "Act"
+        return f"{source}  ·  {mode}  ·  {category}"
 
 
 def _capture(surface):
@@ -67,6 +104,16 @@ def _minimize(root):
     user.ShowWindow(hwnd, 6)
 
 
+def _editor_api():
+    if sys.platform == "win32":
+        from . import windows_background as api
+    elif sys.platform == "linux":
+        from . import linux_background as api
+    else:
+        raise RuntimeError("No supported editor")
+    return api
+
+
 def _execute(desktop, job, events):
     """Worker boundary. Only plain data crosses into Tk's event loop."""
     planner = None
@@ -78,6 +125,20 @@ def _execute(desktop, job, events):
 
     try:
         if job.cancel.is_set():
+            return
+        if job.target is not None:
+            plan = local_plan(job.text)
+            if job.guide or not plan or len(plan) != 1 or plan[0].kind != "type":
+                result = "Background accepts only a single Type request."
+                return
+            try:
+                editor = _editor_api()
+                if job.cancel.is_set():
+                    return
+                editor.append(job.target, plan[0].value)
+                result = engine.Result("sent", 1, 0, 0, "Appended text in the selected editor.")
+            except Exception:
+                result = "Check the selected document before retrying. The change could not be verified."
             return
         use_planner = request_shape(job.text) == "planner" and job.provider != "native"
         if use_planner:
@@ -135,10 +196,23 @@ class _Preview:
 
         self.root, self.desktop, self.tk = root, desktop, tk
         self.events, self.pending = queue.SimpleQueue(), deque()
+        events = self.events
+        self.tray_epoch = [object()]
+        epoch = self.tray_epoch
+        self.tray = QuickTray(lambda name: events.put(("tray", epoch[0], name)))
+        self.background_mode = False
+        self.selected_mode = tk.StringVar(root, "act")
+        self.target_scan = None
+        self.editors = []
+        self.one_shot = sys.platform == "linux"
+        self.recent = deque(maxlen=10)
+        self.launch_only = getattr(desktop, "launch_only", lambda: False)() is True
         self.current = self.mic = self.voice_token = self.overlay = None
+        self.listening = False
         self.restore = self.closed = self.stopping_mic = False
         self.inputs = [None]
         self.models = {}
+        self.model_scan = None
         self.provider = "native"
         self.provider_name = tk.StringVar(root, "Native")
         self.model = tk.StringVar(root)
@@ -148,7 +222,7 @@ class _Preview:
         self.voice_state = tk.StringVar(root, "Local speech · Microphone off")
         self.notice = tk.StringVar(root)
 
-        root.title("Cloudy")
+        root.title("Cloudy · Mic off")
         root.configure(bg=_BG)
         family = font.nametofont("TkDefaultFont", root=root).actual("family")
         self.normal, self.small = (family, 10), (family, 9)
@@ -156,7 +230,7 @@ class _Preview:
         self.logo = _mark(tk, root)
         if self.logo:
             root.iconphoto(True, self.logo)
-        page = tk.Frame(root, bg=_BG, padx=20, pady=16)
+        page = tk.Frame(root, bg=_BG, padx=18, pady=12)
         page.pack(fill="both", expand=True)
         page.columnconfigure(0, weight=1)
         page.rowconfigure(4, weight=1)
@@ -168,14 +242,14 @@ class _Preview:
         def button(parent, title, command, bg=_TINT, fg=_BLUE):
             return tk.Button(parent, text=title, font=self.bold, command=command,
                              bg=bg, fg=fg, activebackground="#d9e5ff", activeforeground=_INK,
-                             relief="flat", bd=0, highlightthickness=1,
-                             highlightbackground=bg, highlightcolor=_BLUE,
-                             cursor="hand2", padx=12, pady=6)
+                             relief="flat", bd=0, takefocus=True, highlightthickness=2,
+                             highlightbackground=bg, highlightcolor=_INK,
+                             cursor="hand2", padx=10, pady=4)
 
         def section(row, color=_CARD):
-            box = tk.Frame(page, bg=color, padx=14, pady=12,
+            box = tk.Frame(page, bg=color, padx=12, pady=8,
                            highlightthickness=1, highlightbackground=_EDGE)
-            box.grid(row=row, column=0, sticky="nsew", pady=(10, 0))
+            box.grid(row=row, column=0, sticky="nsew", pady=(8, 0))
             return box
 
         header = tk.Frame(page, bg=_BG)
@@ -183,34 +257,52 @@ class _Preview:
         if self.logo:
             label(header, "", image=self.logo).pack(side="left", padx=(0, 8))
         label(header, "Cloudy", (family, 19, "bold")).pack(side="left")
-        label(header, "Preview", self.small, _MUTED).pack(side="left", padx=10)
-        button(header, "Stop", self._stop, "#ffe8eb", "#a12239").pack(side="right")
+        label(header, "Wayland preview" if self.launch_only else "Preview",
+              self.small, _MUTED).pack(side="left", padx=10)
+        button(header, "Stop  Esc", self._stop, "#ffe8eb", "#a12239").pack(side="right")
         label(header, "", self.small, _MUTED, textvariable=self.queue_size).pack(side="right", padx=10)
 
         task = section(1)
         task.columnconfigure(0, weight=1)
-        label(task, "What would you like to do?", self.bold).grid(row=0, column=0, sticky="w")
-        self.guide_box = tk.Checkbutton(task, text="Guide only", variable=self.guide, bg=_CARD,
-                                        activebackground=_CARD, fg=_BLUE, font=self.bold)
-        self.guide_box.grid(row=0, column=1, sticky="e")
+        modes = tk.Frame(task, bg=_CARD)
+        modes.grid(row=0, column=0, columnspan=2, sticky="ew")
+        label(modes, "Request", self.bold).pack(side="left")
+        label(modes, "Ctrl+L", self.small, _MUTED).pack(side="left", padx=6)
+        for title, mode in (("Guide only", "guide"), ("Background", "background"), ("Act", "act")):
+            choice = tk.Radiobutton(modes, text=title, variable=self.selected_mode, value=mode,
+                                    command=lambda m=mode: self._select_mode(m == "guide", m == "background"),
+                                    bg=_CARD, activebackground=_CARD,
+                                    selectcolor=_TINT, fg=_BLUE, font=self.bold, underline=0,
+                                    takefocus=True, highlightcolor=_INK)
+            choice.pack(side="right", padx=(6, 0))
+        self.mode_hint = label(task, "", self.small, _MUTED, justify="left", wraplength=465)
+        self.mode_hint.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 0))
         self.entry = tk.Entry(task, font=(family, 12), fg=_INK, relief="flat",
                               highlightthickness=1, highlightbackground=_EDGE,
-                              highlightcolor=_BLUE, insertbackground=_BLUE)
-        self.entry.grid(row=1, column=0, sticky="ew", ipady=7, pady=8, padx=(0, 10))
-        button(task, "Run  ↵", self._typed, _BLUE, "white").grid(row=1, column=1, sticky="ew")
+                              highlightcolor=_BLUE, insertbackground=_BLUE, exportselection=False)
+        self.entry.grid(row=2, column=0, sticky="ew", ipady=7, pady=8, padx=(0, 10))
+        self.run_button = button(task, "Run  ↵", self._typed, _BLUE, "white")
+        self.run_button.grid(row=2, column=1, sticky="ew")
         self.entry.bind("<Return>", self._typed)
         self.entry.bind("<KP_Enter>", self._typed)
         examples = tk.Frame(task, bg=_CARD)
-        examples.grid(row=2, column=0, columnspan=2, sticky="ew")
+        examples.grid(row=3, column=0, columnspan=2, sticky="ew")
         label(examples, "Try", self.small, _MUTED).pack(side="left", padx=(0, 6))
-        for example in ("Open notes", "New tab", "Draw a star"):
+        for example in ("Open notes", "Open calculator" if self.launch_only else "New tab", "Draw a star"):
             chip = button(examples, example, lambda text=example: self._example(text), _BG)
             chip.configure(font=self.small, pady=2, padx=6)
             chip.pack(side="left", padx=(0, 6))
 
+        self.examples = examples
+        self.editor_row = tk.Frame(task, bg=_CARD)
+        self.editor_row.columnconfigure(0, weight=1)
+        self.editor_box = ttk.Combobox(self.editor_row, state="readonly", font=self.normal)
+        self.editor_box.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.scan_editors = button(self.editor_row, "Find editors", self._scan_editors, _BG)
+        self.scan_editors.grid(row=0, column=1)
         audio = section(2)
         audio.columnconfigure(1, weight=1)
-        self.listen = button(audio, "Listen", self._toggle_mic)
+        self.listen = button(audio, "Listen  Alt+M", self._toggle_mic)
         self.listen.grid(row=0, column=0, sticky="ew", padx=(0, 10))
         self.device = ttk.Combobox(audio, state="readonly", values=("Default input",), font=self.normal)
         self.device.current(0)
@@ -235,8 +327,9 @@ class _Preview:
         self.scan_models = button(options, "Find models", self._models, _BG)
         self.scan_models.grid(row=1, column=2, padx=(10, 0))
         self.image_box = tk.Checkbutton(
-            options, text="Include images of the visible active window", variable=self.images,
-            font=self.normal, bg=_CARD, activebackground=_CARD, fg=_INK, command=self._notice,
+            options, text=("Share one selected window in Guide only" if self.launch_only else
+                           "Include images of the visible active window"), variable=self.images,
+            font=self.normal, bg=_CARD, activebackground=_CARD, fg=_INK, command=self._images_changed,
         )
         self.image_box.grid(row=2, column=0, columnspan=3, sticky="w")
         self.help = label(options, "", self.small, _MUTED, textvariable=self.notice,
@@ -244,21 +337,56 @@ class _Preview:
         self.help.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(3, 0))
         options.bind("<Configure>", lambda event: self.help.configure(wraplength=max(200, event.width - 34)))
 
-        activity = section(4, "#e8eef9")
+        # Share the result area so recent tasks also fit on shorter displays.
+        self.activity = ttk.Notebook(page, takefocus=True)
+        self.activity.grid(row=4, column=0, sticky="nsew", pady=(8, 0))
+        activity = self.result_page = tk.Frame(self.activity, bg="#e8eef9", padx=12, pady=8)
+        self.activity.add(activity, text="Current task")
         activity.columnconfigure(0, weight=1)
         activity.rowconfigure(1, weight=1)
         label(activity, "", self.bold, _BLUE, textvariable=self.state).grid(row=0, column=0, sticky="w")
-        self.output = tk.Text(activity, width=51, height=3, wrap="word", font=self.normal,
-                              bg=activity["bg"], fg=_INK, relief="flat", bd=0, highlightthickness=0)
+        self.output = tk.Text(activity, width=48, height=4, wrap="word", font=self.normal,
+                              bg=activity["bg"], fg=_INK, relief="flat", bd=0, takefocus=True,
+                              highlightcolor=_BLUE, highlightbackground=activity["bg"], highlightthickness=1)
         self.output.grid(row=1, column=0, sticky="nsew", pady=(5, 0))
         scroll = ttk.Scrollbar(activity, command=self.output.yview)
         scroll.grid(row=1, column=1, sticky="ns")
         self.output.configure(yscrollcommand=scroll.set)
-        self._message("Ready", "Guide only shows the next step. Typed tasks minimize Cloudy. "
-                      "Reopen it to stop, or say “stop” while listening.")
+        # Tk Text normally consumes Tab even when it is read-only.
+        self.output.bind("<Tab>", self._leave_output)
+        self.output.bind("<Shift-Tab>", lambda event: self._leave_output(event, reverse=True))
+        if sys.platform == "linux":
+            self.output.bind("<ISO_Left_Tab>", lambda event: self._leave_output(event, reverse=True))
+        history = self.history_page = tk.Frame(self.activity, bg=_CARD, padx=12, pady=8)
+        self.activity.add(history, text="Recent tasks  Alt+R")
+        history.columnconfigure(0, weight=1)
+        history.rowconfigure(1, weight=1)
+        label(history, "This session only · Newest first", self.small, _MUTED).grid(
+            row=0, column=0, sticky="w")
+        self.clear_recent = button(history, "Clear recent", self._clear_recent, _BG)
+        self.clear_recent.configure(font=self.small, pady=2)
+        self.clear_recent.grid(row=0, column=1, columnspan=2, sticky="e")
+        self.history_list = tk.Listbox(
+            history, height=4, width=1, font=self.normal, bg=_CARD, fg=_INK, bd=0,
+            takefocus=True, exportselection=False, highlightcolor=_BLUE, highlightbackground=_EDGE,
+            selectbackground=_BLUE, selectforeground="white",
+        )
+        self.history_list.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(5, 0))
+        recent_scroll = ttk.Scrollbar(history, command=self.history_list.yview)
+        recent_scroll.grid(row=1, column=2, sticky="ns", pady=(5, 0))
+        self.history_list.configure(yscrollcommand=recent_scroll.set)
+        self._refresh_recent()
+        self._message("Ready", "Alt+A selects Act. Alt+G selects Guide only. Examples fill the request box. "
+                      "Esc stops work, clears the queue and mutes the microphone.")
         self._settings()
         root.protocol("WM_DELETE_WINDOW", self._close)
         root.bind("<Escape>", self._stop)
+        root.bind("<Control-l>", self._focus_request)
+        root.bind("<Alt-r>", self._show_recent)
+        root.bind("<Alt-a>", lambda event: self._select_mode(False))
+        root.bind("<Alt-g>", lambda event: self._select_mode(True))
+        root.bind("<Alt-m>", self._mic_shortcut)
+        root.bind("<Alt-b>", lambda event: self._select_mode(False, True))
         root.update_idletasks()
         root.minsize(max(root.winfo_reqwidth(), 520), root.winfo_reqheight())
         self.entry.focus_set()
@@ -271,12 +399,133 @@ class _Preview:
         self.output.insert("1.0", text)
         self.output.configure(state="disabled")
 
+    @staticmethod
+    def _leave_output(event, reverse=False):
+        target = event.widget.tk_focusPrev() if reverse else event.widget.tk_focusNext()
+        if target:
+            target.focus_set()
+        return "break"
+
+    def _refresh_recent(self):
+        self.history_list.delete(0, "end")
+        self.history_list.insert("end", *(self.recent or ("No finished tasks yet.",)))
+        self.clear_recent.configure(state="normal" if self.recent else "disabled")
+        self.activity.tab(self.history_page, text=f"Recent tasks ({len(self.recent)})  Alt+R")
+
+    def _clear_recent(self):
+        self.recent.clear()
+        self._refresh_recent()
+        self._update_tray()
+        self.history_list.focus_set()
+
+    def _show_recent(self, event=None):
+        self.activity.select(self.history_page)
+        self.history_list.focus_set()
+        return "break"
+
+    def _focus_request(self, event=None):
+        self.activity.select(self.result_page)
+        self.entry.focus_set()
+        return "break"
+
     def _example(self, text):
         self.entry.delete(0, "end")
         self.entry.insert(0, text)
-        self.entry.focus_set()
+        self._focus_request()
+
+    def _scan_editors(self):
+        if not self.background_mode or self.mic or self.target_scan is not None:
+            return
+        self.editors = []
+        self.editor_box.set("")
+        self.editor_box.configure(values=())
+        self.target_scan = object()
+        self._settings()
+        _background(self.events, "editors", self.target_scan, lambda: _editor_api().targets())
+
+    def _selected_editor(self):
+        index = self.editor_box.current()
+        if type(index) is int and 0 <= index < len(self.editors):
+            return self.editors[index][0]
+        return None
+
+    def _select_mode(self, guide, background=False):
+        previous = "background" if self.background_mode else "guide" if self.displayed_guide else "act"
+        if self.background_mode != background and (self.mic or self.stopping_mic):
+            self.selected_mode.set(previous)
+            self._message("Mute first", "Mute the microphone before changing the destination editor.")
+            return "break"
+        self.selected_mode.set("background" if background else "guide" if guide else "act")
+        if self.background_mode != background or guide != self.displayed_guide:
+            self.guide.set(guide)
+            self.background_mode = background
+            self.images.set(False)
+            self._reset_catalog()
+            if self.voice_token is not None:
+                self.voice_token.guide = guide
+            if background:
+                self.examples.grid_remove()
+                self.editor_row.grid(row=3, column=0, columnspan=2, sticky="ew")
+                self._scan_editors()
+            else:
+                self.editors = []
+                self.target_scan = None
+                self.editor_box.set("")
+                self.editor_box.configure(values=())
+                self.editor_row.grid_remove()
+                self.examples.grid()
+            self._settings()
+            self._mic_title()
+        return "break"
+
+    def _mic_shortcut(self, event=None):
+        self._toggle_mic()
+        return "break"
+
+    def _mic_title(self):
+        # Taskbar text stays useful when typing a request minimizes the window.
+        if self.stopping_mic:
+            status = "Muting mic"
+        elif self.mic is None:
+            status = "Mic off"
+        elif not self.listening:
+            status = "Starting mic"
+        else:
+            status = "Listening · " + ("Background" if self.background_mode else
+                                       "Guide only" if self.guide.get() else "Act")
+        self.root.title("Cloudy · " + status)
+
+    def _update_tray(self):
+        if not self.closed:
+            self.tray.update(listening=self.listening, guide=self.guide.get(),
+                             busy=bool(self.current or self.pending), recent=("",) * len(self.recent),
+                             background=self.background_mode)
+
+    def _tray_action(self, name):
+        # Tray callbacks enqueue only. All window and input changes belong to Tk.
+        if name == "background":
+            self._select_mode(False, not self.background_mode)
+            if self.background_mode:
+                self._tray_action("show")
+        elif name in ("show", "recent"):
+            if self.root.state() in ("withdrawn", "iconic"):
+                self.root.deiconify()
+            self.root.lift()
+            if name == "recent":
+                self._show_recent()
+            else:
+                self._focus_request()
+        elif name == "mic" and (self.mic is None or self.listening):
+            self._toggle_mic()
+        elif name == "guide":
+            self._select_mode(not self.guide.get())
+        elif name == "stop":
+            self._stop()
+        elif name == "quit":
+            self._close()
 
     def _provider(self, event=None):
+        self.model_scan = None
         self.models[self.provider] = self.model.get()
         self.provider = _PROVIDERS[self.provider_name.get()]
         self.model.set(self.models.get(self.provider, ""))
@@ -284,35 +533,80 @@ class _Preview:
         self.images.set(False)
         self._settings()
 
+    def _reset_catalog(self):
+        if self.provider == "openrouter":
+            self.model_scan = None
+            self.model_box.configure(values=())
+
+    def _images_changed(self):
+        self._reset_catalog()
+        self._settings()
+
     def _notice(self):
+        context = "Unmatched requests" if self.launch_only else "Unmatched requests and app context"
         details = {
-            "native": "Runs exact commands locally. No planner, images or network requests.",
-            "ollama": "Unmatched requests and app context go to local Ollama. Choose an installed model.",
-            "codex": "Unmatched requests and app context go to Codex. Leave model blank for its default.",
-            "openai": "Unmatched requests and app context go to OpenAI. Enter a model ID.",
+            "native": "Exact commands stay local. No planner, images or network requests.",
+            "ollama": f"{context} go to local Ollama. Choose an installed model.",
+            "codex": f"{context} go to Codex. Leave model blank for its default.",
+            "openai": f"{context} go to OpenAI. Enter a model ID.",
+            "openrouter": f"{context} go to OpenRouter and the model provider. Use OPENROUTER_API_KEY.",
         }[self.provider]
-        if self.provider != "native":
+        if self.background_mode:
+            details = "Local editor only. No screenshots or planner. Switch to Act for other commands."
+        elif self.launch_only and not self.guide.get():
+            details = "Wayland actions stay local. Planners and window sharing are available in Guide only."
+        elif self.provider != "native":
             warning = ("Images ON. Overlapping windows and private content can be sent with each step."
                        if self.images.get() else
                        "Images can include overlapping windows and private content.")
+            if self.launch_only:
+                warning = ("Images ON. Choose one window to share with the planner for each request."
+                           if self.images.get() else "Window sharing is off.")
             details = warning + "\n" + details
         self.notice.set(details)
         self.help.configure(fg="#934619" if self.images.get() else _MUTED)
 
     def _settings(self):
         locked = bool(self.current or self.pending or self.mic)
+        guide = self.displayed_guide = self.guide.get()
+        locked = locked or self.background_mode or (self.launch_only and not guide)
+        editor_locked = self.mic or self.current or self.pending or self.target_scan is not None
+        self.editor_box.configure(state="disabled" if editor_locked else "readonly")
+        self.scan_editors.configure(state="disabled" if editor_locked else "normal")
         local = self.provider == "native"
         self.providers.configure(state="disabled" if locked else "readonly")
         self.model_box.configure(state="disabled" if locked or local else "normal")
         self.image_box.configure(state="disabled" if locked or local else "normal")
-        self.guide_box.configure(state="disabled" if locked else "normal")
-        self.scan_models.configure(state="normal" if not locked and self.provider == "ollama" else "disabled")
+        can_scan = self.provider in ("ollama", "openrouter") and self.model_scan is None
+        self.scan_models.configure(state="normal" if not locked and can_scan else "disabled")
+        self.run_button.configure(text="Guide  ↵" if guide else "Run  ↵")
+        if self.background_mode:
+            hint = ("Looking for an editor…" if self.target_scan is not None else
+                    "Pick a document, then say or enter “Type …” to append without switching apps.")
+            self.run_button.configure(text="Append  ↵")
+        elif guide:
+            hint = "Show the next step without taking action."
+        elif self.launch_only:
+            hint = "Wayland can open one app or show a Cloudy drawing. Use Guide for other tasks."
+        else:
+            hint = "Typed actions minimize Cloudy and use the foreground app."
+        if self.current or self.pending:
+            hint += " Mode changes apply to new requests."
+        self.mode_hint.configure(text=hint)
         self.queue_size.set(f"{len(self.pending)} queued" if self.pending else "")
         self._notice()
+        self._update_tray()
 
     def _models(self):
+        if (self.provider not in ("ollama", "openrouter") or self.current or self.pending or self.mic
+                or self.background_mode or self.model_scan is not None or
+                (self.launch_only and not self.guide.get())):
+            return
+        self.model_scan = object()
         self.scan_models.configure(state="disabled")
-        _background(self.events, "models", None, installed_models)
+        visual = self.images.get()
+        fetch = (lambda: openrouter_models(visual)) if self.provider == "openrouter" else installed_models
+        _background(self.events, "models", self.model_scan, fetch)
 
     def _devices(self):
         self.scan.configure(state="disabled")
@@ -324,19 +618,25 @@ class _Preview:
             return
         if self.stopping_mic:
             return
+        if self.background_mode and self._selected_editor() is None:
+            self._message("Pick an editor", "Choose a document before starting voice.")
+            return
         index = self.device.current()
         if not 0 <= index < len(self.inputs):
             self.voice_state.set("Select a microphone first.")
             return
-        token = self.voice_token = object()
+        token = self.voice_token = _VoiceToken(self.guide.get())
         events = self.events
         self.voice_state.set("Preparing local speech")
-        self.listen.configure(text="Mute", fg=_GREEN)
+        self.listen.configure(text="Mute  Alt+M", fg=_GREEN)
         self.device.configure(state="disabled")
         self.scan.configure(state="disabled")
         try:
             self.mic = voice.Microphone(
-                on_text=lambda text: events.put(("speech", token, text)),
+                on_text=lambda text: events.put(("guide_speech" if token.guide else "speech", token, text)),
+                text_callback_for_turn=lambda: (
+                    lambda text, guide=token.guide: events.put(("guide_speech" if guide else "speech", token, text))
+                ),
                 on_status=lambda status: events.put(("voice", token, status)),
                 on_level=lambda level: events.put(("level", token, level)),
                 device=self.inputs[index],
@@ -344,45 +644,73 @@ class _Preview:
             self.mic.start()
         except Exception:
             self._mic_off("Voice input unavailable. Check the local speech setup.")
+        self._mic_title()
         self._settings()
 
-    def _mic_off(self, reason="Local speech · Microphone off"):
+    def _mic_off(self, reason=None):
         mic, self.mic = self.mic, None
         self.voice_token = None
+        self.listening = False
         self.level.configure(value=0)
-        self.voice_state.set(reason)
-        self.listen.configure(text="Listen", fg=_BLUE)
         if mic:
             self.stopping_mic = True
-            self.listen.configure(state="disabled")
+            self.listen.configure(text="Muting…", fg=_BLUE, state="disabled")
             _background(self.events, "muted", None, mic.stop)
         elif not self.stopping_mic:
+            self.listen.configure(text="Listen  Alt+M", fg=_BLUE)
             self.device.configure(state="readonly")
             self.scan.configure(state="normal")
+        self.voice_state.set(reason or ("Muting microphone…" if self.stopping_mic else
+                                       "Local speech · Microphone off"))
+        self._mic_title()
         self._settings()
 
     def _typed(self, event=None):
+        self.activity.select(self.result_page)
         if self._submit(self.entry.get(), False):
             self.entry.delete(0, "end")
         return "break"
 
-    def _submit(self, text, spoken):
+    def _submit(self, text, spoken, *, guide_only=False):
         text = text.lstrip()
+        guide = guide_only or self.guide.get()
         try:
             route = request_shape(text)
         except ValueError:
             self._message("Check your request", "Use 1 to 4096 characters.")
             return False
-        if route == "native" and local_plan(text)[0].kind == "stop":
+        plan = local_plan(text) if route == "native" else None
+        if plan and plan[0].kind == "stop":
             self._stop()
             return True
-        if (route == "planner" and self.provider in ("ollama", "openai")
+        if self.background_mode:
+            if self.one_shot and (self.current and self.current.target is not None
+                                  or any(job.target is not None for job in self.pending)):
+                self._message("Finishing edit", "Wait for the change and choose the document again.")
+                return False
+            target = self._selected_editor()
+            if target is None:
+                self._message("Pick an editor", "Choose a document before appending text.")
+                return False
+            if guide or not plan or len(plan) != 1 or plan[0].kind != "type":
+                self._message("Background", "Try “Type buy coffee”. Use Act for other desktop commands.")
+                return False
+            self.pending.append(_Job(text, spoken, "native", "", False, False, target=target))
+            self._next()
+            return True
+        if self.launch_only and not guide and not (
+                plan and (all(step.kind == "draw" for step in plan) or
+                          (len(plan) == 1 and plan[0].kind == "launch"))):
+            self._message("Wayland", "Open one app, draw in Cloudy or choose Guide only (Alt+G).")
+            return False
+        if (route == "planner" and self.provider in ("ollama", "openai", "openrouter")
                 and not self.model.get().strip()):
             self._message("Choose a model", "Mute voice input to edit settings, then enter a model name."
                           if self.mic else "Enter a model name before making this request.")
             return False
         self.pending.append(_Job(text, spoken, self.provider, self.model.get().strip(),
-                                 self.images.get() and self.provider != "native", self.guide.get()))
+                                 not plan and self.images.get() and self.provider != "native",
+                                 guide))
         self._next()
         return True
 
@@ -396,11 +724,11 @@ class _Preview:
             return
         job = self.current = self.pending.popleft()
         self._settings()
-        self._message("Voice request" if job.spoken else "Starting", job.text)
+        self._message("Voice request" if job.spoken else "Starting", job.summary())
         if job.images:
             self._clear()
         delay = 0
-        if not job.spoken and self.root.state() in ("normal", "zoomed"):
+        if job.needs_minimize(self.launch_only) and self.root.state() in ("normal", "zoomed"):
             try:
                 _minimize(self.root)
             except (RuntimeError, OSError, self.tk.TclError):
@@ -416,7 +744,7 @@ class _Preview:
         if job.cancel.is_set():
             self._event("done", job, None)
             return
-        if not job.spoken and self.restore and self.root.state() not in ("iconic", "withdrawn"):
+        if job.needs_minimize(self.launch_only) and self.restore and self.root.state() not in ("iconic", "withdrawn"):
             self._event("done", job, "Cloudy is still visible. Select the target app and try again.")
             return
         try:
@@ -432,6 +760,8 @@ class _Preview:
             self.root.deiconify()
 
     def _stop(self, event=None):
+        self.tray_epoch[0] = object()
+        self.model_scan = None
         if self.current:
             self.current.cancel.set()
         self.pending.clear()
@@ -441,13 +771,17 @@ class _Preview:
         if self.current:
             self._message("Stopping", "Queue cleared. Waiting for the current step to finish.")
         else:
-            self._message("Stopped", "Queue cleared and microphone off.")
+            self._message("Stopped", "Queue cleared.")
             self.root.after_idle(self._restore)
         return "break"
 
     def _close(self):
+        if self.closed:
+            return
         self.closed = True
+        self.tray.stop()
         self._stop()
+        self.recent.clear()
         self.root.destroy()
 
     def _poll(self):
@@ -464,22 +798,45 @@ class _Preview:
     def _event(self, kind, owner, value):
         if self.closed:
             return
-        if kind in ("speech", "voice", "level"):
+        if kind == "tray":
+            if owner is self.tray_epoch[0] or value in ("quit", "stop"):
+                self._tray_action(value)
+        elif kind == "editors":
+            if not self.background_mode or owner is not self.target_scan:
+                return
+            self.target_scan = None
+            self.editors = value or []
+            names = tuple(f"{i+1}. {label}" for i, (_, label) in enumerate(self.editors))
+            self.editor_box.configure(values=names)
+            if not self.editors:
+                self._message("No editor available", "Open a supported plain text editor and choose Find editors.")
+            self._settings()
+        elif kind in ("speech", "guide_speech", "voice", "level"):
             if owner is not self.voice_token or self.mic is None:
                 return
-            if kind == "speech":
-                self._submit(value, True)
+            if kind in ("speech", "guide_speech"):
+                # A final already in the mailbox must never upgrade from Guide to Act.
+                self._submit(value, True, guide_only=kind == "guide_speech")
             elif kind == "level":
                 self.level.configure(value=value)
             else:
                 self.voice_state.set(value)
+                if value == "Listening" and self.mic.is_running:
+                    self.listening = True
+                    self._mic_title()
+                    self._update_tray()
                 if not self.mic.is_running:
                     # A fast setup failure may already have queued both startup
                     # and error messages. Drain those before retiring the token.
                     self.root.after_idle(lambda: self._retire_mic(owner))
         elif kind == "muted":
+            if not self.stopping_mic:
+                return
             self.stopping_mic = False
-            self.listen.configure(state="normal")
+            self.listen.configure(text="Listen  Alt+M", state="normal")
+            if self.voice_state.get() == "Muting microphone…":
+                self.voice_state.set("Local speech · Microphone off")
+            self._mic_title()
             self.device.configure(state="readonly")
             self.scan.configure(state="normal")
             self.root.after_idle(self._restore)
@@ -494,28 +851,44 @@ class _Preview:
             self.scan.configure(state="normal")
             self.voice_state.set("Choose an input, then Listen." if choices else "No extra inputs found.")
         elif kind == "models":
-            if self.provider == "ollama":
+            if owner is self.model_scan and owner is not None:
+                self.model_scan = None
                 self.model_box.configure(values=tuple(value or ()))
-                if not value and not self.current:
-                    self._message("No models found", "Check that Ollama is running with a local model.")
+                if not self.current and not self.background_mode:
+                    if not value:
+                        self._message("No models found", "Check the OpenRouter catalog or enter an exact model ID."
+                                      if self.provider == "openrouter" else "Check that Ollama is running with a local model.")
+                    else:
+                        self._message("Models available", f"Choose from {len(value)} models in the model menu.")
                 self._settings()
         elif owner is self.current and owner is not None:
             if kind == "done":
                 self.current = None
+                if (owner.target is not None and self.background_mode and
+                        (self.one_shot or not isinstance(value, engine.Result))):
+                    if self.mic is not None:
+                        self._mic_off()
+                    self.editor_box.set("")
+                    self.editors = []
+                    self.editor_box.configure(values=())
                 if owner.error:
-                    self._message("Drawing unavailable", owner.error)
+                    status, text = "Drawing unavailable", owner.error
                 elif owner.cancel.is_set():
-                    self._message("Stopped", "No more actions queued.")
+                    status, text = "Stopped", "Task stopped."
                 elif isinstance(value, engine.Result):
-                    status = {"guide": "Guide", "sent": "Sent", "answer": "Answer",
-                              "ask": "Your turn", "changed": "Focus changed",
-                              "failed": "Check setup", "limit": "Limit reached",
-                              "stopped": "Stopped"}.get(value.outcome, "Finished")
-                    if value.captures:
-                        status += f"   ·   {value.captures} " + ("image" if value.captures == 1 else "images")
-                    self._message(status, value.text)
+                    status, text = _OUTCOMES.get(value.outcome, "Finished"), value.text
                 else:
-                    self._message("Check setup", value or "Couldn’t finish the request.")
+                    status, text = "Check setup", value or "Couldn’t finish the request."
+                outcome = "Step shown" if status == "Guide" else status
+                seconds = max(0.0, time.monotonic() - owner.started)
+                self.recent.appendleft(f"{owner.summary()}  ·  {outcome}  ·  {seconds:.1f} s")
+                owner.text = ""
+                self._refresh_recent()
+                if self.one_shot and owner.target is not None and self.background_mode:
+                    text += " Choose Find editors for the next edit."
+                if isinstance(value, engine.Result) and value.captures:
+                    status += f"   ·   {value.captures} " + ("image" if value.captures == 1 else "images")
+                self._message(status, text)
                 self._next()
             elif not owner.cancel.is_set():
                 if kind == "status":
@@ -590,5 +963,10 @@ def run(desktop):
         root = tk.Tk()
     except tk.TclError:
         raise RuntimeError("Cloudy needs a graphical desktop with Tk.") from None
-    _Preview(root, desktop)
-    root.mainloop()
+    preview = _Preview(root, desktop)
+    try:
+        preview.tray.start()  # Optional. The window remains usable without a tray host.
+        root.mainloop()
+    finally:
+        if not preview.closed:
+            preview.tray.stop()

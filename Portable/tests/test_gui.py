@@ -178,13 +178,17 @@ class Preview(unittest.TestCase):
         self.tk.TclError = RuntimeError
         self.tk.BooleanVar = lambda master: Variable(master, False)
         self.tk.StringVar = Variable
+        for widget in (self.tk.Frame, self.tk.Label, self.tk.Button, self.tk.ttk.Combobox):
+            widget.side_effect = lambda *args, **kwargs: MagicMock()
         self.root = MagicMock()
         self.root.winfo_reqwidth.return_value = 550
         self.root.winfo_reqheight.return_value = 600
         self.root.winfo_screenwidth.return_value = 1440
         self.root.state.return_value = "normal"
-        with patch.dict(sys.modules, {"tkinter": self.tk}), patch.object(gui, "_mark", return_value=None):
-            self.ui = gui._Preview(self.root, Mock())
+        self.tray_factory = self.guard(gui, "QuickTray")
+        # A Windows adapter has no launch_only method. Don't let Mock invent one.
+        self.ui = self.preview(Mock(spec=()))
+        self.keys = dict(c.args for c in self.root.bind.call_args_list)
         self.ui._message = Mock()
         self.root.reset_mock()
         self.minimize = self.guard(gui, "_minimize")
@@ -194,6 +198,10 @@ class Preview(unittest.TestCase):
         self.mic = self.guard(gui.voice, "Microphone")
         self.ui.device.current.return_value = 0
 
+    def preview(self, desktop):
+        with patch.dict(sys.modules, {"tkinter": self.tk}), patch.object(gui, "_mark", return_value=None):
+            return gui._Preview(self.root, desktop)
+
     def guard(self, obj, name):
         p = patch.object(obj, name)
         self.addCleanup(p.stop)
@@ -201,6 +209,256 @@ class Preview(unittest.TestCase):
 
     def finish(self, job):
         self.ui._event("done", job, gui.engine.Result("sent", 1, 0, 0, "Complete."))
+
+    def test_recent_is_bounded_session_only_and_never_contains_request_or_result(self):
+        ui = self.ui
+        ui._submit("open calculator", False)
+        self.finish(ui.current)
+        ui.provider_name.set("OpenAI")
+        ui._provider()
+        ui.model.set("fixture-model")
+        for i in range(10):
+            text = "type fixture-content" if i % 2 else "Explain fixture-content"
+            ui._submit(text, bool(i % 2))
+            job = ui.current
+            self.assertNotIn("fixture-", repr(job))
+            self.assertNotIn("fixture-", ui._message.call_args.args[1])
+            answer = gui.engine.Result("answer", 0, 1, 1, "fixture-reply")
+            ui._event("done", job, answer)
+            self.assertEqual(job.text, "")
+            self.assertEqual(ui._message.call_args.args[1], "fixture-reply")
+        self.assertEqual(len(ui.recent), 10)
+        self.assertTrue(ui.recent[0].startswith("Voice  ·  Act  ·  Typing  ·  Answer  ·  "))
+        self.assertTrue(ui.recent[1].startswith("Typed  ·  Act  ·  Planner request  ·  Answer  ·  "))
+        self.assertNotIn("App launch", str(ui.recent))
+        self.assertNotIn("fixture-", str(ui.history_list.mock_calls))
+        self.assertNotIn("calculator", str(ui.history_list.mock_calls))
+        ui.history_list.insert.assert_called_with("end", *ui.recent)
+        ui._close()
+        self.assertFalse(ui.recent)
+        self.root.destroy.assert_called_once()
+
+    def test_stop_error_and_duplicate_completions_are_summarized_once(self):
+        ui = self.ui
+        ui._submit("open notes then save", True)
+        early = ui.current
+        ui._submit("save", False)
+        ui._stop()
+        self.assertFalse(ui.recent)
+        self.finish(early)
+        self.finish(early)
+        ui._submit("draw a circle", False)
+        ui._event("done", ui.current, "fixture-error")
+        ui._submit("new tab", False)
+        ui._event("done", ui.current, gui.engine.Result("changed", 0, 0, 0, "fixture-target"))
+        self.assertTrue(all(line.endswith(" s") for line in ui.recent))
+        self.assertEqual([line.rsplit("  ·  ", 1)[0] for line in ui.recent], [
+            "Typed  ·  Act  ·  Shortcut  ·  Target changed",
+            "Typed  ·  Act  ·  Drawing  ·  Check setup",
+            "Voice  ·  Act  ·  2 local steps  ·  Stopped",
+        ])
+
+    def test_quick_navigation_and_clear_do_not_replay_or_interrupt(self):
+        ui = self.ui
+        ui._submit("new tab", True)
+        self.finish(ui.current)
+        ui._submit("scroll down", True)
+        running = ui.current
+        ui._submit("save", False)
+        with patch.object(ui, "_submit") as submit:
+            self.assertEqual(self.keys["<Alt-r>"](None), "break")
+            ui.activity.select.assert_called_with(ui.history_page)
+            ui.history_list.focus_set.assert_called_once()
+            ui.history_list.bind.assert_not_called()
+            ui._clear_recent()
+            self.assertFalse(ui.recent)
+            ui.clear_recent.configure.assert_called_with(state="disabled")
+            self.assertEqual(self.keys["<Control-l>"](None), "break")
+            ui.activity.select.assert_called_with(ui.result_page)
+            ui._example("Open notes")
+            ui.entry.insert.assert_called_once_with(0, "Open notes")
+            submit.assert_not_called()
+        self.assertIs(running, ui.current)
+        self.assertFalse(running.cancel.is_set())
+        self.assertEqual([job.text for job in ui.pending], ["save"])
+        self.thread.assert_not_called()
+
+    def test_result_supports_keyboard_traversal_in_both_directions(self):
+        bindings = dict(c.args for c in self.ui.output.bind.call_args_list)
+        event = Mock(widget=self.ui.output)
+        self.assertEqual(bindings["<Tab>"](event), "break")
+        self.ui.output.tk_focusNext.return_value.focus_set.assert_called_once()
+        self.assertEqual(bindings["<Shift-Tab>"](event), "break")
+        self.ui.output.tk_focusPrev.return_value.focus_set.assert_called_once()
+        self.assertIsNone(self.ui.current)
+
+    def test_mode_switch_is_direct_and_preserves_each_accepted_job(self):
+        ui = self.ui
+        choices = {c.kwargs["text"]: c.kwargs for c in self.tk.Radiobutton.call_args_list}
+        self.assertEqual(set(choices), {"Act", "Guide only", "Background"})
+        self.assertTrue(all(c["takefocus"] for c in choices.values()))
+        ui.provider_name.set("Codex")
+        ui._provider()
+        ui.images.set(True)
+        choices["Act"]["command"]()
+        self.assertTrue(ui.images.get())
+        ui._submit("Explain this", True)
+        first = ui.current
+        self.assertEqual(self.keys["<Alt-g>"](None), "break")
+        self.assertFalse(ui.images.get())
+        self.assertTrue(first.images and not first.guide)
+        ui._submit("new tab", False)
+        self.assertEqual(self.keys["<Alt-a>"](None), "break")
+        ui._submit("save", True)
+        self.assertEqual([job.guide for job in ui.pending], [True, False])
+        self.assertEqual(ui.provider, "codex")
+        self.finish(first)
+        self.assertTrue(ui.current.guide)
+        self.minimize.assert_not_called()
+        ui._event("done", ui.current, gui.engine.Result("guide", 0, 0, 0, "Preview"))
+        self.assertIn("Typed  ·  Guide  ·  Shortcut", ui.recent[0])
+        self.assertFalse(ui.current.guide)
+        self.background.assert_not_called()
+        self.mic.assert_not_called()
+
+    def test_guide_is_local_without_setup_but_planner_keeps_focus_guard(self):
+        ui = self.ui
+        ui.guide.set(True)
+        self.tk.Radiobutton.call_args_list[0].kwargs["command"]()
+        ui.run_button.configure.assert_called_with(text="Guide  ↵")
+        ui._submit("open notes", False)
+        self.assertTrue(ui.current.guide)
+        self.minimize.assert_not_called()
+        self.finish(ui.current)
+        ui.provider_name.set("Codex")
+        ui._provider()
+        ui._submit("Explain this", False)
+        self.minimize.assert_called_once_with(self.root)
+        self.assertTrue(ui.current.guide)
+
+    def test_mic_shortcut_status_and_buffered_speech_cannot_escalate(self):
+        ui = self.ui
+        self.keys["<Alt-g>"](None)
+        self.assertEqual(self.keys["<Alt-m>"](None), "break")
+        token = ui.voice_token
+        self.root.title.assert_called_with("Cloudy · Starting mic")
+        ui._event("voice", token, "Listening")
+        self.root.title.assert_called_with("Cloudy · Listening · Guide only")
+        say = self.mic.call_args.kwargs["on_text"]
+        say("open notes")
+        self.keys["<Alt-a>"](None)
+        self.root.title.assert_called_with("Cloudy · Listening · Act")
+        self.assertIs(token, ui.voice_token)
+        ui._event(*ui.events.get_nowait())
+        self.assertTrue(ui.current.guide)
+        say("new tab")
+        ui._event(*ui.events.get_nowait())
+        self.assertFalse(ui.pending[0].guide)
+        self.keys["<Alt-m>"](None)
+        self.root.title.assert_called_with("Cloudy · Muting mic")
+        self.keys["<Alt-m>"](None)
+        self.mic.assert_called_once()
+        ui._event("muted", None, None)
+        ui._event("voice", token, "Listening")
+        ui._event("guide_speech", token, "open notes")
+        self.root.title.assert_called_with("Cloudy · Mic off")
+        self.assertEqual(len(ui.pending), 1)
+        self.assertFalse(ui.current.cancel.is_set())
+
+    def test_wayland_shows_actual_limits_and_requires_explicit_guide(self):
+        desktop = Mock(spec=("launch_only",))
+        desktop.launch_only.return_value = True
+        ui = self.preview(desktop)
+        self.assertIn("Wayland", ui.notice.get())
+        ui.providers.configure.assert_called_with(state="disabled")
+        for text in ("new tab", "open notes then save", "Explain this"):
+            self.assertFalse(ui._submit(text, False))
+        self.assertFalse(ui.guide.get())
+        self.assertIsNone(ui.current)
+        self.minimize.assert_not_called()
+        self.thread.assert_not_called()
+        ui._select_mode(True)
+        ui.providers.configure.assert_called_with(state="readonly")
+        self.assertIsNone(ui.current)
+        ui.provider_name.set("Codex")
+        ui._provider()
+        ui.images.set(True)
+        ui._notice()
+        self.assertIn("one window", ui.notice.get())
+        self.assertTrue(ui._submit("Explain this", False))
+        self.assertTrue(ui.current.guide and ui.current.images)
+        self.minimize.assert_not_called()
+        ui._select_mode(False)
+        self.assertFalse(ui.images.get())
+        self.assertTrue(ui._submit("open calculator", True))
+        self.assertTrue(ui._submit("draw an arrow", True))
+        self.assertFalse(any(job.images or job.guide for job in ui.pending))
+        self.assertEqual(desktop.mock_calls, [call.launch_only()])
+
+    def test_tray_only_enqueues_actions_and_receives_flags_and_counts(self):
+        ui = self.ui
+        emit = self.tray_factory.call_args.args[0]
+        emit("guide")
+        emit("mic")
+        self.assertFalse(ui.guide.get())
+        self.mic.assert_not_called()
+        ui._poll()
+        self.assertTrue(ui.guide.get())
+        self.mic.assert_called_once()
+        ui.tray.update.assert_called_with(listening=False, guide=True, busy=False, recent=(), background=False)
+        ui._event("voice", ui.voice_token, "Listening")
+        ui.tray.update.assert_called_with(listening=True, guide=True, busy=False, recent=(), background=False)
+        ui._submit("type synthetic-content", True)
+        first = ui.current
+        ui.tray.update.assert_called_with(listening=True, guide=True, busy=True, recent=(), background=False)
+        emit("guide")
+        ui._poll()
+        self.assertTrue(first.guide)
+        self.assertFalse(ui.guide.get())
+        ui._event("done", first, gui.engine.Result("guide", 0, 0, 0, "synthetic-result"))
+        ui.tray.update.assert_called_with(listening=True, guide=False, busy=False, recent=("",), background=False)
+        self.assertNotIn("synthetic", repr(ui.tray.mock_calls))
+        self.assertNotIn("Typing", repr(ui.tray.mock_calls))
+        ui._clear_recent()
+        ui.tray.update.assert_called_with(listening=True, guide=False, busy=False, recent=(), background=False)
+        ui._submit("save", True)
+        ui._submit("open calculator", False)
+        emit("stop")
+        ui._poll()
+        self.assertTrue(ui.current.cancel.is_set())
+        self.assertFalse(ui.pending)
+        self.assertIsNone(ui.mic)
+        self.minimize.assert_not_called()
+
+    def test_tray_show_and_quit_never_submit_or_honor_late_events(self):
+        emit = self.tray_factory.call_args.args[0]
+        self.root.state.return_value = "iconic"
+        emit("show")
+        self.root.deiconify.assert_not_called()
+        self.ui._poll()
+        self.root.deiconify.assert_called_once()
+        self.root.lift.assert_called_once()
+        self.root.focus_force.assert_not_called()
+        self.root.destroy.side_effect = lambda: self.ui.tray.stop.assert_called_once()
+        for event in ("quit", "mic", "show", "guide", "quit"):
+            emit(event)
+        self.ui._poll()
+        self.ui._close()
+        self.root.destroy.assert_called_once()
+        self.root.lift.assert_called_once()
+        self.mic.assert_not_called()
+        self.thread.assert_not_called()
+        self.assertFalse(self.ui.guide.get())
+
+    def test_missing_optional_tray_does_not_block_the_window(self):
+        self.ui.tray.start.return_value = False
+        with patch.dict(sys.modules, {"tkinter": self.tk}), \
+             patch.object(gui, "_Preview", return_value=self.ui):
+            gui.run(self.ui.desktop)
+        self.ui.tray.start.assert_called_once()
+        self.tk.Tk.return_value.mainloop.assert_called_once()
+        self.ui.tray.stop.assert_called_once()
+        self.mic.assert_not_called()
 
     def test_typed_fifo_restore_once_after_idle(self):
         self.ui._submit("open notes", False)
@@ -345,6 +603,100 @@ class Preview(unittest.TestCase):
         self.assertEqual(self.ui.current.provider, "codex")
         self.ui._stop()
         self.assertFalse(self.ui.images.get())
+
+    def test_tray_stop_invalidates_an_earlier_listen(self):
+        emit = self.tray_factory.call_args.args[0]
+        emit("mic")
+        self.ui._stop()
+        self.ui._poll()
+        self.mic.assert_not_called()
+        emit("recent")
+        self.ui._poll()
+        self.ui.activity.select.assert_called_with(self.ui.history_page)
+
+    def test_freeze_guide_from_speech_onset_even_when_decode_finishes_in_act(self):
+        ui = self.ui
+        ui._select_mode(True)
+        ui._toggle_mic()
+        final = self.mic.call_args.kwargs["text_callback_for_turn"]()
+        ui._select_mode(False)
+        final("Open notes")
+        ui._poll()
+        self.assertTrue(ui.current.guide)
+        self.minimize.assert_not_called()
+
+    def test_background_only_appends_locally_to_the_exact_editor(self):
+        ui = self.ui
+        token = object()
+        ui.one_shot = True
+        self.tray_factory.call_args.args[0]("background")
+        ui._poll()
+        self.assertTrue(ui.background_mode)
+        self.assertFalse(ui._submit("type hello", False))
+        ui._event("editors", ui.target_scan, [(token, "private document")])
+        ui.editor_box.current.return_value = 0
+        self.assertFalse(ui._submit("delete it", True))
+        self.assertTrue(ui._submit("type Hello there!", False))
+        job = ui.current
+        self.assertFalse(ui._submit("type replay", False))
+        self.assertIs(job.target, token)
+        self.assertFalse(job.images)
+        self.assertFalse(job.needs_minimize(False))
+        self.minimize.assert_not_called()
+        with patch.object(gui, "_editor_api") as api, patch.object(gui, "planner_for") as planner:
+            gui._execute(ui.desktop, job, ui.events)
+            api.return_value.append.assert_called_once_with(token, "Hello there!")
+            planner.assert_not_called()
+        ui._poll()
+        self.assertIsNone(ui.current)
+        self.assertEqual(ui.editors, [])
+        self.assertIn("Background", ui.recent[0])
+        self.assertNotIn("Hello", ui.recent[0])
+        self.assertNotIn("private", ui.recent[0])
+        self.assertFalse(ui.desktop.mock_calls)
+
+    def test_no_cross_mode_fallback_or_late_picker_results(self):
+        ui = self.ui
+        self.keys["<Alt-b>"](None)
+        scan = ui.target_scan
+        ui._select_mode(True)
+        ui._event("editors", scan, [(object(), "old document")])
+        self.assertFalse(ui.editors)
+        job = gui._Job("open notes", False, "openai", "model", True, False, target=object())
+        with patch.object(gui, "_editor_api") as api, patch.object(gui, "planner_for") as planner:
+            gui._execute(ui.desktop, job, ui.events)
+            api.assert_not_called()
+            planner.assert_not_called()
+        self.assertFalse(ui.desktop.mock_calls)
+
+    def test_openrouter_discovery_scopes_results_and_never_auto_selects(self):
+        ui = self.ui
+        ui.provider_name.set("OpenRouter")
+        ui._provider()
+        self.assertIn("OpenRouter", ui.notice.get())
+        ui.images.set(True)
+        ui._models()
+        self.assertEqual(self.background.call_args.args[1], "models")
+        with patch.object(gui, "openrouter_models", return_value=["provider/vision"]) as catalog:
+            result = self.background.call_args.args[-1]()
+            catalog.assert_called_once_with(True)
+        scan = ui.model_scan
+        ui._event("models", scan, result)
+        ui.model_box.configure.assert_any_call(values=("provider/vision",))
+        self.assertFalse(ui.model.get())
+        self.assertFalse(ui._submit("Explain this", False))
+        ui.model.set("provider/vision")
+        self.assertTrue(ui._submit("Explain this", False))
+        self.assertEqual(ui.current.provider, "openrouter")
+        self.assertTrue(ui.current.images)
+        self.finish(ui.current)
+        ui._models()
+        stale = ui.model_scan
+        ui.provider_name.set("Native")
+        ui._provider()
+        ui.model_box.reset_mock()
+        ui._event("models", stale, ["provider/late"])
+        ui.model_box.configure.assert_not_called()
 
     def test_own_overlay_only_and_clear(self):
         for shape in ("star", "circle", "check", "arrow"):

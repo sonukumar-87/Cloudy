@@ -2,8 +2,9 @@
 
 Cloudy supports local X11 controls with an EWMH window manager. Wayland
 supports GIO launches and an independent, optional read-only Guide snapshot.
-Python 3.10+ uses the standard library only. It loads the existing system libraries
-through `ctypes` when called. Import and construction do no desktop work.
+The foreground adapter uses Python 3.10+ and loads system libraries through
+`ctypes` when called. Optional background editing uses the desktop's Python
+AT-SPI bindings. Import and construction do no desktop work.
 
 | Capability | Runtime requirement |
 | --- | --- |
@@ -36,6 +37,9 @@ through `ctypes` when called. Import and construction do no desktop work.
   any recognized browser. A specific browser slug requires that browser.
   Empty `expected` still requires a known foreground app. Each action pins both
   the top level and its focused child, then rechecks both before each event pair.
+  Each check reads both IDs before and after walking the visible window tree.
+  If either changes during the walk, the adapter rejects the snapshot. It
+  never redirects the remaining input to a new target, even within the same app.
   Input never activates a window, targets the global focus placeholder, edits
   the keymap, touches the clipboard to type or retries through global injection.
 - `launch("browser")` uses the system HTTPS handler with no URL. Other launches
@@ -47,6 +51,49 @@ through `ctypes` when called. Import and construction do no desktop work.
   changed focus and failed requests raise `RuntimeError` with fixed reasons.
   `active()` returns the empty string on an unavailable target. No titles,
   window contents, keyboard text or raw library diagnostics appear in results.
+
+## Optional background append on X11
+
+Use `cloudy_portable.linux_background` only after the user explicitly opens
+the background editor picker. The foreground adapter and Wayland launch and
+Guide paths do not invoke it. It needs the system **pyatspi** module
+(often packaged as `python3-pyatspi`), PyGObject with the Atspi 2.0 typelib,
+a running accessibility bus and an editor exposing AT-SPI Text and EditableText.
+Use an interpreter that can import those system bindings. The module never
+enables accessibility, starts an editor or requests a permission change.
+
+1. Call `targets()` to populate the local picker. Keep each opaque token paired
+   with its display label. Titles belong in that picker only. Never send them
+   to a model, log them or store them in history. Discard rows on dismissal.
+2. Pass the explicitly chosen token to `append(token, text)` once. A successful
+   call returns `None`. A new edit requires a fresh selection. Keep both calls
+   in the same process with the same accessibility proxies.
+3. On `RuntimeError`, stop. In particular, `background-unverified` means the
+   document may already have changed. Have the user inspect it before any
+   further action. There is no retry, rollback, save or foreground fallback.
+
+The picker recognizes gedit, Xed and Mousepad by their accessibility application
+names. It requires one visible frame per editor process, one showing, editable
+multiline text area in a scroll pane and a different application with the
+only reported active window. Hidden, focused, password and terminal controls,
+ambiguous labels and selected text are excluded or rejected. Unsupported
+widget trees and desktops without reliable active-window state can yield no
+targets or an error. Names and states are application-supplied. Use only with
+trusted editors on a local, unlocked desktop.
+
+Opening the picker reads eligible documents locally to detect later changes.
+Cloudy retains accessible object references and title and text digests while
+the token lives. It checks the document again before inserting at the current
+character count, then verifies the complete original text plus the exact
+append. The limit is 1–4,096 printable Unicode characters including optional
+LF and tab, with at most 65,536 characters in the resulting document. No
+newline is added. Only AT-SPI `insertText` performs an edit. There is no
+selection replacement, clipboard access, simulated input or focus request.
+
+AT-SPI checks and insertion are separate requests. Concurrent edits or focus
+changes can race the last check. Avoid editing the document concurrently.
+The fake-API tests cover the protocol and failure handling. Native editor
+compatibility requires separate validation on a disposable Linux desktop.
 
 ## Known limitations
 
@@ -109,7 +156,8 @@ the target.
 
 **Foreground checks have limits.** The client supplies its own WM_CLASS.
 Class names vary by distribution and can be spoofed. A window ID can be reused.
-A focus or layout change can race the last check. Tabs, web fields, dialogs
+The checks and event delivery are separate X requests. Focus can change after
+the last check or move away and back between reads. Tabs, web fields, dialogs
 inside one X window and embedded terminal panes can share the same IDs.
 Use this only on a trusted, unlocked desktop. The adapter cannot authenticate
 the foreground process or determine whether a field contains sensitive data.
@@ -119,8 +167,16 @@ characters against simple unshifted and shifted keys. Unsupported characters
 fail the whole preflight. Enter and Tab require explicit shortcuts. Compose
 sequences, IMEs, AltGr-only characters and multiline paste are outside this
 path. Release modifiers and Caps Lock before typing. The conventional Mod2
-Num Lock mask is allowed. Shortcuts assume common Linux bindings. XCB calls
-are synchronous and can wait on a stalled X server.
+Num Lock mask is allowed. Shortcuts assume common Linux bindings.
+
+Each typing or shortcut request builds one keymap. Before each key press and
+release pair, Cloudy reads the XKB device state again. A different layout
+group or Num Lock state stops the request with `keyboard-changed`. Other
+active modifiers can cause `keyboard-busy`. Check the text already entered
+before continuing. A new request reads the current keymap. Remapping keys
+within the same group during a request can go undetected, as can a change
+after the last state check. These checks add synchronous requests per key.
+A stalled X server can delay the operation.
 
 ## Read-only upstream evidence
 
@@ -159,13 +215,17 @@ These references describe upstream software and do not identify installed versio
 From `Portable`, run `python3 -IB -m unittest discover -s tests -p test_linux.py`.
 Run `python3 -IB -m unittest discover -s tests -p test_wayland.py` for the
 Guide helper. Its tests mock both the child process and native calls.
+Run `python3 -IB -m unittest discover -s tests -p test_linux_background.py`
+for the synthetic AT-SPI tests. They require no accessibility bus or pyatspi.
 The normal tests use mock libraries and synthetic X replies. They require no
-desktop session. The same file participates in full discovery.
+desktop session. They simulate a focus switch during the window tree walk,
+keyboard changes during preflight and repeated typing, and successive GIO
+launches on both X11 and Wayland. All three files participate in full discovery.
 
 Only on a disposable native Linux X11 desktop with Tk, a working window manager
 and a layout with a plain lowercase “a”, run the optional check with
 `CLOUDY_PORT_SMOKE=1 python3 -IB -m unittest discover -s tests -p test_linux.py -k LinuxSmoke`.
 It creates one temporary Tk entry, limits recognition to its random class,
-checks destination IDs against its own windows and verifies click, typing and
-Backspace before closing. It fails if the fixture does not gain focus naturally.
+checks destination IDs against its own windows and verifies click, repeated
+typing and two separate Backspace requests before closing. It fails if the fixture does not gain focus naturally.
 It launches no other app. The mock suite does not establish real app compatibility.

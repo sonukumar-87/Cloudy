@@ -1,0 +1,266 @@
+"""Offline quick-action checks. No Tk, Pillow, display or native tray."""
+
+from pathlib import Path
+import sys
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    from cloudy_portable import tray
+finally:
+    sys.path.pop(0)
+
+
+class Item:
+    def __init__(self, text, action, *, checked=None, default=False, enabled=True):
+        self.text, self.action = text, action
+        self.options = dict(checked=checked, default=default, enabled=enabled)
+
+    def value(self, key):
+        value = self.text if key == "text" else self.options[key]
+        return value(self) if callable(value) else value
+
+
+class Menu(tuple):
+    SEPARATOR = object()
+
+    def __new__(cls, *items):
+        return super().__new__(cls, (item for item in items if isinstance(item, Item)))
+
+
+class Icon:
+    HAS_MENU = True
+
+    def __init__(self, name, image, title, menu):
+        self.title, self.menu = title, menu
+        self.visible = False
+        self.refreshed = threading.Event()
+        self.finished = threading.Event()
+        self.fail_refresh = False
+        self.stops = 0
+
+    def run(self, setup):
+        self.worker = threading.get_ident()
+        try:
+            setup(self)
+        finally:
+            self.finished.set()
+
+    def update_menu(self):
+        self.refresh_thread = threading.get_ident()
+        if self.fail_refresh:
+            raise RuntimeError("host disappeared")
+        self.refreshed.set()
+
+    def stop(self):
+        self.stops += 1
+
+
+class TrayTests(unittest.TestCase):
+    def setUp(self):
+        self.events = []
+        self.quick = tray.QuickTray(self.events.append)
+        self.icons = []
+
+        def create(*args):
+            icon = Icon(*args)
+            self.icons.append(icon)
+            return icon
+
+        self.factory = Mock(side_effect=create, HAS_MENU=True)
+        self.backend = SimpleNamespace(Icon=self.factory, Menu=Menu, MenuItem=Item)
+        self.pillow = SimpleNamespace(Image=Mock(), ImageDraw=Mock())
+        for context in (patch.object(tray.sys, "platform", "win32"),
+                        patch.dict(sys.modules, {"pystray": self.backend, "PIL": self.pillow})):
+            context.start()
+            self.addCleanup(context.stop)
+        self.addCleanup(self.shutdown)
+
+    def shutdown(self):
+        self.quick.stop()
+        for icon in self.icons:
+            self.assertTrue(icon.finished.wait(1))
+
+    def start(self):
+        self.assertTrue(self.quick.start())
+        return self.icons[-1]
+
+    def test_queue_events_from_worker_and_no_automatic_actions(self):
+        icon = self.start()
+        self.assertTrue(icon.visible)
+        self.assertNotEqual(icon.worker, threading.get_ident())
+        self.assertEqual(self.events, [])
+        self.assertTrue(icon.menu[0].value("default"))
+        self.assertFalse(icon.menu[1].value("enabled"))
+
+        def click():
+            for item in icon.menu:
+                if item.action:
+                    item.action(icon, item)
+
+        worker = threading.Thread(target=click)
+        worker.start()
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.events, ["show", "mic", "guide", "background", "stop", "recent", "quit"])
+        self.assertEqual(icon.stops, 0)  # Quit is a request for Tk to handle.
+
+    def test_dynamic_menu_uses_only_flags_and_count(self):
+        self.quick.update(False, True, False, ("test request one",))
+        icon = self.start()
+        _, status, mic, guide, _, stop, _, _ = icon.menu
+        self.assertIn("1 recent", icon.title)
+        self.assertEqual(mic.value("text"), "Listen")
+        self.assertTrue(guide.value("checked"))
+        self.quick.update(True, False, True, ("test request two", "test request three"))
+        self.assertTrue(icon.refreshed.wait(1))
+        self.assertEqual(icon.refresh_thread, icon.worker)
+        self.assertEqual(mic.value("text"), "Mute")
+        self.assertFalse(guide.value("checked"))
+        for label in ("Working", "Listening", "2 recent"):
+            self.assertIn(label, status.value("text"))
+            self.assertIn(label, icon.title)
+        self.assertNotIn("test request", repr(self.quick._state))
+        self.assertNotIn("test request", repr(self.quick._session.state))
+        self.assertNotIn("test request", icon.title + "".join(i.value("text") for i in icon.menu))
+        guide.action(icon, guide)  # Tk applies mode changes to new requests.
+        stop.action(icon, stop)
+        self.assertEqual(self.events, ["guide", "stop"])
+        self.assertFalse(guide.value("checked"))  # Only update() changes state.
+        icon.refreshed.clear()
+        self.quick.update(False, False, False, ())
+        self.assertTrue(icon.refreshed.wait(1))
+        self.assertEqual(status.value("text"), "Ready")
+        self.assertEqual(icon.title, "Cloudy · Ready")
+
+    def test_background_is_independent_and_old_calls_default_to_off(self):
+        self.quick.update(False, True, True, (), background=True)
+        icon = self.start()
+        items = {item.value("text"): item for item in icon.menu}
+        background, guide = items["Background"], items["Guide only"]
+        self.assertTrue(background.value("checked"))
+        self.assertTrue(guide.value("checked"))
+        self.assertIn("Background", icon.title)
+        background.action(icon, background)
+        self.assertEqual(self.events, ["background"])
+        self.assertTrue(background.value("checked"))  # Only Tk confirms the change.
+
+        self.quick.update(False, True, True, ())
+        self.assertTrue(icon.refreshed.wait(1))
+        self.assertFalse(background.value("checked"))
+        self.assertTrue(guide.value("checked"))
+        self.assertNotIn("Background", icon.title)
+        icon.refreshed.clear()
+        self.quick.update(False, False, False, (), background=True)
+        self.assertTrue(icon.refreshed.wait(1))
+        self.assertTrue(background.value("checked"))
+        self.assertFalse(guide.value("checked"))
+        self.assertEqual(self.events, ["background"])
+
+    def test_recent_only_requests_the_view_and_retired_actions_are_inert(self):
+        icon = self.start()
+        items = {item.value("text"): item for item in icon.menu}
+        recent, background = items["Recent tasks"], items["Background"]
+        recent.action(icon, recent)
+        self.quick.update(True, False, False, ("example private text",), background=True)
+        self.assertTrue(icon.refreshed.wait(1))
+        self.assertEqual(recent.value("text"), "Recent tasks")
+        self.assertIn("1 recent", icon.title)
+        self.assertNotIn("example private text", icon.title + repr(self.quick._state))
+        recent.action(icon, recent)
+        self.quick.stop()
+        recent.action(icon, recent)
+        background.action(icon, background)
+        self.assertEqual(self.events, ["recent", "recent"])
+
+    def test_pystray_callback_shapes(self):
+        # pystray dispatches actions by positional arity. Capture names in
+        # closures, never in an extra default positional parameter.
+        for item in self.start().menu:
+            if item.action is not None:
+                self.assertEqual(item.action.__code__.co_argcount, 2)
+            for prop in (item.text, item.options["checked"]):
+                if callable(prop):
+                    self.assertEqual(prop.__code__.co_argcount, 1)
+                    prop(item)
+
+    def test_failure_to_start_a_worker_does_not_open_a_tray(self):
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            self.assertFalse(self.quick.start())
+        self.factory.assert_not_called()
+        self.assertFalse(self.events)
+
+    def test_stop_is_idempotent_and_retired_callbacks_stay_retired(self):
+        self.quick.stop()
+        first = self.start()
+        self.assertTrue(self.quick.start())
+        self.factory.assert_called_once()
+        self.quick.stop()
+        self.quick.stop()
+        self.assertTrue(first.finished.wait(1))
+        self.assertEqual(first.stops, 1)
+        second = self.start()
+        first.menu[2].action(first, first.menu[2])
+        second.menu[0].action(second, second.menu[0])
+        self.assertEqual(self.events, ["show"])
+
+    def test_missing_dependencies_and_backend_errors_fail_closed(self):
+        for missing in ("pystray", "PIL"):
+            with patch.dict(sys.modules, {missing: None}):
+                self.assertFalse(self.quick.start())
+        self.factory.HAS_MENU = False
+        self.assertFalse(self.quick.start())
+        self.factory.assert_not_called()
+        self.factory.HAS_MENU = True
+        self.factory.side_effect = OSError("no tray")
+        self.assertFalse(self.quick.start())
+        self.factory.side_effect = None
+        self.factory.return_value.run.side_effect = RuntimeError("backend unavailable")
+        self.assertFalse(self.quick.start())
+        self.quick.update(False, False, False, ())
+        self.assertEqual(self.events, [])
+
+    def test_linux_display_gate_and_unsupported_platform(self):
+        with patch.object(tray.sys, "platform", "darwin"):
+            self.assertFalse(self.quick.start())
+        with patch.object(tray.sys, "platform", "linux"):
+            with patch.object(tray.os, "getenv", return_value=None):
+                self.assertFalse(self.quick.start())
+            self.factory.assert_not_called()
+            for key in ("WAYLAND_DISPLAY", "DISPLAY"):
+                with patch.object(tray.os, "getenv", side_effect={key: "fake"}.get):
+                    self.start()
+                    self.quick.stop()
+
+    def test_native_refresh_failure_retires_handlers_and_allows_restart(self):
+        icon = self.start()
+        icon.fail_refresh = True
+        self.quick.update(False, True, False, ())
+        self.assertTrue(icon.finished.wait(1))
+        icon.menu[0].action(icon, icon.menu[0])
+        self.assertFalse(self.events)
+        self.assertIsNot(self.start(), icon)
+
+    def test_late_setup_after_timeout_cannot_show_or_emit(self):
+        entered, release = threading.Event(), threading.Event()
+        original_run = Icon.run
+
+        def delayed(icon, setup):
+            entered.set()
+            release.wait(2)
+            original_run(icon, setup)
+
+        with patch.object(Icon, "run", delayed), patch.object(tray, "_START_TIMEOUT", 0.1):
+            try:
+                self.assertFalse(self.quick.start())
+                self.assertTrue(entered.is_set())
+            finally:
+                release.set()
+        icon = self.icons[0]
+        self.assertTrue(icon.finished.wait(1))
+        self.assertFalse(icon.visible)
+        icon.menu[0].action(icon, icon.menu[0])
+        self.assertFalse(self.events)

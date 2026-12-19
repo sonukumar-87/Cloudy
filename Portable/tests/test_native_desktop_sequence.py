@@ -1,0 +1,220 @@
+"""Repeated local tasks against one memory-only editor. Tk requires hosted CI."""
+
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    from cloudy_portable import engine, gui
+finally:
+    sys.path.pop(0)
+
+
+class Editor:
+    """Only the two editor actions used here exist. No OS input or clipboard."""
+
+    def __init__(self, after_edit):
+        self.after_edit = after_edit
+        self.text = ""
+        self.actions = []
+
+    def active(self):
+        return "editor"
+
+    def type_text(self, value, *, expected):
+        self.text += value
+        self.actions.append((expected, "type", value))
+        self.after_edit()
+
+    def shortcut(self, key, *, expected):
+        self.actions.append((expected, "key", key))
+        if key == "backspace":
+            self.text = self.text[:-1]
+        self.after_edit()
+
+
+# Compose and correct a filename as text only. No file is opened or saved.
+TASKS = ("type Report", "type -v", "type 20")
+INTERRUPT = "press backspace then press backspace"
+FOLLOW_UP = "type .txt"
+EXPECTED = [("editor", "type", text) for text in ("Report", "-v", "20")] + [
+    ("editor", "key", "backspace"), ("editor", "type", ".txt")
+]
+
+
+class DesktopSequence(unittest.TestCase):
+    def test_fourth_task_stops_between_actions_and_next_request_runs_once(self):
+        cancel = threading.Event()
+
+        def after_edit():
+            if len(editor.actions) == 4:
+                cancel.set()
+
+        editor = Editor(after_edit)
+        runner = engine.Engine(editor, settle=0)
+        for task in (*TASKS, INTERRUPT, FOLLOW_UP):
+            with self.subTest(task=task):
+                result = runner.run(task, cancel if task == INTERRUPT else None)
+                self.assertEqual(result.outcome, "stopped" if task == INTERRUPT else "sent")
+                self.assertEqual((result.actions, result.calls, result.captures), (1, 0, 0))
+        self.assertEqual(editor.actions, EXPECTED)
+        self.assertEqual(editor.text, "Report-v2.txt")
+
+
+def _hosted_display():
+    if os.environ.get("CLOUDY_PORT_SMOKE") != "1" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        return False
+    return sys.platform == "win32" or (
+        sys.platform == "linux" and os.environ.get("XDG_SESSION_TYPE") == "x11"
+        and os.environ.get("DISPLAY", "").startswith(":") and bool(os.environ.get("XAUTHORITY"))
+        and not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("WAYLAND_SOCKET")
+    )
+
+
+class LifecycleGate(unittest.TestCase):
+    def test_requires_opt_in_and_hosted_windows_or_isolated_x11(self):
+        hosted = {"CLOUDY_PORT_SMOKE": "1", "RUNNER_ENVIRONMENT": "github-hosted"}
+        x11 = dict(hosted, DISPLAY=":99", XAUTHORITY="fixture", XDG_SESSION_TYPE="x11")
+        for platform, env, allowed in (
+            ("darwin", x11, False),
+            ("win32", dict(hosted, CLOUDY_PORT_SMOKE=""), False),
+            ("win32", dict(hosted, RUNNER_ENVIRONMENT="self-hosted"), False),
+            ("win32", hosted, True),
+            ("linux", hosted, False),
+            ("linux", dict(x11, XAUTHORITY=""), False),
+            ("linux", dict(x11, DISPLAY="remote:99"), False),
+            ("linux", dict(x11, WAYLAND_DISPLAY="wayland-0"), False),
+            ("linux", x11, True),
+        ):
+            with self.subTest(platform=platform, env=env), patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, "platform", platform):
+                self.assertEqual(_hosted_display(), allowed)
+
+
+def _widgets(parent):
+    for child in parent.winfo_children():
+        yield child
+        yield from _widgets(child)
+
+
+@unittest.skipUnless(_hosted_display(), "requires ci/native.py on a disposable hosted desktop")
+class GuiLifecycleSmoke(unittest.TestCase):
+    def test_run_restore_stop_and_reuse_one_window(self):
+        import tkinter as tk
+
+        arrived, resume = threading.Event(), threading.Event()
+        timed_out = threading.Event()
+
+        def after_edit():
+            # Hold the actual worker until Tk has observed this dispatch.
+            # Never call Tcl from a worker or sleep on the event-loop thread.
+            arrived.set()
+            if not resume.wait(8):
+                timed_out.set()
+                raise RuntimeError("fixture was not released")
+            resume.clear()
+
+        editor = Editor(after_edit)
+
+        def steps(root):
+            def visible():
+                return root.state() in ("normal", "zoomed") and root.winfo_viewable()
+
+            yield "initial map", visible
+            widgets = list(_widgets(root))
+            entry, = [w for w in widgets if isinstance(w, tk.Entry) and w.bind("<Return>")]
+            buttons = [w for w in widgets if w.winfo_class() in ("Button", "TButton")]
+            run, = [w for w in buttons if w.cget("text").split()[:1] == ["Run"]]
+            stop, = [w for w in buttons if w.cget("text").split()[:1] == ["Stop"]]
+
+            def submit(task):
+                self.assertEqual(entry.get(), "")
+                entry.insert(0, task)
+                run.invoke()
+                self.assertEqual(entry.get(), "", "Run did not accept the task")
+
+            for index, task in enumerate((*TASKS, INTERRUPT, FOLLOW_UP), 1):
+                submit(task)
+                yield f"dispatch {index}", arrived.is_set
+                self.assertEqual(editor.actions, EXPECTED[:index])
+                self.assertIn(root.state(), ("iconic", "withdrawn"))
+                if task == INTERRUPT:
+                    # Reopen Cloudy as a user would while a step is in flight.
+                    root.deiconify()
+                    yield "reopen for Stop", visible
+                    submit("type discard")
+                    stop.invoke()
+                arrived.clear()
+                resume.set()
+                if task != INTERRUPT:
+                    yield f"restore {index}", visible
+            self.assertFalse(timed_out.is_set())
+            self.assertEqual(editor.actions, EXPECTED)
+            self.assertEqual(editor.text, "Report-v2.txt")
+            close = root.protocol("WM_DELETE_WINDOW")
+            self.assertTrue(close)
+            root.tk.call(close)
+            self.assertTrue(root.destroyed, "Close left the Tk window alive")
+
+        errors = []
+        finished = False
+
+        class Fixture(tk.Tk):
+            destroyed = False
+
+            def readprofile(self, *args):
+                pass  # Never source Tk profile files.
+
+            def destroy(self):
+                super().destroy()
+                self.destroyed = True
+
+            def report_callback_exception(self, exc_type, exc, tb):
+                errors.append(exc)
+                self.quit()
+
+            def mainloop(self, *args):
+                script = steps(self)
+
+                def advance():
+                    nonlocal finished
+                    try:
+                        stage, ready = next(script)
+                    except StopIteration:
+                        finished = True
+                        return
+                    deadline = time.monotonic() + 5
+
+                    def poll():
+                        if ready():
+                            advance()
+                        elif time.monotonic() >= deadline:
+                            raise AssertionError(f"Tk timed out waiting for {stage}")
+                        else:
+                            self.after(15, poll)
+
+                    self.after(0, poll)
+
+                self.after(0, advance)
+                try:
+                    super().mainloop(*args)
+                finally:
+                    resume.set()
+                    if not self.destroyed:
+                        self.destroy()
+
+        with patch.object(tk, "Tk", Fixture), patch.object(gui, "planner_for") as planner, \
+                patch.object(gui.voice, "Microphone") as mic, patch.object(engine, "capture") as capture:
+            gui.run(editor)
+        if errors:
+            raise errors[0]
+        self.assertTrue(finished, "Tk exited before the close request")
+        planner.assert_not_called()
+        mic.assert_not_called()
+        capture.assert_not_called()

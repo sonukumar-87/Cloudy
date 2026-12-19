@@ -1,4 +1,4 @@
-"""Run exactly one disposable-window test on a fresh GitHub-hosted runner."""
+"""Run the native input probe and Tk lifecycle check on a fresh hosted runner."""
 
 from contextlib import contextmanager
 import os
@@ -49,15 +49,25 @@ def _run(module, case):
     if not result.wasSuccessful():
         raise SystemExit(1)
     if result.skipped:
-        if sys.platform != "win32" or "no input desktop" not in result.skipped[0][1]:
+        if (sys.platform != "win32" or case != "NativeSmoke"
+                or "no input desktop" not in result.skipped[0][1]):
             raise RuntimeError("unexpected native smoke skip")
-        print("::warning::Windows has no interactive desktop. Native input was NOT tested.")
-        outcome = "Skipped because the VM had no interactive Windows desktop"
+        print("::warning::Windows has no interactive desktop. Native input and GUI lifecycle were skipped.")
+        outcome = "Skipped input and GUI lifecycle because the VM had no interactive Windows desktop"
     else:
         outcome = "Passed on a disposable target"
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as output:
             output.write(f"**{case}** {outcome}\n")
+    return not result.skipped
+
+
+def _checks(module, case):
+    # The Windows input probe also establishes whether this VM has a desktop.
+    if _run(module, case):
+        _run("test_native_desktop_sequence.py", "GuiLifecycleSmoke")
+        if sys.platform == "win32":
+            _run("test_windows_background.py", "NativeBackground")
 
 
 def main():
@@ -65,9 +75,9 @@ def main():
         raise RuntimeError("hosted runner and explicit smoke opt-in required")
     if sys.platform == "linux":
         with _window_manager():
-            _run("test_linux.py", "LinuxSmoke")
+            _checks("test_linux.py", "LinuxSmoke")
     elif sys.platform == "win32":
-        _run("test_windows.py", "NativeSmoke")
+        _checks("test_windows.py", "NativeSmoke")
     else:
         raise RuntimeError("unsupported runner")
 

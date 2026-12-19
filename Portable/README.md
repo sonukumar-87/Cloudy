@@ -39,9 +39,21 @@ python -m cloudy_portable --run "Open calculator" --guide
 
 `--doctor` checks desktop capabilities, speech components and whether it can find the Codex executable. It does not record audio or test an app. `--plan` prints the local route and actions without contacting a planner. A `native` route means Cloudy recognized the words. The current desktop may still reject the action.
 
+## Quick controls
+
+The window starts with the mic off. **Alt+M** toggles listening, **Alt+A** selects Act, **Alt+G** selects Guide, **Alt+B** selects Background, and **Esc** stops work. **Ctrl+L** focuses the request box. These keys work in Cloudy. To use controls while minimized, install the [optional tray menu](docs/tray.md).
+
+**Recent tasks** (Alt+R) shows the last ten results, mode, input method and elapsed time including queueing. Cloudy keeps category names in memory for this session. The list excludes request text, document names and replies.
+
+**Try Background** with a practice document. Put the caret at the end, leave the editor visible behind Cloudy, select Background, choose the document and enter **Type buy coffee**. Cloudy appends the words without foreground input, screenshots or a model. Check your document before retrying a failed edit.
+
+- Windows supports classic Notepad with a standard multiline EDIT control. Modern tabbed Notepad often uses a different control.
+- Linux supports eligible gedit, Xed and Mousepad documents on X11 with pyatspi. Each edit needs a fresh selection. Cloudy reads the candidate documents locally to detect changes. [Linux setup](docs/linux.md)
+- Background is limited to appending text. Choose Act for general desktop work. The full Mac window agent, private mode and global shortcuts are unavailable in these previews.
+
 ## Run a request
 
-Open the window with `python -m cloudy_portable`. Select **Guide only**, type **Open calculator** and press **Run**. Clear **Guide only** to request a real launch. The equivalent one-shot command is `python -m cloudy_portable --run "Open calculator"`.
+Open the window with `python -m cloudy_portable`. Select **Guide only**, type **Open calculator** and press **Guide**. Select **Act** to request a real launch. The equivalent one-shot command is `python -m cloudy_portable --run "Open calculator"`.
 
 For shortcuts, put the intended app in front before switching to Cloudy. Cloudy minimizes for typed requests. Try **New tab** in a supported browser or **Scroll down**. Direct typing is limited to recognized editors and notes apps. A terminal can only be launched. **Sent** means the request was dispatched. Check the result in the app.
 
@@ -73,7 +85,9 @@ Recognized commands stay local even when another planner is selected. **Native**
 - **Codex** requires the native CLI on PATH and a ChatGPT sign-in. The model field can stay blank.
 - **OpenAI** requires `OPENAI_API_KEY` in the environment and a model ID. Keep credentials out of requests.
 
-Codex and OpenAI can send request data off the device. In the CLI, `--provider` accepts `native`, `ollama`, `codex` or `openai`. Use it and the optional `--model`, `--guide` and `--visual` flags only with `--run`. The window has separate controls.
+- **OpenRouter** uses its own `OPENROUTER_API_KEY` environment variable. Select **Find models** to browse the public catalog without a key. Enable images first to list models advertising image input. OpenRouter and the model provider can receive requests and any enabled images. Provider charges may apply.
+
+Codex, OpenAI and OpenRouter can send request data off the device. In the CLI, `--provider` accepts `native`, `ollama`, `codex`, `openai` or `openrouter`. Use it and the optional `--model`, `--guide` and `--visual` flags only with `--run`. The window has separate controls.
 
 Speech recognition runs locally on the CPU. Cloudy’s speech module does not save recordings or transcript logs. Shell history can retain typed CLI requests.
 

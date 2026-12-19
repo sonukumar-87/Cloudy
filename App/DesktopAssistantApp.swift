@@ -96,6 +96,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     private let dockMotion = DockMotion()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var windows: [String:NSWindow] = [:]
+    private let quickPopover = NSPopover()
     private var effects: Any?
     private var previousApp:NSRunningApplication?
     private var activationObserver:Any?
@@ -558,9 +559,67 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             item.title = name + (key.map { "    " + $0 } ?? "")
         }
     }
+    @objc private func quickPanel() {
+        guard let button=statusItem.button else {return}
+        if quickPopover.isShown {quickPopover.performClose(nil);return}
+        if NSApp.currentEvent?.type == .rightMouseUp || NSApp.currentEvent?.modifierFlags.contains(.control)==true {
+            actions().popUp(positioning:nil,at:.init(x:0,y:button.bounds.minY),in:button)
+            return
+        }
+        showQuickControls()
+    }
+
+    @objc private func openQuickControls() {
+        DispatchQueue.main.async { [weak self] in self?.showQuickControls() }
+    }
+
+    private func showQuickControls() {
+        guard let button=statusItem.button,!quickPopover.isShown else {return}
+        rememberForeground()
+        preferences.reload()
+        let height=min(512,max(260,(button.window?.screen?.visibleFrame.height ?? 660)-58))
+        let key=shortcuts.active ? shortcuts.plan[.reveal]?.display:nil
+        let view=QuickControls(session:session,store:preferences,shortcut:key,height:height) { [weak self] in
+            self?.quickAction($0)
+        }
+        quickPopover.behavior = .transient
+        quickPopover.animates = preferences.enabled("motionFX") && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        quickPopover.contentViewController=NSHostingController(rootView:view)
+        quickPopover.contentSize=NSSize(width:374,height:height)
+        quickPopover.show(relativeTo:button.bounds,of:button,preferredEdge:.minY)
+    }
+
+    private func quickAction(_ action:QuickControls.Action) {
+        let controls=QuickDestination(store:preferences,session:session)
+        // Dismiss before restoring the foreground app or reading its screen.
+        quickPopover.performClose(nil)
+        switch action {
+        case .text:
+            guard controls.canType,controls.readyTarget,!session.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {return}
+            let text=session.draft
+            if !shortcuts.panel.isVisible {reveal()}
+            session.showOptions(false)
+            session.draft=text
+            session.yieldFocus()
+            session.send(preferences)
+        case .voice:
+            guard controls.canToggle else {return}
+            voice()
+        case .show:reveal()
+        case .settings:settings()
+        case .history:recentActivity()
+        case .agents:agents()
+        case .check:voiceCheck()
+        case .permissions:permissions()
+        case .welcome:openTour()
+        case .quit:NSApp.terminate(nil)
+        }
+    }
+
     private func actions() -> NSMenu {
         let menu = NSMenu()
         menu.delegate = self
+        menu.addItem(item("Quick Controls", #selector(openQuickControls)))
         menu.addItem(item("Show Cloudy", #selector(reveal)))
         menu.addItem(item("Stop", #selector(stop)))
         menu.addItem(.separator())
@@ -615,6 +674,8 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         NSApp.windowsMenu = window
         statusItem.button?.image = MarkArt.menu ?? NSImage(systemSymbolName: "cloud.fill", accessibilityDescription: "Cloudy")
         statusItem.button?.setAccessibilityLabel("Cloudy")
-        statusItem.menu = actions()
+        statusItem.button?.target=self
+        statusItem.button?.action = #selector(quickPanel)
+        statusItem.button?.sendAction(on:[.leftMouseUp,.rightMouseUp])
     }
 }

@@ -148,6 +148,66 @@ struct CompatibleEndpointTests {
         #expect(request.httpBody == nil)
     }
 
+    @Test func openRouterCatalogIsPublicAndFiltersByInputAndTextOutput() async throws {
+        let endpoint = try CompatibleEndpoint(baseURL: "HTTPS://OPENROUTER.AI/api/v1/")
+        #expect(endpoint.isOpenRouter && !endpoint.isLocal)
+        let body = #"""
+        {"data":[
+          {"id":"vendor/vision","architecture":{"input_modalities":["text","image"],"output_modalities":["image","text"]}},
+          {"id":"vendor/text","architecture":{"input_modalities":["text"],"output_modalities":["text"]}},
+          {"id":"vendor/vision","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}},
+          {"id":"vendor/art","architecture":{"input_modalities":["text","image"],"output_modalities":["image"]}},
+          {"id":"vendor/unknown"},{"id":"bad id","architecture":{"input_modalities":["image"],"output_modalities":["text"]}}
+        ]}
+        """#
+        for key in [nil, "fixture-token"] {
+            let catalog = try await Mock.run(.catalog(body)) { try await endpoint.catalog(key: key) }
+            #expect(catalog.text == ["vendor/text", "vendor/vision"])
+            #expect(catalog.images == ["vendor/vision"])
+            #expect(Mock.requests.count == 1)
+            let request = try #require(Mock.requests.first)
+            #expect(request.url?.absoluteString == "https://openrouter.ai/api/v1/models")
+            #expect(request.httpMethod == "GET" && request.httpBody == nil)
+            #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+            #expect(request.value(forHTTPHeaderField: "Cookie") == nil)
+        }
+    }
+
+    @Test func openRouterTextOnlyCatalogAllowsAnEmptyImagePickerAndManualModel() async throws {
+        let endpoint = try CompatibleEndpoint(baseURL: CompatibleEndpoint.openRouterBaseURL)
+        let body = #"{"data":[{"id":"text","architecture":{"input_modalities":["text"],"output_modalities":["text"]}}]}"#
+        let ids = try await Mock.run(.catalog(body)) { try await endpoint.models(key: nil, requiresImages: true) }
+        #expect(ids.isEmpty)
+        for key in [nil, ""] {
+            await Mock.run(.stream(delta + done)) {
+                await #expect(throws: Failure.access) {
+                    try await endpoint.stream(key: key, model: "vendor/manual", instructions: "", input: "Hi", images: []) { _ in }
+                }
+            }
+            #expect(Mock.requests.isEmpty)
+        }
+        let response = try await Mock.run(.stream(delta + done)) {
+            try await endpoint.stream(key: "fixture-token", model: "vendor/manual", instructions: "", input: "Hi", images: []) { _ in }
+        }
+        #expect(response == "ok")
+        let request = try #require(Mock.requests.first)
+        #expect(request.url?.path == "/api/v1/chat/completions")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-token")
+    }
+
+    @Test func otherCompatibleRootsKeepTheirCatalogAuthenticationAndIDs() async throws {
+        for root in ["https://openrouter.ai.invalid/api/v1", "https://openrouter.ai/custom/v1",
+                     "https://openrouter.ai:8443/api/v1"] {
+            let endpoint = try CompatibleEndpoint(baseURL: root)
+            #expect(!endpoint.isOpenRouter)
+            let ids = try await Mock.run(.catalog(#"{"data":[{"id":"custom","architecture":"other"}]}"#)) {
+                try await endpoint.models(key: "fixture-token", requiresImages: true)
+            }
+            #expect(ids == ["custom"])
+            #expect(Mock.requests.first?.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-token")
+        }
+    }
+
     @Test func loopbackKeysAreRejectedBeforeDiscoveryOrChat() async throws {
         for address in ["http://127.0.0.1:11434/v1", "http://[::1]:1234/v1"] {
             let endpoint = try CompatibleEndpoint(baseURL: address)

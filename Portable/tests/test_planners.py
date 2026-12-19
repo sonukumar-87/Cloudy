@@ -63,11 +63,12 @@ class ConfigurationTests(OfflineCase):
     def test_native_and_provider_selection_do_not_touch_transports(self):
         self.assertIsNone(planners.planner_for("native"))
         for name, model in (("ollama", "local:7b"), ("openai", "x" * 160), ("codex", ""),
-                            ("codex", "selected-model")):
+                            ("codex", "selected-model"), ("openrouter", "vendor/model:free")):
             planner = planners.planner_for(name, model)
             self.assertEqual((planner.provider, planner.model), (name, model))
             planner.close()
         for name, model in (("other", "model"), ("ollama", ""), ("openai", " "),
+                            ("openrouter", ""), ("openrouter", "wrong model"),
                             ("openai", "x" * 161), ("codex", "with spaces"),
                             ("ollama", "two\nlines"), ("codex", "model\0")):
             with self.subTest(name=name, model=model), self.assertRaises(ValueError):
@@ -79,7 +80,7 @@ class ConfigurationTests(OfflineCase):
 
     def test_cancel_before_next_does_not_even_discover_a_model(self):
         self.cancel.set()
-        for provider in ("codex", "openai", "ollama"):
+        for provider in ("codex", "openai", "ollama", "openrouter"):
             with self.subTest(provider=provider), self.assertRaises(RuntimeError):
                 planners.planner_for(provider, "fixture").next(GOAL, "", (), FRAME, self.cancel)
         self.which.assert_not_called()
@@ -164,7 +165,7 @@ class EngineProviderTests(OfflineCase):
         desktop.active.return_value = "chrome"
         desktop.launch_only.return_value = False
         grab = Mock(side_effect=AssertionError("Local commands must not capture"))
-        for name in ("ollama", "openai", "codex"):
+        for name in ("ollama", "openai", "codex", "openrouter"):
             with self.subTest(name=name):
                 desktop.reset_mock()
                 client = planners.planner_for(name, "fixture")
@@ -204,6 +205,125 @@ class EngineProviderTests(OfflineCase):
         desktop.click.assert_not_called()
         response.close.assert_called_once()
         self.https.assert_called_once()
+
+
+class OpenRouterTests(OfflineCase):
+    def test_catalog_is_public_bounded_and_filters_image_inputs_only_when_requested(self):
+        self.env["OPENROUTER_API_KEY"] = "unused"
+        visual = {"id": "vendor/vision:free", "architecture": {"input_modalities": ["text", "image"]}}
+        catalog = {"data": [
+            {"id": "vendor/text", "architecture": {"input_modalities": ["text"],
+                                                    "output_modalities": ["image"]}},
+            visual, None, {}, {"id": ""}, {"id": 1}, {"id": "bad id"},
+            {"id": "vendor/unknown"}, {"id": "vendor/string", "architecture": {"input_modalities": "image"}},
+            visual,
+        ]}
+        raw = json.dumps(catalog).encode().ljust(5 * 1024 * 1024)
+        response = connection(raw)
+        self.https.return_value = response
+        self.assertEqual(planners.openrouter_models(), ["vendor/text", "vendor/vision:free",
+                                                      "vendor/unknown", "vendor/string"])
+        self.env.clear()
+        self.assertEqual(planners.openrouter_models(visual=True), ["vendor/vision:free"])
+        self.assertEqual(self.https.call_args_list, [call("openrouter.ai", timeout=15)] * 2)
+        self.assertEqual(response.request.call_args_list,
+                         [call("GET", "/api/v1/models", None, {"Content-Type": "application/json"})] * 2)
+        self.assertEqual(response.close.call_count, 2)
+        self.http.assert_not_called()
+
+    def test_catalog_limit_and_bad_envelopes(self):
+        for payload in (b"{}" + b" " * (planners._CATALOG_LIMIT - 1), {"data": {}}, {"error": "private"}):
+            response = connection(payload)
+            self.https.return_value = response
+            with self.assertRaises((ValueError, RuntimeError)):
+                planners.openrouter_models()
+            response.getresponse.return_value.read.assert_called_once_with(planners._CATALOG_LIMIT + 1)
+            response.close.assert_called_once()
+
+    def test_credentials_are_never_interchangeable(self):
+        for provider, env in (("openrouter", {"OPENAI_API_KEY": "other"}),
+                              ("openrouter", {"OPENROUTER_API_KEY": "   "}),
+                              ("openai", {"OPENROUTER_API_KEY": "other"})):
+            self.env.clear()
+            self.env.update(env)
+            with self.assertRaises(RuntimeError):
+                planners.planner_for(provider, "vendor/model").next(GOAL, "", (), None, self.cancel)
+        self.http.assert_not_called()
+        self.https.assert_not_called()
+        self.process.assert_not_called()
+
+    def test_rejected_key_never_retries_with_openai_or_local_credentials(self):
+        self.env["OPENROUTER_API_KEY"] = "rejected"
+        response = connection({"error": "private"}, status=401)
+        self.https.return_value = response
+        with self.assertRaises(RuntimeError) as raised:
+            planners.planner_for("openrouter", "vendor/model").next(GOAL, "", (), None, self.cancel)
+        self.assertNotIn("rejected", str(raised.exception))
+        self.https.assert_called_once_with("openrouter.ai", timeout=30)
+        response.request.assert_called_once()
+        response.close.assert_called_once()
+        self.http.assert_not_called()
+        self.process.assert_not_called()
+
+    def test_chat_and_current_image_only_use_the_selected_provider(self):
+        self.env["OPENROUTER_API_KEY"] = "router-fixture"
+        planner = planners.planner_for("openrouter", "vendor/model")
+        for frame in (FRAME, None):
+            reply = '{"action":"click","x":25,"y":40}' if frame else REPLY
+            response = connection({"choices": [{"finish_reason": "stop",
+                                                "message": {"role": "assistant", "content": reply}}]})
+            self.https.reset_mock()
+            self.https.return_value = response
+            result = planner.next(GOAL, "chrome", HISTORY, frame, self.cancel)
+            self.assertEqual(decode_action(result, bool(frame)),
+                             Action("click", x=25, y=40) if frame else Action("done", "Ready"))
+            self.https.assert_called_once_with("openrouter.ai", timeout=30)
+            method, path, raw, headers = response.request.call_args.args
+            self.assertEqual((method, path), ("POST", "/api/v1/chat/completions"))
+            self.assertEqual(headers["Authorization"], "Bearer router-fixture")
+            self.assertNotIn(b"router-fixture", raw)
+            body = json.loads(raw)
+            self.assertEqual(body["model"], "vendor/model")
+            self.assertIs(body["stream"], False)
+            self.assertEqual(body["response_format"], {"type": "json_object"})
+            system, user = body["messages"]
+            self.assertEqual(system, {"role": "system", "content": planners.PROMPT})
+            self.assertEqual(user["role"], "user")
+            if frame:
+                text, image = user["content"]
+                self.assertEqual(text["type"], "text")
+                self.question(text["text"], image=True)
+                self.assertEqual(image, {"type": "image_url",
+                                         "image_url": {"url": "data:image/jpeg;base64," + ENCODED}})
+            else:
+                self.question(user["content"])
+                self.assertNotIn(ENCODED.encode(), raw)
+            response.getresponse.return_value.read.assert_called_once_with(1_048_577)
+            response.close.assert_called_once()
+        self.http.assert_not_called()
+
+    def test_invalid_completions_never_become_actions(self):
+        self.env["OPENROUTER_API_KEY"] = "router-fixture"
+        planner = planners.planner_for("openrouter", "vendor/model")
+        good = {"finish_reason": "stop", "message": {"content": REPLY}}
+        for payload in (
+            {"error": "private", "choices": [good]}, {"choices": []}, {"choices": [good, good]},
+            {"choices": [dict(good, error={"message": "private"})]},
+            *({"choices": [dict(good, finish_reason=reason)]}
+              for reason in (None, "length", "content_filter", "tool_calls", "error")),
+            *({"choices": [dict(good, message=message)]} for message in (
+                None, {"content": []}, {"content": " "}, {"content": REPLY, "refusal": "private"},
+                {"content": REPLY, "tool_calls": [{}]}, {"content": REPLY, "role": "user"},
+                {"content": REPLY + REPLY}, {"content": '{"action":"click","x":1,"y":2}'},
+            )),
+        ):
+            with self.subTest(payload=payload):
+                response = connection(payload)
+                self.https.return_value = response
+                with self.assertRaises((ValueError, RuntimeError)) as raised:
+                    decode_action(planner.next(GOAL, "", (), None, self.cancel), False)
+                self.assertNotIn("private", str(raised.exception))
+                response.close.assert_called_once()
 
 
 class ProviderTests(OfflineCase):

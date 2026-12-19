@@ -1,0 +1,167 @@
+"""Optional Windows/Linux quick actions. No Tk or tray imports at startup."""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+from contextlib import suppress
+from typing import Callable, NamedTuple
+
+
+_START_TIMEOUT = 1.0
+
+
+class _State(NamedTuple):
+    listening: bool = False
+    guide: bool = False
+    busy: bool = False
+    recent_count: int = 0
+    background: bool = False
+
+    @property
+    def status(self):
+        parts = ["Working" if self.busy else "Ready"]
+        if self.listening:
+            parts.append("Listening")
+        if self.guide:
+            parts.append("Guide only")
+        if self.background:
+            parts.append("Background")
+        if self.recent_count:
+            parts.append(f"{self.recent_count} recent")
+        return " · ".join(parts)
+
+
+def _make_icon(session):
+    # Importing pystray itself can open a display connection or fail.
+    import pystray
+    from PIL import Image, ImageDraw
+
+    if not pystray.Icon.HAS_MENU:
+        return None
+
+    image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(image)
+    pen.ellipse((1, 1, 62, 62), fill="#2855cf")
+    for box in ((10, 26, 31, 46), (20, 15, 46, 41), (31, 24, 54, 46)):
+        pen.ellipse(box, fill="white")
+    pen.rectangle((20, 32, 43, 46), fill="white")
+
+    item = pystray.MenuItem
+    menu = pystray.Menu(
+        item("Show Cloudy", session.action("show"), default=True),
+        item(lambda _: session.state.status, None, enabled=False),
+        pystray.Menu.SEPARATOR,
+        item(lambda _: "Mute" if session.state.listening else "Listen", session.action("mic")),
+        item("Guide only", session.action("guide"), checked=lambda _: session.state.guide),
+        item("Background", session.action("background"), checked=lambda _: session.state.background),
+        item("Stop", session.action("stop")),
+        pystray.Menu.SEPARATOR,
+        item("Recent tasks", session.action("recent")),
+        item("Quit Cloudy", session.action("quit")),
+    )
+    return pystray.Icon("cloudy", image, "Cloudy", menu)
+
+
+class _Session:
+    """One backend lifetime. Old callbacks stay retired across restarts."""
+
+    def __init__(self, emit, state):
+        self.emit = emit
+        self.state = state
+        self.ready = threading.Event()
+        self.closed = threading.Event()
+        self.changed = threading.Event()
+
+    def action(self, name):
+        def clicked(icon, item):
+            if self.closed.is_set() or not self.ready.is_set():
+                return
+            self.emit(name)
+
+        return clicked
+
+    def close(self):
+        self.closed.set()
+        self.changed.set()
+        self.ready.set()
+
+    def _setup(self, icon):
+        # pystray gives setup its own thread. Coalesce refreshes here so Tk
+        # never waits for a menu redraw or for native teardown.
+        try:
+            if self.closed.is_set():
+                return
+            icon.title = "Cloudy · " + self.state.status
+            icon.visible = True
+            self.ready.set()
+            while self.changed.wait():
+                self.changed.clear()
+                if self.closed.is_set():
+                    break
+                icon.title = "Cloudy · " + self.state.status
+                icon.update_menu()
+        except Exception:
+            # A desktop host can disappear while the window stays usable.
+            pass
+        finally:
+            self.close()
+            with suppress(Exception):
+                icon.stop()
+
+    def run(self):
+        try:
+            icon = _make_icon(self)
+            if icon is not None and not self.closed.is_set():
+                icon.run(setup=self._setup)
+        except (Exception, SystemExit):
+            # Optional imports and platform backends can both fail at runtime.
+            pass
+        finally:
+            self.close()
+
+
+class QuickTray:
+    """Call lifecycle methods on the owner thread. emit must only queue events."""
+
+    def __init__(self, emit: Callable[[str], None]):
+        self._emit = emit
+        self._state = _State()
+        self._session: _Session | None = None
+
+    def start(self) -> bool:
+        if self._session is not None and not self._session.closed.is_set():
+            return True
+        if sys.platform not in ("win32", "linux"):
+            return False
+        if sys.platform == "linux" and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+            return False
+
+        session = _Session(self._emit, self._state)
+        self._session = session
+        try:
+            threading.Thread(target=session.run, name="CloudyTray", daemon=True).start()
+            if session.ready.wait(_START_TIMEOUT) and not session.closed.is_set():
+                return True
+        except RuntimeError:
+            pass
+        self.stop()
+        return False
+
+    def update(self, listening: bool, guide: bool, busy: bool, recent: tuple[str, ...],
+               *, background: bool = False) -> None:
+        # Never retain a request, transcript, result, or even a text preview.
+        state = _State(bool(listening), bool(guide), bool(busy), len(recent), bool(background))
+        if state == self._state:
+            return
+        self._state = state
+        session = self._session
+        if session is not None and not session.closed.is_set():
+            session.state = state
+            session.changed.set()
+
+    def stop(self) -> None:
+        session, self._session = self._session, None
+        if session is not None:
+            session.close()

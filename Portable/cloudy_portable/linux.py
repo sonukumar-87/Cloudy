@@ -213,12 +213,16 @@ class _X11:
             raise _Unavailable("invalid-property")
         return data[32:32 + length]
 
-    def target(self, expected):
+    def _foreground(self):
         if not self.active_atom:
             raise _Unavailable("no-ewmh")
         raw = self._property(self.root, self.active_atom, 33, 32)  # WINDOW
         if len(raw) != 4 or (window := int.from_bytes(raw, sys.byteorder)) <= 1 or window == self.root:
             raise _Unavailable("no-foreground")
+        return window
+
+    def target(self, expected):
+        window = self._foreground()
         parts = self._property(window, 67, 31, 8).split(b"\0")  # WM_CLASS, STRING
         if len(parts) != 3 or parts[-1]:
             raise _Unavailable("unknown-app")
@@ -235,6 +239,11 @@ class _X11:
             if self._reply("get_window_attributes", current)[26] != 2:  # map_state: Viewable
                 break
             if current == window:
+                # A viewable parent chain can survive a focus switch. Bracket
+                # the walk with both IDs, leaving keyboard focus as the last
+                # read. Never adopt a new target partway through an action.
+                if self._foreground() != window or self._id("get_input_focus") != focus:
+                    raise _Unavailable("target-changed")
                 return _Target(app, window, focus)
             current = struct.unpack_from("=I", self._reply("query_tree", current), 12)[0]
         raise _Unavailable("focus-mismatch")
@@ -306,8 +315,9 @@ def _connect():
         x.disconnect(x.conn)
 
 
+@contextmanager
 def _keyboard(conn):
-    """Build a read-only table of simple key strokes on the active XKB layout."""
+    """Build one key table and keep its device and map alive for state checks."""
     lib = _library("libxkbcommon-x11.so.0")
     setup = _bind(lib, "xkb_x11_setup_xkb_extension", _I, _P, ct.c_uint16,
                   ct.c_uint16, _I, _P, _P, _P, _P)
@@ -315,6 +325,7 @@ def _keyboard(conn):
     make_context = _bind(lib, "xkb_context_new", _P, _I)
     make_map = _bind(lib, "xkb_x11_keymap_new_from_device", _P, _P, _P, _I, _I)
     make_state = _bind(lib, "xkb_x11_state_new_from_device", _P, _P, _P, _I)
+    release_state = _bind(lib, "xkb_state_unref", None, _P)
     layout = _bind(lib, "xkb_state_serialize_layout", _U, _P, _I)
     mods = _bind(lib, "xkb_state_serialize_mods", _U, _P, _I)
     update = _bind(lib, "xkb_state_update_mask", _I, _P, _U, _U, _U, _U, _U, _U)
@@ -337,11 +348,30 @@ def _keyboard(conn):
             raise _Unavailable("xkb-unavailable")
         context = own("context", make_context, 3)  # no includes or environment defaults
         keymap = own("keymap", make_map, context, conn, device, 0)
-        state = own("state", make_state, keymap, conn, device)
-        group = layout(state, 1 << 7)  # XKB_STATE_LAYOUT_EFFECTIVE
-        locks = mods(state, 1 << 3) & 0xFF  # XKB_STATE_MODS_EFFECTIVE
-        if group > 3 or locks & ~16:  # conventional Mod2/NumLock only
-            raise _Unavailable("keyboard-busy")
+
+        @contextmanager
+        def device_state():
+            state = make_state(keymap, conn, device)
+            if not state:
+                raise _Unavailable("xkb-unavailable")
+            try:
+                group = layout(state, 1 << 7)  # XKB_STATE_LAYOUT_EFFECTIVE
+                locks = mods(state, 1 << 3) & 0xFF  # XKB_STATE_MODS_EFFECTIVE
+                if group > 3 or locks & ~16:  # conventional Mod2/NumLock only
+                    raise _Unavailable("keyboard-busy")
+                yield state, group, locks
+            finally:
+                release_state(state)
+
+        state, group, locks = stack.enter_context(device_state())
+
+        def check_state():
+            # update_mask below only changes our local copy. Read the live
+            # device before each pair without rebuilding the entire keymap.
+            with device_state() as (_, current_group, current_locks):
+                if (current_group, current_locks) != (group, locks):
+                    raise _Unavailable("keyboard-changed")
+
         table = {}
         for shift in (0, _SHIFT):
             update(state, shift, 0, locks, 0, 0, group)
@@ -358,7 +388,7 @@ def _keyboard(conn):
                 table.setdefault(key, (code, (group << 13) | locks | shift))
         if not table:
             raise _Unavailable("xkb-unavailable")
-        return table
+        yield table, check_state
 
 
 def _validate_expected(expected):
@@ -395,7 +425,8 @@ class Desktop:
                         status[key] = "no-ewmh"
                 else:
                     try:
-                        _keyboard(x.conn)
+                        with _keyboard(x.conn):
+                            pass
                     except _Unavailable as exc:
                         status["shortcut"] = status["type_text"] = str(exc)
                 try:
@@ -449,13 +480,14 @@ class Desktop:
         _validate_expected(expected)
         with _connect() as x:
             pinned = x.target(expected)
-            table = _keyboard(x.conn)
-            if any(key not in table for key in keys):
-                raise _Unavailable("unmapped-key")
-            for key in keys:
-                code, state = table[key]
-                _verify(x, pinned)
-                x.pair(pinned.focus, 2, code, state | modifiers)
+            with _keyboard(x.conn) as (table, check_state):
+                if any(key not in table for key in keys):
+                    raise _Unavailable("unmapped-key")
+                for key in keys:
+                    code, state = table[key]
+                    check_state()
+                    _verify(x, pinned)
+                    x.pair(pinned.focus, 2, code, state | modifiers)
 
     def click(self, x: int, y: int, expected: str = "") -> None:
         if any(type(n) is not int or not 0 <= n <= 32767 for n in (x, y)):

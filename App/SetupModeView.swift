@@ -11,7 +11,7 @@ import SwiftUI
     @State private var picking = false
     @State private var saveFailed = false
 
-    private enum Mode: String, CaseIterable {
+    enum Mode: String, CaseIterable {
         // Preserve the existing desktop mode identifier across upgrades.
         case foreground = "Foreground"
         case background = "Background"
@@ -45,11 +45,9 @@ import SwiftUI
         return hub
     }
 
-    private var canSwitch: Bool {
-        session.mayChangeDestination && (session.hub == nil || (hub != nil && hub?.running==0))
-    }
-
-    private var canPick: Bool { canSwitch && hub?.running == 0 }
+    private var destination: QuickDestination { .init(store:store,session:session) }
+    private var canSwitch: Bool {destination.available}
+    private var canPick: Bool {destination.canPick}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -98,10 +96,7 @@ import SwiftUI
         let enabled = option == .privateWindow ? canPick : canSwitch
         return Button {
             guard option != mode, canSwitch, option != .privateWindow || canPick else { return }
-            guard store.set("workMode", option.rawValue) else { saveFailed = true; return }
-            // A previous destination must never override Guide or desktop control.
-            hub?.pinned = nil
-            session.resetDestination()
+            saveFailed = !destination.choose(option.rawValue)
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: option.symbol)
@@ -167,7 +162,7 @@ import SwiftUI
 
 /// Inventory exists only while the user has the picker open. Keep the full
 /// choice (including the process launch identity), never just a window number.
-@MainActor private struct SetupWindowPicker: View {
+@MainActor struct SetupWindowPicker: View {
     let pinned: WindowWorkspace.Choice?
     let choose: (WindowWorkspace.Choice) -> Void
     @State private var choices: [WindowWorkspace.Choice] = []

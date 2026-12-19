@@ -30,6 +30,28 @@ class Entry(unittest.TestCase):
         desktop.launch.assert_called_once_with('chrome')
         desktop.active.assert_not_called()
 
+    def test_openrouter_cli_is_explicit_and_native_actions_stay_local(self):
+        desktop = Mock()
+        desktop.launch_only.return_value = False
+        desktop.active.return_value = "editor"
+        planner = Mock()
+        planner.next.return_value = '{"action":"done","value":"Ready"}'
+        with patch.object(app, 'desktop', return_value=desktop), \
+                patch.object(app, 'planner_for', return_value=planner) as factory:
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(app.main(['--run', 'type sample', '--provider', 'openrouter', '--visual']), 0)
+            factory.assert_not_called()
+            desktop.type_text.assert_called_once_with('sample', expected='editor')
+            self.assertEqual(json.loads(out.getvalue())['captures'], 0)
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(app.main(['--run', 'Explain this', '--provider', 'openrouter',
+                                           '--model', 'vendor/model']), 0)
+            factory.assert_called_once_with('openrouter', 'vendor/model')
+            planner.next.assert_called_once()
+            self.assertIsNone(planner.next.call_args.args[3])
+            self.assertEqual(json.loads(out.getvalue())['outcome'], 'answer')
+            planner.close.assert_called_once_with()
+
     def test_wayland_does_not_partially_execute_or_probe_input(self):
         desktop, planner = Mock(), Mock()
         desktop.launch_only.return_value = True

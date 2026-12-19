@@ -35,9 +35,13 @@
   <a href="https://cloudy-for-mac.netlify.app/#four-moves"><img src="Website/assets/cloudy-guide.webp" width="850" alt="Choose a model, say “Play chess while I work,” then keep editing a poster while Cloudy plays in Apple Chess."></a>
 </p>
 
-**Trying Cloudy on Windows or Linux?** The [portable source preview](Portable/README.md) has a Python desktop window, optional local voice and a guide mode. Start with a local command. Set up a planner only if you need one. The Mac installer and benchmarks below cover macOS only.
+**Trying Cloudy on Windows or Linux?** The [portable source preview](Portable/README.md) has a Python window, optional local voice and tray controls. Switch between Act, Guide and a limited Background mode for text editors. OpenRouter joins Ollama, Codex and OpenAI in the planner menu. Start with a local command. Set up a planner only if you need one. The Mac installer and benchmarks below cover macOS only.
 
 ## In the Mac development build
+
+**Stay in your app.** Click the Cloudy menu bar icon or choose **Cloudy → Quick Controls**. Type a request or press **Talk**. Choose Auto, Background, Guide or Private. **Dry run** previews the route locally without sending the draft or running anything. The recent list shows action categories, times and status. Right-click the icon for the classic menu.
+
+**Use OpenRouter.** Open **Agents & MCP → Models → Other providers → Add OpenRouter**. Fetch models, choose one and enter its OpenRouter API key. The main bar needs image support. Text-only models can use supported window controls. The public model list needs no key. Requests can go to OpenRouter and the selected model provider, who may charge for use. Fully local mode blocks this option.
 
 **Try it on a line of code.** Select a formula or an error, or point to a single line. Use Foreground mode with drawing on and ask “Can you explain this line?” Cloudy can mark it on screen while the answer appears. If an app hides the selection or there isn’t room for a mark, you may get text alone. The selected planner can receive the current screen and window text. Choose Local only to keep that step on this Mac.
 

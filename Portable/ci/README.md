@@ -38,16 +38,26 @@ checkout line endings can differ across machines.
 Each job runs both offline suites and verifies the archive. Smoke opt-in is
 limited to one step per job. The runner helper checks
 [`RUNNER_ENVIRONMENT`](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)
-and selects exactly one native test.
+and runs one input probe followed by one Cloudy window test.
 
 - Ubuntu provisions Xvfb, Openbox, X11 utilities and the XKB bridge on the
   temporary VM. A private display with TCP disabled contains the disposable
   Tk window. A skipped Linux smoke test fails the job.
-- Windows creates a Win32 EDIT in its own process. A confirmed lack of an
-  interactive input desktop yields a warning and a skipped result in the
-  summary. Treat it as missing native coverage. Lost focus, exceptions or a
-  wrong result fail the job.
+- Windows creates a Win32 EDIT in its own process. If the input probe confirms
+  that the VM has no interactive desktop, both checks are skipped with a
+  warning in the summary. Lost focus, exceptions, a wrong result or an
+  unexpected skip fail the job.
+- On an interactive Windows runner, the background check appends text to an inactive EDIT control owned by the test and checks that it stayed in the background.
 - Guide's interactive portal chooser stays off. The Wayland tests use mocks.
+
+After a successful probe, `GuiLifecycleSmoke` opens Cloudy on the same
+disposable desktop. It invokes Run and Stop inside Tk, with an in-memory editor
+in place of the desktop adapter. Three tasks must minimize and restore the
+window. During a fourth task the test reopens Cloudy, queues another request
+and presses Stop. Only the first edit of the interrupted task may land. A
+fresh request must run once before Cloudy closes through its window protocol.
+The fixture sends no OS input. The ordinary offline suite checks the same
+interruption and recovery through the engine without loading Tk.
 
 Pull requests and pushes only validate. After both matrix jobs succeed, a
 manual workflow run makes a fresh source ZIP available as a seven-day

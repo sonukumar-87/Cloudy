@@ -140,6 +140,7 @@ import Observation
         guard permits(job.target) else {throw WindowPlanError.revised}
         _ = try checkedRoute(using:job.profileID)
         guard job.redirect(goal) else {throw WindowPlanError.invalid}
+        activity.redirectWindow(job.id,action:RecentAction.goal(job.request))
     }
 
     func submit(_ goal:String,to target:WindowWorkspace.Choice,using id:UUID?,automatic:Bool=false) throws -> WindowAgent {
@@ -150,7 +151,7 @@ import Observation
         }
         let route=try checkedRoute(using:id)
         let job=try attach(target,name:route.title,profile:id,external:false,vision:route.vision,
-                           automatic:automatic,smartBinding:route.smartHelper != nil)
+                           automatic:automatic,smartBinding:route.smartHelper != nil,action:RecentAction.goal(request))
         job.run(request) { text,instructions,image in
             try await route.runWindow(text,instructions:instructions,image:image)
         }
@@ -214,7 +215,7 @@ import Observation
     }
 
     private func attach(_ target:WindowWorkspace.Choice,name:String,profile:UUID?,external:Bool,vision:Bool,
-                        automatic:Bool=false,smartBinding:Bool=false) throws -> WindowAgent {
+                        automatic:Bool=false,smartBinding:Bool=false,action:RecentAction?=nil) throws -> WindowAgent {
         guard active(for:target)==nil else {throw WindowPlanError.inUse}
         guard running<4 else {throw WindowPlanError.capacity}
         let surface=factory(target)
@@ -222,7 +223,7 @@ import Observation
         let task=WindowAgent(target:target,surface:surface,provider:name,profileID:profile,external:external,
                              automatic:automatic,vision:vision,smartBinding:smartBinding,
                              limit:Int(Double(store.value("steps")) ?? 100))
-        activity.begin(task.id, external ? .shared : .window)
+        activity.begin(task.id, external ? .shared : .window, action:action)
         task.pauseChanged={ [weak activity, id=task.id] paused in
             activity?.pauseWindow(id,paused:paused)
         }

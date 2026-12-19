@@ -1,5 +1,6 @@
 """Offline protocol and adapter tests. Only the last test can open a window."""
 
+from contextlib import nullcontext
 import ctypes as ct
 import importlib.util
 import os
@@ -177,12 +178,30 @@ class FakeX(linux._X11):
         return result
 
 
+class SwitchingX(FakeX):
+    """Change one ID while the last viewability reply is in flight."""
+
+    def __init__(self, field, walk):
+        super().__init__()
+        self.field = field
+        self.walk = walk
+
+    def _reply(self, name, *args):
+        reply = super()._reply(name, *args)
+        if name == "get_window_attributes" and args == (self.window,):
+            self.walk -= 1
+            if self.walk == 0:
+                setattr(self, self.field, getattr(self, self.field) + 1)
+        return reply
+
+
 class DesktopTests(unittest.TestCase):
     def setUp(self):
         self.desktop = linux.Desktop()
         self.x = FakeX()
         self.table = {"a": (38, 0), "A": (38, 1), "Tab": (23, 0), "+": (21, 1)}
-        for name, value in (("_display", b":0"), ("_X11", self.x), ("_keyboard", self.table)):
+        keyboard = nullcontext((self.table, Mock()))
+        for name, value in (("_display", b":0"), ("_X11", self.x), ("_keyboard", keyboard)):
             replacement = patch.object(linux, name, return_value=value)
             replacement.start()
             self.addCleanup(replacement.stop)
@@ -222,6 +241,37 @@ class DesktopTests(unittest.TestCase):
         self.assertNotEqual(self.desktop.identity(), before)
         self.assertEqual(self.desktop.bounds(), (-10, 20, 800, 600))
         self.assertTrue(all(args[2] in (67, 101) for op, args in self.x.calls if op == "get_property"))
+
+    def test_unstable_foreground_is_not_reported(self):
+        for field in ("focus", "window"):
+            for read, walk in ((self.desktop.active, 1), (self.desktop.identity, 1),
+                               (self.desktop.bounds, 2)):
+                x = SwitchingX(field, walk)
+                with self.subTest(field=field, read=read.__name__), patch.object(linux, "_X11", return_value=x):
+                    if read == self.desktop.active:
+                        self.assertEqual(read(), "")
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "^target-changed$"):
+                            read()
+                    x.send.assert_not_called()
+                    x.disconnect.assert_called_once_with(x.conn)
+
+    def test_switch_during_final_validation_stops_before_the_pair(self):
+        for field in ("focus", "window"):
+            for action, args, completed in (
+                ("shortcut", ("tab", "firefox"), 0),
+                ("click", (70, 90, "browser"), 0),
+                ("type_text", ("aa", "browser"), 1),
+                ("scroll", (2, "firefox"), 1),
+            ):
+                # Initial pin, then one validation per pair. On the final walk
+                # the old ancestor is still viewable after the focus switch.
+                x = SwitchingX(field, 2 + completed)
+                with self.subTest(field=field, action=action), patch.object(linux, "_X11", return_value=x):
+                    with self.assertRaisesRegex(RuntimeError, "^target-changed$"):
+                        getattr(self.desktop, action)(*args)
+                    self.assertEqual(len(x.events()), completed * 2)
+                    x.disconnect.assert_called_once_with(x.conn)
 
     def test_unknown_or_ambiguous_targets_fail_closed_even_without_expected(self):
         for field, invalid in (
@@ -320,6 +370,29 @@ class LibraryTests(unittest.TestCase):
                              [call(i, None, None, None) for i in (1, 2, 3)])
             self.assertEqual(gio.g_object_unref.call_args_list, [call(i) for i in (1, 2, 3)])
 
+    def test_repeat_launch_resolves_each_handler_once_without_assuming_focus(self):
+        for session in ("x11", "wayland"):
+            x, gio = FakeX(), Mock()
+            env = {"XDG_SESSION_TYPE": session, "DISPLAY": ":0"}
+            gio.g_app_info_get_default_for_uri_scheme.side_effect = [11, 12, 13]
+            gio.g_app_info_launch.side_effect = [1, 0, 1]
+            with self.subTest(session=session), patch.object(sys, "platform", "linux"), \
+                    patch.dict(os.environ, env, clear=True), patch.object(linux, "_X11", return_value=x) as connect, \
+                    patch.object(linux, "_library", return_value=gio):
+                desktop = linux.Desktop()
+                desktop.launch("browser")
+                with self.assertRaisesRegex(RuntimeError, "^launch-failed$"):
+                    desktop.launch("browser")
+                desktop.launch("browser")
+                self.assertEqual(gio.g_app_info_get_default_for_uri_scheme.call_args_list, [call(b"https")] * 3)
+                self.assertEqual(gio.g_app_info_launch.call_args_list,
+                                 [call(entry, None, None, None) for entry in (11, 12, 13)])
+                self.assertEqual(gio.g_object_unref.call_args_list, [call(11), call(12), call(13)])
+                self.assertEqual(connect.call_count, 3 if session == "x11" else 0)
+                self.assertEqual(x.disconnect.call_count, connect.call_count)
+                self.assertEqual(x.calls, [])
+                x.send.assert_not_called()
+
     def test_missing_application_does_not_launch(self):
         gio = Mock()
         gio.g_desktop_app_info_new.return_value = None
@@ -328,7 +401,8 @@ class LibraryTests(unittest.TestCase):
                 linux._Launcher().launch("files")
         gio.g_app_info_launch.assert_not_called()
 
-    def test_keyboard_uses_current_group_and_releases_all_handles(self):
+    @staticmethod
+    def keyboard_library():
         lib = Mock()
         lib.xkb_x11_get_core_keyboard_device_id.return_value = 3
         lib.xkb_state_serialize_layout.return_value = 1
@@ -340,12 +414,68 @@ class LibraryTests(unittest.TestCase):
             return {38: ord("A" if shift else "a"), 23: 0xFF09, 24: 0xFFB1}.get(code, 0)
 
         lib.xkb_state_key_get_one_sym.side_effect = sym_for_code
+        return lib
+
+    def test_one_map_per_action_and_a_fresh_state_for_every_pair(self):
+        x, lib = FakeX(), self.keyboard_library()
+        lib.xkb_x11_state_new_from_device.side_effect = range(10, 16)
+        with patch.object(linux, "_display", return_value=b":0"), patch.object(linux, "_X11", return_value=x), \
+                patch.object(linux, "_library", return_value=lib):
+            desktop = linux.Desktop()
+            desktop.type_text("aaA", "firefox")
+            lib.xkb_state_serialize_layout.return_value = 0
+            desktop.shortcut("previous_tab", "firefox")
+        self.assertEqual([(e[0], e[1], e[11]) for e in x.events()],
+                         [(kind, code, state) for code, state in ((38, 8208), (38, 8208), (38, 8209), (23, 21))
+                          for kind in (2, 3)])
+        self.assertEqual(lib.xkb_x11_keymap_new_from_device.call_count, 2)
+        self.assertEqual(lib.xkb_keymap_unref.call_count, 2)
+        self.assertCountEqual(lib.xkb_state_unref.call_args_list, [call(i) for i in range(10, 16)])
+        self.assertEqual(x.disconnect.call_count, 2)
+
+    def test_keyboard_change_during_preflight_blocks_the_first_shortcut(self):
+        x, lib = FakeX(), self.keyboard_library()
+        lib.xkb_state_serialize_layout.side_effect = [1, 2]
+        with patch.object(linux, "_display", return_value=b":0"), patch.object(linux, "_X11", return_value=x), \
+                patch.object(linux, "_library", return_value=lib):
+            with self.assertRaisesRegex(RuntimeError, "^keyboard-changed$"):
+                linux.Desktop().shortcut("tab", "firefox")
+        x.send.assert_not_called()
+        x.disconnect.assert_called_once_with(x.conn)
+
+    def test_keyboard_drift_stops_repeated_text_without_replaying_the_prefix(self):
+        for api, new_value, reason in (
+            ("xkb_state_serialize_layout", 2, "keyboard-changed"),
+            ("xkb_state_serialize_mods", 0, "keyboard-changed"),
+            ("xkb_state_serialize_mods", 4, "keyboard-busy"),
+            ("xkb_x11_state_new_from_device", None, "xkb-unavailable"),
+        ):
+            x, lib = FakeX(), self.keyboard_library()
+
+            def change_after_release(*args):
+                if args[-1][0] == 3:
+                    getattr(lib, api).return_value = new_value
+                return 17
+
+            x.send.side_effect = change_after_release
+            with self.subTest(api=api, value=new_value), patch.object(linux, "_display", return_value=b":0"), \
+                    patch.object(linux, "_X11", return_value=x), patch.object(linux, "_library", return_value=lib):
+                with self.assertRaisesRegex(RuntimeError, "^" + reason + "$"):
+                    linux.Desktop().type_text("aaa", "browser")
+                self.assertEqual([(e[0], e[1], e[11]) for e in x.events()], [(2, 38, 8208), (3, 38, 8208)])
+                self.assertEqual(lib.xkb_state_unref.call_count, 2 if new_value is None else 3)
+                lib.xkb_keymap_unref.assert_called_once()
+                lib.xkb_context_unref.assert_called_once()
+                x.disconnect.assert_called_once_with(x.conn)
+
+    def test_keyboard_uses_current_group_and_releases_all_handles(self):
+        lib = self.keyboard_library()
         with patch.object(linux, "_library", return_value=lib):
-            self.assertEqual(linux._keyboard(11), {
-                "a": (38, 8208), "A": (38, 8209), "Tab": (23, 8208)})
+            with linux._keyboard(11) as (table, _):
+                self.assertEqual(table, {"a": (38, 8208), "A": (38, 8209), "Tab": (23, 8208)})
             lib.xkb_state_serialize_mods.return_value = 4
-            with self.assertRaisesRegex(RuntimeError, "keyboard-busy"):
-                linux._keyboard(11)
+            with self.assertRaisesRegex(RuntimeError, "keyboard-busy"), linux._keyboard(11):
+                self.fail("busy keyboard was accepted")
         for kind in ("state", "keymap", "context"):
             self.assertEqual(getattr(lib, "xkb_" + kind + "_unref").call_count, 2)
 
@@ -418,6 +548,7 @@ class LinuxSmoke(unittest.TestCase):
             desktop.type_text("aa", "editor")
             root.update()
             self.assertEqual(entry.get(), "aa")
-            desktop.shortcut("backspace", "editor")
-            root.update()
-            self.assertEqual(entry.get(), "a")
+            for remaining in ("a", ""):
+                desktop.shortcut("backspace", "editor")
+                root.update()
+                self.assertEqual(entry.get(), remaining)

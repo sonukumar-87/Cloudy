@@ -15,6 +15,121 @@ enum ShortcutTrace:String,Sendable {
     }
 }
 
+/// Classify at the call site. A receipt can carry only one of these fixed
+/// labels, never a command, app string, window title or generated summary.
+enum RecentAction: String, CaseIterable, Sendable {
+    case openApp = "Open app", quitApp = "Quit app"
+    case openCalculator = "Open Calculator", openChess = "Open Chess"
+    case openNotes = "Open Notes", openTextEdit = "Open TextEdit"
+    case openSafari = "Open Safari", openChrome = "Open Chrome"
+    case openFinder = "Open Finder", openCamera = "Open camera"
+    case openWebsite = "Open website", searchWeb = "Search web"
+    case searchVideos = "Search videos", playVideo = "Play video"
+    case switchProfile = "Switch profile", repeatAction = "Repeat action"
+    case newTab = "New tab", closeTab = "Close tab"
+    case nextTab = "Next tab", previousTab = "Previous tab"
+    case back = "Go back", forward = "Go forward", reload = "Reload page"
+    case scrollUp = "Scroll up", scrollDown = "Scroll down"
+    case zoomIn = "Zoom in", zoomOut = "Zoom out", resetZoom = "Reset zoom"
+    case location = "Focus address bar", find = "Find text"
+    case newDocument = "New document", newNote = "New note"
+    case selectAll = "Select all", copySelection = "Copy selection"
+    case bold = "Bold text", italic = "Italicize text", underline = "Underline text"
+    case undo = "Undo", redo = "Redo"
+    case playChess = "Play Chess", drawCube = "Draw cube", drawShape = "Draw shape"
+    case sketch = "Draw sketch", draw3D = "Draw 3D shape", editDrawing = "Edit drawing"
+    case explainSelection = "Explain selection", summarizeSelection = "Summarize selection"
+    case explainScreen = "Explain screen", summarizePage = "Summarize page"
+
+    private static func opening(_ name: String) -> Self? {
+        switch name.lowercased() {
+        case "calculator": .openCalculator
+        case "chess": .openChess
+        case "notes": .openNotes
+        case "textedit": .openTextEdit
+        case "safari": .openSafari
+        case "google chrome", "chrome": .openChrome
+        case "finder": .openFinder
+        case "photo booth": .openCamera
+        default: nil
+        }
+    }
+
+    static func local(_ request: LocalRequest) -> Self {
+        switch request {
+        case .app(let name): opening(name) ?? .openApp
+        case .website: .openWebsite
+        case .search: .searchWeb
+        case .youtube(_, let play): play ? .playVideo : .searchVideos
+        case .chromeProfile: .switchProfile
+        }
+    }
+
+    static func instant(_ command: InstantCommand) -> Self {
+        switch command {
+        case .open(let name): opening(name) ?? .openApp
+        case .quit: .quitApp
+        case .search(let search): search.video ? .searchVideos : .searchWeb
+        case .shortcut(let action, _): shortcut(action)
+        case .up: .scrollUp
+        case .down: .scrollDown
+        case .again: .repeatAction
+        }
+    }
+
+    private static func shortcut(_ action: NativeShortcut) -> Self {
+        switch action {
+        case .newTab: .newTab
+        case .closeTab: .closeTab
+        case .nextTab: .nextTab
+        case .previousTab: .previousTab
+        case .back: .back
+        case .forward: .forward
+        case .reload: .reload
+        case .pageScroll(let page): page.direction == .up ? .scrollUp : .scrollDown
+        case .zoomIn: .zoomIn
+        case .zoomOut: .zoomOut
+        case .resetZoom: .resetZoom
+        case .location: .location
+        case .find, .findPage, .findDocument: .find
+        case .newDocument: .newDocument
+        case .newNote: .newNote
+        case .selectAll: .selectAll
+        case .copySelection: .copySelection
+        case .bold: .bold
+        case .italic: .italic
+        case .underline: .underline
+        case .undo: .undo
+        case .redo: .redo
+        }
+    }
+
+    @MainActor static func drawing(_ request: String) -> Self {
+        InkIntent.standalone(request) == .cube ? .drawCube : .drawShape
+    }
+
+    /// Only whole, short requests qualify. Never resolve an app or window
+    /// to label a task, and never fall back to an excerpt of the request.
+    @MainActor static func goal(_ request: String) -> Self? {
+        guard let words = NativeShortcut.words(request) else { return nil }
+        if let command = WindowDispatch.shortcut(request) { return shortcut(command.action) }
+        if words.starts(with: ["play", "chess"]), LocalChess.supports(request) { return .playChess }
+        if let verb = words.first, ["open", "launch", "start"].contains(verb) {
+            return opening(words.dropFirst().joined(separator: " "))
+        }
+        switch words.joined(separator: " ") {
+        case "explain selection", "explain the selection", "explain this selection",
+             "explain the selected text", "explain selected text": return .explainSelection
+        case "summarize selection", "summarize the selection", "summarize the selected text",
+             "summarise selection", "summarise the selection", "summarise the selected text": return .summarizeSelection
+        case "explain the screen", "explain this screen": return .explainScreen
+        case "summarize this page", "summarize the page", "summarise this page", "summarise the page": return .summarizePage
+        case "draw a cube", "draw cube", "draw a 3d cube": return .drawCube
+        default: return nil
+        }
+    }
+}
+
 /// On-demand receipts for the current session. This type accepts only
 /// enumerations and counts. It never receives speech, targets or screen data.
 @MainActor @Observable final class RecentWork {
@@ -97,6 +212,8 @@ enum ShortcutTrace:String,Sendable {
     struct Entry: Identifiable {
         let id: UUID
         let path: Path
+        fileprivate(set) var action: RecentAction? = nil
+        var quickTitle: String { action?.rawValue ?? path.rawValue }
         let start: ContinuousClock.Instant
         let date: Date
         var state: State
@@ -120,9 +237,15 @@ enum ShortcutTrace:String,Sendable {
         }
     }
 
-    func begin(_ id: UUID, _ path: Path) {
+    func begin(_ id: UUID, _ path: Path, action: RecentAction? = nil) {
         guard !entries.contains(where: { $0.id == id }) else { return }
-        insert(Entry(id: id, path: path, start: now(), date: Date(), state: .running))
+        let label = path == .shared || path == .voice ? nil : action
+        insert(Entry(id: id, path: path, action: label, start: now(), date: Date(), state: .running))
+    }
+
+    func redirectWindow(_ id: UUID, action: RecentAction?) {
+        guard let i = entries.firstIndex(where: { $0.id == id && $0.path == .window && $0.state == .running }) else { return }
+        entries[i].action = action
     }
 
     func voiceMiss(_ state: State) {
@@ -230,12 +353,14 @@ struct RecentWorkView: View {
                                     .background(colors.accent.opacity(0.10), in: Circle())
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(alignment: .firstTextBaseline) {
-                                        Text(item.path.rawValue).font(.headline)
+                                        Text(item.quickTitle).font(.headline)
                                         Spacer()
                                         Text(item.date, format: .dateTime.hour().minute().second())
                                             .font(.caption).monospacedDigit().foregroundStyle(colors.footnote)
                                     }
-                                    Text(item.waiting ? RecentWork.State.paused.rawValue : item.state.rawValue).font(.callout.weight(.medium))
+                                    let state = item.waiting ? RecentWork.State.paused.rawValue : item.state.rawValue
+                                    Text(item.action == nil ? state : item.path.rawValue + " · " + state)
+                                        .font(.callout.weight(.medium))
                                     if let hint = item.issue?.tip ?? item.state.tip {
                                         Text(hint).font(.callout).foregroundStyle(colors.footnote)
                                     }
@@ -255,7 +380,7 @@ struct RecentWorkView: View {
             }
             Divider()
             HStack(spacing: 12) {
-                Text("Since launch · Timings start when work begins. No words, audio or screenshots appear here.")
+                Text("Since launch · Timings start when work begins. No request text, audio or screenshots appear here.")
                     .font(.caption).foregroundStyle(colors.footnote)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button("Saved tasks") { requested = SavedTaskScope.current(session) }

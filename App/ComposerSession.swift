@@ -2313,7 +2313,7 @@ import Observation
         let id = UUID()
         generation = id
         if case .app=request {openingApp=id}
-        activity.begin(id,.local)
+        activity.begin(id,.local,action:RecentAction.local(request))
         let original = draft
         expanded = false
         connectionIssue = nil
@@ -2380,8 +2380,8 @@ import Observation
         let id = UUID(), original = draft
         generation = id
         if case .open=command {openingApp=id}
-        if case .shortcut = command {activity.begin(id,.shortcut)}
-        else {activity.begin(id,.local)}
+        if case .shortcut = command {activity.begin(id,.shortcut,action:RecentAction.instant(command))}
+        else {activity.begin(id,.local,action:RecentAction.instant(command))}
         timeTask(id,store)
         mode = .acting
         statusVisible = true
@@ -2703,7 +2703,7 @@ import Observation
             guideHistory.joined(separator:"\n")+"\nCurrent question\n"+request
         generation=id
         mode = .acting
-        activity.begin(id,.guide)
+        activity.begin(id,.guide,action:RecentAction.goal(request))
         notice="Looking for the next step"
         answer="";timing="";statusVisible=true
         agentCursor.hide()
@@ -2974,7 +2974,7 @@ import Observation
         let previousWork = closingWork
         closingWork = nil
         generation = id
-        activity.begin(id,.desktop)
+        activity.begin(id,.desktop,action:RecentAction.goal(original))
         drawing = false
         statusVisible = true
         connectionIssue = nil
@@ -3262,7 +3262,7 @@ import Observation
     private func drawBasic(_ scene:InkScene,store preferences:SettingsStore,target:Recipient?,generated:UUID?=nil) {
         let request=draft
         let drawingID=generated ?? UUID(),calls=generated == nil ? 0:1
-        if generated == nil {activity.begin(drawingID,.drawing)}
+        if generated == nil {activity.begin(drawingID,.drawing,action:RecentAction.drawing(request))}
         draft="";notice="";timing="";connectionIssue=nil
         drawing=false
         mode = .draft
@@ -3291,7 +3291,7 @@ import Observation
         let id=UUID(),request=draft,profile=store.profile,owner=hub,route=hub?.route
         let injected=injectedWorld != nil,target=drawingRecipient(),screen=display
         generation=id
-        activity.begin(id,.drawing)
+        activity.begin(id,.drawing,action:base != nil ? .editDrawing : (solid ? .draw3D : .sketch))
         timeTask(id,store)
         if let base {paint(base,preferences:store)}
         drawing=true

@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 from threading import Event, Thread
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -181,6 +182,119 @@ class DependencyTests(unittest.TestCase):
             self.assertIsNone(voice._load_model(cancel))
             runtime.SessionOptions.assert_not_called()
             asr.load_model.assert_not_called()
+
+
+class TurnCallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.mode = "Guide"
+        self.snapshots = []
+        self.delivered = []
+        self.default = Mock()
+        self.run = voice._Run()
+        self.addCleanup(self.run.close)
+        self.mic = voice.Microphone(self.default, Mock(), lambda _: None,
+                                    text_callback_for_turn=self.snapshot)
+        self.mic._model = Mock()
+        self.mic._model.recognize.return_value = "1"
+        # Scalar RMS observations and frame counts only.
+        self.np = SimpleNamespace(dot=lambda a, b: a * b * 160, concatenate=len)
+
+    def snapshot(self):
+        mode = self.mode
+        self.snapshots.append(mode)
+        return lambda text: self.delivered.append((mode, len(text.split())))
+
+    def observe(self, levels):
+        ticks = iter(levels)
+
+        class Stream:
+            read_available = 160
+            shape = (160, 1)
+
+            def read(self, size):
+                self.rms = next(ticks)
+                return self, False
+
+            def __len__(self):
+                return 160
+
+            def __getitem__(self, index):
+                return self.rms
+
+        with self.assertRaises(StopIteration):
+            self.mic._read(self.run, Stream(), 16000, self.np)
+
+    def test_mode_switch_during_decode_only_affects_the_next_utterance(self):
+        entered, release, finished = Event(), Event(), Event()
+        self.addCleanup(release.set)
+
+        def recognize(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+            return "1"
+
+        self.mic._model.recognize.side_effect = recognize
+        worker = Thread(target=self.mic._decode, args=(self.run, self.np), daemon=True)
+        worker.start()
+        self.observe([.02] * 20 + [0] * 30)
+        self.assertTrue(entered.wait(1))
+        self.mode = "Act"
+        self.observe([.02] * 20 + [0] * 30)
+        self.assertEqual(self.snapshots, ["Guide", "Act"])
+        self.assertFalse(self.delivered)
+        self.mode = "Guide"
+        self.run.submit([1], 16000, True, lambda _: finished.set())
+        release.set()
+        self.assertTrue(finished.wait(1))
+        self.run.close()
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.delivered, [("Guide", 1), ("Act", 1)])
+        self.default.assert_not_called()
+
+    def test_onset_precedes_first_cut_and_all_parts_use_one_callback(self):
+        def levels():
+            yield from [0] * 20
+            self.assertFalse(self.snapshots)
+            yield .02
+            self.mode = "Act"
+            yield from [.02] * 2100
+            yield from [0] * 125
+
+        self.observe(levels())
+        pieces = self.run.jobs.qsize()
+        self.assertGreater(pieces, 2)
+        self.assertEqual(self.snapshots, ["Guide"])
+        self.run.submit([1], 16000, True, lambda _: self.run.close())
+        self.mic._decode(self.run, self.np)
+        self.assertEqual(self.delivered, [("Guide", pieces)])
+        self.default.assert_not_called()
+
+    def test_short_turn_releases_callback_and_onset_gap_keeps_the_next_one(self):
+        def levels():
+            yield from [.02] * 9 + [0] * 30
+            self.mode = "Act"
+            yield from [.02] * 4 + [0] * 2
+            self.mode = "Guide"
+            yield from [.02] * 20 + [0] * 30
+
+        self.observe(levels())
+        self.run.submit([1], 16000, True, lambda _: self.run.close())
+        self.mic._decode(self.run, self.np)
+        self.assertEqual(self.snapshots, ["Guide", "Act"])
+        self.assertEqual(self.delivered, [("Act", 1)])
+        self.default.assert_not_called()
+
+    def test_stop_discards_queued_turn_and_its_callback(self):
+        self.observe([.02] * 20 + [0] * 30)
+        self.assertEqual(self.snapshots, ["Guide"])
+        self.assertEqual(self.run.jobs.qsize(), 1)
+        self.run.close()
+        self.assertTrue(self.run.jobs.empty())
+        self.mic._decode(self.run, self.np)
+        self.mic._model.recognize.assert_not_called()
+        self.assertFalse(self.delivered)
+        self.default.assert_not_called()
 
 
 class StateTests(unittest.TestCase):

@@ -4,6 +4,11 @@
 
 ### On the Mac
 
+* Open Quick Controls from the Cloudy menu bar icon. Type a request, start voice, preview the route locally or select Automatic, Background, Guide or Private. Right-click the icon for the classic commands.
+* See recent action categories, elapsed time and status without saving your requests. Pause internal window jobs or stop an active window session, including MCP.
+* Show the active speech service, hosted replies and the pinned destination. Keep typed drafts when switching modes.
+* Add a direct OpenRouter option to setup. Browse the public catalog without sending a key, filter by image support and keep the provider key in Keychain.
+
 * Ask “Can you hear me?” during a live voice session. Cloudy writes a short reply on screen and can speak it if you enabled spoken replies. This check needs no screenshot or planner.
 * Select a line or an error in a foreground window and ask “Can you explain this?” With drawing on, Cloudy can underline or point at the target while the answer appears. The built-in Qwen model gets a short reading prompt. Cloudy places its underline using the selection bounds when the app provides them.
 * Reveal answers in place, with stable line breaks, page controls and a movable text panel. Reduce Motion shows the whole answer immediately.
@@ -22,6 +27,12 @@
 * Update the Parakeet installer to an available upstream revision. The four model file hashes are unchanged.
 
 ### Windows and Linux source preview
+
+* Change Act, Guide and Background from the request panel. Use the optional tray for listening, stopping and recent results. Recent summaries include elapsed time and stay in memory.
+* Append a line to a chosen inactive editor on classic Windows Notepad or supported X11 editors. This mode cannot control other apps in the background.
+* Keep Guide requests in Guide when the mode changes during speech recognition. Ignore a queued Listen after Stop.
+* Add OpenRouter, public model discovery and image filtering. Only OpenRouter tasks use the provider’s own key.
+* Recheck Windows app identity, X11 keyboard state and foreground focus during repeated inputs. Exercise cancellation, queue clearing and restart with disposable desktop tests.
 
 * Add a [setup guide](Portable/README.md), a desktop window and a command line for Python 3.12. Check the desktop with `--doctor` and preview supported local actions with `--plan`.
 * Add local launch and keyboard actions on Windows and X11. Wayland has reduced control. Guide mode explains the plan without executing it.

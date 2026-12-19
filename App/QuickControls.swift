@@ -1,0 +1,390 @@
+import AppKit
+import SwiftUI
+import AssistantCore
+import AssistantShortcutKit
+
+/// The menu and the setup screen use the same persisted modes and session-only pin.
+@MainActor struct QuickDestination {
+    let store: SettingsStore
+    let session: ComposerSession
+    var hub:AgentHub? {
+        guard let hub=session.hub,hub.owner==store.profile else {return nil}
+        return hub
+    }
+    var available:Bool {
+        session.mayChangeDestination && (session.hub == nil || hub?.running == 0)
+    }
+    var canPick:Bool { available && hub?.running==0 }
+    @discardableResult func choose(_ name:String)->Bool {
+        guard available,name != "Private" || canPick,
+              ["Foreground","Background","Guide","Private"].contains(name) else {return false}
+        guard store.value("workMode") != name else {return true}
+        guard store.set("workMode",name) else {return false}
+        hub?.pinned=nil
+        session.resetDestination()
+        return true
+    }
+    var canType:Bool {
+        session.mayChangeVoiceInput && !session.agentActive && session.pausedRequest==nil &&
+        session.reviewPill==nil && (session.hub==nil || hub != nil)
+    }
+    var dictating:Bool {session.mode == .recording && !session.autoAsk && !session.recordingHostedRequest}
+    var voiceOn:Bool {
+        session.autoAsk || session.preparingVoice || session.mode == .recording || session.followUpMic != nil
+    }
+    var canToggle:Bool {
+        guard session.followUpMic==nil,!dictating else {return false}
+        return voiceOn || (canType && session.canAsk && readyTarget)
+    }
+    var readyTarget:Bool {store.value("workMode") != "Private" || hub?.pinned != nil}
+    var speechName:String {
+        if session.followUpMic != nil {return "Hold to speak · Release to finish"}
+        if dictating {return "Dictation · Transcribe with OpenAI"}
+        if session.autoAsk {return session.recognitionTitle}
+        if session.usesLiveAPI(store) {return "GPT Live · OpenAI API"}
+        if session.usesHostedVoice(store) {return "OpenAI · audio clip"}
+        return LocalSpeechEngine.current(LiveSpeechLocale.preferred()) == .parakeet ?
+            "Parakeet · On this Mac":"Apple Speech · On this Mac"
+    }
+    var disclosure:String {
+        guard let hub else {return "Planner unavailable"}
+        let profile=hub.profiles.selected
+        if hub.profiles.localOnly {
+            return profile?.runsLocally == true ? "Local only · \(hub.selectedName)" : "Local only · Choose a local planner"
+        }
+        let sendsAudio=dictating || session.usesHostedVoice(store) || session.usesLiveAPI(store)
+        let replies=store.enabled("spokenStatus") && session.usesReplyAPI(store)
+        let audio=(sendsAudio ? " · Audio to OpenAI":"")+(replies ? " · Reply text to OpenAI":"")
+        if profile?.runsLocally == true {return hub.selectedName+audio}
+        let target=profile == .codex ? "ChatGPT via Codex":
+            profile?.baseURL == ModelService.router.base ? "OpenRouter and its provider":hub.selectedName
+        return (profile?.vision == false ? "App text may go to ":"Screen and app text may go to ")+target+audio
+    }
+    static func preview(_ raw:String,mode:String,pinned:Bool=false)->String {
+        let request=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !request.isEmpty else {return "Type a request to preview it."}
+        if pinned {return "Route this to the pinned window only. The window planner may receive the request."}
+        if mode=="Guide" {return "Guide would explain the next step. You control the app."}
+        if mode=="Private" {return "Only the window you select would be available to the planner."}
+        if mode=="Background" {return "Look for a supported window and work there while you keep control."}
+        if let command=InstantCommand.parse(request) {return RecentAction.instant(command).rawValue+" · Try a local action first."}
+        if let action=RecentAction.goal(request) {return action.rawValue+" · Check the current app first."}
+        if NativeShortcut.words(request).map(LocalDesktopPrompt.groundedExplanation)==true {
+            return "Read the current screen and explain the item without changing it."
+        }
+        return "The planner would inspect the current app to work out the steps."
+    }
+}
+
+@MainActor struct QuickControls:View {
+    enum Action {case text,voice,show,settings,agents,history,check,permissions,welcome,quit}
+    let session:ComposerSession
+    let store:SettingsStore
+    let shortcut:String?
+    let height:CGFloat
+    let send:(Action)->Void
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.colorScheme) private var scheme
+    @Namespace private var selection
+    @State private var hover:String?
+    @State private var expanded=false
+    @State private var picking=false
+    @State private var problem=false
+    @State private var preview=false
+    @FocusState private var typing:Bool
+    private var controls:QuickDestination {.init(store:store,session:session)}
+    private var mode:String {store.value("workMode")}
+    private var tint:Color {scheme == .dark ? Color(red:0.72,green:0.75,blue:1):Color(red:0.31,green:0.31,blue:0.73)}
+    private var motion:Animation? {reduce || !store.enabled("motionFX") ? nil:.easeInOut(duration:0.17)}
+    private var canSend:Bool {
+        controls.canType && controls.readyTarget && !session.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+    }
+    private var status:String {
+        if session.checkingMicrophone {return "Voice check"}
+        if session.preparingVoice {return "Starting mic"}
+        if session.followUpMic != nil {return "Follow-up"}
+        if controls.dictating {return "Dictating"}
+        if session.pausedRequest != nil {return "Paused"}
+        if session.agentActive {return "Working"}
+        if session.autoAsk {return "Listening"}
+        if session.recordingHostedRequest {return "Recording"}
+        if session.busy {return "Busy"}
+        let n=controls.hub?.running ?? 0
+        return n>0 ? "\(n) active":"Ready"
+    }
+    var body:some View {
+        VStack(spacing:0) {
+            header.padding(.horizontal,16).padding(.vertical,12)
+            ScrollView {
+                VStack(alignment:.leading,spacing:12) {
+                    VStack(alignment:.leading,spacing:8) {ask}
+                    modes
+                    Label(controls.disclosure,systemImage:"shield.lefthalf.filled").font(.caption)
+                        .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                    jobs
+                    Divider()
+                    history
+                }.padding(.horizontal,16).padding(.bottom,14)
+            }
+            Divider()
+            footer.padding(.horizontal,16).padding(.vertical,11)
+        }
+        .frame(width:374,height:height)
+        .background(alignment:.top) {
+            LinearGradient(colors:[tint.opacity(0.22),Color.cyan.opacity(0.07),.clear],
+                           startPoint:.topLeading,endPoint:.bottomTrailing).frame(height:170)
+        }
+        .tint(tint)
+        .onChange(of:session.draft.isEmpty) { _,empty in if empty {preview=false} }
+        .onChange(of:session.busy) { _,busy in if busy {preview=false} }
+        .onChange(of:controls.canPick) { _,ok in if !ok {picking=false} }
+        .onChange(of:mode) { _,_ in picking=false;problem=false }
+        .onAppear {typing=controls.canType}
+    }
+    private var header:some View {
+        HStack(spacing:8) {
+            let hour=Calendar.current.component(.hour,from:Date())
+            AssistantMark(night:hour<6 || hour>=19).frame(width:46,height:46)
+            VStack(alignment:.leading,spacing:3) {
+                HStack(spacing:6) {
+                    Text("Cloudy").font(.system(size:18,weight:.semibold,design:.rounded))
+                    Circle().fill(controls.voiceOn ? Color.orange:tint).frame(width:5,height:5)
+                    Text(status).font(.caption.weight(.medium)).contentTransition(.opacity)
+                }
+                Text(controls.speechName).foregroundStyle(.secondary).font(.caption).lineLimit(1).minimumScaleFactor(0.85)
+            }
+            Spacer(minLength:0)
+            microphone
+            Button {send(.settings)} label:{Image(systemName:"gearshape").frame(width:24,height:24)}
+                .buttonStyle(.plain).help("Settings").accessibilityLabel("Settings")
+        }
+    }
+    @ViewBuilder private var ask:some View {
+        @Bindable var input=session
+        HStack(spacing:8) {
+            Image(systemName:"sparkle").foregroundStyle(tint)
+            if controls.canType {
+                TextField("Ask Cloudy to do something",text:$input.draft)
+                    .textFieldStyle(.plain).focused($typing)
+                    .onSubmit {if canSend {send(.text)}}
+                    .accessibilityIdentifier("quick.request")
+                Button {send(.text)} label:{Image(systemName:"arrow.up.circle.fill").font(.title2)}
+                    .buttonStyle(.plain).foregroundStyle(canSend ? tint:Color.secondary)
+                    .disabled(!canSend).accessibilityLabel("Send request")
+            } else {
+                Text(session.liveText.isEmpty ? status:session.liveText)
+                    .lineLimit(1).truncationMode(.head).frame(maxWidth:.infinity,alignment:.leading)
+                if session.agentActive || session.pausedRequest != nil {
+                    Button(session.agentActive ? "Pause":"Resume") {
+                        if session.agentActive {session.pauseControl()} else {session.resumeControl(store)}
+                    }.controlSize(.small)
+                }
+                if controls.dictating || session.recordingHostedRequest {
+                    Button(controls.dictating ? "Transcribe":"Send audio") {
+                        if controls.dictating {session.finishVoice(store)}
+                        else if session.recordingHostedRequest {session.stopVoiceRecording(store)}
+                    }.controlSize(.small)
+                    Button("Discard"){session.stop()}.controlSize(.small)
+                } else if session.busy || controls.voiceOn || session.pausedRequest != nil {
+                    Button("Stop"){session.stop()}.controlSize(.small)
+                }
+            }
+        }
+        .padding(.horizontal,11).frame(height:40)
+        .background(.background.opacity(0.7),in:RoundedRectangle(cornerRadius:13))
+        .overlay(RoundedRectangle(cornerRadius:13).stroke(typing ? tint.opacity(0.72):Color.secondary.opacity(0.18),lineWidth:1))
+        HStack {
+            Text(!session.draft.isEmpty && controls.canType ? "Clear the draft to use voice" :
+                    shortcut.map{"Hold \($0) to talk"} ?? "Use the microphone to talk")
+                .lineLimit(1).minimumScaleFactor(0.85)
+            Spacer()
+            Button(preview ? "Hide preview":"Dry run") {withAnimation(motion){preview.toggle()}}
+                .buttonStyle(.link).disabled(!controls.canType || session.draft.isEmpty)
+                .help("Preview the route locally without sending or acting")
+        }.font(.caption).foregroundStyle(.secondary)
+        if preview,controls.canType,!session.draft.isEmpty {
+            Text(QuickDestination.preview(session.draft,mode:mode,pinned:controls.hub?.pinned != nil)+" Nothing sent or run.")
+                .font(.callout).fixedSize(horizontal:false,vertical:true)
+                .padding(9).frame(maxWidth:.infinity,alignment:.leading)
+                .background(tint.opacity(0.10),in:RoundedRectangle(cornerRadius:10))
+        }
+    }
+
+    private var microphone:some View {
+        Button {if controls.canToggle {send(.voice)}} label:{
+            HStack(spacing:5) {
+                Image(systemName:controls.voiceOn ? "waveform":"mic.fill")
+                if session.autoAsk {InlineMicMeter(level:session.meter,motion:!reduce)}
+                else {Text(controls.voiceOn ? "On":"Talk").font(.callout.weight(.semibold))}
+            }
+            .padding(.horizontal,12).frame(height:32)
+            .foregroundStyle(controls.voiceOn ? Color.orange:tint)
+            .background((controls.voiceOn ? Color.orange:tint).opacity(0.16),in:Capsule())
+            .contentShape(Capsule())
+        }.buttonStyle(.plain).disabled(!controls.canToggle || session.recordingHostedRequest)
+            .accessibilityLabel("Microphone").accessibilityValue(controls.voiceOn ? "On":"Off")
+            .accessibilityIdentifier("quick.voice")
+            .help(controls.voiceOn ? "Microphone active" : "Start voice input")
+    }
+
+    private var modes:some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack(spacing:5) {
+                ForEach(SetupModeView.Mode.allCases,id:\.rawValue) { item in
+                    let active = mode == item.rawValue
+                    let hot = hover == item.rawValue
+                    let name = item == .foreground ? "Auto" : item.title
+                    Button {
+                        problem = !controls.choose(item.rawValue)
+                    } label: {
+                        VStack(spacing:5) {
+                            Image(systemName:item.symbol)
+                                .font(.system(size:15,weight:.medium))
+                                .scaleEffect(hot && !reduce ? 1.12:1)
+                                .frame(height:18)
+                            Text(name).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.85)
+                        }
+                        .frame(maxWidth:.infinity).frame(height:56)
+                        .foregroundStyle(active ? tint:Color.primary)
+                        .background {
+                            if active {
+                                RoundedRectangle(cornerRadius:14,style:.continuous)
+                                    .fill(tint.opacity(0.18))
+                                    .matchedGeometryEffect(id:"choice",in:selection)
+                            } else {
+                                RoundedRectangle(cornerRadius:14,style:.continuous)
+                                    .fill(Color.primary.opacity(hot ? 0.09:0.035))
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                        .accessibilityLabel(name).accessibilityAddTraits(active ? .isSelected:[])
+                        .accessibilityIdentifier("quick.mode."+item.rawValue)
+                        .onHover { over in hover=over ? item.rawValue:(hot ? nil:hover) }
+                        .help(item.detail)
+                }
+            }.disabled(!controls.available)
+                .animation(reduce || motion==nil ? nil:.spring(duration:0.27,bounce:0.08),value:mode)
+                .animation(motion,value:hover)
+            Text(problem ? "Unable to save this mode." : !controls.available ?
+                 "Finish work and turn off the mic to switch modes." :
+                    (SetupModeView.Mode(rawValue:mode)?.detail ?? ""))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            if mode != "Private",let hub=controls.hub,hub.pinned != nil {
+                HStack {
+                    Label("Pinned window only",systemImage:"pin.fill")
+                    Spacer()
+                    Button("Unpin") {
+                        guard controls.canPick else {return}
+                        hub.pinned=nil
+                        session.resetDestination()
+                    }.disabled(!controls.canPick)
+                }.font(.callout)
+            }
+            if mode=="Private",let hub=controls.hub {
+                Button(hub.pinned == nil ? "Choose a private window…":"Private window pinned · Change…") {picking=true}
+                    .lineLimit(1).disabled(!controls.canPick)
+                    .popover(isPresented:$picking) {
+                        SetupWindowPicker(pinned:hub.pinned) {target in
+                            defer {picking=false}
+                            guard picking,mode=="Private",controls.canPick,hub === controls.hub,hub.pinned != target else {return}
+                            hub.pinned=target
+                            session.resetDestination()
+                        }
+                    }
+            }
+        }
+    }
+    @ViewBuilder private var jobs:some View {
+        ForEach(controls.hub?.tasks.filter(\.active) ?? [],id:\.id) { job in
+            HStack {
+                VStack(alignment:.leading) {
+                    Text(session.activity.entries.first(where:{$0.id==job.id})?.quickTitle ??
+                         (job.external ? "MCP window":"Window task")).lineLimit(1).font(.body.weight(.medium))
+                    Text(job.paused ? "Paused":"Working").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !job.external {
+                    Button(job.paused ? "Resume":"Pause"){job.setPaused(!job.paused)}.controlSize(.small)
+                }
+                Button("Stop"){job.stop()}.controlSize(.small)
+            }
+        }
+    }
+    private var history:some View {
+        let entries=session.activity.entries
+        return VStack(alignment:.leading,spacing:8) {
+            HStack {
+                Text("Recent").font(.callout.weight(.semibold))
+                Spacer()
+                if entries.count>3 {
+                    Button(expanded ? "Show less":"See all") {withAnimation(motion){expanded.toggle()}}
+                        .buttonStyle(.link).font(.caption)
+                }
+            }
+            if entries.isEmpty {
+                Label("Your next task will appear here.",systemImage:"clock")
+                    .foregroundStyle(.secondary).font(.callout)
+            } else {
+                TimelineView(.periodic(from:.now,by:10)) { tick in
+                    VStack(spacing:8) {
+                        ForEach(entries.prefix(expanded ? entries.count:3)) { entry in
+                            HStack(spacing:7) {
+                                Image(systemName:entry.state == .finished ? "checkmark.circle.fill" :
+                                        entry.waiting ? "pause.circle":entry.state == .running ? "clock":
+                                        entry.state == .stopped ? "stop.circle":"exclamationmark.circle")
+                                    .foregroundStyle(entry.state == .finished ? Color.green :
+                                                        entry.state.needsAttention ? .orange:tint)
+                                    .help(entry.waiting ? "Paused":entry.state.rawValue)
+                                Text(entry.quickTitle).lineLimit(1).truncationMode(.tail)
+                                Spacer(minLength:3)
+                                if let ms=entry.totalMS {
+                                    Text(ms<1000 ? "\(ms) ms":String(format:"%.1f s",Double(ms)/1000)).monospacedDigit()
+                                }
+                                Text(Self.age(entry.date,now:tick.date)).monospacedDigit().foregroundStyle(.secondary)
+                                    .frame(minWidth:38,alignment:.trailing)
+                            }
+                            .font(.callout).accessibilityElement(children:.combine)
+                            .accessibilityValue(entry.waiting ? "Paused":entry.state.rawValue)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    static func age(_ date:Date,now:Date)->String {
+        let seconds=max(0,Int(now.timeIntervalSince(date)))
+        if seconds<60 {return "now"}
+        if seconds<3600 {return "\(seconds/60)m"}
+        if seconds<86400 {return "\(seconds/3600)h"}
+        return "\(seconds/86400)d"
+    }
+    private var footer:some View {
+        HStack(spacing:14) {
+            Button("History") {send(.history)}.disabled(session.agentActive || session.busy || session.preparingVoice || session.autoAsk)
+            Button("Agents & MCP") {send(.agents)}
+            Spacer()
+            Menu("More") {
+                Button("Show Cloudy") {send(.show)}
+                Button("Voice check…") {send(.check)}
+                Button("Permissions…") {send(.permissions)}
+                Button("Welcome and practice…") {send(.welcome)}
+                Divider()
+                Menu("Pointer speed") {
+                    ForEach(["Deliberate","Balanced","Instant"],id:\.self) { value in
+                        Button {
+                            if store.set("motion",value) {session.currentMotion=value}
+                        } label:{Label(value,systemImage:store.value("motion")==value ? "checkmark":"cursorarrow")}
+                    }
+                }
+                Toggle("Spoken replies",isOn:Binding(get:{store.enabled("spokenStatus")},set:{on in
+                    if store.set("spokenStatus",on ? "1":"0"),!on {session.stopVoiceReply()}
+                })).disabled(!store.enabled("spokenStatus") && (!session.mayChangeVoiceInput || session.usesReplyAPI(store)))
+                Toggle("Require “Cloudy”",isOn:Binding(get:{store.enabled("addressVoice")},set:{on in
+                    _=store.set("addressVoice",on ? "1":"0")
+                })).disabled(!session.mayChangeVoiceInput)
+            }.menuStyle(.borderlessButton).fixedSize()
+            Button("Quit") {send(.quit)}
+        }.buttonStyle(.plain).font(.callout.weight(.medium))
+    }
+}

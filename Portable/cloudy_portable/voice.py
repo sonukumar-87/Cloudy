@@ -280,7 +280,7 @@ class _Run:
         self.worker: threading.Thread | None = None
         self.capture: threading.Thread | None = None
 
-    def submit(self, frames, rate, final) -> bool:
+    def submit(self, frames, rate, final, on_text=None) -> bool:
         """Return False once if this turn overflows the bounded queue."""
         with self._state:
             if self.cancel.is_set():
@@ -292,7 +292,7 @@ class _Run:
                 self._dropping = not final
                 return True
             try:
-                self.jobs.put_nowait((turn, frames, rate, final))
+                self.jobs.put_nowait((turn, frames, rate, final, on_text))
             except Full:
                 self._dropping = not final
                 return False
@@ -326,11 +326,17 @@ class _Run:
 
 
 class Microphone:
-    """Continuous local recognition. Callbacks run on workers and should return promptly."""
+    """Continuous local recognition. Callbacks run on workers and should return promptly.
+
+    text_callback_for_turn runs on the capture thread at speech onset. Its
+    returned callback receives the joined final text instead of on_text.
+    """
 
     def __init__(self, on_text: Callable[[str], None], on_status: Callable[[str], None],
-                 on_level: Callable[[float], None], device: int | None = None):
+                 on_level: Callable[[float], None], device: int | None = None, *,
+                 text_callback_for_turn: Callable[[], Callable[[str], None]] | None = None):
         self._on_text = on_text
+        self._text_callback_for_turn = text_callback_for_turn
         self._on_status = on_status
         self._on_level = on_level
         self._device = device
@@ -432,6 +438,7 @@ class Microphone:
 
     def _read(self, run, stream, rate, np):
         gate = _Endpoint()
+        turn_callback = None
         frames = []
         peak = 0.0
         ticks = 0
@@ -451,16 +458,26 @@ class Microphone:
             rms = math.sqrt(float(np.dot(frame, frame)) / size)
             if not math.isfinite(rms):
                 raise ValueError("Invalid level")
+            frames.append(frame)
+            count, final = gate.push(rms)
+            # Freeze the destination on the first voiced window, even if
+            # recognition is still busy with an earlier turn.
+            if gate.voiced and turn_callback is None and self._text_callback_for_turn is not None:
+                turn_callback = self._text_callback_for_turn()
+                if not callable(turn_callback):
+                    raise TypeError("Expected a text callback")
             peak = max(peak, rms)
             ticks += 1
             if ticks == 5:
                 run.emit(self._on_level, _meter(peak))
                 peak = 0.0
                 ticks = 0
-            frames.append(frame)
-            count, final = gate.push(rms)
-            if count and not run.submit(frames[:count], rate, final):
+            # Only the final piece can publish. Internal cuts keep the same
+            # callback, while rejected onsets and short turns release it.
+            if count and not run.submit(frames[:count], rate, final, turn_callback if final else None):
                 run.emit(self._on_status, "Speech backlog full. Skipped a request. Still listening.")
+            if final or (not gate.voiced and not any(gate.onset)):
+                turn_callback = None
             # Discard trimmed silence as well as any frames sent for decoding.
             del frames[:len(frames) - len(gate.levels)]
 
@@ -470,8 +487,10 @@ class Microphone:
         skipped = False
         errors = 0
         while not run.cancel.is_set():
+            # Release the previous callback before waiting, including after a skipped turn.
+            on_text = None
             try:
-                turn, frames, rate, final = run.jobs.get(timeout=0.05)
+                turn, frames, rate, final, on_text = run.jobs.get(timeout=0.05)
             except Empty:
                 continue
             if run.cancel.is_set():
@@ -517,7 +536,7 @@ class Microphone:
                 parts.append(words)
             del words
             if final and parts:
-                run.emit(self._on_text, " ".join(parts))
+                run.emit(self._on_text if on_text is None else on_text, " ".join(parts))
                 parts.clear()
 
 
