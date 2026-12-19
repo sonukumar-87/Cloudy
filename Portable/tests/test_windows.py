@@ -92,6 +92,7 @@ def fake_api():
     api.pressed = lambda v: 0
     api.default = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
     api.assoc = lambda flags, what, protocol, verb, buf, n: setattr(buf, "value", api.default) or 0
+    api.system_command = Mock(return_value=1)
     api.inject = Mock(side_effect=lambda n, array, stride: n)
     return api
 
@@ -447,6 +448,29 @@ class Windows(unittest.TestCase):
                 self.d.shortcut("copy", "browser")
             self.assertEqual(self.a.inject.call_count, 6)
 
+    def test_default_edge_does_not_require_local_appdata_for_chrome(self):
+        del self.a._folders[w._LOCAL]
+        self.a.folder_path = Mock(return_value=-1)
+        self.a.default = r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"
+        with patch.object(w.os.path, "isfile", return_value=True), \
+             patch.object(w.subprocess, "Popen") as start:
+            self.d.launch("browser")
+        self.assertEqual(start.call_args.args[0], [self.a.default])
+
+    def test_missing_x86_folder_still_requires_verified_user_install(self):
+        del self.a._folders[w._X86]
+        self.a.folder_path = Mock(return_value=-1)
+        self.a.image = r"C:\Local\Google\Chrome\Application\chrome.exe"
+        with patch.object(w.os.path, "isfile", side_effect=lambda p: p == self.a.image), \
+             patch.object(w, "_signed_image") as check, patch.object(w.subprocess, "Popen") as start:
+            self.d.launch("chrome")
+            self.assertEqual(self.d.active(), "chrome")
+            check.assert_called_with(self.a.image, "Google LLC")
+            check.side_effect = RuntimeError("denied")
+            with self.assertRaisesRegex(RuntimeError, "denied"):
+                self.d.launch("chrome")
+            start.assert_called_once()
+
     def test_user_editor_publisher_and_default_browser_exact_install(self):
         self.a.image = r"C:\Local\Programs\Microsoft VS Code\Code.exe"
         with patch.object(w, "_signed_image") as check:
@@ -555,6 +579,57 @@ class Windows(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.d.type_text(bad)
         self.assertEqual(self.a.inject.call_count, 4)
+
+    def test_stop_while_another_operation_holds_desktop_lock(self):
+        started, stop, finished = threading.Event(), threading.Event(), threading.Event()
+        errors = []
+
+        class Cancel:
+            def is_set(self):
+                value = stop.is_set()
+                started.set()
+                return value
+
+        def type_one():
+            try:
+                self.d.type_text("a", "notes", cancel=Cancel())
+            except InterruptedError as exc:
+                errors.append(exc.args)
+            finally:
+                finished.set()
+
+        worker = threading.Thread(target=type_one)
+        with w._LOCK:
+            worker.start()
+            began = started.wait(2)
+            stop.set()
+            cancelled = finished.wait(1)
+        worker.join(2)
+        self.assertTrue(began and cancelled)
+        self.assertEqual(errors, [()])
+        self.a.inject.assert_not_called()
+
+    def test_stalled_editor_stops_before_next_scalar(self):
+        self.a.system_command.side_effect = [1, 0]
+        with patch.object(w.time, "sleep"), self.assertRaisesRegex(RuntimeError, "not responding"):
+            self.d.type_text("abc", "notes")
+        self.assertEqual(self.a.system_command.call_args.args[:6], (self.a.focus, 0, 0, 0, 0x23, 250))
+        self.a.inject.assert_called_once()
+
+    def test_stalled_window_receives_no_shortcut_or_pointer_input(self):
+        self.a.system_command.return_value = 0
+        for action, args in ((self.d.shortcut, ("save",)), (self.d.click, (-150, 35)),
+                             (self.d.scroll, (1,))):
+            with self.subTest(action=action), self.assertRaisesRegex(RuntimeError, "not responding"):
+                action(*args, expected="notes")
+        self.a.move.assert_not_called()
+        self.a.inject.assert_not_called()
+
+    def test_focus_changed_during_response_check_blocks_input(self):
+        self.a.system_command.side_effect = lambda *args: setattr(self.a, "focus", 77) or 1
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            self.d.shortcut("save", "notes")
+        self.a.inject.assert_not_called()
 
     def test_typing_cancel_before_first_input_and_during_guard(self):
         self.assertIs(w.Desktop.supports_typing_cancel, True)

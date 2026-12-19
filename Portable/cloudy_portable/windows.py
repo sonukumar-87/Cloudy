@@ -461,11 +461,19 @@ class _Win32:
                     yield ntpath.join(base, p, "blender.exe"), None
             return
         roots, suffix = _FIXED[app]
-        for key in roots:
-            yield ntpath.join(self.folder(key), suffix), None
+        candidates = [(key, suffix, None) for key in roots]
         if app in _USER_INSTALLS:
-            suffix, publisher = _USER_INSTALLS[app]
-            yield ntpath.join(self.folder(_LOCAL), suffix), publisher
+            candidates.append((_LOCAL, *_USER_INSTALLS[app]))
+        for key, suffix, publisher in candidates:
+            try:
+                base = self.folder(key)
+            except (OSError, RuntimeError):
+                # Optional install roots are independent. Never skip a failed
+                # publisher check or substitute an environment-derived path.
+                if key not in (_X86, _LOCAL):
+                    raise
+                continue
+            yield ntpath.join(base, suffix), publisher
 
     def browser(self):
         buf = C.create_unicode_buffer(32768)
@@ -755,6 +763,12 @@ class _Win32:
 
     def guard(self, target, point=None, frame=None, keys=()):
         _require(self.target() == target, "foreground changed")
+        if keys or point is not None:
+            # A live process can have a stalled input queue. Probe with WM_NULL
+            # before the final hit, key and focus checks. Never retry input.
+            hwnd = target.focus if keys else target.window
+            _require(self.system_command(hwnd, 0, 0, 0, 0x23, 250, C.byref(C.c_size_t())),
+                     "foreground not responding")
         if point is not None:
             x, y = point
             rect = self.bounds(target)
@@ -913,11 +927,18 @@ class Desktop:
         return target
 
     @contextmanager
-    def _input(self):
-        with _LOCK, self._native().operation() as api:
-            yield api
-            # A successful shortcut can itself change focus, e.g. a new tab.
-            self._worker.launch = None
+    def _input(self, cancel=None):
+        # Other foreground and background operations share this lock.
+        while not _LOCK.acquire(timeout=0.05 if cancel is not None else -1):
+            _check_cancel(cancel)
+        try:
+            _check_cancel(cancel)
+            with self._native().operation() as api:
+                yield api
+                # A successful shortcut can itself change focus, e.g. a new tab.
+                self._worker.launch = None
+        finally:
+            _LOCK.release()
 
     def shortcut(self, action: str, expected: str = "") -> None:
         if type(action) is not str or action not in _CHORDS:
@@ -934,8 +955,7 @@ class Desktop:
                 re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]", text)):
             raise ValueError("unsupported text")
         _check_cancel(cancel)
-        with self._input() as api:
-            _check_cancel(cancel)  # The desktop lock may have been busy.
+        with self._input(cancel) as api:
             target = self._target(api, expected, keyboard=True)
             for index, events in enumerate(_unicode(text)):
                 # Keep each scalar's down/up pairs together, even on Stop.
