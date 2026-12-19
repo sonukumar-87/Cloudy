@@ -157,6 +157,29 @@ class NativeGateTests(unittest.TestCase):
         self.assertNotIn("fixture-content", line)
         self.assertNotIn(str(CI), line)
 
+    def test_offline_runner_refuses_opt_in_no_tests_and_any_failure(self):
+        with patch.dict(os.environ, {"CLOUDY_PORT_SMOKE":"1"}, clear=True), self.assertRaises(RuntimeError):
+            native["_offline"]()
+        with patch.dict(os.environ, {}, clear=True), patch.object(unittest, "TestLoader") as loader, \
+                patch.object(unittest, "TextTestRunner") as runner:
+            suite=loader.return_value.discover.return_value
+            suite.countTestCases.return_value=0
+            with self.assertRaises(RuntimeError):
+                native["_offline"]()
+            runner.assert_not_called()
+            loader.return_value.errors=[]
+            suite.countTestCases.return_value=2
+            runner.return_value.run.return_value.wasSuccessful.return_value=False
+            with self.assertRaises(SystemExit) as failed:
+                native["_offline"]()
+            self.assertEqual(failed.exception.code,1)
+            self.assertIs(runner.call_args.kwargs["resultclass"], native["_NativeResult"])
+            runner.return_value.run.return_value.wasSuccessful.return_value=True
+            native["_offline"]()
+            loader.return_value.errors=["broken module"]
+            with self.assertRaises(SystemExit):
+                native["_offline"]()
+
     def test_lifecycle_follows_input_on_the_same_disposable_desktop(self):
         env = {"CLOUDY_PORT_SMOKE": "1", "RUNNER_ENVIRONMENT": "github-hosted"}
         gui = ("test_native_desktop_sequence.py", "GuiLifecycleSmoke")

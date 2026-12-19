@@ -364,16 +364,27 @@ class TrayTests(unittest.TestCase):
     def test_late_setup_after_timeout_cannot_show_or_emit(self):
         entered, release = threading.Event(), threading.Event()
         original_run = Icon.run
+        session = tray._Session(self.events.append, self.quick._state)
+        wait_ready = session.ready.wait
 
         def delayed(icon, setup):
             entered.set()
             release.wait(2)
             original_run(icon, setup)
 
-        with patch.object(Icon, "run", delayed), patch.object(tray, "_START_TIMEOUT", 0.1):
+        def wait_after_entry(timeout):
+            # Time out setup only once the fake backend has actually started.
+            self.assertTrue(entered.wait(1))
+            return wait_ready(timeout)
+
+        with patch.object(Icon, "run", delayed), patch.object(tray, "_START_TIMEOUT", 0.1), \
+                patch.object(tray, "_Session", return_value=session), \
+                patch.object(session.ready, "wait", side_effect=wait_after_entry) as waiting:
             try:
                 self.assertFalse(self.quick.start())
+                waiting.assert_called_once_with(0.1)
                 self.assertTrue(entered.is_set())
+                self.assertTrue(session.closed.is_set())
             finally:
                 release.set()
         icon = self.icons[0]

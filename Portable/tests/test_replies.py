@@ -52,6 +52,7 @@ class ReplyTests(unittest.TestCase):
         self.started = Queue()
         self.synthesize = Mock(return_value=b"\x01\x00")
         self.audio = SimpleNamespace(
+            check_output_settings=Mock(return_value=None),
             RawOutputStream=Mock(side_effect=lambda **kw: Stream(self.started, **kw)),
             CallbackStop=CallbackStop, CallbackAbort=CallbackAbort,
         )
@@ -192,6 +193,8 @@ class ReplyTests(unittest.TestCase):
         self.assertEqual(stream.options["samplerate"], 24000)
         self.assertEqual(stream.options["channels"], 1)
         self.assertEqual(stream.options["dtype"], "int16")
+        self.audio.check_output_settings.assert_called_once_with(
+            **{key: stream.options[key] for key in ("samplerate", "channels", "dtype")})
         first = bytearray(960)
         stream.fill(first)
         self.assertEqual(first, pcm[:960])
@@ -306,6 +309,40 @@ class ReplyTests(unittest.TestCase):
         self.spawn.assert_not_called()
         self.synthesize.assert_not_called()
         self.audio.RawOutputStream.assert_not_called()
+
+    def test_unsupported_output_skips_each_paid_request_without_leaking_driver_details(self):
+        self.audio.check_output_settings.side_effect = OSError("private device name")
+        self.synthesize.side_effect = AssertionError("Unexpected synthesis")
+        for model in (_MINI, _FULL):
+            self.join(self.play(model=model))
+            self.assertFalse(self.replies.is_playing)
+            message = self.messages.pop()
+            self.assertIn("No GPT reply requested", message)
+            self.assertNotIn("private", message)
+        self.assertEqual(self.audio.check_output_settings.call_count, 2)
+        self.audio.check_output_settings.assert_called_with(samplerate=24000, channels=1, dtype="int16")
+        self.synthesize.assert_not_called()
+        self.audio.RawOutputStream.assert_not_called()
+        self.spawn.assert_not_called()
+
+    def test_stop_during_output_check_prevents_synthesis_and_stale_status(self):
+        checking, release = Event(), Event()
+
+        def check(**settings):
+            checking.set()
+            release.wait(3)
+
+        self.audio.check_output_settings.side_effect = check
+        worker = self.play()
+        try:
+            self.assertTrue(checking.wait(3))
+            self.replies.stop()
+        finally:
+            release.set()
+        self.join(worker)
+        self.synthesize.assert_not_called()
+        self.audio.RawOutputStream.assert_not_called()
+        self.assertEqual(self.messages, [])
 
     def test_missing_driver_skips_synthesis_and_invalid_pcm_never_plays(self):
         with patch.dict(sys.modules, {"sounddevice": None}):

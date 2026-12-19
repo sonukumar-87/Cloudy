@@ -307,13 +307,20 @@ class VoiceSessionTests(unittest.TestCase):
 
         self.model.recognize.side_effect = stuck
         turn = [.02] * 20 + [.0001] * 30
-        with patch.object(gui.voice, "_DECODE_SECONDS", .3), patch.object(gui.voice, "_STOP_SECONDS", .01):
+        now = time.monotonic()
+        clock = SimpleNamespace(monotonic=lambda: now)
+        with patch.object(gui.voice, "time", clock), patch.object(gui.voice, "_DECODE_SECONDS", .3), \
+                patch.object(gui.voice, "_STOP_SECONDS", .01):
             old = self.start()
             run = old._run
             self.driver.feed(turn * 3)
             self.assertTrue(entered.wait(1))
             self.pump(lambda: self.ui.listening)
             self.assertEqual(run.jobs.qsize(), 2)
+            # Let the real watchdog expire only after Tk observed the busy session.
+            with run._state:
+                now += gui.voice._DECODE_SECONDS
+                run._state.notify_all()
             self.pump(lambda: self.ui.mic is None and not self.ui.stopping_mic)
         self.assertFalse(old.is_running or self.ui.listening)
         self.assertIn("timed out", self.ui.voice_state.get())
@@ -364,10 +371,14 @@ class VoiceSessionTests(unittest.TestCase):
         self.driver.feed(turn * 3)
         self.assertTrue(entered.wait(2))
         self.assertEqual(old._run.jobs.qsize(), 2)
+        old_capture = old._run.capture
         with patch.object(gui.voice, "_STOP_SECONDS", .01):
             self.keys["<Escape>"](None)
             self.pump(lambda: not self.ui.stopping_mic)
         self.assertFalse(old.is_running)
+        # Bounded stop can return while the driver is still closing.
+        old_capture.join(1)
+        self.assertFalse(old_capture.is_alive())
         self.assertTrue(old_worker.is_alive())
         self.driver.close.assert_called_once()
 

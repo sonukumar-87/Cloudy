@@ -173,6 +173,66 @@ class LiveInputTests(unittest.TestCase):
         self.mic.stop()
         self.assertTrue(self.stream.closed.is_set())
 
+    def test_signal_return_relearns_quiet_room_before_consecutive_short_commands(self):
+        room, word = [0.00105], [0.0021]
+        self.results = iter([_NoSpeech(), "one", "two"])
+        self.mic.start()
+        self.feed(room * 18 + word * 12 + room * 30)
+        self.until(lambda: self.status[-1].endswith("Still listening."))
+        self.feed([0] * 210)
+        self.assertTrue(self.status[-1].startswith("No microphone signal"))
+        self.feed(room * 40)
+        self.assertEqual(self.status[-1], "Listening")
+        self.mode = "act"
+        self.feed(word * 12 + room * 30)
+        self.mode = "guide"
+        self.feed(word * 12 + room * 30)
+        self.until(lambda: len(self.texts) == 2)
+        self.assertEqual(self.texts, [("act", "one"), ("guide", "two")])
+        self.assertEqual([sum(t.sizes) for t in self.turns], [51 * 480, 51 * 480, 42 * 480])
+        self.assertEqual([t.finishes for t in self.turns], [1, 1, 1])
+        self.audio.InputStream.assert_called_once()
+        self.assertTrue(self.mic.is_running)
+
+    def test_f8_returning_room_after_digital_mute_does_not_open_a_turn(self):
+        token = self.mic.begin_push_to_talk()
+        self.feed([0] * 200 + [0.00105] * 40)
+        self.assertTrue(self.mic.end_push_to_talk(token))
+        self.until(lambda: voice._NO_SPEECH in self.status or self.texts)
+        self.assertFalse(self.turns or self.texts or self.mic.is_running)
+
+    def test_signal_return_does_not_drop_short_words_between_digital_silences(self):
+        self.mic.start()
+        for size in (12, 20, 30):
+            self.feed([0] * 200 + [0.00125] * 6)
+            self.mode = "act"
+            self.feed([0.00125] * (size - 6) + [0] * 30)
+            self.mode = "guide"
+        self.until(lambda: len(self.texts) == 3)
+        self.assertEqual(self.texts, [("guide", word) for word in ("one", "two", "three")])
+        self.assertEqual([sum(t.sizes) for t in self.turns], [(18 + n + 21) * 480 for n in (12, 20, 30)])
+        self.assertTrue(self.mic.is_running)
+
+    def test_first_soft_command_can_start_immediately_after_room_calibration(self):
+        self.mic.start()
+        self.feed([0.03] * 12)
+        self.until(lambda: self.turns and self.turns[0].sizes)
+        self.mic.stop()
+        old, = self.turns
+        self.assertEqual(old.finishes, 0)
+        self.mic.start()
+        old.partial("retired")
+        # A newly opened device can start with zeros well before the warning.
+        self.feed([0] * 60 + [0.001, 0.00095, 0.00105] * 4)
+        self.mode = "act"
+        self.feed([0.002] * 12 + [0.001] * 30)
+        self.until(lambda: self.texts)
+        self.assertFalse(self.partial)
+        self.assertEqual(self.texts, [("act", "one")])
+        self.assertEqual(len(self.turns), 2)
+        self.assertEqual(sum(self.turns[1].sizes), (12 + 12 + 21) * 480)
+        self.assertEqual(self.turns[1].finishes, 1)
+
     def test_continuous_binds_onset_while_busy_and_trims_both_sides(self):
         self.finish_gate.clear()
         self.mic.start()
@@ -328,10 +388,17 @@ class LiveInputTests(unittest.TestCase):
 
     def test_stalled_send_times_out_without_commit(self):
         self.append_gate.clear()
-        with patch.object(live, "_LAG", 0.1):
+        now = time.monotonic()
+        clock = SimpleNamespace(monotonic=lambda: now)
+        with patch.object(live, "time", clock), patch.object(live, "_WRITE_SECONDS", 0.1):
             self.mic.start()
             self.feed([0.03] * 25 + [0] * 40)
+            # Exercise a blocked write, even if the sender was scheduled late.
+            self.until(lambda: self.turns and self.turns[0].sizes)
+            self.assertTrue(self.mic.is_running)
+            now += live._WRITE_SECONDS
             self.until(lambda: live._TIMEOUT in self.status)
+            self.assertTrue(self.turns[0].cancel.is_set())
             self.append_gate.set()
             self.until(lambda: self.turns[0].close.called)
             self.assertFalse(self.turns[0].finishes or self.texts or self.mic.is_running)

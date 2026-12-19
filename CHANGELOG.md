@@ -62,6 +62,13 @@
 
 ### Windows and Linux source preview
 
+* Select **Codex → Find models** to check your ChatGPT sign-in and choose from the CLI’s model list without sending a task or screenshot. Keep the model field empty for the CLI default. A late result cannot overwrite a different provider.
+* Distinguish an offline Ollama server from an empty model library and preserve the last successful list if refresh fails.
+* Reveal a spoken request’s feedback when Recent or Saved is open. Keep minimized windows in the background. Guide labels questions **Your turn** and explanations **Answer**.
+* Make a stale tray click harmless after Mute, a local-to-paid voice change or Parakeet setup. Keep genuine Mute requests valid across signal recovery.
+* Preserve the room noise level when GPT Live receives digital silence. Check the selected audio dependencies before enabling an API route and confirm the output format before requesting paid speech.
+* Test microphone shutdown, speech timeouts and tray startup against the actual events. Report failing test names and source lines on GitHub without including private input in job annotations.
+
 * Choose speech input independently of the planner. Parakeet v3 runs locally. GPT Live needs a separate OpenAI API key and explicit consent each session. Partial captions stay out of command submission and Recent.
 * Turn on a system voice or select a GPT Realtime 2.1 or 2.1 mini voice. Speech uses short status phrases and stays quiet while the microphone is active. Stop, a new request or a mic start interrupts playback.
 * Preserve a second request during a slow first transcription. A blank result no longer ends continuous listening. A fresh turn clears the previous preview.

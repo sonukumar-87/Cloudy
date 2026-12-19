@@ -20,12 +20,20 @@ _INK, _MUTED, _BLUE = "#182540", "#52647e", "#2855cf"
 _TINT, _AMBER = "#eaf0ff", "#8c4012"
 
 
+def _has_module(name: str) -> bool:
+    # Importing sounddevice would initialize PortAudio on the settings thread.
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return False
+
+
 def _has_transport() -> bool:
     # The separate "websocket" distribution also uses this import name.
     from importlib.metadata import version
 
     try:
-        if importlib.util.find_spec("websocket") is None:
+        if not _has_module("websocket"):
             return False
         major, minor, *_ = (version("websocket-client") or "").split(".")
         return int(major) == 1 and int(minor) >= 9
@@ -33,12 +41,17 @@ def _has_transport() -> bool:
         return False
 
 
-def _setup_needed() -> str:
+def _setup_needed(*, live: bool) -> str:
     steps = []
     if not os.getenv("OPENAI_API_KEY", "").strip():
         steps.append("Set OPENAI_API_KEY and restart Cloudy.")
+    # GPT replies use a raw output stream. Only Live also needs NumPy.
+    required = ("sounddevice", "numpy") if live else ("sounddevice",)
+    missing = [name for name in required if not _has_module(name)]
     if not _has_transport():
-        steps.append('Run python -m pip install "websocket-client>=1.9,<2"')
+        missing.append('"websocket-client>=1.9,<2"')
+    if missing:
+        steps.append("Run python -m pip install " + " ".join(missing))
     return " ".join(steps)
 
 
@@ -210,7 +223,7 @@ class VoiceOptions:
         if reply not in ("off", "system", *MODELS) or voice not in VOICES:
             issue = "Choose a listed reply and voice."
         else:
-            issue = _setup_needed() if paid else ""
+            issue = _setup_needed(live=live) if paid else ""
         self.notice.configure(text=issue)
         self.apply_button.configure(text="Apply paid API" if paid else "Apply",
                                     state="disabled" if issue else "normal")

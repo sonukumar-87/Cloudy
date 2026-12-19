@@ -782,12 +782,27 @@ class DispatchTests(unittest.TestCase):
         self.grab.assert_not_called()
         self.planner.next.assert_not_called()
 
+    def test_guide_question_needs_input_instead_of_reporting_a_step(self):
+        question = "Which chart should I explain?"
+        for portal in (False, True):
+            for visual in (False, True):
+                with self.subTest(portal=portal, visual=visual):
+                    self.desktop.launch_only.return_value = portal
+                    self.planner.next.side_effect = [reply("ask", question)]
+                    with patch.object(engine, "portal_frame", return_value=b"portal frame"):
+                        result = self.dispatch(guide=True, visual=visual)
+                    self.check_result(result, "ask", calls=1, captures=int(visual))
+                    self.assertEqual(result.text, question)
+                    self.assertFalse(result.typing_started)
+                    self.assertEqual(self.effects(), [])
+                    self.draw.assert_not_called()
+
     def test_guide_does_not_record_a_planner_claim_as_a_completed_action(self):
         for portal in (False, True):
             self.desktop.launch_only.return_value = portal
             self.planner.next.side_effect = [reply("done", "The task is complete.")]
             result = self.dispatch(guide=True)
-            self.check_result(result, "guide", calls=1)
+            self.check_result(result, "answer", calls=1)
             self.assertIn("No actions were sent", result.text)
             self.assertIn("Guide only", self.planner.next.call_args.args[0])
             self.assertIn(GOAL, self.planner.next.call_args.args[0])

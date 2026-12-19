@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import queue
+import re
 import shutil
 import socket
 import subprocess
@@ -14,7 +15,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 
 from .commands import APPS, KEYS, LAYOUTS, SHAPES
@@ -279,6 +280,70 @@ _KEY_NAMES = {"openai": "OPENAI_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
 _CODEX_LOGIN = "Run codex login and sign in with ChatGPT, then try again."
 _CODEX_UNAVAILABLE = "Codex CLI unavailable. Check codex login status and update the CLI, then try again."
 _CODEX_MODEL = "Check the model on your ChatGPT plan. Leave the model blank to use the Codex default."
+_CODEX_CATALOG = "Couldn’t list Codex models. Retry or leave the model blank to use the Codex default."
+
+
+def _codex_choice(entry):
+    # Only the wire model ID can be used as an override. Older catalogs omit
+    # modalities for models that accept both text and images.
+    model = entry.get("model")
+    if (entry.get("hidden", False) is not False or not isinstance(model, str)
+            or model == "codex-default" or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", model)):
+        return None
+    if "inputModalities" in entry:
+        inputs = entry["inputModalities"]
+        if (not isinstance(inputs, list) or not all(isinstance(item, str) for item in inputs)
+                or "text" not in inputs or "image" not in inputs):
+            return None
+    return model
+
+
+def _codex_pages(bridge, cancel):
+    choices, cursors = {}, set()
+    params = {"modelProvider": "openai", "limit": 100, "includeHidden": False}
+    while True:
+        _check_cancel(cancel)
+        page = bridge._call("model/list", params)
+        entries = page.get("data") if isinstance(page, dict) else None
+        if not isinstance(entries, list) or len(entries) > params["limit"]:
+            raise ValueError("Invalid Codex model page")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError("Invalid Codex model entry")
+            if model := _codex_choice(entry):
+                choices[model] = None
+        cursor = page.get("nextCursor")
+        if cursor is None or cursor == "":
+            return tuple(choices)
+        if not isinstance(cursor, str) or cursor in cursors or len(cursors) >= 20:
+            raise ValueError("Invalid Codex model cursor")
+        cursors.add(cursor)
+        params = {**params, "cursor": cursor}
+
+
+def codex_models(cancel=None) -> tuple[str, ...]:
+    """List ChatGPT model overrides without probing a default or starting a turn."""
+    if cancel is None:
+        cancel = threading.Event()
+    deadline = time.monotonic() + _timeout(cancel, 12)
+    message = _CODEX_UNAVAILABLE
+    try:
+        with closing(CodexBridge()) as bridge:
+            bridge.prepare(cancel)
+            # Share one time budget across login checks and all catalog pages.
+            bridge.deadline = deadline
+            message = _CODEX_CATALOG
+            choices = _codex_pages(bridge, cancel)
+    except _ConfigurationError as exc:
+        message = str(exc)
+    except Exception:
+        # The CLI, protocol parser and teardown can all expose private data.
+        pass
+    else:
+        _check_cancel(cancel)
+        return choices
+    _check_cancel(cancel)
+    raise PlannerReplyError(message)
 
 
 def _codex_failure(error):

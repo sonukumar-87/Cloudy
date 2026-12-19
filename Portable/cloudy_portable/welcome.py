@@ -71,7 +71,7 @@ _PLANNERS = {
               "    ollama pull qwen3-vl:2b\n"
               "3. Choose Use Ollama, then Find models.\n"
               "4. Pick the downloaded model in the Model list.",
-    "Codex": "Install the native Codex CLI on PATH and sign in with ChatGPT. Leave Model blank "
+    "Codex": "Install the native Codex CLI on PATH and sign in with ChatGPT. Use Find models or leave Model blank "
              "for the default. Requests go to OpenAI through Codex.",
     "OpenAI": "Set OPENAI_API_KEY in your environment before starting Cloudy. Enter a model ID "
               "in Model. Requests go to OpenAI. Charges may apply.",

@@ -4,11 +4,13 @@ From `Portable`, use Python 3.12. These commands leave the app closed.
 
 ```sh
 python -IB ci/lint.py
-python -IB -m unittest discover -s tests -v
+python -IB ci/native.py offline
 python -IB -m unittest discover -s ci -v
 python -IB package.py
 python -IB package.py --check
 ```
+
+The offline command uses standard unittest discovery in tests. On GitHub a failure also identifies the test class and source lines without copying the fixture or exception text to the public job summary.
 
 Leave `CLOUDY_PORT_SMOKE` unset for local checks. The syntax pass compiles
 the selected sources in memory and treats syntax warnings as errors. The

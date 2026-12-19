@@ -188,10 +188,12 @@ class Engine:
             return reply
 
         def guide_result(hint):
+            if hint.kind == "ask":
+                return result("ask", hint.value)
             if hint.kind == "done":
                 # A planner's description isn't evidence of a completed task.
-                return result("guide", "Guide only. No actions were sent.\n" + hint.value)
-            return result("guide", hint.value if hint.kind == "ask" else describe(hint))
+                return result("answer", "Guide only. No actions were sent.\n" + hint.value)
+            return result("guide", describe(hint))
 
         def read_window(app):
             # HWND/PID on Windows, app/XID on X11. Focus may legitimately

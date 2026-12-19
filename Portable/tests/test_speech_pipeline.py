@@ -212,6 +212,7 @@ class SpeechPipelineTests(unittest.TestCase):
         device = dict(index=7, max_input_channels=2, default_samplerate=16000, hostapi=0, name="fake")
         audio = SimpleNamespace(
             InputStream=self.input, RawOutputStream=self.output,
+            check_output_settings=self.check_output,
             query_devices=lambda *args: device, PortAudioError=OSError,
             CallbackStop=_Drain, CallbackAbort=_Abort,
         )
@@ -246,6 +247,9 @@ class SpeechPipelineTests(unittest.TestCase):
         self.source = stream
         self.streams.append(stream)
         return stream
+
+    def check_output(self, *, samplerate, channels, dtype):
+        self.assertEqual((samplerate, channels, dtype), (24_000, 1, "int16"))
 
     def output(self, **options):
         stream = _Headphones(self.outputs, **options)

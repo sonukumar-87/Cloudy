@@ -105,7 +105,9 @@ class Worker(unittest.TestCase):
             self.assertEqual(result.captures, 0)
             portal.assert_not_called()
             result = self.execute(guide=True, images=True)
-            self.assertEqual((result.outcome, result.captures), ("guide", 1))
+            self.assertEqual((result.outcome, result.captures), ("answer", 1))
+            self.assertIn("Guide only. No actions were sent.", result.text)
+            self.assertFalse(self.desktop.apply.called)
             portal.assert_called_once()
             self.grab.assert_not_called()
             self.assertEqual(self.planner.next.call_args.args[3], b"chosen-window")
@@ -691,6 +693,97 @@ class Preview(unittest.TestCase):
         ui.providers.focus_set.assert_called_once()
         self.assertIsNone(ui.current)
         self.assertFalse(ui.desktop.mock_calls)
+
+    def test_spoken_setup_hint_and_next_result_visible_over_saved_and_history(self):
+        ui = self.ui
+        for previous in (ui.saved_page, ui.history_page):
+            ui.activity.select(previous)
+            ui.activity.reset_mock()
+            self.assertFalse(ui._submit("Explain this", True))
+            ui.activity.select.assert_called_once_with(ui.result_page)
+            self.assertEqual(ui._message.call_args.args[0], "Choose a planner")
+        self.assertIsNone(ui.current)
+        self.assertFalse(ui.recent)
+        self.assertFalse(ui.desktop.mock_calls)
+        ui.activity.reset_mock()
+        self.assertTrue(ui._submit("Open calculator", True, guide_only=True))
+        ui.activity.select.assert_called_once_with(ui.result_page)
+        self.root.deiconify.assert_not_called()
+        self.root.focus_force.assert_not_called()
+
+    def test_spoken_hint_does_not_reopen_hidden_panel(self):
+        ui = self.ui
+        for state in ("withdrawn", "iconic"):
+            self.root.state.return_value = state
+            ui.activity.reset_mock()
+            self.assertFalse(ui._submit("Explain this", True))
+            ui.activity.select.assert_not_called()
+            self.root.deiconify.assert_not_called()
+
+    def test_failed_ollama_refresh_keeps_choices_empty_catalog_offers_install(self):
+        ui = self.ui
+        ui.provider_name.set("Ollama")
+        ui._provider()
+        ui.model.set("typed")
+        ui._models()
+        ui._event("models", ui.model_scan, ["small"])
+        ui.model_box.configure.assert_any_call(values=("small",))
+        ui.model_box.reset_mock()
+        ui._models()
+        ui._event("models", ui.model_scan, None)
+        self.assertIn("reach Ollama", ui.notice.get())
+        self.assertFalse(any("values" in c.kwargs for c in ui.model_box.configure.call_args_list))
+        self.assertEqual(ui.model.get(), "typed")
+        ui._models()
+        ui._event("models", ui.model_scan, [])
+        ui.model_box.configure.assert_any_call(values=())
+        self.assertIn("Download a local model", ui.notice.get())
+        self.assertEqual(ui.model.get(), "typed")
+
+    def test_codex_picker_lists_without_selecting_or_starting_a_task(self):
+        ui = self.ui
+        ui.provider_name.set("Codex")
+        ui._provider()
+        self.background.assert_not_called()
+        ui.scan_models.configure.assert_called_with(state="normal")
+        ui._models()
+        _, kind, owner, fetch = self.background.call_args.args
+        with patch.object(gui, "codex_models", return_value=("mini", "large")) as catalog:
+            result = fetch()
+            catalog.assert_called_once_with(ui._codex_scan)
+        ui._event(kind, owner, result)
+        ui.model_box.configure.assert_any_call(values=("mini", "large"))
+        self.assertIn("Signed in", ui.notice.get())
+        self.assertEqual(ui.model.get(), "")
+        self.assertFalse(ui.images.get())
+        self.assertIsNone(ui.current)
+        self.assertFalse(ui.desktop.mock_calls)
+        self.assertIsNone(ui._codex_scan)
+
+    def test_codex_picker_keeps_override_and_drops_old_result(self):
+        ui = self.ui
+        ui.provider_name.set("Codex")
+        ui._provider()
+        ui.model.set("existing")
+        for result, hint in ((None, "sign in"), ((), "No models listed")):
+            ui._models()
+            ui._event("models", ui.model_scan, result)
+            self.assertIn(hint, ui.notice.get())
+            self.assertEqual(ui.model.get(), "existing")
+        ui._models()
+        old, cancel = ui.model_scan, ui._codex_scan
+        ui.provider_name.set("Native")
+        ui._provider()
+        self.assertTrue(cancel.is_set())
+        ui._event("models", old, ("old",))
+        self.assertNotIn("Signed in", ui.notice.get())
+        self.assertEqual(ui.model.get(), "")
+        ui.provider_name.set("Codex")
+        ui._provider()
+        ui._models()
+        cancel = ui._codex_scan
+        ui._end_timers()
+        self.assertTrue(cancel.is_set())
 
     def test_late_model_discovery_cannot_overwrite_a_result_or_new_mode(self):
         ui = self.ui

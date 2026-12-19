@@ -60,6 +60,7 @@ class OptionsTests(unittest.TestCase):
         self.env = Mock(return_value="fixture-only-secret")
         self._enter(patch.object(options, "os", SimpleNamespace(getenv=self.env)))
         self.transport = self._enter(patch.object(options, "_has_transport", return_value=True))
+        self.spec = self._enter(patch.object(options.importlib.util, "find_spec", return_value=object()))
         self.panel = options.VoiceOptions(self.app)
         self.env.assert_not_called()
         self.transport.assert_not_called()
@@ -78,6 +79,7 @@ class OptionsTests(unittest.TestCase):
         p.apply_button.configure.assert_called_with(text="Apply", state="normal")
         self.env.assert_not_called()
         self.transport.assert_not_called()
+        self.spec.assert_not_called()
         self.assertIn("Parakeet v3 · Recommended", self.radios)
         self.radios["GPT Live · OpenAI API"].invoke()
         self.radios[options.MODELS[0]].invoke()
@@ -101,6 +103,7 @@ class OptionsTests(unittest.TestCase):
         self.apply.assert_called_once_with(SpeechChoice(False, "system", "marin"))
         self.env.assert_not_called()
         self.transport.assert_not_called()
+        self.spec.assert_not_called()
         self.app.speech_choice = SpeechChoice(True, options.MODELS[1], "verse")
         p.show()
         self.assertEqual((p.live.get(), p.reply.get(), p.voice.get()), (True, options.MODELS[1], "verse"))
@@ -161,6 +164,53 @@ class OptionsTests(unittest.TestCase):
         self.assertEqual(p.notice.configure.call_args.kwargs["text"], "")
         p.apply_button.invoke()
         self.apply.assert_called_once_with(SpeechChoice())
+
+    def test_missing_sounddevice_blocks_each_paid_route_but_local_remains_available(self):
+        p = self.panel
+        self.spec.side_effect = lambda name: None if name == "sounddevice" else object()
+        p.show()
+        for live, reply in ((True, "off"), (True, options.MODELS[0]), (False, options.MODELS[1])):
+            with self.subTest(live=live, reply=reply):
+                p.live.set(live)
+                p.reply.set(reply)
+                p.apply_button.configure.assert_called_with(text="Apply paid API", state="disabled")
+                text = p.notice.configure.call_args.kwargs["text"]
+                self.assertIn("sounddevice", text)
+                self.assertNotIn("numpy", text)
+                p.apply_button.invoke()
+                self.apply.assert_not_called()
+        p.reply.set("system")
+        p.apply_button.invoke()
+        self.apply.assert_called_once_with(SpeechChoice(reply="system"))
+
+    def test_numpy_required_only_for_live_and_apply_rechecks_without_loading_audio(self):
+        p = self.panel
+        with patch.dict(sys.modules, {"sounddevice": None, "numpy": None, "websocket": None}):
+            p.show()
+            p.reply.set(options.MODELS[0])
+            p.live.set(True)
+            p.apply_button.configure.assert_called_with(text="Apply paid API", state="normal")
+            self.spec.side_effect = lambda name: None if name == "numpy" else object()
+            p.apply_button.invoke()
+            self.apply.assert_not_called()
+            self.assertIn("numpy", p.notice.configure.call_args.kwargs["text"])
+            p.apply_button.configure.assert_called_with(text="Apply paid API", state="disabled")
+            self.spec.reset_mock()
+            p.live.set(False)
+            p.apply_button.invoke()
+            self.assertEqual({c.args[0] for c in self.spec.call_args_list}, {"sounddevice"})
+            self.apply.assert_called_once_with(SpeechChoice(reply=options.MODELS[0]))
+
+    def test_failed_package_lookup_keeps_private_diagnostics_out_of_settings(self):
+        self.spec.side_effect = ValueError("private diagnostic")
+        self.panel.show()
+        self.panel.live.set(True)
+        self.panel.apply_button.invoke()
+        self.apply.assert_not_called()
+        text = self.panel.notice.configure.call_args.kwargs["text"]
+        self.assertIn("sounddevice", text)
+        self.assertIn("numpy", text)
+        self.assertNotIn("private", text)
 
     def test_apply_checks_again_and_busy_keeps_the_paid_draft(self):
         p = self.panel

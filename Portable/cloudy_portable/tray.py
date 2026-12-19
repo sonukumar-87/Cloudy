@@ -6,7 +6,7 @@ import os
 import sys
 import threading
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, NamedTuple
 
 
@@ -14,7 +14,7 @@ _START_TIMEOUT = 1.0
 IMAGE_RECIPIENTS = {"ollama": "local Ollama", "codex": "OpenAI via Codex", "openai": "OpenAI",
                     "openrouter": "OpenRouter and the model provider"}
 _INPUT_STATUS = {"starting": "Starting mic", "silent": "No mic signal", "muting": "Muting mic",
-                 "finishing": "Finishing voice request"}
+                 "finishing": "Finishing voice request", "installing": "Setting up Parakeet"}
 TASK_CATEGORIES = {"window": "Window layout", "web": "Open in browser", "launch": "App launch",
                    "key": "Shortcut", "type": "Typing", "draw": "Drawing", "scroll": "Scrolling",
                    "steps": "Local steps", "planner": "Planner request", "other": "Other request",
@@ -55,6 +55,12 @@ class RecentTask:
         return f"{TASK_CATEGORIES[self.category]} · {self.result} · {duration}"
 
 
+@dataclass(frozen=True, slots=True)
+class _MicBinding:
+    owner: object
+    send: Callable[[], None] | None = field(default=None, compare=False, repr=False)
+
+
 class _State(NamedTuple):
     listening: bool = False
     guide: bool = False
@@ -65,15 +71,18 @@ class _State(NamedTuple):
     image_provider: str = ""
     recent: tuple[RecentTask, ...] = ()
     live: bool = False
+    binding: _MicBinding = _MicBinding(None)
 
     @property
     def mic_action(self):
-        if self.mic_status == "muting":
+        if self.mic_status in ("muting", "installing"):
             return None
         return "mute" if self.listening or self.mic_status else "mic"
 
     @property
     def mic_label(self):
+        if self.mic_status == "installing":
+            return _INPUT_STATUS["installing"]
         if self.mic_status == "muting":
             return "Muting…"
         if self.mic_status == "finishing":
@@ -84,7 +93,7 @@ class _State(NamedTuple):
 
     @property
     def status(self):
-        parts = ["Working" if self.busy else "Ready"]
+        parts = ["Working" if self.busy or self.mic_status == "installing" else "Ready"]
         if self.live:
             parts.append("GPT Live · OpenAI")
         if self.listening:
@@ -122,12 +131,12 @@ def _make_icon(session):
     if session.foreground:
         modes.append(item("Act (foreground)", session.action("foreground"),
                           checked=lambda _: not (session.state.guide or session.state.background)))
-    controls = (
+    header = (
         item("Show Cloudy", session.action("show"), default=True),
         item(lambda _: session.state.status, None, enabled=False),
         pystray.Menu.SEPARATOR,
-        item(lambda _: session.state.mic_label, session.action("mic"),
-             enabled=lambda _: session.state.mic_action is not None),
+    )
+    controls = (
         *modes,
         item("Guide only", session.action("guide"), checked=lambda _: session.state.guide),
         item("Background", session.action("background"), checked=lambda _: session.state.background),
@@ -140,9 +149,12 @@ def _make_icon(session):
     def entries():
         # Build each menu from one immutable snapshot. Native disabled items
         # follow the host theme and have no callback or task to replay.
-        rows = session.state.recent
+        state = session.state
+        yield from header
+        yield item(lambda _: session.state.mic_label, session.action("mic", state.binding),
+                   enabled=lambda _: session.state.mic_action is not None)
         yield from controls
-        for task in rows:
+        for task in state.recent:
             yield item(task.label, None, enabled=False)
         yield pystray.Menu.SEPARATOR
         yield quit_item
@@ -161,12 +173,22 @@ class _Session:
         self.closed = threading.Event()
         self.changed = threading.Event()
 
-    def action(self, name):
+    def action(self, name: str, binding: _MicBinding | None = None):
+        if name == "mic" and binding is None:
+            binding = self.state.binding
+
         def clicked(icon, item):
             if self.closed.is_set() or not self.ready.is_set():
                 return
-            # Queue the intent now so a delayed Mute can never start capture.
-            action = self.state.mic_action if name == "mic" else name
+            state = self.state
+            if binding is not None:
+                # A native menu may outlive the capture or speech route it showed.
+                if binding.owner is not state.binding.owner:
+                    return
+                if binding.send is not None:
+                    binding.send()
+                    return
+            action = state.mic_action if name == "mic" else name
             if action is not None:
                 self.emit(action)
 
@@ -213,12 +235,18 @@ class _Session:
 
 
 class QuickTray:
-    """Call lifecycle methods on the owner thread. emit must only queue events."""
+    """Call lifecycle methods on the owner thread. emit must only queue events.
 
-    def __init__(self, emit: Callable[[str], None], *, foreground: bool = False):
+    Optional bind_mic returns the current action's identity and a queue-only
+    callback bound to it. Keep the same Mute identity across signal recovery.
+    """
+
+    def __init__(self, emit: Callable[[str], None], *, foreground: bool = False,
+                 bind_mic: Callable[[str], tuple[object, Callable[[], None]]] | None = None):
         self._emit = emit
+        self._bind_mic = bind_mic
         self._foreground = foreground
-        self._state = _State()
+        self._state = _State(binding=_MicBinding(*bind_mic("mic"))) if bind_mic else _State()
         self._session: _Session | None = None
 
     def start(self) -> bool:
@@ -249,6 +277,20 @@ class QuickTray:
                        mic_status if not listening and type(mic_status) is str and mic_status in _INPUT_STATUS else "",
                        image_provider if type(image_provider) is str and image_provider in IMAGE_RECIPIENTS else "",
                        rows, live is True)
+        previous = self._state
+        if self._bind_mic and state.mic_action is not None:
+            # Bind on the owner thread. Even a transition between checking the
+            # menu and enqueuing the event cannot stamp it with the new owner.
+            binding = _MicBinding(*self._bind_mic(state.mic_action))
+        elif (state.live != previous.live or
+              (state.mic_action != previous.mic_action and
+               (previous.mic_action, state.mic_action) != ("mic", "mute"))):
+            # Legacy emit-only menus may follow Listen into Mute for one
+            # capture. Never carry a callback back into Listen or across setup.
+            binding = _MicBinding(object())
+        else:
+            binding = previous.binding
+        state = state._replace(binding=binding)
         if state == self._state:
             return
         self._state = state

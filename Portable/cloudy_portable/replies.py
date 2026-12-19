@@ -14,6 +14,7 @@ from typing import Callable
 
 _HOSTED = ("gpt-realtime-2.1-mini", "gpt-realtime-2.1")
 _RATE = 24_000
+_OUTPUT_FORMAT = {"samplerate": _RATE, "channels": 1, "dtype": "int16"}
 # Synchronous SAPI, SVSFIsNotXML. Only this constant is PowerShell source.
 _SAPI = (
     "$ErrorActionPreference = 'Stop'; "
@@ -64,8 +65,7 @@ def _play_pcm(sd, pcm: bytes, cancel: threading.Event) -> None:
         if offset == len(pcm):
             raise sd.CallbackStop  # Drain the final buffer before reporting success.
 
-    stream = sd.RawOutputStream(samplerate=_RATE, channels=1, dtype="int16",
-                                blocksize=_RATE // 50, callback=fill,
+    stream = sd.RawOutputStream(**_OUTPUT_FORMAT, blocksize=_RATE // 50, callback=fill,
                                 finished_callback=finished.set)
     try:
         if cancel.is_set():
@@ -159,9 +159,14 @@ class Replies:
                 with self._output:
                     self._system(text, cancel)
             elif model in _HOSTED:
-                failure = "Audio output unavailable. Check sounddevice and your speakers."
+                failure = "Audio output unavailable. No GPT reply requested. Check sounddevice and your default output."
                 import sounddevice as sd
 
+                if cancel.is_set():
+                    return
+                # Check the current default output on every reply before any paid request.
+                # The actual stream stays closed until verified audio is ready.
+                sd.check_output_settings(**_OUTPUT_FORMAT)
                 failure = "OpenAI spoken reply unavailable."
                 from .openai_speech import SpeechError, synthesize
 

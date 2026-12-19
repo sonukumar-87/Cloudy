@@ -17,7 +17,7 @@ from .openai_speech import MODELS, VOICES
 from .replies import Replies
 from .speech_options import SpeechChoice, VoiceOptions
 from .commands import SHAPES, local_plan, request_shape
-from .planners import _valid_model, installed_models, openrouter_catalog, planner_for
+from .planners import _valid_model, codex_models, installed_models, openrouter_catalog, planner_for
 from .tray import (IMAGE_RECIPIENTS as _RECIPIENTS, TASK_CATEGORIES as _CATEGORIES,
                    TASK_OUTCOMES as _OUTCOMES, QuickTray, RecentTask)
 
@@ -269,9 +269,15 @@ class _Preview:
         events = self.events
         self.tray_epoch = {"session": object(), "mic": object()}
         epoch = self.tray_epoch
+
+        def bind_mic(name):
+            owner = epoch.get(name, epoch["session"])
+            return owner, lambda: events.put(("tray", owner, name))
+
         self.tray = QuickTray(lambda name: events.put(("tray", epoch.get(name, epoch["session"]), name)),
-                              foreground=True)
+                              foreground=True, bind_mic=bind_mic)
         self.tray_active = True
+        self._tray_installing = False
         self.pressed = {}
         self.background_mode = False
         self.selected_mode = tk.StringVar(root, "act")
@@ -296,7 +302,7 @@ class _Preview:
         self.router_catalogs: dict[bool, tuple[str, ...]] = {}
         self._image_publisher = ""
         self._changed_publisher = False
-        self.model_scan = None
+        self.model_scan = self._codex_scan = None
         self.catalog_note = ""
         self.provider = "native"
         self.provider_name = tk.StringVar(root, "Native")
@@ -892,6 +898,10 @@ class _Preview:
 
     def _update_tray(self):
         if not self.closed and self.tray_active:
+            installing = self.setup is not None and self.setup.installing
+            if installing != self._tray_installing:
+                self._tray_installing = installing
+                self.tray_epoch["mic"] = object()
             flags = {}
             if self.speech_choice.live:
                 flags["live"] = True
@@ -901,6 +911,8 @@ class _Preview:
                 flags["mic_status"] = "finishing"
             elif self.voice_token and self.voice_token.waiting_for_signal:
                 flags["mic_status"] = "silent" if self.no_signal else "starting"
+            elif installing:
+                flags["mic_status"] = "installing"
             if self.current and self.current.images:
                 flags["image_provider"] = self.current.provider
             elif self.current is None and self.images.get():
@@ -1007,9 +1019,15 @@ class _Preview:
         return (model in self.router_catalogs.get(not visual, ())
                 and model not in self.router_catalogs.get(visual, ()))
 
-    def _reset_catalog(self):
+    def _cancel_scan(self):
+        if self._codex_scan is not None:
+            self._codex_scan.set()
+            self._codex_scan = None
         self.model_scan = None
         self.catalog_note = ""
+
+    def _reset_catalog(self):
+        self._cancel_scan()
         if self.provider == "openrouter":
             visual = self.images.get()
             self.model_box.configure(values=self.router_catalogs.get(visual, ()))
@@ -1052,7 +1070,7 @@ class _Preview:
                        "or search engine (Google or YouTube).")
         else:
             recipient = _RECIPIENTS[self.provider]
-            hint = {"ollama": "Choose an installed model.", "codex": "Sign in to Codex. Model is optional.",
+            hint = {"ollama": "Choose an installed model.", "codex": "Find models or leave blank for the Codex default. Sign in with ChatGPT.",
                     "openai": "Use OPENAI_API_KEY and a model ID.", "openrouter": "Use OPENROUTER_API_KEY."}[self.provider]
             # The unchecked control itself names the destination before consent.
             if self.launch_only:
@@ -1096,7 +1114,7 @@ class _Preview:
             self._setup_target = self.editor_box
         elif not locked:
             self._setup_target = self.providers if local else self.model_box
-        can_scan = self.provider in ("ollama", "openrouter") and self.model_scan is None
+        can_scan = self.provider in ("ollama", "openrouter", "codex") and self.model_scan is None
         self.scan_models.configure(state="normal" if not locked and can_scan else "disabled")
         self._refresh_hint()
         self.queue_size.set(f"{len(self.pending)} queued" if self.pending else "")
@@ -1146,7 +1164,7 @@ class _Preview:
         self.run_button.configure(text=f"{label}  ↵", state="normal" if ready else "disabled")
 
     def _models(self):
-        if (self.provider not in ("ollama", "openrouter") or self.current or self.pending or self.mic
+        if (self.provider not in ("ollama", "openrouter", "codex") or self.current or self.pending or self.mic
                 or self.background_mode or self.model_scan is not None or
                 (self.launch_only and not self.guide.get())):
             return
@@ -1156,7 +1174,13 @@ class _Preview:
         self.catalog_note = "Looking for models…"
         self._notice()
         self.scan_models.configure(state="disabled")
-        fetch = openrouter_catalog if self.provider == "openrouter" else installed_models
+        if self.provider == "codex":
+            cancel = self._codex_scan = threading.Event()
+
+            def fetch():
+                return codex_models(cancel)
+        else:
+            fetch = openrouter_catalog if self.provider == "openrouter" else installed_models
         _background(self.events, "models", self.model_scan, fetch)
 
     def _router_results(self, catalogs):
@@ -1218,10 +1242,9 @@ class _Preview:
         if not 0 <= index < len(self.inputs):
             self.voice_state.set("Select a microphone first.")
             return
-        if self.provider == "openrouter" and self.model_scan is not None:
+        if self.model_scan is not None:
             # A late catalog must not change the model during a voice turn.
-            self.model_scan = None
-            self.catalog_note = ""
+            self._cancel_scan()
         self.device_scan = None
         # Mute belongs to this capture, including any signal loss or recovery.
         self.tray_epoch.update(mic=object(), mute=object())
@@ -1351,6 +1374,10 @@ class _Preview:
         return plan, None
 
     def _submit(self, text, spoken, *, guide_only=False, in_window=False):
+        # Show both guidance and rejections, even when we were reviewing history.
+        # Leave the active app alone. A hidden panel must never steal focus.
+        if spoken and self.root.state() in ("normal", "zoomed"):
+            self.activity.select(self.result_page)
         self._stop_reply()
         text = text.lstrip()
         guide = guide_only or self.guide.get()
@@ -1361,8 +1388,7 @@ class _Preview:
         if plan and plan[0].kind == "stop":
             self._stop()
             return True
-        self.model_scan = None
-        self.catalog_note = ""
+        self._cancel_scan()
         if self.background_mode:
             job = _Job(text, spoken, "native", "", False, False, target=self._selected_editor())
             if self.one_shot and self.mic is not None:
@@ -1496,6 +1522,7 @@ class _Preview:
 
     def _end_timers(self):
         self.closed = True
+        self._cancel_scan()
         self._cancel_editor_scan()
         self._stop_reply()
         if self.setup is not None:
@@ -1521,6 +1548,10 @@ class _Preview:
         if self.closed:
             return
         self._poll_timer = None
+        # Setup starts on Tk, before its worker posts progress or completion.
+        # Retire Listen even if completion is the first item in this poll.
+        if self.setup is not None and self.setup.installing != self._tray_installing:
+            self._update_tray()
         # Keep Tk responsive even when speech events arrive faster than rendering.
         for _ in range(64):
             try:
@@ -1550,7 +1581,10 @@ class _Preview:
                     self.voice_state.set(value)
         elif kind == "setup":
             if self.setup is not None:
+                installing = self.setup.installing
                 self.setup.receive(owner, value)
+                if installing != self.setup.installing:
+                    self._update_tray()
                 if not self.setup.installing and self.voice_state.get() == _VOICE_SETUP_PENDING:
                     self.voice_state.set(self._mic_idle())
         elif kind == "tray":
@@ -1667,15 +1701,26 @@ class _Preview:
                 self.voice_state.set("Choose an input, then Listen." if choices else "No extra inputs found.")
         elif kind == "models":
             if owner is self.model_scan and owner is not None:
-                self.model_scan = None
+                self.model_scan = self._codex_scan = None
                 if owner != (self.provider, self.images.get()):
                     self._reset_catalog()
                 elif self.provider == "openrouter":
                     self._router_results(value)
-                else:
+                elif self.provider == "codex":
                     self.model_box.configure(values=tuple(value or ()))
+                    if value:
+                        self.catalog_note = "Signed in. Choose a model or leave blank for the Codex default."
+                    elif value is not None:
+                        self.catalog_note = "Signed in. No models listed. Leave blank for the Codex default."
+                    else:
+                        self.catalog_note = "Check the Codex CLI and sign in with ChatGPT, then retry."
+                elif value is None:
+                    # Leave the last successful list and the typed ID intact.
+                    self.catalog_note = "Couldn’t reach Ollama. Open it on this computer and retry Find models."
+                else:
+                    self.model_box.configure(values=tuple(value))
                     self.catalog_note = (f"Choose from {len(value)} models or enter a model ID." if value else
-                                         "No models found. Check that Ollama has a local model.")
+                                         "Ollama is running. Download a local model, then retry Find models.")
                 self._settings()
         elif owner is self.current and owner is not None:
             if kind == "done":

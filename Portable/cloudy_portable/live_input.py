@@ -191,6 +191,7 @@ class Microphone(voice.Microphone):
 
     def _read(self, run, stream, rate, np):
         gate = voice._Endpoint()
+        rearm = None
         hold = run.hold
         callback = hold.callback if hold else None
         token = None
@@ -249,6 +250,23 @@ class Microphone(voice.Microphone):
             pending.append(frame)
             before = len(gate.levels) + 1
             count, final = gate.push(rms)
+            if rms > 0 and not listening and silent and token is None:
+                # Startup zeros or digital mute can erase the noise floor.
+                # Check the returning signal with normal room calibration.
+                rearm = voice._Endpoint()
+                rearm_until = ticks + 30
+            if rearm is not None:
+                rearm.push(rms)
+                # A noise-gated mic can return straight to zero after a soft
+                # word. Preserve that onset unless a steady room persists for
+                # one short pause (300 ms) or speech rises above the room.
+                if rms == 0 or (not rearm.calibrated and (rearm.voiced or len(rearm.levels) >= 12)):
+                    rearm = None
+                elif rearm.calibrated and (rearm.voiced or ticks >= rearm_until):
+                    gate, rearm = rearm, None
+                    pending = pending[-len(gate.levels):]
+                    if not hold:
+                        callback = None
             if not hold and gate.voiced and callback is None:
                 with run.events:
                     run.preview = None
@@ -275,7 +293,7 @@ class Microphone(voice.Microphone):
                 # A fresh turn needs 120 ms. Within an established F8 hold,
                 # the endpoint's six-window onset can resume a short last word.
                 required = 6 if hold and token is not None else 12
-                if gate.voiced < required:
+                if gate.voiced < required or rearm is not None:
                     pending = pending[-len(gate.levels):]
                     if not hold and not gate.voiced and not any(gate.onset):
                         callback = None

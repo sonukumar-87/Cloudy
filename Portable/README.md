@@ -167,7 +167,7 @@ Keep **Default input** or choose **Find inputs** and select a mic. In Background
 Recognized commands skip the planner and screen capture. Direct web commands still use the browser. **Native** stops on unmatched requests. Other planners can receive the entire unmatched request, including transcribed speech, along with the platform, app identifier when available and recent step descriptions. **Guide only** prevents desktop actions but can still send this context. Speech is independent of planning. An explicitly enabled GPT reply can send a status even for a typed, built-in command.
 
 - **Ollama** uses the local service at `127.0.0.1:11434`. Choose an installed model with **Find models**.
-- **Codex** requires the native CLI on PATH and a ChatGPT sign-in. The model field can stay blank.
+- **Codex** requires the native CLI on PATH and a ChatGPT sign-in. Select **Find models** to check sign-in and list model IDs available through the CLI. This sends no task or screenshot. Choose an ID or keep the model field blank for the CLI default.
 - **OpenAI** requires `OPENAI_API_KEY` in the environment and a model ID. Keep credentials out of requests.
 - **[OpenRouter](#use-openrouter)** lets you browse its public model catalog before setting up a key.
 

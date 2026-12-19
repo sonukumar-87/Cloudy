@@ -50,6 +50,8 @@ The default GPT voice is `marin`. You can also choose `cedar`, `alloy`, `ash`, `
 2. Set `OPENAI_API_KEY` in the environment that starts Cloudy and restart the app. Keep the key out of the request and model fields. A ChatGPT or Codex sign-in alone cannot authorize these API calls.
 3. In **Voice options**, select **GPT Live**, a GPT reply model, or both. Review whether OpenAI will receive microphone audio, brief status text or both. Select **Apply paid API**. The main window shows a **Paid speech** notice naming the data you chose to send. When GPT Live is selected, the title and tray also identify it, even with the mic off.
 
+**If Apply paid API is disabled**, check the missing packages or key shown in the window. Cloudy checks these locally when you select a paid option and again when you apply it. Neither step opens an audio device or contacts OpenAI. You can still select **Parakeet v3** with **Off** or **System**.
+
 **Switching to a different planner clears paid speech.** Input returns to Parakeet and GPT replies turn off. An existing System reply choice stays in place. Changing modes or editing a model within the same planner leaves speech choices in place. Review **Voice options** before listening again.
 
 **Mute** and **Stop** end capture but keep your speech choices. If GPT Live is selected, the next **Listen** or hold can send audio again. To turn off paid speech, choose **Parakeet v3** and **Off** or **System**, then **Apply**. A local recognition failure never switches to GPT Live automatically.
@@ -99,12 +101,13 @@ GPT replies wait for the complete audio and a matching returned transcript befor
 
 | Symptom | What to check |
 | --- | --- |
-| Apply is unavailable or the choice didn’t change | Mute and wait for queued tasks and model installation to finish. Check that the environment launching Cloudy has `OPENAI_API_KEY` and `websocket-client>=1.9,<2`. If needed, run `python -m pip install -r requirements-optional.txt` there and restart Cloudy. These local checks cannot verify API access. |
+| Apply is unavailable or the choice didn’t change | Mute and wait for queued tasks and model installation to finish. Both paid options need `OPENAI_API_KEY`, `websocket-client>=1.9,<2` and `sounddevice`. GPT Live also needs `numpy`. Run `python -m pip install -r requirements-optional.txt` in Cloudy’s environment if needed, then restart Cloudy. Package checks cannot verify API access or native audio drivers. |
 | Paid speech turned off | Changing planners or restarting Cloudy clears paid choices. Reopen **Voice options**, review the disclosure and select **Apply paid API** if you want to enable them again. |
 | Parakeet is missing, incomplete or unverified | Run **Download / verify Parakeet**. Check free space, file permissions and connectivity if files need repair. A package presence check alone cannot verify the weights or load native libraries. |
 | No microphone signal | Check the hardware mute switch, OS permission and selected input. Speak briefly. Some inputs report exact silence until you speak. If the stream stops, mute, refresh **Find inputs** and try again. |
 | GPT Live stops or times out | Check microphone input, connectivity and OpenAI API access. Try a shorter turn. Cloudy drops a failed turn instead of replaying it. Check the current task before retrying. |
-| No spoken status | Mute, let the queue empty, then try a typed request in Guide. Check the selected reply and default audio output. For System, check the installed Windows voice or that `espeak-ng` is on the Linux PATH. For GPT, check `sounddevice` and API access. Cloudy skips playback if the returned transcript fails the status check. |
+| Audio output unavailable | Before each GPT reply, Cloudy checks whether the default output supports 24 kHz mono, 16-bit PCM. If the check fails, Cloudy skips the synthesis request. Check `sounddevice`, PortAudio and your default speakers or headphones. A device can still disconnect or fail after a successful check, when API usage may already have been billed. |
+| No spoken status | Mute and let the queue empty. Check the selected reply and default audio output. For System, check the installed Windows voice or that `espeak-ng` is on the Linux PATH. For GPT, check API access. Cloudy skips playback if the returned transcript fails the status check. Trying a typed request in Guide with GPT replies enabled can incur API charges. |
 
 ## Parakeet runtime reference
 

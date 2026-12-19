@@ -66,6 +66,25 @@ class _NativeResult(unittest.TextTestResult):
         self._notice(test, err)
         super().addFailure(test, err)
 
+    def addSubTest(self, test, subtest, err):
+        if err is not None:
+            self._notice(test, err)
+        super().addSubTest(test, subtest, err)
+
+
+def _offline():
+    # Give the public job the same content-free failure locations as the
+    # native desktop checks. Keep the desktop opt-in out of this phase.
+    if os.environ.get("CLOUDY_PORT_SMOKE") == "1":
+        raise RuntimeError("run the offline phase without desktop access")
+    loader = unittest.TestLoader()
+    suite = loader.discover(str(Path(__file__).resolve().parents[1] / "tests"))
+    if not suite.countTestCases():
+        raise RuntimeError("empty offline suite")
+    result = unittest.TextTestRunner(verbosity=2, resultclass=_NativeResult).run(suite)
+    if loader.errors or not result.wasSuccessful():
+        raise SystemExit(1)
+
 
 def _run(module, case, folder="tests"):
     loader = unittest.TestLoader()
@@ -132,4 +151,7 @@ def main(phase=None):
 if __name__ == "__main__":
     if len(sys.argv) > 2:
         raise SystemExit("Use a single hosted desktop phase.")
-    main(sys.argv[1] if len(sys.argv) == 2 else None)
+    if sys.argv[1:] == ["offline"]:
+        _offline()
+    else:
+        main(sys.argv[1] if len(sys.argv) == 2 else None)
