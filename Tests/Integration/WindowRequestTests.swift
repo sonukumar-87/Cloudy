@@ -17,6 +17,11 @@ import Testing
     var pair: WindowScreens { WindowScreens(main: main.id, displays: [mac,main], locked: false) }
     var triple: WindowScreens { WindowScreens(main: main.id, displays: [mac,main,above], locked: false) }
 
+    private func rightScreen(_ id: CGDirectDisplayID, y: CGFloat, height: CGFloat, gap: CGFloat = 0) -> Display {
+        let bounds = CGRect(x: main.bounds.maxX + gap, y: y, width: 1000, height: height)
+        return Display(id: id, bounds: bounds, area: bounds)
+    }
+
     func observation(_ screen: Display, _ rect: CGRect, screens: WindowScreens? = nil,
                      pid: pid_t = 32, window: Int = 10, focus: Int = 8) -> AgentFrame {
         let lease = FocusLease(pid: pid, window: window, bounds: rect, focus: focus)
@@ -37,6 +42,7 @@ import Testing
             ("Shrink the active window", .shrink),
             ("Could you make my current window a little smaller?", .shrink),
             ("Move this window to the left half of the display", .left),
+            ("Move the Fixture window to the left half of this monitor", .left),
             ("Move the window to the right half", .right),
             ("Snap left", .left), ("Maximize this window", .fill)
         ]
@@ -50,12 +56,41 @@ import Testing
         }
     }
 
+    @Test func directionalRequestsRequireTheWindowAndTheMonitor() throws {
+        let cases: [(String, WindowPlacement, Display)] = [
+            ("Move this window to the left display", .leftDisplay, main),
+            ("Move this window to the right monitor", .rightDisplay, mac),
+            ("Send the active window to the screen on the left", .leftDisplay, main),
+            ("Put my window on the monitor to my right", .rightDisplay, mac),
+            ("Place the frontmost window on the upper display", .aboveDisplay, main),
+            ("Move this window to the display above", .aboveDisplay, main),
+            ("Move the window to the lower screen", .belowDisplay, above),
+            ("Move this window to the monitor below", .belowDisplay, above)
+        ]
+        for (goal, action, source) in cases {
+            let frame = observation(source, source.area, screens: triple)
+            let words = try #require(NativeShortcut.words(goal))
+            #expect(AgentEvidence.explicitPlacement(words) == action)
+            #expect(AgentEvidence.placement(words, app: frame.app, direct: true) == action)
+            let command = "window " + action.rawValue
+            #expect(AgentLoop.checkedProposal(command, goal: goal, frame: frame) == command + "\nfinish [verify]\n")
+        }
+        let frame = observation(main, main.area, screens: triple)
+        let half = "Move this window to the left half of the display"
+        #expect(AgentLoop.checkedProposal("window left-display", goal: half, frame: frame) == nil)
+        #expect(AgentLoop.checkedProposal("window left", goal: "Move this window to the left monitor", frame: frame) == nil)
+    }
+
     @Test func noInferredSubjectDestinationOrPercentage() throws {
         let frame = observation(main, main.area)
         for goal in ["Make it smaller", "Make this smaller", "Make the text smaller", "Shrink",
                      "Shrink this tab", "Shrink the Safari window", "Make this window 50% smaller",
                      "Don't shrink this window", "Shrink this window and close it", "Window shrink",
-                     "Move this window to the left display", "Move this window to the right monitor",
+                     "Move this to the left display", "Move this tab to the right monitor",
+                     "Move the Fixture window to the left screen", "Move the Safari window to the left half of the display",
+                     "Move this window to the left-display", "Move this window to the top left monitor",
+                     "Move this window to the display above then shrink it",
+                     "Move this window to the left monitor or right monitor",
                      "Move this to the other display", "Move the other window to the main display",
                      "Move this tab to the other display", "Move the Fixture window to the other display",
                      "Move this window to the other display then maximize it",
@@ -64,7 +99,7 @@ import Testing
                      "Move this window to the main-display", "Move the window to the other-display"] {
             let words = try #require(NativeShortcut.words(goal))
             #expect(AgentEvidence.placement(words, app: frame.app, direct: true) == nil, Comment(rawValue: goal))
-            for action in [WindowPlacement.shrink,.otherDisplay,.mainDisplay] {
+            for action in WindowPlacement.allCases where action.requiresExplicitWindow {
                 #expect(AgentLoop.checkedProposal("window " + action.rawValue, goal: goal, frame: frame) == nil)
             }
         }
@@ -72,9 +107,9 @@ import Testing
                     "window main-display\nclick", "window shrink\nwindow shrink"] {
             #expect(AgentLoop.checkedProposal(raw, goal: "Shrink this window", frame: frame) == nil)
         }
-        #expect(!frame.layoutDescription.contains("shrink"))
-        #expect(!frame.layoutDescription.contains("main-display"))
-        #expect(!frame.layoutDescription.contains("other-display"))
+        for action in WindowPlacement.allCases where action.requiresExplicitWindow {
+            #expect(!frame.layoutDescription.contains(action.rawValue))
+        }
     }
 
     @Test func transferPreservesPointSizeOrClampsToVisibleArea() throws {
@@ -93,6 +128,48 @@ import Testing
         let up = try WindowPlacement.otherDisplay.plan(in: observation(main, original, screens: vertical))
         #expect(up.target == CGRect(x: 1054, y: -775, width: 901, height: 441))
         #expect(above.area.contains(up.target))
+    }
+
+    @Test func neighborsRankByEdgeGapThenOverlapThenCenterRegardlessOfOrder() throws {
+        let cases: [(Display, Display)] = [
+            // A smaller gap wins even if very little of the edge is shared.
+            (rightScreen(90, y: -499, height: 500), rightScreen(1, y: 1, height: 1400, gap: 50)),
+            // More overlap beats closer center alignment at the same gap.
+            (rightScreen(90, y: 0, height: 600), rightScreen(1, y: 600, height: 500)),
+            // Both share 400 points of edge. Only the centers distinguish them.
+            (rightScreen(90, y: 1000, height: 400), rightScreen(1, y: -600, height: 1000))
+        ]
+        for (best, other) in cases {
+            for order in [[main, best, other], [other, main, best]] {
+                let screens = WindowScreens(main: main.id, displays: order, locked: false)
+                let frame = observation(main, main.area, screens: screens)
+                let plan = try WindowPlacement.rightDisplay.plan(in: frame)
+                #expect(plan.destination == best && plan.target == best.area)
+                #expect(throws: WindowPlacement.Unavailable.ambiguous) { try WindowPlacement.otherDisplay.plan(in: frame) }
+            }
+        }
+    }
+
+    @Test func directionalTransfersRejectTiesCornersMirrorsAndMissingNeighbors() throws {
+        let upper = rightScreen(2, y: 0, height: 720)
+        let lower = rightScreen(3, y: 720, height: 720)
+        let cases: [([Display], WindowPlacement.Unavailable)] = [
+            ([], .single), ([mac, above], .noNeighbor),
+            ([upper, lower], .ambiguous), ([lower, upper], .ambiguous),
+            ([rightScreen(2, y: 1440, height: 800)], .noNeighbor),
+            ([rightScreen(2, y: 1460, height: 800, gap: 20)], .noNeighbor),
+            ([rightScreen(2, y: 0, height: 720, gap: -10), lower], .screens),
+            ([upper, rightScreen(3, y: 0, height: 720)], .screens),
+            ([upper, rightScreen(3, y: 710, height: 720)], .screens)
+        ]
+        for (others, issue) in cases {
+            let screens = WindowScreens(main: main.id, displays: [main] + others, locked: false)
+            let frame = observation(main, main.area, screens: screens)
+            #expect(throws: issue) { try WindowPlacement.rightDisplay.plan(in: frame) }
+        }
+        let edge = observation(mac, mac.area, screens: triple)
+        #expect(throws: WindowPlacement.Unavailable.noNeighbor) { try WindowPlacement.aboveDisplay.plan(in: edge) }
+        #expect(throws: WindowPlacement.Unavailable.noNeighbor) { try WindowPlacement.leftDisplay.plan(in: edge) }
     }
 
     @Test func invalidAmbiguousOrLockedScreensCannotBeGuessed() throws {
@@ -134,9 +211,13 @@ import Testing
     }
 
     @Test func writesUseTheAcceptedGeometryAndStopAtMinimumSize() async throws {
-        for placement in [WindowPlacement.shrink, .otherDisplay, .mainDisplay] {
-            let area = placement == .otherDisplay ? mac.area : main.area
-            let start = placement == .mainDisplay ? mac.area : main.area
+        let cases: [(WindowPlacement, CGRect, CGRect, Int)] = [
+            (.shrink, main.area, main.area, 2), (.otherDisplay, main.area, mac.area, 2),
+            (.mainDisplay, mac.area, main.area, 1), (.leftDisplay, main.area, mac.area, 2),
+            (.rightDisplay, mac.area, main.area, 1), (.aboveDisplay, main.area, above.area, 2),
+            (.belowDisplay, above.area, main.area, 1)
+        ]
+        for (placement, start, area, count) in cases {
             let target = try #require(WindowPlacement.target(placement, in: area, current: start))
             var rect = start
             var writes = [WindowPlacement.Change]()
@@ -151,9 +232,9 @@ import Testing
             }, read: { rect }, wait: { _ in })
             #expect(rect == target && area.contains(rect) && result.contains("verified"))
             #expect(writes.last == .move(target.origin))
-            #expect(writes.count == (placement == .mainDisplay ? 1 : 2))
+            #expect(writes.count == count)
         }
-        for action in [WindowPlacement.shrink,.otherDisplay] {
+        for action in [WindowPlacement.shrink,.otherDisplay,.leftDisplay] {
             var writes = 0
             let source = main.area
             let result = try await action.place(in: mac.area, current: source, write: { change, _ in
@@ -207,15 +288,7 @@ import Testing
         }
     }
 
-    @Test func directTransferBackAndShrinkEachNeedOneCommandAndFreshEvidence() async throws {
-        let world = SimulatedDesktop()
-        world.windowScreens = pair
-        world.windowBounds = main.area
-        let steps: [(String, WindowPlacement, Display, CGRect)] = [
-            ("Move this window to the other display", .otherDisplay, mac, mac.area),
-            ("Move this window back to the main display", .mainDisplay, main, CGRect(x: 856,y: 193,width: 1728,height: 1084)),
-            ("Make this window smaller", .shrink, main, CGRect(x: 1029,y: 301,width: 1382,height: 867))
-        ]
+    private func checkSteps(_ steps: [(String, WindowPlacement, Display, CGRect)], in world: SimulatedDesktop) async throws {
         for (goal, action, display, rect) in steps {
             let count = world.performed.count
             let frames = world.frames
@@ -228,9 +301,74 @@ import Testing
             #expect(result.completed && result.calls == 0 && result.steps == 1)
             #expect(world.performed.count == count + 1 && world.frames == frames + 2)
         }
+    }
+
+    @Test func directTransferBackAndShrinkEachNeedOneCommandAndFreshEvidence() async throws {
+        let world = SimulatedDesktop()
+        world.windowScreens = pair
+        world.windowBounds = main.area
+        let steps: [(String, WindowPlacement, Display, CGRect)] = [
+            ("Move this window to the other display", .otherDisplay, mac, mac.area),
+            ("Move this window back to the main display", .mainDisplay, main, CGRect(x: 856,y: 193,width: 1728,height: 1084)),
+            ("Make this window smaller", .shrink, main, CGRect(x: 1029,y: 301,width: 1382,height: 867))
+        ]
+        try await checkSteps(steps, in: world)
         let done = try await loop(world).run("Move this window to the main display", spoken: false)
         #expect(done.outcome == .already && done.calls == 0)
         #expect(world.performed.count == steps.count && world.frames == 7)
+    }
+
+    @Test func threeScreensMoveTheWholeWindowInAllFourDirectionsOncePerRequest() async throws {
+        let world = SimulatedDesktop()
+        world.windowScreens = triple
+        world.windowBounds = CGRect(x: 500, y: 111, width: 901, height: 441)
+        let centered = CGRect(x: 1269, y: 514, width: 901, height: 441)
+        let steps: [(String, WindowPlacement, Display, CGRect)] = [
+            ("Move this window to the left monitor", .leftDisplay, mac, CGRect(x: -1315, y: 354, width: 901, height: 441)),
+            ("Move this window to the right display", .rightDisplay, main, centered),
+            ("Move this window to the screen above", .aboveDisplay, above, CGRect(x: 1054, y: -775, width: 901, height: 441)),
+            ("Move this window to the display below", .belowDisplay, main, centered)
+        ]
+        try await checkSteps(steps, in: world)
+    }
+
+    @Test func movingRightStopsAtTheFirstOfTwoNeighborsAndNeverRetries() async throws {
+        let near = rightScreen(8, y: 0, height: 1440)
+        let far = rightScreen(1, y: 0, height: 1440, gap: 1000)
+        let row = WindowScreens(main: main.id, displays: [far, near, main], locked: false)
+        for arrival in [near, far] {
+            let world = SimulatedDesktop()
+            world.windowScreens = row
+            world.windowBounds = main.area
+            world.afterCommand = { command, desktop in
+                #expect(command.options["window"] == "right-display")
+                desktop.displayID = arrival.id
+                desktop.windowBounds = CGRect(x: arrival.bounds.minX, y: 15, width: 1000, height: 1410)
+            }
+            let result = try await loop(world).run("Move this window to the right display", spoken: false)
+            if arrival == near { #expect(result.completed) }
+            else { #expect(result.outcome == .blocked) }
+            #expect(world.performed.count == 1 && result.calls == 0 && world.frames == 2)
+        }
+    }
+
+    @Test func directionalRefusalsStopBeforeInputOrPlannerDispatch() async throws {
+        let locked = WindowScreens(main: main.id, displays: triple.displays, locked: true)
+        let tie = WindowScreens(main: main.id, displays: [main, rightScreen(2, y: 0, height: 720),
+                                                         rightScreen(3, y: 720, height: 720)], locked: false)
+        let right = "Move this window to the right display"
+        let cases: [(WindowScreens?, String)] = [
+            (nil, right), (triple, right), (locked, "Move this window to the left display"), (tie, right)
+        ]
+        for (screens, goal) in cases {
+            let world = SimulatedDesktop()
+            world.windowScreens = screens
+            if screens == nil { world.workArea = CGRect(x: -1000, y: 24, width: 999, height: 741) }
+            else { world.windowBounds = main.area }
+            let result = try await loop(world).run(goal, spoken: false)
+            #expect(result.outcome == (screens == tie ? .ask : .blocked))
+            #expect(result.calls == 0 && world.performed.isEmpty && world.frames == 1)
+        }
     }
 
     @Test func unavailableOrAmbiguousDisplayStopsWithoutModelOrInput() async throws {
@@ -293,6 +431,7 @@ import Testing
 
     @Test func aPlannerCannotInventARelativeAction() async throws {
         for (goal, reply) in [("Make it smaller", "shrink"), ("Move the tab to the other screen", "other-display"),
+                              ("Move the tab to the left monitor", "left-display"),
                               ("Move to main", "main-display")] {
             let world = SimulatedDesktop()
             world.windowScreens = pair

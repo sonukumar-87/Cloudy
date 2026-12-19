@@ -491,10 +491,16 @@ import Observation
             voiceFailure(permission.map { "Allow "+$0.title+" to start voice." } ?? reason,permission:permission)
             return
         }
+        endListening(reason:reason,deviceFailed:true)
+    }
+
+    // A mic toggle controls capture, not the foreground job, its paused
+    // checkpoint, or accepted follow-ups. Explicit Stop still owns all three.
+    private func endListening(reason:String,deviceFailed:Bool) {
         inputChange=nil
         switchingInput=false
         clearPhrase()
-        discardCapture(deviceFailed:true)
+        discardCapture(deviceFailed:deviceFailed)
         meter=0
         echoEnabled=false
         inputTitle="Default microphone"
@@ -704,8 +710,9 @@ import Observation
     /// a dictation prefix or part of a compound request.
     static func repeatsOpening(_ prefix:String, with text:String) -> Bool {
         guard let head=NativeShortcut.words(prefix),head.count==1,let verb=head.first,
-              ["open","launch","make"].contains(verb),
-              let words=NativeShortcut.words(text),words.count>1,words.first==verb else {return false}
+              ["open","launch","make"].contains(verb) else {return false}
+        if verb=="open", text.lowercased().hasPrefix("open "), BrowserDestination.parse(text) != nil {return true}
+        guard let words=NativeShortcut.words(text),words.count>1,words.first==verb else {return false}
         if let request=NativeShortcut.request(text) {
             return request.action == .newTab && (request.app?.browser ?? true)
         }
@@ -2422,7 +2429,7 @@ import Observation
                 if let repeating {target=repeating.target}
                 else if runInstant==nil,injectedWorld==nil,case .shortcut=command {target=nil}
                 else if case .quit=command {target=nil}
-                else if case .search=command {target=nil}
+                else if command.opensURL {target=nil}
                 else {target=recipient()}
                 let result:MacActions.Result
                 if let backgroundTabPID {
@@ -2457,7 +2464,7 @@ import Observation
                 // closing it, or a new instance of an app that just quit.
                 if !result.problem {
                     switch command {
-                    case .quit,.search,.shortcut(.closeTab,_):break
+                    case .quit,.search,.website,.shortcut(.closeTab,_):break
                     default:
                         let verified=target ?? result.deliveredTo.map(Recipient.window)
                         rememberForeground(original,.instant(command),from:verified,store:store)
@@ -2572,6 +2579,7 @@ import Observation
         }
     }
     static func answersWindowQuestion(_ text:String)->Bool {
+        if BrowserDestination.parse(text) != nil || BrowserSearch.parse(text) != nil {return false}
         guard SpeechPhrase.identifiesChoice(text) else {return false}
         // A location alone can answer a question. A complete shortcut with
         // its own destination must not inherit the previous window's goal.
@@ -2810,6 +2818,7 @@ import Observation
         let rawGoal=draft.trimmingCharacters(in:.whitespacesAndNewlines)
         let shortcutGoal=voiceTask ? Self.spokenLaunch(rawGoal) ?? rawGoal : rawGoal
         var quick=InstantCommand.parse(shortcutGoal)
+        let directNavigation=quick?.opensURL==true
         if voiceTask,shortcutGoal != rawGoal {MicTrace.shared.event("local_spoken_launch")}
         if quick == .again {
             repeatRequest(prior,store:preferences,start:start)
@@ -2914,7 +2923,7 @@ import Observation
         }
         // A URL launch cannot be restricted to just one existing window.
         // Guide, private and pinned tasks have already branched above.
-        if case .search=quick,preferences.value("workMode") != "Foreground" || savedProgress != nil {
+        if directNavigation,preferences.value("workMode") != "Foreground" || savedProgress != nil {
             quick=nil
         }
         if let quick {
@@ -2955,7 +2964,7 @@ import Observation
                     return
                 default: break
                 }
-            } else if let action = LocalRequest.parse(draft,recentChrome:chromePID != nil) {
+            } else if !directNavigation,let action = LocalRequest.parse(draft,recentChrome:chromePID != nil) {
                 let local:Bool
                 if case .app(let name) = action { local = InstalledApp.resolve(name) != nil }
                 else { local = true }
@@ -3606,7 +3615,14 @@ import Observation
     func voice(_ preferences: SettingsStore, clip explicitClip:Bool = false) {
         guard !checkingMicrophone else {showHint("Finish the microphone check first"); return}
         if !explicitClip,recordingHostedRequest {stopVoiceRecording(preferences);return}
-        if autoAsk || preparingVoice { stop(); return }
+        if autoAsk,!explicitClip,!preparingVoice,heldKey==nil,heldRelease==nil,followUpMic==nil,
+           let liveInput,liveInput.store === preferences,liveInput.profile==preferences.profile,canRecord() {
+            inputChange?.cancel()
+            MicTrace.shared.event("microphone_muted")
+            endListening(reason:"Microphone off",deviceFailed:false)
+            return
+        }
+        if autoAsk || preparingVoice {stop();return}
         let clip=explicitClip || usesHostedVoice(preferences)
         let liveAPI = !clip && usesLiveAPI(preferences)
         let consent=VoiceClipConsent(profile:preferences.profile,automatic:!explicitClip)

@@ -41,6 +41,8 @@
 
 **Stay in your app.** Click the Cloudy menu bar icon or choose **Cloudy → Quick Controls**. Type a request or press **Talk**. Choose Auto, Background, Guide or Private. **Dry run** previews the route locally without sending the draft or running anything. The recent list shows action categories, times and status. Choose **Pin draft** to keep up to six requests until you quit. Pick one to edit before sending. Right-click the icon for the classic menu.
 
+**Adjust a running task.** When one window task is eligible, set its action pace in Quick Controls. Mute stops listening while the task keeps going. Use Stop to cancel work.
+
 **Use OpenRouter.** Open **Agents & MCP → Models → Other providers → Add OpenRouter**. Fetch models, choose one and enter its OpenRouter API key. The main bar needs image support. Text-only models can use supported window controls. The public model list needs no key. Requests can go to OpenRouter and the selected model provider, who may charge for use. Fully local mode blocks this option.
 
 **Try it on a line of code.** Select a formula or an error, or point to a single line. Use Foreground mode with drawing on and ask “Can you explain this line?” Cloudy can mark it on screen while the answer appears. If an app hides the selection or there isn’t room for a mark, you may get text alone. The selected planner can receive the current screen and window text. Choose Local only to keep that step on this Mac.

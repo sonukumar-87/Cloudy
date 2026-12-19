@@ -69,6 +69,7 @@ enum RecentAction: String, CaseIterable, Sendable {
         switch command {
         case .open(let name): opening(name) ?? .openApp
         case .quit: .quitApp
+        case .website: .openWebsite
         case .search(let search): search.video ? .searchVideos : .searchWeb
         case .shortcut(let action, _): shortcut(action)
         case .up: .scrollUp

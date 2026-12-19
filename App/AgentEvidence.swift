@@ -273,7 +273,7 @@ struct AgentEvidence:Sendable {
 
     // These are relative actions on the focused window. Require the whole
     // subject and destination. Never reinterpret a tab, selection, pronoun,
-    // app name, monitor direction or additional instruction as a window.
+    // app name or additional instruction as a window.
     static func explicitPlacement(_ tokens:[String])->WindowPlacement? {
         guard let verb=tokens.first else {return nil}
         var words=tokens.dropFirst()
@@ -294,9 +294,22 @@ struct AgentEvidence:Sendable {
         _=take("back")
         guard take("to","on","onto") else {return nil}
         let article=take("the","my")
+        if take("display","screen","monitor") {
+            if words.elementsEqual(["above"]) {return .aboveDisplay}
+            if words.elementsEqual(["below"]) {return .belowDisplay}
+            guard take("on","to") else {return nil}
+            _=take("the","my")
+            if words.elementsEqual(["left"]) {return .leftDisplay}
+            if words.elementsEqual(["right"]) {return .rightDisplay}
+            return nil
+        }
         let placement:WindowPlacement
         if take("main","primary") {placement = .mainDisplay}
         else if take("other") || (!article && take("another")) {placement = .otherDisplay}
+        else if take("left") {placement = .leftDisplay}
+        else if take("right") {placement = .rightDisplay}
+        else if take("above","upper","top") {placement = .aboveDisplay}
+        else if take("below","lower","bottom") {placement = .belowDisplay}
         else {return nil}
         guard take("display","screen","monitor"),words.isEmpty else {return nil}
         return placement
@@ -350,10 +363,10 @@ struct AgentEvidence:Sendable {
         _=consume("the")
         // Match the whole destination. "Right display" means a monitor,
         // whereas "right half of the display" means a region on this one.
-        let hasDisplay=words.last=="screen" || words.last=="display"
+        let hasDisplay=words.last=="screen" || words.last=="display" || words.last=="monitor"
         if hasDisplay {
             words=words.dropLast()
-            if words.last=="the" {words=words.dropLast()}
+            if words.last=="the" || words.last=="this" {words=words.dropLast()}
             if words.last=="of" || words.last=="on" {words=words.dropLast()}
             else if words.last != "half" && words.last != "quarter" {return nil}
         }
@@ -363,9 +376,8 @@ struct AgentEvidence:Sendable {
         if ["half","side","corner","quarter"].contains(suffix) {words=words.dropLast()}
         let direction=words.joined(separator:"-")
         if ["centre","middle"].contains(direction) {return .center}
-        guard let value=WindowPlacement(rawValue:direction) else {return nil}
+        guard let value=WindowPlacement(rawValue:direction),!value.requiresExplicitWindow else {return nil}
         switch value {
-        case .shrink,.mainDisplay,.otherDisplay:return nil
         case .center,.fill:return direction==suffix ? value:nil
         case .left,.right,.top,.bottom:return ["corner","quarter"].contains(suffix) ? nil:value
         default:return ["side","half"].contains(suffix) ? nil:value

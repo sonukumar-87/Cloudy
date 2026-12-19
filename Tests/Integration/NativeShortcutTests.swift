@@ -2,9 +2,67 @@
 import Foundation
 import Testing
 import AssistantControl
+import AssistantCore
+import AssistantScreenText
 @testable import DesktopAssistant
 
 struct NativeShortcutTests {
+    @Test func websiteKeepsOneExactRecipientAndLiteralPath() throws {
+        let raw="example.org/Guide?color=Blue&view=Dark#Part2"
+        let expected=try #require(URL(string:"https://"+raw))
+        for host in NativeShortcut.Host.allCases where host.browser {
+            for name in host.names {
+                for prompt in ["Visit "+raw+" in "+name,
+                               "Open "+name+" and go to "+raw,
+                               "Launch "+name+", visit https://"+raw,
+                               "Please open "+raw+" using "+name+" for me."] {
+                    let command=try #require(InstantCommand.parse(prompt),Comment(rawValue:prompt))
+                    #expect(command == .website(.init(browser:host,url:expected)))
+                    #expect(RecentAction.instant(command) == .openWebsite)
+                }
+            }
+        }
+        let ordinary=try #require(BrowserDestination.parse("Go to example.org!"))
+        #expect(ordinary.browser == nil && ordinary.url.absoluteString=="https://example.org")
+        #expect(BrowserDestination.parse("Visit https://my-project.app") != nil)
+    }
+
+    @Test func literalWebPunctuationSurvivesDictationAndLocalHandoff() throws {
+        for raw in ["example.org#Step.","https://example.org/Hello!", "example.org/?task=Done."] {
+            let target = try #require(LocalRequest.directAddress(raw))
+            #expect(BrowserDestination.parse("Open "+raw)?.url == target)
+            #expect(LocalRequest.parse("Open "+raw) == .website(target))
+        }
+        for name in ["photo.heic.", "com.apple.Notes.", "org.mozilla.firefox.", "Budget.numbers."] {
+            #expect(BrowserDestination.parse("Open "+name) == nil)
+            #expect(LocalRequest.parse("Open "+name) == nil)
+        }
+        #expect(BrowserDestination.parse("Open Amazon.com.")?.url.host?.lowercased() == "amazon.com")
+    }
+
+    @Test func websiteDoesNotResolveAFilenameOrPartOfARequest() {
+        for prompt in ["Open Budget.pdf in Safari","Open Notes.app in Chrome","Visit example.com and read the page",
+                       "Visit http://example.org","Open https://name@example.org in Safari",
+                       "Visit private.local","Open Calendar","Go to example.org in Notes","Open -wrong.org in Chrome",
+                       "Open Firefox and visit example.org in Chrome","Open example.org and open another tab",
+                       "Explain how to visit example.org","Do not visit example.org","Open example.org in the background",
+                       "Go to example.org\nOpen Mail","Search for example.org","Open http://localhost:3000",
+                       "Open file:///tmp/example.txt","Visit \"example.org\""] {
+            #expect(BrowserDestination.parse(prompt)==nil,Comment(rawValue:prompt))
+        }
+    }
+
+    @MainActor @Test func scopedWebsiteLaunchCannotUseTheSystemBrowser() async throws {
+        let site=try #require(BrowserDestination.parse("Open example.org in Chrome"))
+        await #expect(throws:AgentFailure.blocked) {
+            _=try await InstantCommand.website(site).run(allowBrowserActivation:false)
+        }
+        await #expect(throws:AgentFailure.blocked) {
+            _=try await InstantCommand.website(site).run(allowBrowserActivation:true,
+                repeatingTarget:FocusLease(pid:72,window:2,bounds:nil,focus:1))
+        }
+    }
+
     @Test func directBrowserSearchBindsRecipientAndQueryTogether() throws {
         for host in NativeShortcut.Host.allCases where host.browser {
             for name in host.names {

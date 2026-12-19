@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import AssistantControl
 import AssistantCore
 import AssistantShortcutKit
 
@@ -44,6 +45,39 @@ struct QuickDrafts {
         session.mayChangeDestination && (session.hub == nil || hub?.running == 0)
     }
     var canPick:Bool { available && hub?.running==0 }
+
+    struct PaceTarget:Hashable {
+        let hub:ObjectIdentifier
+        let job:UUID
+        let revision:Int
+    }
+
+    // Count every live row, including paused jobs and MCP clients, before
+    // checking eligibility. Voice can steer the newest of several jobs.
+    static func paceJob(in tasks:[WindowAgent])->WindowAgent? {
+        let active=tasks.filter(\.active)
+        guard active.count==1,let job=active.first,!job.external,!job.paused else {return nil}
+        return job
+    }
+
+    var paceTarget:PaceTarget? {
+        guard let hub,hub.store.profile==hub.owner,let job=Self.paceJob(in:hub.tasks),
+              hub.permits(job.target),hub.pinned==nil || hub.pinned==job.target,
+              !session.agentActive,session.pausedRequest==nil,session.reviewPill==nil,
+              !session.checkingMicrophone,!session.preparingVoice,!session.switchingInput,
+              session.followUpMic==nil,session.heldSpeechID==nil,
+              session.mayChangeDestination || (hub.pinnedTask===job && session.mayChangeVoiceInput) ||
+                  (session.mode == .recording && session.autoAsk)
+        else {return nil}
+        return PaceTarget(hub:ObjectIdentifier(hub),job:job.id,revision:job.revision)
+    }
+
+    func setPace(_ value:TaskPace,for target:PaceTarget)->Bool {
+        guard paceTarget==target,let job=hub?.tasks.first(where:{$0.id==target.job}) else {return false}
+        job.setPace(value)
+        return job.pace==value
+    }
+
     @discardableResult func choose(_ name:String)->Bool {
         guard available,name != "Private" || canPick,
               ["Foreground","Background","Guide","Private"].contains(name) else {return false}
@@ -143,6 +177,7 @@ struct QuickDrafts {
     @State private var preview=false
     @State private var savedOpen=false
     @State private var shelfHint:String?
+    @State private var stalePace:QuickDestination.PaceTarget?
     @FocusState private var typing:Bool
     private var controls:QuickDestination {.init(store:store,session:session)}
     private var mode:String {store.value("workMode")}
@@ -413,7 +448,8 @@ struct QuickDrafts {
         }
     }
     @ViewBuilder private var jobs:some View {
-        ForEach(controls.hub?.tasks.filter(\.active) ?? [],id:\.id) { job in
+        let active=controls.hub?.tasks.filter(\.active) ?? []
+        ForEach(active,id:\.id) { job in
             HStack {
                 VStack(alignment:.leading) {
                     Text(session.activity.entries.first(where:{$0.id==job.id})?.quickTitle ??
@@ -425,6 +461,32 @@ struct QuickDrafts {
                     Button(job.paused ? "Resume":"Pause"){job.setPaused(!job.paused)}.controlSize(.small)
                 }
                 Button("Stop"){job.stop()}.controlSize(.small)
+            }
+        }
+        if let job=active.first {
+            if let target=controls.paceTarget,target.job==job.id {
+                VStack(alignment:.leading,spacing:5) {
+                    HStack {
+                        Text("Action pace").font(.callout.weight(.medium))
+                        Picker("Action pace",selection:Binding(get:{job.pace},set:{ value in
+                            stalePace=controls.setPace(value,for:target) ? nil:controls.paceTarget
+                        })) {
+                            Text("Slower").tag(TaskPace.slower)
+                            Text("Normal").tag(TaskPace.normal)
+                            Text("Faster").tag(TaskPace.faster)
+                        }
+                        .labelsHidden().pickerStyle(.segmented).controlSize(.small)
+                        .accessibilityValue(job.pace.rawValue.capitalized)
+                        .accessibilityIdentifier("quick.pace").id(target)
+                    }
+                    Text(stalePace==target ? "Task changed. Check the current task." : "Applies to upcoming actions.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Text(active.count>1 ? "Action pace requires a single active task." :
+                     job.external ? "MCP controls this task’s pace." :
+                     job.paused ? "Resume this task to change its pace." : "Action pace is unavailable right now.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }

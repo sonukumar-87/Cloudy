@@ -147,55 +147,123 @@ extension NativeShortcut.Request {
     }
 }
 
-/// One explicit browser navigation, generated from a final user request.
-/// A query is passed as a URL component, never typed into a focused field.
+/// Extract a browser and the exact words left for one operation. Only
+/// match on folded tokens. Paths and query strings keep their original case.
+private struct BrowserInstruction {
+    let browser:NativeShortcut.Host?
+    let pieces:[Substring]
+    let tail:ArraySlice<String>
+    private static let names=NativeShortcut.Host.allCases.filter(\.browser).flatMap { host in
+        host.names.map { ($0.components(separatedBy:" "),host) }
+    }.sorted { $0.0.count > $1.0.count }
+
+    init?(_ raw:String) {
+        guard var text=LocalRequest.directCommand(raw) else {return nil}
+        // Strip the spoken sign-off only outside a literal address.
+        if text.lowercased().hasSuffix(", thanks"), text.contains(".") {
+            text.removeLast(", thanks".count)
+        }
+        let pieces=text.split(separator:" ")
+        let tokens=pieces.map{$0.lowercased()}
+        var rest=tokens[...]
+        var target:NativeShortcut.Host?
+        var start=rest
+        if let verb=start.first,["open","launch","start"].contains(verb) {
+            start=start.dropFirst()
+            if start.first=="up" {start=start.dropFirst()}
+            if let (name,host)=Self.names.first(where:{ alias in
+                let parts=alias.0
+                guard let last=parts.last,start.starts(with:parts.dropLast()),
+                      let token=start.dropFirst(parts.count-1).first else {return false}
+                return token==last || token==last+","
+            }) {
+                let comma=start.prefix(name.count).last?.hasSuffix(",")==true
+                start=start.dropFirst(name.count)
+                if start.first=="and" {
+                    start=start.dropFirst()
+                    if start.first=="then" {start=start.dropFirst()}
+                } else if start.first=="then" {start=start.dropFirst()}
+                else if !comma {return nil}
+                rest=start
+                target=host
+            }
+        }
+        for (name,host) in Self.names where rest.count>name.count && rest.suffix(name.count).elementsEqual(name) {
+            var address=rest.dropLast(name.count)
+            if address.last=="my" || address.last=="the" {address=address.dropLast()}
+            if let prep=address.last,["in","using","with","on"].contains(prep) {
+                guard target==nil else {return nil}
+                target=host
+                rest=address.dropLast()
+                break
+            }
+        }
+        guard !rest.isEmpty else {return nil}
+        self.pieces=pieces
+        tail=rest
+        browser=target
+    }
+}
+
+/// Navigate to one explicit address. Never type into the focused field.
+struct BrowserDestination:Equatable {
+    let browser:NativeShortcut.Host?
+    let url:URL
+
+    static func parse(_ raw:String) -> Self? {
+        guard raw.contains("."),let instruction=BrowserInstruction(raw) else {return nil}
+        var tail=instruction.tail
+        if tail.starts(with:["go","to"]) {tail=tail.dropFirst(2)}
+        else if tail.first=="visit" || tail.first=="open" {tail=tail.dropFirst()}
+        else {return nil}
+        guard tail.count==1 else {return nil}
+        let address=String(instruction.pieces[tail.startIndex])
+        guard let link=LocalRequest.directAddress(address) else {return nil}
+        return Self(browser:instruction.browser,url:link)
+    }
+
+    @MainActor func open(_ success:String="Opened website") async throws -> MacActions.Result {
+        let workspace=NSWorkspace.shared
+        let link=url
+        let recipient:URL?
+        if let browser {
+            recipient=workspace.urlForApplication(withBundleIdentifier:browser.rawValue)
+        } else {recipient=workspace.urlForApplication(toOpen:link)}
+        guard let recipient,let id=Bundle(url:recipient)?.bundleIdentifier,
+              browser==nil || browser?.rawValue==id,InstantCommand.allowed(id) else {
+            return .init("I couldn’t find the requested browser.",problem:true)
+        }
+        try Task.checkCancellation()
+        let app=try await workspace.open([link],withApplicationAt:recipient,configuration:.init())
+        try Task.checkCancellation()
+        guard !app.isTerminated,app.bundleIdentifier==id else {
+            return .init("I couldn’t verify which browser received the link.",problem:true)
+        }
+        // Launch Services confirms handoff only. It cannot prove the page loaded.
+        return .init(success,
+                     chromePID:id==NativeShortcut.Host.chrome.rawValue ? app.processIdentifier:nil)
+    }
+}
+
 struct BrowserSearch:Equatable {
     let browser:NativeShortcut.Host?
     let query:String
     let video:Bool
     var url:URL {LocalRequest.searchURL(query,video:video)}
 
-    private static let names=NativeShortcut.Host.allCases.filter(\.browser).flatMap { host in
-        host.names.map { ($0.components(separatedBy:" "),host) }
-    }.sorted { $0.0.count > $1.0.count }
+    @MainActor func open() async throws -> MacActions.Result {
+        try await BrowserDestination(browser:browser,url:url).open(video ? "Opened YouTube search":"Opened Google search")
+    }
 
     static func parse(_ raw:String)->Self? {
         guard raw.localizedCaseInsensitiveContains("search"),
-              let text=LocalRequest.directCommand(raw) else {return nil}
-        let pieces=text.split(separator:" ")
-        let tokens=pieces.map{$0.lowercased()}
-        var tail=tokens[...]
-        var target:NativeShortcut.Host?
+              let instruction=BrowserInstruction(raw),instruction.tail.first=="search" else {return nil}
+        let pieces=instruction.pieces,target=instruction.browser
+        var tail=instruction.tail.dropFirst()
         func take(_ phrase:String...)->Bool {
             guard tail.starts(with:phrase) else {return false}
             tail=tail.dropFirst(phrase.count)
             return true
-        }
-        if take("open") || take("launch") || take("start") {
-            _=take("up")
-            // Dictation often inserts a comma at the browser boundary.
-            // Only consume it there so punctuation inside a query stays literal.
-            guard let (name,host)=names.first(where:{ alias in
-                let parts=alias.0
-                guard let last=parts.last,tail.starts(with:parts.dropLast()),
-                      let token=tail.dropFirst(parts.count-1).first else {return false}
-                return token==last || token==last+","
-            }) else {return nil}
-            target=host
-            let comma=tail.prefix(name.count).last?.hasSuffix(",")==true
-            tail=tail.dropFirst(name.count)
-            if take("and") {_=take("then")}
-            else if !take("then") && !comma {return nil}
-        }
-        guard take("search") else {return nil}
-        for (name,host) in names where tail.count>name.count && tail.suffix(name.count).elementsEqual(name) {
-            let address=tail.dropLast(name.count)
-            if let preposition=address.last,["in","using","with","on"].contains(preposition) {
-                guard target==nil else {return nil}
-                target=host
-                tail=address.dropLast()
-                break
-            }
         }
         // A bare search can refer to the current document or an app.
         // Require an explicit browser or a public search provider.
@@ -213,33 +281,18 @@ struct BrowserSearch:Equatable {
         guard let query=LocalRequest.searchSubject(phrase,bareSearch:!hasFor) else {return nil}
         return Self(browser:target,query:query,video:video || onYouTube)
     }
-
-    @MainActor func open() async throws -> MacActions.Result {
-        let workspace=NSWorkspace.shared
-        let link=url
-        let recipient:URL?
-        if let browser {
-            recipient=workspace.urlForApplication(withBundleIdentifier:browser.rawValue)
-        } else {recipient=workspace.urlForApplication(toOpen:link)}
-        guard let recipient,let id=Bundle(url:recipient)?.bundleIdentifier,
-              browser==nil || browser?.rawValue==id,InstantCommand.allowed(id) else {
-            return .init("I couldn’t find the requested browser.",problem:true)
-        }
-        try Task.checkCancellation()
-        let app=try await workspace.open([link],withApplicationAt:recipient,configuration:.init())
-        try Task.checkCancellation()
-        guard !app.isTerminated,app.bundleIdentifier==id else {
-            return .init("I couldn’t verify which browser received the search.",problem:true)
-        }
-        // Launch Services confirms handoff only. It cannot prove the page loaded.
-        return .init(video ? "Opened YouTube search":"Opened Google search",
-                     chromePID:id==NativeShortcut.Host.chrome.rawValue ? app.processIdentifier:nil)
-    }
 }
 
 /// Parse a complete, single operation. Extra clauses go to the visual agent.
 enum InstantCommand:Equatable {
-    case search(BrowserSearch)
+    case search(BrowserSearch), website(BrowserDestination)
+
+    var opensURL:Bool {
+        switch self {
+        case .search,.website:true
+        default:false
+        }
+    }
     case open(String), quit(String), shortcut(NativeShortcut,target:NativeShortcut.Host? = nil), up, down, again
     static let newTab = Self.shortcut(.newTab), closeTab = Self.shortcut(.closeTab)
     static let nextTab = Self.shortcut(.nextTab), previousTab = Self.shortcut(.previousTab)
@@ -249,6 +302,7 @@ enum InstantCommand:Equatable {
     enum Fallback:Error { case needsAgent }
 
     static func parse(_ raw:String) -> Self? {
+        if let site=BrowserDestination.parse(raw) {return .website(site)}
         if let search=BrowserSearch.parse(raw) {return .search(search)}
         guard var words = NativeShortcut.words(raw) else {return nil}
         if let request=NativeShortcut.request(raw) {
@@ -333,6 +387,9 @@ enum InstantCommand:Equatable {
     @MainActor func run(allowBrowserActivation:Bool = false,repeatingTarget:FocusLease? = nil) async throws -> MacActions.Result {
         try Task.checkCancellation()
         switch self {
+        case .website(let site):
+            guard allowBrowserActivation,repeatingTarget==nil else {throw AgentFailure.blocked}
+            return try await site.open()
         case .search(let search):
             guard allowBrowserActivation,repeatingTarget==nil else {throw AgentFailure.blocked}
             return try await search.open()

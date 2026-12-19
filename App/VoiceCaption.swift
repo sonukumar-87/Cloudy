@@ -8,6 +8,7 @@ import AssistantCore
 struct CaptionBoundary {
     private var through:CMTime?
     private var manualCut:CMTime?
+    private var expiredThrough:CMTime?
     private var discarded=[Range<Int>]()
     private(set) var retainedStart:Int?
 
@@ -15,6 +16,7 @@ struct CaptionBoundary {
         let cut=CMTime(value:Int64(sample),timescale:16000)
         manualCut=cut
         through=cut
+        expiredThrough=nil
         discarded.removeAll()
         retainedStart=nil
     }
@@ -31,6 +33,9 @@ struct CaptionBoundary {
         // out, never accept an even older replay as a new command.
         if discarded.count>32 {
             let end=CMTime(value:Int64(discarded.removeFirst().upperBound),timescale:16000)
+            // Padding can extend a replay past the normal final cursor.
+            // Keep one hard lower bound even after the interval is gone.
+            expiredThrough=end
             through=max(through ?? end,end)
         }
     }
@@ -49,28 +54,31 @@ struct CaptionBoundary {
         // A cumulative result can include stopped or discarded words. Only
         // timed runs can establish a fresh suffix. A result entirely before
         // the discarded interval can still resolve its own pause.
-        var excludedThrough=manualCut
+        var excludedThrough=valid ? (expiredThrough ?? manualCut) : manualCut
         if valid,!discarded.isEmpty,let span=CaptionAudio.sampleRange(range),
-           let gap=discarded.last(where:{$0.overlaps(span)}) {
+           let gap=discarded.last(where:{$0.lowerBound<span.upperBound}) {
             excludedThrough=CMTime(value:Int64(gap.upperBound),timescale:16000)
         }
         if let excludedThrough {
             guard valid,range.end>excludedThrough else {return nil}
-            if range.start<excludedThrough {
-                for run in text.runs {
-                    guard let time=run.audioTimeRange,time.start.isNumeric,
-                          time.duration.isNumeric,time.duration > .zero else {
-                        if text[run.range].characters.contains(where:{$0.isLetter || $0.isNumber}) {return nil}
-                        continue
-                    }
-                    if time.end<=excludedThrough {continue}
-                    guard time.start>=excludedThrough,time.end<=range.end else {return nil}
+            let crossing=range.start<excludedThrough
+            for run in text.runs {
+                guard let time=run.audioTimeRange,time.start.isNumeric,
+                      time.duration.isNumeric,time.duration > .zero else {
+                    if crossing,text[run.range].characters.contains(where:{$0.isLetter || $0.isNumber}) {return nil}
+                    continue
+                }
+                // Only a leading prefix may be retired. A stale word after
+                // fresh words makes the result ambiguous. Leave the cursor
+                // unchanged so a corrected final at the same end can win.
+                if crossing,retainedStart==nil,time.end<=excludedThrough {continue}
+                guard time.start>=excludedThrough,time.end<=range.end else {return nil}
+                if crossing,retainedStart==nil {
                     start=run.range.lowerBound
                     retainedStart=CaptionAudio.sampleRange(time)?.lowerBound
-                    break
                 }
-                guard retainedStart != nil else {return nil}
             }
+            if crossing,retainedStart==nil {return nil}
         }
         if valid,let through {
             guard range.end > through else {
@@ -82,7 +90,7 @@ struct CaptionBoundary {
                 // straddling this boundary belongs to the new result. Never
                 // guess a word boundary based on text length or similarity.
                 var oldEnd:AttributedString.Index?
-                for run in text.runs {
+                for run in text[start...].runs {
                     guard let time=run.audioTimeRange,time.start.isNumeric,
                           time.duration.isNumeric,time.duration > .zero else {continue}
                     if time.end > through {
@@ -408,21 +416,32 @@ struct DictationTurn {
     }
 
     mutating func pause(signalEnd:Int,through end:Int,onset:Int?=nil,expired:(Int)->Void = {_ in}) -> Segment? {
+        let delivery=pauseDelivery(signalEnd:signalEnd,through:end,onset:onset)
+        for case .missing(let cut) in delivery.events {expired(cut)}
+        return delivery.committed.first
+    }
+    mutating func pauseDelivery(signalEnd:Int,through end:Int,onset:Int?) -> Delivery {
+        var delivery=Delivery()
         cuts.append(Cut(onset:onset,voice:signalEnd,end:end,preview:openPreview))
         openPreview=nil
         if cuts.count>32 {
             // Never reassess a prefix against the next turn's draft after
             // its own timing and correction evidence have aged out.
-            let oldest=cuts[0].end
-            if let pending,pending.samples.upperBound<=oldest {
+            let oldest=cuts[0]
+            if let pending,pending.samples.upperBound<=oldest.end {
                 _=take()
-                expired(oldest)
+                delivery.events.append(.missing(oldest.end))
+            } else if oldest.hasUnfinishedPreview(after:through) {
+                // This is the last pause where the session still knows the
+                // owner. Apply the same clause and hold rules as a later final.
+                delivery.events.append(.skippedPreview(oldest.end))
             }
-            through=max(through,oldest)
+            through=max(through,oldest.end)
             cuts.removeFirst()
         }
-        guard let pending,pending.samples.upperBound+Self.tolerance>=signalEnd else {return nil}
-        return finished(through:end)
+        if let pending,pending.samples.upperBound+Self.tolerance>=signalEnd,
+           let segment=finished(through:end) {delivery.events.append(.final(segment))}
+        return delivery
     }
     // A noisy tail may extend past the last recognized word. Once the
     // analyzer has drained this pause, do not strand an earlier final.
@@ -586,7 +605,7 @@ struct DictationTurn {
 /// Each session uses one recognizer. All recognizers share the same 16 kHz timeline.
 @MainActor final class VoiceCaption {
     private let stream = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy:.bufferingOldest(512))
-    private var worker:Task<Void,Never>?
+    private var worker:Task<Void,Error>?
     private var analyzer:SpeechAnalyzer?
     private var deferredPause:Int?
     private var resampler=VoiceResampler()
@@ -825,16 +844,45 @@ struct DictationTurn {
                         self?.emit(result.text,range:result.range,final:result.isFinal)
                     }
                 }
-            } catch {if !Task.isCancelled {MicTrace.shared.event("dictation_error",(error as NSError).code)}}
+            } catch {
+                guard !Task.isCancelled else {return}
+                MicTrace.shared.event("dictation_error",(error as NSError).code)
+                // Key-up owns terminal delivery. A successful analyzer flush
+                // cannot make a failed result stream a complete instruction.
+                if self?.finishingHeld == true {throw error}
+            }
             if !Task.isCancelled,self?.finishingHeld != true {self?.unavailable()}
         }
     }
+    // A missing outer range or trailing decoder padding can hide useful
+    // word times. Recover only a fully timed phrase on the submitted clock.
+    // Reserve the untimed path for results with no timing evidence at all.
+    private func appleRange(_ text:AttributedString,_ range:CMTimeRange) -> CMTimeRange? {
+        if let span=CaptionAudio.sampleRange(range) {
+            if span.upperBound<=audio.end {return range}
+            guard span.lowerBound<audio.end else {return nil}
+        }
+        var first:CMTime?,last=CMTime.zero
+        var untimed=false
+        for run in text.runs {
+            guard text[run.range].characters.contains(where:{$0.isLetter || $0.isNumber}) else {continue}
+            guard let time=run.audioTimeRange else {untimed=true;continue}
+            guard let span=CaptionAudio.sampleRange(time),span.upperBound<=audio.end,
+                  time.start >= (first ?? .zero) else {return nil}
+            if first==nil {first=time.start}
+            last=max(last,time.end)
+        }
+        guard let first else {
+            return !range.isValid || range.duration == .zero ? .invalid : nil
+        }
+        guard !untimed else {return nil}
+        return CMTimeRange(start:first,end:last)
+    }
     func emit(_ text:AttributedString,range:CMTimeRange,final:Bool) {
-        // A short caption can have a valid end even without enough audio
-        // for speaker identification. A future end must not advance either
-        // the text boundary or the audio cursor past the next phrase.
-        let span=CaptionAudio.sampleRange(range).flatMap { $0.upperBound <= audio.end ? $0 : nil }
-        guard let words=boundary.portion(text,range:span == nil ? .invalid : range,final:final) else {return}
+        guard state != .stopped,state != .failed,!Task.isCancelled,
+              let range=appleRange(text,range),
+              let words=boundary.portion(text,range:range,final:final) else {return}
+        let span=CaptionAudio.sampleRange(range)
         guard let span else {
             appleWords(words,final:final,excerpt:nil,end:nil)
             return
@@ -920,13 +968,13 @@ struct DictationTurn {
             try await cloud?.drain()
             return
         }
-        guard let analyzer else {throw CancellationError()}
+        guard let analyzer,let worker else {throw CancellationError()}
         let end=audio.end
         guard end>0 else {return}
         finishingHeld=true
         stream.continuation.finish()
         try await analyzer.finalizeAndFinishThroughEndOfInput()
-        await worker?.value
+        try await worker.value
         guard state == .ready,!Task.isCancelled else {throw CancellationError()}
         guard retireApple(through:end,openStart:openStart) else {throw ComposerFailure.noSpeech}
     }
@@ -948,10 +996,8 @@ struct DictationTurn {
         audio.speech.close(signalEnd:signalEnd,through:audio.end)
         if let local {local.advance(&audio,signalEnd:signalEnd,final:true);return}
         if let cloud {cloud.advance(&audio,signalEnd:signalEnd,final:true);return}
-        var expiredEnd:Int?
-        let segment=turn.pause(signalEnd:signalEnd,through:audio.end,onset:onset){expiredEnd=$0}
-        if let expiredEnd {empty(expiredEnd)}
-        if let segment {publish(segment,final:true)}
+        let delivery=turn.pauseDelivery(signalEnd:signalEnd,through:audio.end,onset:onset)
+        publishApple(delivery)
     }
     func finalizePause(signalEnd:Int) {
         recordPause(signalEnd:signalEnd)

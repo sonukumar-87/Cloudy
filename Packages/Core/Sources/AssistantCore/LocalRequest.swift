@@ -9,7 +9,7 @@ public enum LocalRequest: Equatable, Sendable {
     /// Preserve the case and punctuation of any literal query.
     public static func directCommand(_ input:String)->String? {
         guard input.count < 360, LogRedactor.clean(input) == input else { return nil }
-        let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:",.!?"))
+        let trim = commandTrim(input)
         var s = input.trimmingCharacters(in:trim)
         guard !s.contains(where:\.isNewline) else { return nil }
         s = s.replacingOccurrences(of:#"\h+"#,with:" ",options:.regularExpression)
@@ -20,12 +20,25 @@ public enum LocalRequest: Equatable, Sendable {
         strip(#"(?:[ ,]+(?:please|for me|right now))+$"#)
         return s.isEmpty ? nil:s
     }
+    /// Preserve punctuation belonging to a path, query or fragment. Sentence
+    /// punctuation following just a hostname is handled as dictation.
+    private static func commandTrim(_ input:String) -> CharacterSet {
+        if let last=input.split(whereSeparator:\.isWhitespace).last, last.contains(".") {
+            let target = last.lowercased().hasPrefix("https://") ? last.dropFirst(8):last[...]
+            if target.contains(where:{"/#?".contains($0)}), directAddress(String(last)) != nil {
+                return .whitespacesAndNewlines
+            }
+        }
+        return .whitespacesAndNewlines.union(CharacterSet(charactersIn:",.!?"))
+    }
+
     public static func parse(_ input:String, recentChrome:Bool = false) -> Self? {
         guard var s=directCommand(input) else {return nil}
-        let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:",.!?"))
+        let trim = commandTrim(s)
         func strip(_ pattern:String) {
             s = s.replacingOccurrences(of:pattern,with:"",options:[.regularExpression,.caseInsensitive]).trimmingCharacters(in:trim)
         }
+        let prefixedBrowser = s.lowercased().hasPrefix("in ")
         strip(#"^(?:search(?: and)?|in (?:google )?chrome,?)\s+(?=open )"#)
         strip(#"^(?:hear|read) (?:me|my message)[,!.?]+\s+(?:please |can you )?"#)
         if let profile = ChromeProfileRequest.parse(s,recentChrome:recentChrome) {
@@ -34,9 +47,18 @@ public enum LocalRequest: Equatable, Sendable {
         guard let verb = s.range(of:#"^(?:open|launch|start|show me|go to|look up|search for|search|find|play)\s+"#,options:[.regularExpression,.caseInsensitive]) else { return nil }
         let action = s[verb].lowercased().trimmingCharacters(in:.whitespaces)
         s = String(s[verb.upperBound...]).trimmingCharacters(in:trim)
+        let beforeRecipient = s
         strip(#"\s+(?:for me|please|(?:in|on|using|with) (?:my |the )?(?:browser|safari|(?:google )?chrome))$"#)
         let search = action.hasPrefix("search") || action == "look up" || action == "find"
         if !search {
+            // Do not reinterpret a declined URL as a title or strip its
+            // quotes or a conflicting destination in this fallback parser.
+            if s.contains("."), s.split(separator:" ").contains(where:{ part in
+                let candidate = String(part).trimmingCharacters(in:CharacterSet(charactersIn:"\"“”"))
+                return directAddress(candidate) != nil
+            }) {
+                guard directAddress(s) != nil, !(prefixedBrowser && s != beforeRecipient) else {return nil}
+            }
             if s.first=="\"" || s.first=="“" {s=s.trimmingCharacters(in:CharacterSet(charactersIn:"\"“”"))}
             guard !s.lowercased().contains(" and then "),
                   s.lowercased().range(of:#"\band (?:open|launch|go to|start|visit)\b"#,options:.regularExpression) == nil else {return nil}
@@ -55,7 +77,7 @@ public enum LocalRequest: Equatable, Sendable {
         if action != "find", ["youtube","you tube","youtube.com"].contains(target) {
             return .website(URL(string:"https://www.youtube.com/")!)
         }
-        if let url = safeLink(s), action != "search", action != "search for", action != "find" {
+        if !search, let url = directAddress(s) {
             return .website(url)
         }
         guard !s.contains("://"), !s.contains("@"), !s.contains("\\") else { return nil }
@@ -183,6 +205,25 @@ public enum LocalRequest: Equatable, Sendable {
               host.split(separator:".").first?.filter({ $0 != "-" }) == label,
               !host.hasPrefix("xn--"), !host.contains("-.") else { return nil }
         return safeLink("https://" + host + "/")
+    }
+
+    /// A single literal website from a user request. A bare filename can
+    /// resemble a valid domain. Leave it for the contextual path.
+    public static func directAddress(_ raw:String) -> URL? {
+        guard !looksLikeFile(raw),!raw.contains(where:{$0.isWhitespace || "\"“”<>\u{60}{}|^".contains($0)}),
+              raw.unicodeScalars.allSatisfy({!CharacterSet.controlCharacters.contains($0)}),
+              let url=safeLink(raw),let host=url.host,host.utf8.count<=253 else {return nil}
+        let labels=host.lowercased().split(separator:".")
+        guard let suffix=labels.last.map(String.init),
+              !["local","localdomain","localhost","test","invalid","lan","internal"].contains(suffix),
+              labels.allSatisfy({$0.count<=63 && $0.first != "-" && $0.last != "-"}) else {return nil}
+        if !raw.lowercased().hasPrefix("https://"),
+           (["app","csv","dmg","doc","docx","exe","gif","heic","heif","webp","tiff","wav","m4a","pages","numbers","key","html","jpeg","jpg","json","log","md","mov",
+            "mp3","mp4","pdf","png","ppt","pptx","py","rtf","sh","svg","swift","txt","xls","xlsx","zip"].contains(suffix)
+            || (labels.count >= 3 && ["com","org","net","io"].contains(labels.first) && raw==host)) {
+            return nil
+        }
+        return url
     }
 
     public static func safeLink(_ raw:String) -> URL? {

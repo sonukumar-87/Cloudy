@@ -117,6 +117,8 @@ enum SpeechPhrase {
         case .closed:return false
         case .other:break
         }
+        // A complete URL ending in /A or /of is not an unfinished phrase.
+        if text.contains("."), BrowserDestination.parse(text) != nil {return false}
         // A word or letter named as the literal target can itself be an
         // article or connector, even when ASR supplies no quotation marks.
         if tokens.count>=4,["word","letter","character"].contains(tokens[tokens.count-2]) {

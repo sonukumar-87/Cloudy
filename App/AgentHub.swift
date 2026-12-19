@@ -367,17 +367,31 @@ import Observation
 struct WindowDispatch {
     typealias Choice = WindowWorkspace.Choice
     let terms:[String]
+    private let recipientTerms:[String]
     private let addressWords:[String]
     private var playDestination:[String]?
     let game:URL?
     private(set) var expectedProcess:pid_t?
-    private var browser:NativeShortcut.Host?
+    private enum Recipient {
+        case contextual, tab(NativeShortcut.Host), site(NativeShortcut.Host?), launch(String)
+    }
+    private var recipient:Recipient = .contextual
     private static let backgroundPhrases=[["in","the","background"],["in","background"],["while","i","work"],
                                           ["while","i","keep","working"],["without","taking","over"],["as","a","background","task"]]
 
     private static func command(_ words:[String])->[String] {
         guard let suffix=backgroundPhrases.first(where:{words.suffix($0.count).elementsEqual($0)}) else {return words}
         return Array(words.dropLast(suffix.count))
+    }
+    // Pass the original punctuation to the site parser, including the comma
+    // in "Open Chrome, visit ...". Only remove a trailing background modifier.
+    private static func site(_ text:String,background:Bool)->BrowserDestination? {
+        guard background,text.contains("."),let direct=LocalRequest.directCommand(text) else {
+            return BrowserDestination.parse(text)
+        }
+        let parts=direct.split(separator:" ")
+        let count=command(tokens(parts)).count
+        return BrowserDestination.parse(parts.prefix(count).joined(separator:" "))
     }
     static func shortcut(_ text:String)->NativeShortcut.Request? {
         guard let words=NativeShortcut.words(text) else {return nil}
@@ -405,22 +419,28 @@ struct WindowDispatch {
     // to text, a document title or the name of the front app isn't enough.
     func independent(in apps:[(pid:pid_t,name:String)],front:pid_t?, browserTab:Bool=false) -> Self? {
         guard let front, front>0, game==nil,
-              !terms.contains(where:{["then","while","instead","using","between","foreground","desktop"].contains($0)}) else {return nil}
+              !recipientTerms.contains(where:{["then","while","instead","using","between","foreground","desktop"].contains($0)}) else {return nil}
         // Reuse the complete shortcut parser, including aliases and fronted
         // locations. A miss here would otherwise activate an inactive browser.
         if browserTab {
-            guard let browser else {return nil}
+            guard case .tab(let browser)=recipient else {return nil}
             let targets=apps.filter {browser.names.contains($0.name.lowercased())}
             guard targets.count==1,let target=targets.first,target.pid>0,target.pid != front else {return nil}
             var scoped=self
             scoped.expectedProcess=target.pid
             return scoped
         }
+        // Automatic mode cannot infer an inactive app from a URL or the
+        // contents of a typing request. Explicit background work uses choose.
+        switch recipient {
+        case .site,.launch:return nil
+        case .contextual,.tab:break
+        }
         let targets=apps.filter { app in
             let tokens=SpeechPhrase.terms(app.name)
             guard !tokens.isEmpty else {return false}
-            return Self.contains(terms,tokens) ||
-                (tokens.first=="google" && tokens.count>1 && Self.contains(terms,Array(tokens.dropFirst())))
+            return Self.contains(recipientTerms,tokens) ||
+                (tokens.first=="google" && tokens.count>1 && Self.contains(recipientTerms,Array(tokens.dropFirst())))
         }
         guard targets.count==1,let target=targets.first,target.pid>0,target.pid != front else {return nil}
         // Apply the same exclusions on either side of the app address.
@@ -455,6 +475,40 @@ struct WindowDispatch {
         let punctuation=CharacterSet(charactersIn:",.!?")
         return parts.map {$0.lowercased().trimmingCharacters(in:punctuation)}
     }
+    // Keep one position per original token. Removing a literal outright
+    // could join the words on either side into an app name or qualifier.
+    private static let literal:Substring="\"\""
+    private static func routingParts(_ parts:[Substring],quotes:RangeSet<String.Index>)->[Substring] {
+        return parts.map { part in
+            if !quotes.isEmpty,part.indices.contains(where:{quotes.contains($0)}) {return literal}
+            // Even when the whole request is contextual, an address is data.
+            if part.dropLast().contains("."),LocalRequest.directAddress(String(part)) != nil {return literal}
+            return part
+        }
+    }
+    // Use the spoken command's verb, but keep punctuation and quoted spans
+    // when locating the second clause. "Open file type settings" has only one.
+    private static func typingTarget(_ parts:[Substring],verb:String?)->String? {
+        guard let verb,["open","launch","start"].contains(verb) else {return nil}
+        let words=parts.map {$0.lowercased()}
+        guard let start=words.firstIndex(of:verb) else {return nil}
+        for i in words.indices.dropFirst(start+2) where words[i]=="type" || words[i]=="type:" {
+            var name=words[(start+1)..<i]
+            if name.last=="please" {name=name.dropLast()}
+            guard let last=name.last,last=="and" || last=="then" || last==literal || last.hasSuffix(",") ||
+                  last.hasSuffix(".") || last.hasSuffix(";") else {continue}
+            if name.contains(where:{$0==literal}) {return ""}
+            if name.last=="then" {name=name.dropLast()}
+            if name.last=="and" {name=name.dropLast()}
+            if name.first=="up" {name=name.dropFirst()}
+            if name.first=="the" {name=name.dropFirst()}
+            var app=name.joined(separator:" ")
+            if let last=app.last,",.;".contains(last) {app.removeLast()}
+            if app.hasSuffix(" app") {app.removeLast(4)}
+            return app
+        }
+        return nil
+    }
     private static func address(in body:ArraySlice<String>,name:[String])->ArraySlice<String>? {
         let width=name.count+1
         guard !name.isEmpty,body.count>width else {return nil}
@@ -480,18 +534,21 @@ struct WindowDispatch {
     /// treat a document title or a word inside a quoted value as the address.
     static func scopedGoal(_ raw:String, for target:Choice) -> String {
         let parts=raw.split(whereSeparator:\.isWhitespace)
-        let tokens=Self.tokens(parts)
+        let routing=routingParts(parts,quotes:SpeechPhrase.quotedRanges(raw))
+        let tokens=Self.tokens(routing)
         var body=tokens[...]
         if let suffix=backgroundPhrases.first(where:{body.suffix($0.count).elementsEqual($0)}) {
             body=body.dropLast(suffix.count)
         }
-        let app=target.name.components(separatedBy:" · ").first ?? ""
-        let names=[app]+(target.shortcutHost?.names ?? [])
-        for label in names {
-            let name=label.lowercased().split(whereSeparator:\.isWhitespace).map(String.init)
-            if let content=address(in:body,name:name) {
-                body=content
-                break
+        if typingTarget(routing,verb:SpokenInstruction(raw).body.first)==nil {
+            let app=target.name.components(separatedBy:" · ").first ?? ""
+            let names=[app]+(target.shortcutHost?.names ?? [])
+            for label in names {
+                let name=label.lowercased().split(whereSeparator:\.isWhitespace).map(String.init)
+                if let content=address(in:body,name:name) {
+                    body=content
+                    break
+                }
             }
         }
         guard !body.isEmpty,body.count != tokens.count else {return raw}
@@ -510,14 +567,29 @@ struct WindowDispatch {
 
     init?(_ text:String, automatic:Bool = false, lookup:(String)->URL? = Self.installedGame) {
         let command=SpokenInstruction(text)
-        let words=command.body
-        guard !words.isEmpty,!command.reported,!Self.contains(words,["in","the","foreground"]),
+        guard !command.body.isEmpty,!command.reported else {return nil}
+        let quotes=SpeechPhrase.quotedRanges(text)
+        let parts=Self.routingParts(text.split(whereSeparator:\.isWhitespace),quotes:quotes)
+        let masked=parts.contains(Self.literal)
+        let routing=masked ? parts.joined(separator:" ") : text
+        let addressWords=NativeShortcut.words(routing) ?? Self.tokens(parts)
+        let words=masked ? addressWords.flatMap { word in
+            word==Self.literal ? [""] : SpeechPhrase.terms(word)
+        } : command.body
+        guard !Self.contains(words,["in","the","foreground"]),
               !Self.contains(words,["on","my","desktop"]) else {return nil}
-        let addressWords=NativeShortcut.words(text) ?? Self.tokens(text.split(whereSeparator:\.isWhitespace))
         let requested=Self.backgroundPhrases.contains { Self.contains(addressWords,$0) }
         self.addressWords=Self.command(addressWords)
-        if (automatic || requested),let shortcut=NativeShortcut.request(self.addressWords.joined(separator:" ")),shortcut.action == .newTab,
-           let host=shortcut.app,host.browser {browser=host}
+        if automatic || requested {
+            if let site=Self.site(text,background:requested) {
+                recipient = .site(site.browser)
+            } else if let shortcut=NativeShortcut.request(self.addressWords.joined(separator:" ")),
+                      shortcut.action == .newTab,let host=shortcut.app,host.browser {
+                recipient = .tab(host)
+            } else if let name=Self.typingTarget(parts,verb:command.body.first) {
+                recipient = .launch(name)
+            }
+        }
         var installed:URL?
         // "Play <installed game>" should have its own agent. Music,
         // videos and unrelated mentions of a game keep normal routing.
@@ -535,12 +607,13 @@ struct WindowDispatch {
                 let destination=tail[(location+1)...]
                 let end=destination.indices.first { i in Self.backgroundPhrases.contains {destination[i...].starts(with:$0)} }
                 playDestination=Array(destination[..<(end ?? destination.endIndex)])
-            } else if (1...5).contains(name.count) {
+            } else if (1...5).contains(name.count),!name.contains("") {
                 installed=lookup(name.joined(separator:" "))
             }
         }
         guard automatic || requested || installed != nil else {return nil}
-        terms=words
+        terms=command.body
+        recipientTerms=words
         game=installed
     }
 
@@ -551,25 +624,30 @@ struct WindowDispatch {
         }
         let hits=choices.filter { item in
             guard expectedProcess == nil || expectedProcess == item.pid else {return false}
-            if let browser {
+            let name=item.name.components(separatedBy:" · ").first ?? ""
+            switch recipient {
+            case .tab(let browser),.site(let browser?):
                 // App names can collide. Verify the bundle after the async lookup.
                 return item.shortcutHost==browser
+            case .site(nil):return false
+            case .launch(let app):
+                return !app.isEmpty && (name.lowercased()==app || item.shortcutHost?.names.contains(app)==true)
+            case .contextual:break
             }
-            let name=item.name.components(separatedBy:" · ").first ?? ""
             let tokens=name.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber}).map(String.init)
             guard !tokens.isEmpty else {return false}
             if let playDestination {
                 return playDestination==tokens || item.shortcutHost?.names.contains(playDestination.joined(separator:" "))==true
             }
-            if Self.contains(terms,tokens) {return true}
+            if Self.contains(recipientTerms,tokens) {return true}
             // Installed aliases such as Chrome for Google Chrome.
-            return tokens.count>1 && tokens.first=="google" && Self.contains(terms,Array(tokens.dropFirst()))
+            return tokens.count>1 && tokens.first=="google" && Self.contains(recipientTerms,Array(tokens.dropFirst()))
         }.filter(isDocument)
         guard hits.count<2 else {throw Failure.choose}
         guard let item=hits.first else {throw Failure.missing}
         // Preserve ambiguity checks even when one name looks like an
         // address. A named control cannot stand in for a missing app.
-        if addressed,browser==nil,playDestination==nil {
+        if addressed,case .contextual=recipient,playDestination==nil {
             let name=item.name.components(separatedBy:" · ").first ?? ""
             guard addressedBody(for:name) != nil else {throw Failure.missing}
         }
@@ -631,6 +709,7 @@ struct WindowDispatch {
         return window
     }
     @MainActor func resolve(restoreGame:Bool=true) async throws -> Choice {
+        if case .site(nil)=recipient {throw Failure.missing}
         if let game,let identifier=Bundle(url:game)?.bundleIdentifier {
             let running=NSRunningApplication.runningApplications(withBundleIdentifier:identifier)
             guard running.count<2 else {throw Failure.choose}

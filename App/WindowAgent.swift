@@ -179,12 +179,13 @@ private struct WindowGoal {
     @ObservationIgnored private var work:Task<Void,Never>?
     @ObservationIgnored private var completionWaiters:[CheckedContinuation<Void,Never>]=[]
     @ObservationIgnored private var timeout:Task<Void,Never>?
-    @ObservationIgnored private var revision=0
+    // Redirect, pause and resume invalidate controls for the previous request.
+    private(set) var revision=0
     @ObservationIgnored private var redirected=false
     @ObservationIgnored private var planning:(task:Task<Void,Never>,reply:CheckedContinuation<String,Error>)?
     @ObservationIgnored private var executing:Task<WindowBatch.View,Error>?
-    @ObservationIgnored private var speechHeld=false
-    @ObservationIgnored private(set) var pace=TaskPace.normal
+    @ObservationIgnored private(set) var speechHeld=false
+    private(set) var pace=TaskPace.normal
     @ObservationIgnored private var progress:[String]=[]
     @ObservationIgnored private(set) var pendingFinalPress=false
     @ObservationIgnored private(set) var finishedAt:ContinuousClock.Instant?

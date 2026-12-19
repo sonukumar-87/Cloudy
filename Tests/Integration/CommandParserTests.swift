@@ -73,6 +73,19 @@ struct CommandParserTests {
         }
     }
 
+    @Test func directionalDisplayCommandsRequireOneExactDestinationAndReleasedInput() throws {
+        for name in ["left-display", "right-display", "above-display", "below-display"] {
+            let commands = try parse("window " + name)
+            #expect(commands.count == 1 && commands.first?.kind == .hotkey)
+            #expect(commands.first?.name == "window" && commands.first?.options["window"] == name)
+            rejected("window " + name + " left")
+            rejected("hold command\nwindow " + name + "\nrelease", line: 2)
+        }
+        for name in ["left display", "left-monitor", "up-display", "below", "right-display-2"] {
+            rejected("window " + name)
+        }
+    }
+
     @Test func pointersAndHolds() throws {
         let commands = try parse("move +2,0 5200\ndrag 12,+3\nconfirm 1 8,9\nmove-1,-2\nclick\nclick right 2\nscroll15\nsleep")
         #expect(commands.map(\.line) == Array(1...8))

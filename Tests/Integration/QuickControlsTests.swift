@@ -1,6 +1,9 @@
 #if SWIFT_PACKAGE
 import Foundation
+import Observation
+import os
 import Testing
+import AssistantControl
 import AssistantCore
 @testable import DesktopAssistant
 
@@ -155,6 +158,136 @@ import AssistantCore
         #expect(!controls.canToggle)
         controls.session.mode = .draft
         #expect(controls.available)
+    }
+
+    // These tests stay on the main actor and stop all jobs before yielding.
+    // The fake surface also prevents a planner call if an observation slips through.
+    @MainActor private final class PaceSurface:WindowSurface {
+        func readWindow() async throws -> WindowSample {
+            Issue.record("Unexpected observation")
+            throw CancellationError()
+        }
+        func press(_ index:Int) async throws {Issue.record("Unexpected press")}
+        func set(_ index:Int,value:String) async throws {Issue.record("Unexpected edit")}
+        func scroll(_ index:Int,down:Bool) async throws {Issue.record("Unexpected scroll")}
+        func close() {}
+    }
+
+    private let ledger=WindowWorkspace.Choice(id:71,pid:801,name:"Ledger")
+    private let counter=WindowWorkspace.Choice(id:72,pid:802,name:"Counter")
+
+    private func paceFixture() throws -> (QuickDestination,AgentHub) {
+        let defaults=PlannerMemoryDefaults()
+        let store=SettingsStore(defaults:defaults)
+        let profiles=AgentProfiles(owner:store.profile,defaults:defaults,credentials:DisclosureCredentials())
+        let directory=try #require(URL(string:"memory://quick-pace"))
+        let hub=AgentHub(store:store,directory:directory,profiles:profiles) { _ in PaceSurface() }
+        let session=ComposerSession()
+        session.hub=hub
+        return (QuickDestination(store:store,session:session),hub)
+    }
+
+    @Test func actionPaceChangesOnlyTheWindowAndKeepsTheSpeechHold() throws {
+        let (controls,hub)=try paceFixture()
+        let session=controls.session,voice=VoiceSession()
+        session.bindLiveVoice(voice,store:controls.store,checkAccess:{_ in nil})
+        defer {session.unbindLiveVoice();hub.shutdown()}
+        session.mode = .recording
+        #expect(controls.paceTarget == nil)
+        let job=try hub.submitAutomatic("Read the total",to:ledger)
+        let target=try #require(controls.paceTarget)
+        let revision=controls.store.revision,provider=job.provider,profile=hub.profiles.selectedID
+        voice.holdChanged(true)
+        #expect(job.speechHeld && !controls.available)
+        for value in [TaskPace.faster,.slower,.normal] {
+            #expect(controls.setPace(value,for:target))
+            #expect(job.pace==value && job.speechHeld && !job.paused)
+            #expect(controls.paceTarget==target && job.request=="Read the total")
+        }
+        voice.holdChanged(false)
+        #expect(!job.speechHeld)
+
+        // The picker must also refresh when the existing spoken control wins.
+        let changed=OSAllocatedUnfairLock(initialState:false)
+        _=withObservationTracking {job.pace} onChange:{changed.withLock { $0=true }}
+        session.canRecord={true}
+        session.acceptLocalFinal("Go faster",turn:1,store:controls.store,accepted:.task("Go faster"))
+        #expect(changed.withLock { $0 })
+        #expect(job.pace == .faster && controls.paceTarget==target)
+        #expect(session.autoAsk && session.mode == .recording && session.queuedSpeech.isEmpty)
+        #expect(hub.running==1 && job.calls==0 && job.steps==0)
+        #expect(controls.store.revision==revision && hub.profiles.selectedID==profile && job.provider==provider)
+    }
+
+    @Test func oldPaceChoicesCannotResumeRedirectOrRetargetWork() throws {
+        let (controls,hub)=try paceFixture()
+        defer {hub.shutdown()}
+        let job=try hub.submitAutomatic("Read the total",to:ledger)
+        let first=try #require(controls.paceTarget)
+        job.setPaused(true)
+        #expect(controls.paceTarget==nil && !controls.setPace(.faster,for:first))
+        #expect(job.paused && job.pace == .normal)
+        job.setPaused(false)
+        #expect(!controls.setPace(.slower,for:first))
+        let resumed=try #require(controls.paceTarget)
+        try hub.redirect("Read the date",to:job)
+        #expect(!controls.setPace(.faster,for:resumed))
+        #expect(job.request=="Read the date" && job.pace == .normal)
+        let redirected=try #require(controls.paceTarget)
+        #expect(controls.setPace(.slower,for:redirected))
+        job.stop()
+        #expect(controls.paceTarget==nil)
+        let next=try hub.submitAutomatic("Read the date",to:ledger)
+        #expect(!controls.setPace(.faster,for:redirected))
+        #expect(next.pace == .normal && job.pace == .slower)
+        let current=try #require(controls.paceTarget)
+        #expect(controls.setPace(.faster,for:current) && next.pace == .faster)
+    }
+
+    @Test func actionPaceRequiresOneOwnedWindowAndRechecksTheSession() throws {
+        let (controls,hub)=try paceFixture()
+        defer {hub.shutdown()}
+        let job=try hub.submitAutomatic("Read the total",to:ledger)
+        let target=try #require(controls.paceTarget)
+        let sibling=try hub.submitAutomatic("Read the counter",to:counter)
+        #expect(hub.controlledTask === sibling && controls.paceTarget==nil)
+        sibling.setPaused(true)
+        #expect(!controls.setPace(.faster,for:target))
+        #expect(job.pace == .normal && sibling.pace == .normal)
+        sibling.stop()
+        #expect(controls.paceTarget==target)
+        for mode in [ComposerSession.Mode.acting,.transcribing,.capturing,.recording,.waiting,.answering,.preview] {
+            controls.session.mode=mode
+            #expect(!controls.setPace(.faster,for:target))
+        }
+        controls.session.mode = .draft
+        controls.session.checkingMicrophone=true
+        #expect(!controls.setPace(.slower,for:target))
+        controls.session.checkingMicrophone=false
+        let other=QuickDestination(store:SettingsStore(defaults:PlannerMemoryDefaults()),session:controls.session)
+        #expect(!other.setPace(.faster,for:target))
+        try #require(controls.store.set("workMode","Guide"))
+        #expect(!controls.setPace(.slower,for:target))
+        try #require(controls.store.set("workMode","Private"))
+        hub.pinned=counter
+        #expect(!controls.setPace(.faster,for:target))
+        hub.pinned=ledger
+        let pinned=try #require(controls.paceTarget)
+        #expect(controls.setPace(.slower,for:pinned))
+        #expect(job.pace == .slower && hub.pinned==ledger)
+    }
+
+    @Test func mixedAndExternalWindowsHaveNoPaceControl() throws {
+        let (controls,hub)=try paceFixture()
+        let shared=WindowAgent(target:counter,surface:PaceSurface(),provider:"MCP",profileID:nil,external:true)
+        defer {shared.stop();hub.shutdown()}
+        let job=try hub.submit("Read the total",to:ledger,using:hub.profiles.selectedID)
+        #expect(hub.controlledTask==nil && controls.paceTarget?.job==job.id)
+        #expect(QuickDestination.paceJob(in:[shared])==nil)
+        #expect(QuickDestination.paceJob(in:[job,shared])==nil)
+        #expect(QuickDestination.paceJob(in:[shared,job])==nil)
+        shared.stop()
+        #expect(QuickDestination.paceJob(in:[shared,job]) === job)
     }
 
     @Test func previewUsesLocalCategoriesWithoutEchoingRequests() {

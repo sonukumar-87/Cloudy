@@ -27,7 +27,8 @@ import AssistantPermissions
         #expect(retries==[true,false,true])
     }
 
-    @Test func deviceLossKeepsProgressAndDrainsAcceptedTurnsExactlyOnce() async {
+    @Test(arguments:[false,true])
+    func deviceLossOrMuteKeepsProgressAndDrainsAcceptedTurnsExactlyOnce(_ mute:Bool) async {
         await AgentLoopTests().usingStore { store in
             let world=SimulatedDesktop()
             var requests=[String](),shortcuts=[InstantCommand]()
@@ -49,7 +50,8 @@ import AssistantPermissions
                 #expect(session.speaking && session.agentActive)
                 let expected=["open a new tab","explain the selection"]
                 #expect(session.queuedSpeech==expected)
-                session.inputRecoveryFailed(input,permission:nil)
+                if mute {session.voice(store)}
+                else {session.inputRecoveryFailed(input,permission:nil)}
                 #expect(session.agentActive && session.mode == .acting)
                 #expect(!session.speaking && !session.autoAsk && session.liveText.isEmpty)
                 #expect(session.queuedSpeech==expected && shortcuts.isEmpty)
@@ -95,7 +97,8 @@ import AssistantPermissions
         }
     }
 
-    @Test func failedReopenCannotResumeAPausedCheckpoint() async {
+    @Test(arguments:[false,true])
+    func failedReopenOrMuteCannotResumeAPausedCheckpoint(_ mute:Bool) async {
         await AgentLoopTests().usingStore { store in
             _=store.set("steps","2.0")
             let world=SimulatedDesktop()
@@ -112,8 +115,11 @@ import AssistantPermissions
             await session.waitForTask()
             input.receiveCaption("After this explain the selection",final:true)
             let label=session.pauseLabel
-            input.suspendInput()
-            session.inputRecoveryFailed(input,permission:nil)
+            if mute {session.voice(store)}
+            else {
+                input.suspendInput()
+                session.inputRecoveryFailed(input,permission:nil)
+            }
             await session.waitForTask()
             #expect(session.pausedRequest=="Keep reviewing the moves" && session.pauseLabel==label)
             #expect(session.queuedSpeech==["explain the selection"] && requests.count==2)

@@ -354,6 +354,7 @@ struct SpokenInstruction {
         guard !reported else {return false}
         switch plan {
         case .ordinary:
+            if head == "visit", BrowserDestination.parse(raw) != nil {return true}
             if Self.imperatives.contains(head) || followsLocation {return true}
             if Self.questions.contains(head) {return body.count>1}
             if head == "am" {return body.count>2 && body[1]=="i"}

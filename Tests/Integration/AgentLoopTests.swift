@@ -224,6 +224,34 @@ final class PlannerMemoryDefaults: UserDefaults {
         }
     }
 
+    @Test func namedSitesNeedNeitherPixelsNorAPlanner() async {
+        await usingStore {store in
+            for spoken in [false,true] {
+                for goal in ["Visit example.org/Guide in Firefox",
+                             "Please open example.org/Guide in Mozilla Firefox.",
+                             "Open Firefox and go to example.org/Guide",
+                             "Open Firefox, visit https://example.org/Guide"] {
+                    let world=SimulatedDesktop()
+                    var attempts=0
+                    let session=ComposerSession(run:{_ in Issue.record("Fell back to an unscoped link");return .init("No browser specified")},
+                                                respond:{_,_,delta in
+                        delta("finish [blocked] Unexpected visual fallback",0)
+                        return nil
+                    })
+                    session.injectedWorld=world
+                    session.canRecord={true}
+                    session.runInstant={_ in attempts+=1;return .init("Opened site")}
+                    if spoken {
+                        session.mode = .transcribing
+                        session.acceptTranscript(goal,ask:true,preferences:store,start:DispatchTime.now().uptimeNanoseconds)
+                    } else {session.draft=goal;session.send(store)}
+                    await session.waitForTask()
+                    #expect(attempts==1 && world.frames==0 && session.answer=="Opened site",Comment(rawValue:goal))
+                }
+            }
+        }
+    }
+
     @Test func namedSearchNeedsNeitherPixelsNorAPlanner() async {
         await usingStore {store in
             for spoken in [false,true] {
@@ -2087,7 +2115,7 @@ final class PlannerMemoryDefaults: UserDefaults {
         try await usingStore {store in
             let route=AgentRoute(store:store,profiles:AgentProfiles(owner:store.profile),custom:.codex)
             for words in ["Move this to the top left corner of the window","Move to the window on the right",
-                          "Move this window to the right display","Fill in this window","Snap this to the left",
+                          "Move this window to the right display or the left display","Fill in this window","Snap this to the left",
                           "Make the Safari tab half of the screen","Move the tab left","Tile left then open Notes",
                           "Snap to the left","Tile right","Move the window to the right half"] {
                 let world=SimulatedDesktop()

@@ -4,6 +4,13 @@
 
 ### On the Mac
 
+* Mute without cancelling work already in progress. If an input disappears, keep the active task, paused state and accepted follow-ups.
+* Keep Apple Speech callbacks from reviving discarded speech or joining the wrong side of a missing phrase. Try a different audio boundary once if local Parakeet returns a blank.
+* Open a single site in the browser you name without sending a screenshot or calling a planner. Keep path case, query strings and fragments intact, including in spoken restarts. Leave quoted, conflicting and multi-step instructions to the scoped route.
+* Bind background requests to the named application. A window mentioned inside a dictated sentence or web address cannot become the destination.
+* Change the pace of one eligible window task in Quick Controls. Slower, Normal and Faster apply to upcoming actions without changing the provider or its billing tier.
+* Move a whole window to a specific adjacent display. Recheck the display layout and destination and stop when the monitor choice is ambiguous.
+
 * Hear a quieter fourth command after three short pauses, even if speech began as soon as the mic opened. Use stable quiet samples from the end of a pause without cutting off the preceding words.
 * Release a provisional “Stop” when the sound is too short to become a real request. Ignore delayed captions from that sound while preserving earlier valid speech.
 * Keep Apple Speech from joining a discarded word or a missing middle clause to the next command. Ask for a repeat only when the missing part belongs to an unfinished request.

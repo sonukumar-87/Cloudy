@@ -496,10 +496,17 @@ final class SpeechPipe:@unchecked Sendable {
     /// can return words for the preview yet miss either side of a split.
     /// Never substitute that preview, drop a piece or retry provisional text.
     private func retryPCM(_ item:Job) -> Data? {
-        guard !item.kind.provisional,!item.turn.missingPart,
-              item.range.count<=rate*16-rate/10-rate/4 else {return nil}
+        guard !item.kind.provisional,!item.turn.missingPart else {return nil}
         let pcm=item.pcm
-        if item.kind == .final && item.range.lowerBound==item.turn.onset && item.range.count<=rate*5/2 {
+        let brief=item.kind == .final && item.range.lowerBound==item.turn.onset && item.range.count<=rate*5/2
+        // The int8 recognizer can emit a blank only at certain frame edges.
+        // Change both edges in memory on this single retry. A short isolated
+        // word benefits from extra context. Do not wait on the microphone,
+        // replay a preview, or change the original signal and final cursors.
+        let lead=rate*(brief ? 300 : 200)/1000
+        let tail=rate*(brief ? 600 : 350)/1000
+        guard item.range.count+lead+tail<=rate*16 else {return nil}
+        if brief {
             let supported=Self.supportsShortRetry(in:item.range,onset:item.turn.signalStart,
                                                   signalEnd:item.signalEnd) { window in
                 let start=pcm.startIndex+(window.lowerBound-item.range.lowerBound)*2
@@ -519,7 +526,7 @@ final class SpeechPipe:@unchecked Sendable {
         }
         guard peak>0 else {return nil}
         let gain=min(8.0,max(1.0,12000.0/Double(peak)))
-        var padded=Data(count:rate/10*2)
+        var padded=Data(count:lead*2)
         if gain>1 {
             var boosted=pcm
             boosted.withUnsafeMutableBytes { bytes in
@@ -531,7 +538,7 @@ final class SpeechPipe:@unchecked Sendable {
             }
             padded.append(boosted)
         } else {padded.append(pcm)}
-        padded.append(Data(count:rate/4*2))
+        padded.append(Data(count:tail*2))
         return padded
     }
     private func isStale(_ item:Job)->Bool {

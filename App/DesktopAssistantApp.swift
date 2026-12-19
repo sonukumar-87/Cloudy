@@ -498,7 +498,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     }
     @objc private func stop() { shortcuts.perform(.stop) }
     @objc private func voice() {
-        if !shortcuts.panel.isVisible { reveal() }
+        if !session.autoAsk,!session.preparingVoice,!shortcuts.panel.isVisible { reveal() }
         session.voice(preferences)
     }
     @objc private func showMicrophoneLog() {

@@ -648,7 +648,8 @@ import Testing
         let calls=sizes.withLock{$0}
         try #require(calls.count==(split ? 4:2))
         for i in stride(from:0,to:calls.count,by:2) {
-            #expect(calls[i+1]==calls[i]+11200)
+            #expect(calls[i+1]==calls[i]+(200+350)*32)
+            #expect(calls[i+1]<=16*16000*2)
         }
     }
 
@@ -721,7 +722,7 @@ import Testing
         }
         try await stream.drain()
         let bytes=word.count*2
-        #expect(sizes.withLock{$0} == [bytes,bytes,bytes,bytes,bytes+11200,bytes])
+        #expect(sizes.withLock{$0} == [bytes,bytes,bytes,bytes,bytes+(300+600)*32,bytes])
         #expect(stream.retryRevision==1)
         #expect(finals == (recover ? [1,2,3,4,5]:[1,2,3,5]).map{$0*word.count})
         #expect(misses == (recover ? []:[4*word.count]))

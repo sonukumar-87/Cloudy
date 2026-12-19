@@ -37,8 +37,16 @@ nonisolated enum WindowPlacement: String, CaseIterable, Sendable {
     case fill, center
     case shrink
     case otherDisplay = "other-display", mainDisplay = "main-display"
+    case leftDisplay = "left-display", rightDisplay = "right-display"
+    case aboveDisplay = "above-display", belowDisplay = "below-display"
 
-    var changesDisplay: Bool { self == .otherDisplay || self == .mainDisplay }
+    var changesDisplay: Bool {
+        switch self {
+        case .otherDisplay, .mainDisplay, .leftDisplay, .rightDisplay, .aboveDisplay, .belowDisplay: return true
+        default: return false
+        }
+    }
+    private var layout: Self { changesDisplay ? .center : self }
     var requiresExplicitWindow: Bool { changesDisplay || self == .shrink }
     // These describe a state. A relative shrink or transfer is an action
     // and cannot be inferred from the shape of the current window.
@@ -48,6 +56,7 @@ nonisolated enum WindowPlacement: String, CaseIterable, Sendable {
         case screens = "I couldn’t identify the active displays."
         case locked = "Limit to a single display is on."
         case single = "There’s no other display available."
+        case noNeighbor = "There’s no display in that direction."
         case ambiguous = "There’s more than one other display. Which one do you mean?"
         case window = "I couldn’t identify the current window on one display."
         case size = "I couldn’t determine a smaller size for this window."
@@ -65,8 +74,8 @@ nonisolated enum WindowPlacement: String, CaseIterable, Sendable {
         }
     }
 
-    // Resolve "other" once against the original observation. Never resolve it
-    // again from the window after the move, which would reverse the request.
+    // Resolve transfers against the original observation. Recomputing after
+    // the move could reverse it or send the window one display farther.
     func plan(in frame: AgentFrame) throws -> Plan {
         let lease = frame.ax.lease
         guard let current = Self.verifiedBounds(lease, for: lease), let area = frame.workArea,
@@ -93,10 +102,12 @@ nonisolated enum WindowPlacement: String, CaseIterable, Sendable {
             }) else { throw Unavailable.window }
             if self == .mainDisplay {
                 destination = main
-            } else {
+            } else if self == .otherDisplay {
                 guard let other = others.first else { throw Unavailable.single }
                 guard others.count == 1 else { throw Unavailable.ambiguous }
                 destination = other
+            } else {
+                destination = try neighbor(from: source.bounds, among: others)
             }
             if destination.id == source.id {
                 // Already on main. Preserve position even when off-center.
@@ -109,6 +120,38 @@ nonisolated enum WindowPlacement: String, CaseIterable, Sendable {
         }
         return Plan(placement: self, destination: destination,
                     screens: changesDisplay ? frame.windowScreens : nil, target: target)
+    }
+
+    // Use physical edges in global top-left coordinates. Menu and Dock insets
+    // affect the final placement only. Display IDs never break a geometry tie.
+    private func neighbor(from source: CGRect, among others: [WindowScreens.Display]) throws -> WindowScreens.Display {
+        guard !others.isEmpty else { throw Unavailable.single }
+        let horizontal = self == .leftDisplay || self == .rightDisplay
+        var candidates: [(display: WindowScreens.Display, rank: (CGFloat, CGFloat, CGFloat))] = []
+        for (index, display) in others.enumerated() {
+            let box = display.bounds
+            guard source.intersection(box).isEmpty,
+                  others.dropFirst(index + 1).allSatisfy({ box.intersection($0.bounds).isEmpty })
+            else { throw Unavailable.screens }
+            let gap: CGFloat
+            switch self {
+            case .leftDisplay: gap = source.minX - box.maxX
+            case .rightDisplay: gap = box.minX - source.maxX
+            case .aboveDisplay: gap = source.minY - box.maxY
+            case .belowDisplay: gap = box.minY - source.maxY
+            default: throw Unavailable.screens
+            }
+            let overlap = horizontal
+                ? min(source.maxY, box.maxY) - max(source.minY, box.minY)
+                : min(source.maxX, box.maxX) - max(source.minX, box.minX)
+            guard gap >= 0, overlap > 0 else { continue }
+            let offset = horizontal ? abs(source.midY - box.midY) : abs(source.midX - box.midX)
+            candidates.append((display, (gap, -overlap, offset)))
+        }
+        candidates.sort { $0.rank < $1.rank }
+        guard let best = candidates.first else { throw Unavailable.noNeighbor }
+        if candidates.count > 1 && candidates[1].rank == best.rank { throw Unavailable.ambiguous }
+        return best.display
     }
 
     // AppKit's visibleFrame is bottom-up. Convert the insets on this particular
@@ -127,17 +170,17 @@ nonisolated enum WindowPlacement: String, CaseIterable, Sendable {
         // Share a single cut so odd dimensions leave neither seams nor overlaps.
         let leftWidth = floor(area.width / 2), topHeight = floor(area.height / 2)
         var size = area.size
-        switch placement {
+        switch placement.layout {
         case .left, .topLeft, .bottomLeft: size.width = leftWidth
         case .right, .topRight, .bottomRight: size.width -= leftWidth
-        case .center, .mainDisplay, .otherDisplay: size.width = min(current.width, area.width)
+        case .center: size.width = min(current.width, area.width)
         case .shrink: size.width = min(floor(current.width * 0.8), area.width)
         default: break
         }
-        switch placement {
+        switch placement.layout {
         case .top, .topLeft, .topRight: size.height = topHeight
         case .bottom, .bottomLeft, .bottomRight: size.height -= topHeight
-        case .center, .mainDisplay, .otherDisplay: size.height = min(current.height, area.height)
+        case .center: size.height = min(current.height, area.height)
         case .shrink: size.height = min(floor(current.height * 0.8), area.height)
         default: break
         }
@@ -153,15 +196,15 @@ nonisolated enum WindowPlacement: String, CaseIterable, Sendable {
     private func origin(for size: CGSize, in area: CGRect, from current: CGRect) -> CGPoint {
         let dx = max(0, area.width - size.width), dy = max(0, area.height - size.height)
         var point = area.origin
-        switch self {
+        switch layout {
         case .right, .topRight, .bottomRight: point.x += dx
-        case .center, .otherDisplay, .mainDisplay: point.x += floor(dx / 2)
+        case .center: point.x += floor(dx / 2)
         case .shrink: point.x += min(dx, max(0, floor(current.midX - size.width / 2) - area.minX))
         default: break
         }
-        switch self {
+        switch layout {
         case .bottom, .bottomLeft, .bottomRight: point.y += dy
-        case .center, .otherDisplay, .mainDisplay: point.y += floor(dy / 2)
+        case .center: point.y += floor(dy / 2)
         case .shrink: point.y += min(dy, max(0, floor(current.midY - size.height / 2) - area.minY))
         default: break
         }

@@ -170,7 +170,8 @@ struct CommandBatch {
         if verb == "window" {
             let placement=try args.take("window placement")
             guard held.isEmpty,["left","right","top","bottom","top-left","top-right","bottom-left","bottom-right",
-                                "fill","center","shrink","other-display","main-display"]
+                                "fill","center","shrink","other-display","main-display",
+                                "left-display","right-display","above-display","below-display"]
                 .contains(placement) else {throw args.error("Use a single valid window placement.")}
             try args.end()
             var c=DesktopCommand(.hotkey,line:line)
