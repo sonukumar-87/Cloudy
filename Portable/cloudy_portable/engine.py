@@ -268,9 +268,10 @@ class Engine:
             if (current not in APPS - {"terminal"}
                     or (action.target and not _matches_recipient(current, action.target))):
                 raise Changed("Select the target app first.")
-            # A single-target adapter without identity can perform the first
-            # step, but must never authorize a second foreground action.
-            if track_window and (expected or hasattr(self.desktop, "identity")):
+            # Even a standalone new window needs a baseline for verification.
+            # Other first steps still support adapters without identity.
+            opening = action.kind == "key" and action.value == "new_window"
+            if opening or (track_window and (expected or hasattr(self.desktop, "identity"))):
                 window = read_window(current)
                 if pinned_window is not None and window != pinned_window:
                     raise Changed("The active window changed. Switch back and ask again.")
@@ -345,7 +346,7 @@ class Engine:
                     if steps >= self.max_steps:
                         return result("limit", "Step limit reached.")
                     follow = steps + 1 < len(actions)
-                    opening = follow and action.kind == "key" and action.value == "new_window"
+                    opening = action.kind == "key" and action.value == "new_window"
                     perform(action)
                     steps += 1
                     check()
@@ -388,7 +389,7 @@ class Engine:
                     captures += 1
                 check()
                 return guide_result(decode_action(propose("", image), bool(image)))
-            previous = None
+            previous = previous_point = None
             prior_scroll = None
             # Remember only a short, in-memory observation history for this run.
             recent = deque(maxlen=4)
@@ -464,10 +465,16 @@ class Engine:
                         if previous.kind == "scroll" and not surface:
                             raise Unverified("Scroll sent. I couldn’t verify movement without a view of the page.")
                     return result("answer" if action.kind == "done" else "ask", action.value)
-                # A second scroll is useful only after observing fresh pixels.
-                if action == previous and not (surface and action.kind == "scroll"):
+                # Different normalized coordinates can land on the same pixel.
+                # Keep the raw action check too, including across window moves.
+                point = surface.point(action) if surface and action.kind == "click" else None
+                same_pixel = point is not None and point == previous_point
+                if same_pixel or (action == previous and not (surface and action.kind == "scroll")):
                     return result("ask", "The planner repeated its last step. Check the app before continuing.")
-                if surface and (action, window, image) in recent:
+                if surface and any(
+                    old_window == window and (old == action or (point is not None and point == old_point))
+                    and old_image == image for old, old_window, old_image, old_point in recent
+                ):
                     return result("ask", "The same step came back on an unchanged screen. Check the app.")
                 if not surface and action.kind not in ("launch", "draw"):
                     if not token or app != self.desktop.active() or token != self.desktop.identity():
@@ -482,10 +489,10 @@ class Engine:
                 perform(action, surface)
                 steps += 1
                 if surface:
-                    recent.append((action, window, image))
+                    recent.append((action, window, image, point))
                     if action.kind == "scroll":
                         prior_scroll = image, surface.rect, int(action.value)
-                previous = action
+                previous, previous_point = action, point
                 history.append(describe(action))
                 if action.kind == "key" and action.value == "new_window":
                     pinned_window = new_window_token(app, window)

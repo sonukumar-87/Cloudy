@@ -266,6 +266,23 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(before.args[:3], after.args[:3])
         self.assertEqual(after.args[3], b"ready")
 
+    def test_blank_recovery_cannot_click_the_same_pixel_with_different_coordinates(self):
+        self.desktop.bounds.return_value = (-320, 50, 320, 200)
+        self.grab.side_effect = [b"initial", b"loading", b"ready", b"unexpected"]
+        self.planner.next.side_effect = ['{"action":"click","x":500,"y":500}', engine.EmptyPlan("Blank"),
+                                         '{"action":"click","x":501,"y":500}', DONE]
+        self.check_result(self.dispatch(visual=True), "ask", actions=1, calls=3, captures=3)
+        self.desktop.click.assert_called_once_with(-160, 150, expected="chrome")
+
+    def test_adjacent_clicks_are_distinct_but_unchanged_pixels_cannot_cycle(self):
+        self.desktop.bounds.return_value = (0, 0, 320, 200)
+        self.planner.next.side_effect = ['{"action":"click","x":500,"y":500}',
+                                         '{"action":"click","x":504,"y":500}',
+                                         '{"action":"click","x":501,"y":500}', DONE]
+        self.check_result(self.dispatch(visual=True), "ask", actions=2, calls=3, captures=3)
+        self.assertEqual(self.desktop.click.call_args_list,
+                         [call(160, 100, expected="chrome"), call(161, 100, expected="chrome")])
+
     def test_no_retry_for_first_blank_text_only_or_provider_error(self):
         for visual, replies in [(True, [engine.EmptyPlan("Blank")]),
                                 (False, [reply("scroll", "-1"), engine.EmptyPlan("Blank")]),
@@ -661,6 +678,23 @@ class DispatchTests(unittest.TestCase):
                 else:
                     self.check_result(result, "sent", actions=2)
                     self.desktop.arrange.assert_called_once_with("next_display", expected="chrome")
+
+    def test_standalone_new_window_requires_a_different_top_level(self):
+        self.desktop.identity.return_value = ("chrome", 42, 1)
+        self.stop.on_wait = lambda: setattr(self.desktop.identity, "return_value", ("chrome", 42, 2))
+        self.check_result(self.dispatch("open a new window"), "changed", actions=1)
+        self.assertEqual(self.effects(), [call.shortcut("new_window", expected="chrome")])
+
+    def test_standalone_new_window_waits_for_proof_without_reposting(self):
+        self.stop.on_wait = lambda: setattr(self.desktop.identity, "return_value", (21, 12))
+        self.check_result(self.dispatch("new window"), "sent", actions=1)
+        self.assertGreater(self.stop.now, 0)
+        self.assertEqual(self.effects(), [call.shortcut("new_window", expected="chrome")])
+
+    def test_standalone_new_window_without_initial_identity_never_posts(self):
+        self.desktop.identity.return_value = None
+        self.check_result(self.dispatch("new window"), "changed")
+        self.assertFalse(self.effects())
 
     def test_new_window_may_arrive_after_the_shortcut_returns(self):
         self.stop.on_wait = lambda: setattr(self.desktop.identity, "return_value", (21, 12))
