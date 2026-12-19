@@ -112,6 +112,11 @@ def _unicode(text: str):
                for i in range(0, len(encoded), 2) for flag in (_UNICODE, _UNICODE | _UP)]
 
 
+def _check_cancel(cancel):
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError()
+
+
 _NOTEPAD_ID = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"
 _PACKAGED = {
     "camera": "Microsoft.WindowsCamera_8wekyb3d8bbwe!App",
@@ -759,7 +764,7 @@ class _Win32:
         if point is not None:
             return rect
 
-    def send(self, target, events, point=None, frame=None):
+    def send(self, target, events, point=None, frame=None, *, cancel=None):
         batch = (_Input * len(events))(*events)
         keys = tuple(e.key.vk for e in events if e.kind == 1 and e.key.vk
                      and not e.key.flags & _UP and e.key.vk not in _BLOCKING_KEYS)
@@ -768,6 +773,8 @@ class _Win32:
         self.guard(target, point, frame, keys)
         if point is not None:
             _require(self.pointer() == point, "cursor moved")
+        # Target verification can take time. Check again at the batch boundary.
+        _check_cancel(cancel)
         sent = self.inject(len(batch), batch, C.sizeof(_Input))
         if sent == len(batch):
             return
@@ -784,6 +791,8 @@ class _Win32:
 
 class Desktop:
     """Synchronous actions on the current local desktop. Never raise or refocus windows."""
+
+    supports_typing_cancel = True
 
     def __init__(self):
         self._api = None
@@ -909,18 +918,22 @@ class Desktop:
             _require(action not in _BROWSER_KEYS or target.app in _BROWSERS, "browser required")
             api.send(target, events)
 
-    def type_text(self, text: str, expected: str = "") -> None:
+    def type_text(self, text: str, expected: str = "", *, cancel=None) -> None:
         if (type(text) is not str or len(text) > 1000 or
                 re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]", text)):
             raise ValueError("unsupported text")
+        _check_cancel(cancel)
         with self._input() as api:
+            _check_cancel(cancel)  # The desktop lock may have been busy.
             target = self._target(api, expected, keyboard=True)
             for index, events in enumerate(_unicode(text)):
-                # Give a busy editor time to consume the preceding scalar.
-                # send() checks the target after the pause, before each batch.
+                # Keep each scalar's down/up pairs together, even on Stop.
                 if index:
+                    _check_cancel(cancel)
                     time.sleep(0.015)
-                api.send(target, events)
+                _check_cancel(cancel)
+                api.send(target, events, cancel=cancel)
+        _check_cancel(cancel)  # Also catch Stop during the final batch or cleanup.
 
     def click(self, x: int, y: int, expected: str = "") -> None:
         if any(type(v) is not int or not -(2**31) <= v < 2**31 for v in (x, y)):

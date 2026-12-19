@@ -522,6 +522,11 @@ def _validate_expected(expected):
         raise ValueError("unsupported-target")
 
 
+def _check_typing_cancel(cancel):
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError()
+
+
 def _verify(x, pinned):
     if x.target(pinned.app) != pinned:
         raise _Unavailable("target-changed")
@@ -714,6 +719,8 @@ class _WindowManager:
 class Desktop:
     """Linux desktop contract. Construction has no side effects."""
 
+    supports_typing_cancel = True
+
     def launch_only(self) -> bool:
         """An explicitly identified Wayland desktop can only send launch requests."""
         return sys.platform == "linux" and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
@@ -807,14 +814,16 @@ class Desktop:
         key, modifiers = _SHORTCUTS[action]
         self._keys((key,), modifiers, expected, browser_only=action in _BROWSER_KEYS)
 
-    def type_text(self, text: str, expected: str = "") -> None:
+    def type_text(self, text: str, expected: str = "", *, cancel=None) -> None:
         # Never turn untrusted text into Enter, Tab or an accelerator.
         if type(text) is not str or not 1 <= len(text) <= 4096 or not text.isprintable():
             raise ValueError("unsupported-text")
-        self._keys(text, 0, expected)
+        self._keys(text, 0, expected, cancel=cancel)
+        _check_typing_cancel(cancel)  # Include the last release and connection cleanup.
 
-    def _keys(self, keys, modifiers, expected, *, browser_only=False):
+    def _keys(self, keys, modifiers, expected, *, browser_only=False, cancel=None):
         _validate_expected(expected)
+        _check_typing_cancel(cancel)
         with _connect() as x:
             pinned = x.target(expected)
             if browser_only and pinned.app not in _BROWSERS:
@@ -823,9 +832,13 @@ class Desktop:
                 if any(key not in table for key in keys):
                     raise _Unavailable("unmapped-key")
                 for key in keys:
+                    _check_typing_cancel(cancel)
                     code, state = table[key]
                     check_state()
                     _verify(x, pinned)
+                    # Recheck after the X round trips. Once started, always
+                    # send both press and release to the same pinned child.
+                    _check_typing_cancel(cancel)
                     x.pair(pinned.focus, 2, code, state | modifiers)
 
     def click(self, x: int, y: int, expected: str = "") -> None:

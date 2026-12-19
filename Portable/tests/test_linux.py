@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import struct
 import sys
+from threading import Event
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -566,6 +567,98 @@ class DesktopTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "wrong-app"):
                     self.desktop.shortcut(action, expected)
         self.assertEqual(len(self.x.events()), 4)
+
+    def test_typing_cancel_opt_in_and_stop_before_connection(self):
+        self.assertIs(linux.Desktop.supports_typing_cancel, True)
+        stop = Event()
+        stop.set()
+        with patch.object(linux, "_connect", side_effect=AssertionError("opened display")), \
+                self.assertRaises(InterruptedError) as raised:
+            self.desktop.type_text("aaa", cancel=stop)
+        self.assertEqual(raised.exception.args, ())
+        self.x.send.assert_not_called()
+
+    def test_typing_cancel_during_final_focus_check_prevents_first_input(self):
+        stop = Event()
+        verify = linux._verify
+
+        def stop_after_check(x, pinned):
+            verify(x, pinned)
+            stop.set()
+
+        with patch.object(linux, "_verify", side_effect=stop_after_check), \
+                self.assertRaises(InterruptedError) as raised:
+            self.desktop.type_text("Aaa", "firefox", cancel=stop)
+        self.assertEqual(raised.exception.args, ())
+        self.x.send.assert_not_called()
+        self.x.disconnect.assert_called_once_with(self.x.conn)
+
+    def test_stop_after_first_pair_skips_remaining_text(self):
+        stop = Event()
+        original = self.x.focus
+
+        def stop_on_press(*args):
+            if args[-1][0] == 2:
+                stop.set()
+                self.x.focus = self.x.window
+            return 17
+
+        self.x.send.side_effect = stop_on_press
+        with self.assertRaises(InterruptedError) as raised:
+            self.desktop.type_text("Aaa", "firefox", cancel=stop)
+        self.assertEqual(raised.exception.args, ())
+        self.assertEqual([(e[0], e[1], e[5], e[11]) for e in self.x.events()],
+                         [(2, 38, original, 1), (3, 38, original, 1)])
+        self.x.disconnect.assert_called_once_with(self.x.conn)
+
+    def test_typing_cancel_deadline_between_pairs_and_at_last_release(self):
+        # The engine's budget exposes expiry through is_set(). Advance the
+        # fake clock at KeyRelease without real sleeps or a worker thread.
+        for deadline in (1, 2):
+            with self.subTest(deadline=deadline):
+                self.x.send.reset_mock()
+                now = 0
+                budget = Mock(spec_set=["is_set"])
+                budget.is_set.side_effect = lambda: now >= deadline
+
+                def advance(*args):
+                    nonlocal now
+                    if args[-1][0] == 3:
+                        now += 1
+                    return 17
+
+                self.x.send.side_effect = advance
+                with self.assertRaises(InterruptedError) as raised:
+                    self.desktop.type_text("aa", "browser", cancel=budget)
+                self.assertEqual(raised.exception.args, ())
+                self.assertEqual([e[0] for e in self.x.events()], [2, 3] * deadline)
+
+    def test_typing_cancel_at_disconnect_prevents_success_without_retry(self):
+        stop = Event()
+        self.x.disconnect.side_effect = lambda _: stop.set()
+        with self.assertRaises(InterruptedError) as raised:
+            self.desktop.type_text("a", cancel=stop)
+        self.assertEqual(raised.exception.args, ())
+        self.assertEqual([e[0] for e in self.x.events()], [2, 3])
+        self.x.disconnect.assert_called_once_with(self.x.conn)
+
+    def test_typing_cancel_preserves_preflight_and_same_app_focus_errors(self):
+        stop = Event()
+        with self.assertRaisesRegex(RuntimeError, "^unmapped-key$"):
+            self.desktop.type_text("a☃", "firefox", cancel=stop)
+        with self.assertRaisesRegex(RuntimeError, "^wrong-app$"):
+            self.desktop.type_text("a", "editor", cancel=stop)
+        self.x.send.assert_not_called()
+
+        # A mapped non-BMP character still consumes one X11 pair. Focus
+        # changing within Firefox must not redirect the second character.
+        self.table["🪂"] = (60, 0)
+        self.x.send.side_effect = lambda *_: setattr(self.x, "focus", self.x.window)
+        with self.assertRaisesRegex(RuntimeError, "^target-changed$"):
+            self.desktop.type_text("🪂a", "firefox", cancel=stop)
+        self.assertEqual([(e[0], e[1], e[5]) for e in self.x.events()],
+                         [(2, 60, 0x10005), (3, 60, 0x10005)])
+        self.assertFalse(stop.is_set())
 
     def test_entire_text_preflight_and_stop_on_focus_change(self):
         with self.assertRaisesRegex(RuntimeError, "unmapped-key"):
@@ -1149,7 +1242,6 @@ class LinuxSmoke(unittest.TestCase):
                 # Stop a two-step edit at an observable boundary. Pump Tk on
                 # this thread after real X11 delivery, before Engine can start
                 # the next step. No race with the engine's settle timer.
-                from threading import Event
                 stop = Event()
                 self.assertEqual(entry.index(tk.INSERT), 2)
 

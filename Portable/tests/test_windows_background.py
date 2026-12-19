@@ -6,12 +6,14 @@ import multiprocessing
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 try:
+    from cloudy_portable import engine
     from cloudy_portable import windows_background as bg
 finally:
     sys.path.pop(0)
@@ -281,13 +283,13 @@ def _owned_foreground(api, user):
                 break
             dispatch(msg)
 
-    def check():
+    def check(expected_focus=None):
         pump()
         # The negative append expects RuntimeError. A failed focus query must
         # never satisfy that assertion, even inside the adapter's inspection.
         try:
             if (api.foreground() != hwnd or api._owner(hwnd) != owner or not api.visible(hwnd)
-                    or api.minimized(hwnd) or api._focus(hwnd, owner[1]) != hwnd):
+                    or api.minimized(hwnd) or api._focus(hwnd, owner[1]) != (expected_focus or hwnd)):
                 raise AssertionError("disposable foreground or keyboard focus changed")
         except (RuntimeError, OSError) as exc:
             raise AssertionError("cannot verify disposable foreground") from exc
@@ -316,6 +318,29 @@ def _owned_foreground(api, user):
         finally:
             if not destroy(hwnd):
                 raise RuntimeError("cannot destroy disposable foreground")
+
+
+def _cancel_after_prefix(api, deliver):
+    """Exercise Engine, the Windows typing loop and its guards without global SendInput."""
+    desktop = bg.win.Desktop()
+    desktop._api = api
+    stop = threading.Event()
+
+    def first_batch(count, records, stride):
+        down = bg.win._UNICODE
+        if (stop.is_set() or count != 2 or stride != C.sizeof(bg.win._Input)
+                or [(r.kind, r.key.vk, r.key.scan, r.key.flags) for r in records]
+                != [(1, 0, ord("Ω"), down), (1, 0, ord("Ω"), down | bg.win._UP)]):
+            raise AssertionError("unexpected input batch during cancellation")
+        deliver(records[0].key.scan)
+        stop.set()
+        return count
+
+    with patch.object(api, "inject", first_batch):
+        result = engine.Engine(desktop).run("Type Ωsuffix", stop)
+    if (not stop.is_set() or not result.typing_started or result.text != engine.EDIT_WARNING
+            or (result.outcome, result.actions, result.calls, result.captures) != ("stopped", 0, 0, 0)):
+        raise AssertionError("interrupted typing did not report a possible partial edit")
 
 
 class ForegroundFixture(unittest.TestCase):
@@ -362,6 +387,26 @@ class ForegroundFixture(unittest.TestCase):
                 self.fail("started without a foreground")
         self.user.SetFocus.assert_not_called()
         self.user.DestroyWindow.assert_called_once_with(101)
+
+    def test_cancel_probe_requires_exactly_the_first_scalar(self):
+        api = object.__new__(bg.win._Win32)
+        target = bg.win._Target(101, 41, 42, 41, 102, "notes", 1, 1)
+        api.target = Mock(return_value=target)
+        api.guard, api.inject = Mock(), Mock()
+        deliver = Mock()
+        _cancel_after_prefix(api, deliver)
+        deliver.assert_called_once_with(ord("Ω"))
+        api.guard.assert_called_once_with(target, None, None, (0x1B,))
+        api.inject.assert_not_called()
+
+        # Negative control: disconnect the budget. The probe must reject the
+        # second batch even if the engine would notice Stop on return.
+        deliver.reset_mock()
+        with patch.object(bg.win.Desktop, "supports_typing_cancel", False), \
+                patch.object(bg.win, "time"), self.assertRaisesRegex(AssertionError, "unexpected input batch"):
+            _cancel_after_prefix(api, deliver)
+        deliver.assert_called_once_with(ord("Ω"))
+        api.inject.assert_not_called()
 
 
 def _own_editor(pipe, foreground):
@@ -430,8 +475,56 @@ class NativeBackground(unittest.TestCase):
             api.session()
         except bg.win._NoConsole:
             self.skipTest("requires an interactive Windows console")
-        with _owned_foreground(api, bg.win._dll("user32")) as (foreground, check):
+        user = bg.win._dll("user32")
+        with _owned_foreground(api, user) as (foreground, check):
             self._exercise(api, foreground, check)
+            self._partial_edit(api, user, foreground, check)
+
+    def _partial_edit(self, api, user, foreground, check):
+        # Background append is one indivisible request. Test interruptible
+        # typing separately, after the inactive editor process has exited.
+        win = bg.win
+        p, d, i, s = win._P, win._D, win._I, win._S
+        create = win._bind(user, "CreateWindowExW", p, d, s, s, d, i, i, i, i, p, p, p, p)
+        destroy = win._bind(user, "DestroyWindow", i, p)
+        focus = win._bind(user, "SetFocus", p, p)
+        send = win._bind(user, "SendMessageW", C.c_ssize_t, p, d, C.c_size_t, C.c_ssize_t)
+        read = win._bind(user, "GetWindowTextW", i, p, s, i)
+        check()
+        edit = create(0, "EDIT", "", 0x50800004, 10, 10, 240, 36, foreground, None, None, None)
+        self.assertTrue(edit, "cannot create disposable foreground edit")
+        try:
+            self.assertEqual(api._owner(edit), (api.thread(), os.getpid()))
+            self.assertEqual(api.root(edit, 2), foreground)
+            check()
+            focus(edit)
+            check(edit)
+
+            def identify(hwnd, pid):
+                self.assertEqual((hwnd, pid), (foreground, os.getpid()))
+                return pid, "notes"
+
+            def verify_prefix():
+                check(edit)
+                buf = C.create_unicode_buffer(32)
+                self.assertEqual(read(edit, buf, len(buf)), 1)
+                self.assertEqual(buf.value, "Ω")
+                self.assertEqual(send(edit, 0x00B0, 0, 0), 1 | (1 << 16))  # EM_GETSEL
+
+            def deliver(unit):
+                check(edit)
+                # Synchronous WM_CHAR to this thread's EDIT only. Read back
+                # the exact prefix and caret before signalling Stop.
+                send(edit, 0x0102, unit, 1)
+                verify_prefix()
+
+            with patch.object(api, "_identify", identify):
+                _cancel_after_prefix(api, deliver)
+            verify_prefix()
+            focus(foreground)
+            check()
+        finally:
+            self.assertTrue(destroy(edit), "cannot destroy disposable foreground edit")
 
     def _exercise(self, api, foreground, check):
         context = multiprocessing.get_context("spawn")

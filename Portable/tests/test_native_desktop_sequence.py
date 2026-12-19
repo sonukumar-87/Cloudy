@@ -103,6 +103,76 @@ def _widgets(parent):
         yield from _widgets(child)
 
 
+def _x11_typing_stop(case, root, tk):
+    """Interrupt one real X11 typing action in a disposable field on this window."""
+    import struct
+    from cloudy_portable import linux
+
+    field = tk.Entry(root, exportselection=False)
+    field.place(x=0, y=0, width=160, height=32)
+    received = []
+    field.bind("<KeyPress>", lambda event: received.append((2, event.keycode)))
+    field.bind("<KeyRelease>", lambda event: received.append((3, event.keycode)))
+    yield "map X11 typing field", field.winfo_viewable
+    field.focus_set()  # Tk-local focus only. Never activate a window.
+    desktop = linux.Desktop()
+    runner = engine.Engine(desktop, settle=0)
+    classes = {root.winfo_class().lower().encode("ascii"): "editor"}
+
+    def ready():
+        with patch.dict(linux._CLASSES, classes, clear=True):
+            return field.focus_get() is field and desktop.active() == "editor"
+
+    yield "X11 typing field focus", ready
+    with linux._connect() as x:
+        wrapper = struct.unpack_from("=I", x._reply("query_tree", root.winfo_id()), 12)[0]
+    with patch.dict(linux._CLASSES, classes, clear=True):
+        pinned = desktop.identity()
+    case.assertEqual(pinned[:2], ("editor", wrapper))
+    case.assertIn(pinned[2], {wrapper, root.winfo_id(), field.winfo_id()})
+
+    original = linux._X11._send_checked
+    sent = []
+    stop = threading.Event()
+
+    def send_one(connection, destination, mask, data):
+        # Only allow one press and its matching release per request. Signal
+        # Stop after XCB acknowledges the first press, before the real release.
+        case.assertIs(field.focus_get(), field)
+        case.assertEqual((destination, mask), (pinned[2], 0))
+        case.assertLess(len(sent), 2, "Unexpected extra key")
+        case.assertEqual(data[0], 2 + len(sent))
+        if sent:
+            case.assertEqual(data[1], sent[0][1])
+        original(connection, destination, mask, data)
+        sent.append((data[0], data[1]))
+        if data[0] == 2 and cancel is not None:
+            cancel.set()
+
+    for goal, cancel, outcome, count, value in (
+        ("Type Axy", stop, "stopped", 0, "A"),
+        ("Type b", None, "sent", 1, "Ab"),
+    ):
+        sent.clear()
+        received.clear()
+        with patch.dict(linux._CLASSES, classes, clear=True), \
+                patch.object(linux._X11, "_send_checked", send_one), \
+                patch.object(linux, "_Launcher", side_effect=AssertionError("unexpected app launch")):
+            case.assertEqual(desktop.identity(), pinned)
+            result = runner.run(goal, stop=cancel)
+            case.assertEqual(desktop.identity(), pinned)
+        case.assertEqual((result.outcome, result.actions, result.calls, result.captures), (outcome, count, 0, 0))
+        if cancel is not None:
+            case.assertTrue(result.typing_started)
+            case.assertEqual(result.text, engine.EDIT_WARNING)
+        case.assertEqual(len(sent), 2)
+        yield "Tk key press and release", lambda: len(received) >= 2
+        case.assertEqual(received, sent)
+        case.assertIs(field.focus_get(), field)
+        case.assertEqual(field.get(), value)
+    field.destroy()
+
+
 @unittest.skipUnless(_hosted_display(), "requires ci/native.py on a disposable hosted desktop")
 class GuiLifecycleSmoke(unittest.TestCase):
     def test_run_restore_stop_and_reuse_one_window(self):
@@ -129,6 +199,9 @@ class GuiLifecycleSmoke(unittest.TestCase):
             yield "initial map", visible
             widgets = list(_widgets(root))
             entry, = [w for w in widgets if isinstance(w, tk.Entry) and w.bind("<Return>")]
+            if sys.platform == "linux":
+                yield from _x11_typing_stop(self, root, tk)
+                entry.focus_set()
             buttons = [w for w in widgets if w.winfo_class() in ("Button", "TButton")]
             run, = [w for w in buttons if w.cget("text").split()[:1] == ["Run"]]
             stop, = [w for w in buttons if w.cget("text").split()[:1] == ["Stop"]]

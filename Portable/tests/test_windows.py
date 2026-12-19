@@ -563,6 +563,82 @@ class Windows(unittest.TestCase):
                 self.d.type_text(bad)
         self.assertEqual(self.a.inject.call_count, 4)
 
+    def test_typing_cancel_before_first_input_and_during_guard(self):
+        self.assertIs(w.Desktop.supports_typing_cancel, True)
+        stop = threading.Event()
+        stop.set()
+        with patch.object(self.d, "_native") as native, self.assertRaises(InterruptedError) as caught:
+            self.d.type_text("sample", "notes", cancel=stop)
+        self.assertEqual(caught.exception.args, ())
+        native.assert_not_called()
+
+        def pressed(key):
+            if key == 0x1B:  # Last held-key check, inside the real send guard.
+                stop.set()
+            return 0
+
+        stop.clear()
+        self.a.pressed = pressed
+        with self.assertRaises(InterruptedError) as caught:
+            self.d.type_text("sample", "notes", cancel=stop)
+        self.assertEqual(caught.exception.args, ())
+        self.a.inject.assert_not_called()
+
+    def test_stop_after_first_scalar_balances_input(self):
+        stop = threading.Event()
+
+        def interrupt(count, group, stride):
+            stop.set()
+            return count
+
+        self.a.inject.side_effect = interrupt
+        for first, units in (("A", [65]), ("🙂", [0xD83D, 0xDE42])):
+            with self.subTest(first=first):
+                self.a.inject.reset_mock()
+                stop.clear()
+                with patch.object(w.time, "sleep") as pause, self.assertRaises(InterruptedError) as caught:
+                    self.d.type_text(first + "suffix", expected="notes", cancel=stop)
+                self.assertEqual(caught.exception.args, ())
+                pause.assert_not_called()
+                self.a.inject.assert_called_once()
+                count, records, stride = self.a.inject.call_args.args
+                self.assertEqual((count, stride), (2 * len(units), C.sizeof(w._Input)))
+                self.assertEqual([(e.kind, e.key.vk, e.key.scan, e.key.flags) for e in records],
+                                 [(1, 0, unit, flags) for unit in units for flags in (4, 6)])
+
+    def test_typing_deadline_expires_during_pacing(self):
+        # Only is_set() is part of the budget contract. Advance a fake clock.
+        now = 0.0
+        budget = Mock(spec_set=["is_set"])
+        budget.is_set.side_effect = lambda: now >= 0.01
+
+        def advance(delay):
+            nonlocal now
+            now += delay
+
+        with patch.object(w.time, "sleep", side_effect=advance), self.assertRaises(InterruptedError) as caught:
+            self.d.type_text("a🙂b", cancel=budget)
+        self.assertEqual(caught.exception.args, ())
+        self.a.inject.assert_called_once()
+        self.assertEqual(self.a.inject.call_args.args[1][0].key.scan, ord("a"))
+
+    def test_stop_during_final_scalar_raises_and_next_request_can_run(self):
+        stop = threading.Event()
+
+        def interrupt_last(count, group, stride):
+            if count == 4:
+                stop.set()
+            return count
+
+        self.a.inject.side_effect = interrupt_last
+        with patch.object(w.time, "sleep"), self.assertRaises(InterruptedError) as caught:
+            self.d.type_text("a🙂", "notes", cancel=stop)
+        self.assertEqual(caught.exception.args, ())
+        self.assertEqual([c.args[0] for c in self.a.inject.call_args_list], [2, 4])
+        self.d.type_text("Z", "notes", cancel=threading.Event())
+        self.assertEqual([c.args[1][0].key.scan for c in self.a.inject.call_args_list],
+                         [ord("a"), 0xD83D, ord("Z")])
+
     def test_text_stops_on_same_app_focus_change(self):
         def change(n, group, stride):
             self.a.focus += 1
@@ -623,6 +699,19 @@ class Windows(unittest.TestCase):
         self.a.inject.side_effect = lambda *a: 1
         with self.assertRaises(RuntimeError):
             self.d.type_text("ab")
+        self.a.inject.assert_called_once()
+
+    def test_stop_does_not_hide_or_retry_a_partial_unicode_batch(self):
+        stop = threading.Event()
+
+        def partial(count, group, stride):
+            self.assertEqual(count, 4)
+            stop.set()
+            return 2
+
+        self.a.inject.side_effect = partial
+        with self.assertRaisesRegex(RuntimeError, "^input incomplete or blocked$"):
+            self.d.type_text("🙂b", "notes", cancel=stop)
         self.a.inject.assert_called_once()
 
     def test_partial_chord_releases_only_unmatched_keys(self):
