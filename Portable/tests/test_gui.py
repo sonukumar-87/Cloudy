@@ -2014,6 +2014,7 @@ class Preview(unittest.TestCase):
         self.tk.PhotoImage.return_value = image
         with patch.object(Path, "is_file", side_effect=[False, True]):
             self.assertIs(gui._mark(self.tk, self.root), image.subsample.return_value)
+        self.assertEqual(self.tk.PhotoImage.call_args.kwargs["format"], "png")
         path = Path(self.tk.PhotoImage.call_args.kwargs["file"])
         self.assertEqual(path.parts[-3:], ("App", "Resources", "CloudMark.png"))
         image.subsample.assert_called_once_with(29, 29)

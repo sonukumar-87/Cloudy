@@ -283,7 +283,8 @@ def _mark(tk, parent):
     for path in (folder / "CloudMark.png", folder.parent.parent / "App" / "Resources" / "CloudMark.png"):
         try:
             if path.is_file():
-                image = tk.PhotoImage(master=parent, file=str(path))
+                # Automatic format detection can select a system icon on Tk Aqua.
+                image = tk.PhotoImage(master=parent, file=str(path), format="png")
                 factor = max(1, math.ceil(max(image.width(), image.height()) / 44))
                 return image.subsample(factor, factor)
         except (OSError, tk.TclError):

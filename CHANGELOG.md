@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The portable client explicitly decodes the Cloudy logo as a PNG so the system image loader cannot substitute another icon.
 - First launch now explains which local planner to install, how to set up Parakeet speech recognition and how to choose spoken replies separately. The walkthrough shows what each work mode can do on your desktop, with a first request to try.
 - Windows and Linux stop showing Listening if the local microphone driver stalls. Late transcripts are discarded. A driver that never returns can require restarting Cloudy.
 - Windows rechecks the target before clicks, scrolling and background edits. If another control takes over, Cloudy stops the action.
