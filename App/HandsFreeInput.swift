@@ -1,6 +1,69 @@
 import AssistantCore
 import Foundation
 
+/// Keep draining the three-second capture buffer even when the main actor
+/// is busy. The timer and the normal low-latency poll share one read cursor.
+/// Never splice across a gap or keep an unbounded backlog of instructions.
+final class VoicePacketBuffer: @unchecked Sendable {
+    typealias Packet = (Data,UInt32)
+    private let sample:VoiceSample
+    private let lock=NSLock()
+    private let timer=DispatchSource.makeTimerSource(queue:.global(qos:.userInitiated))
+    private var pending=[Packet]()
+    private var frames=0
+    private var stopped=false
+    private var overflow=false
+
+    init(_ sample:VoiceSample) {
+        self.sample=sample
+        sample.useRollingBuffer()
+        timer.schedule(deadline:.now()+0.25,repeating:.milliseconds(250))
+        timer.setEventHandler { [weak self] in self?.prefetch() }
+        timer.resume()
+    }
+    deinit {timer.cancel()}
+    func prefetch() {
+        lock.withLock {collect()}
+    }
+    private func collect() {
+        guard !stopped,!overflow else {return}
+        while let packet=sample.nextBlock() {
+            frames+=packet.0.count/2
+            guard frames<=6*Int(packet.1) else {
+                overflow=true
+                pending.removeAll()
+                return
+            }
+            pending.append(packet)
+        }
+    }
+    func take() -> [Packet]? {
+        lock.withLock {
+            guard !stopped else {return nil}
+            collect()
+            defer {pending=[];frames=0}
+            return overflow || sample.lostAudio ? nil : pending
+        }
+    }
+    func discardPending() {
+        lock.withLock {
+            guard !stopped else {return}
+            // Keep collect() out while both halves of the queue are retired.
+            sample.discardRollingInput()
+            pending.removeAll(keepingCapacity:true)
+            frames=0
+            overflow=false
+        }
+    }
+    func stop() {
+        timer.cancel()
+        lock.withLock {
+            stopped=true
+            pending.removeAll()
+        }
+    }
+}
+
 /// Delimit turns from the actual audio clock, including blocks received while
 /// the UI thread is busy. Keep at most 600ms of local pre-roll during silence.
 struct SpeechSlicer {
@@ -140,17 +203,23 @@ enum VoiceFlowIssue:LocalizedError {
             let (stream,continuation) = AsyncStream<Data>.makeStream(bufferingPolicy:.bufferingOldest(240))
             audio = continuation
             jobs[id] = Task { [weak self,transcribe] in
+                let words: String
                 do {
-                    let words = try await transcribe(stream,rate)
-                    try Task.checkCancellation()
-                    guard let self,!stopped else { return }
-                    jobs.removeValue(forKey:id)
-                    results[id] = words
-                    while !stopped,let text = results.removeValue(forKey:deliverID) {
-                        deliverID += 1
-                        heard(text)
-                    }
-                } catch { if !Task.isCancelled { self?.abort(error) } }
+                    words = try await transcribe(stream,rate)
+                } catch ComposerFailure.noSpeech {
+                    // A blank commit still owns its place between two requests.
+                    words = ""
+                } catch {
+                    if !Task.isCancelled { self?.abort(error) }
+                    return
+                }
+                guard !Task.isCancelled, let self, !stopped else { return }
+                jobs.removeValue(forKey:id)
+                results[id] = words
+                while !stopped, let text = results.removeValue(forKey:deliverID) {
+                    deliverID += 1
+                    heard(text)
+                }
             }
         case let .pcm(data):
             guard let audio, case .enqueued = audio.yield(data) else { throw VoiceFlowIssue.full }

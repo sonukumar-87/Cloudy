@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Prepare Cloudy's local Parakeet recognition files without using personal audio."""
-import argparse, hashlib, os, shutil, subprocess, sys
+import argparse, fcntl, hashlib, os, shutil, stat, subprocess, sys, tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ROOT / "tools/local-speech"
-SPEECH = ROOT / "Build/LocalSpeech"
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+BUNDLED = TOOLS.name == "Resources" and ROOT.name == "Contents"
+SOURCES = TOOLS / "local-speech"
+SUPPORT = Path.home() / "Library/Application Support/Cloudy"
+SPEECH = SUPPORT / "LocalSpeech" if BUNDLED else ROOT / "Build/LocalSpeech"
 MODEL = SPEECH / "parakeet"
-WORK = ROOT / ".build/VoiceModelQA"
-BASE = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/36f28a2de19134f6ff12d6fe9da639041b92ae7f/"
+PENDING = SPEECH / ".setup-pending"
+TEMPLATES = ("recognize.py","NOTICE.md","start")  # Publish the executable last.
+WORK = SUPPORT / "SpeechSetup" if BUNDLED else ROOT / ".build/VoiceModelQA"
+BASE = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/676e7dfc730a954fba4463b3c03611ab513fa273/"
 FILES = {
     "config.json":"7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd",
     "vocab.txt":"d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
@@ -25,43 +31,160 @@ def digest(path):
             h.update(data)
     return h.hexdigest()
 
-args=argparse.ArgumentParser(description=__doc__)
-action=args.add_mutually_exclusive_group(required=True)
-action.add_argument("--download",action="store_true")
-action.add_argument("--check",action="store_true")
-download=args.parse_args().download
-for path in (MODEL,WORK, SPEECH/"tmp", SPEECH/"runtime"):
-    if path.resolve()!=path:
-        sys.exit("Expected project-local speech directories")
-    if download:
-        path.mkdir(parents=True,exist_ok=True)
-for name,expected in FILES.items():
-    dest=MODEL/name
-    if digest(dest)!=expected:
-        if not download:
+def python_for_setup(uv,python):
+    if python.exists() or python.is_symlink():
+        try:
+            subprocess.run([python,"-ISB","-c","import sys; sys.exit(sys.version_info[:2] != (3,12))"],
+                           check=True,timeout=10)
+        except (OSError,subprocess.SubprocessError):
+            sys.exit("The local speech runtime needs a working Python 3.12. Check "+str(python))
+        return None
+    if sys.version_info[:2]==(3,12):
+        return sys.executable
+    # Discover installed interpreters, including uv-managed ones outside PATH.
+    found=subprocess.run([uv,"python","find","--offline","3.12"],capture_output=True,text=True)
+    if found.returncode or not found.stdout.strip():
+        sys.exit("Install Python 3.12 before downloading Parakeet, then run --download again.")
+    return found.stdout.strip()
+
+def ready(launcher):
+    try:
+        return subprocess.check_output([launcher],input=b"",timeout=30)==b"PAR3"
+    except (OSError,subprocess.SubprocessError):
+        return False
+
+
+def check_templates(folder):
+    for name in TEMPLATES:
+        actual=digest(folder/name)
+        if not actual or actual!=digest(SOURCES/name):
+            return name
+    return None
+
+
+def validate_marker():
+    if PENDING.is_symlink() or (PENDING.exists() and not PENDING.is_file()):
+        sys.exit("Unexpected speech setup marker")
+
+
+def check():
+    validate_marker()
+    if PENDING.exists():
+        sys.exit("Local speech setup did not finish. Run --download again.")
+    for name,expected in FILES.items():
+        if digest(MODEL/name)!=expected:
             sys.exit("Missing or incorrect "+name)
+    mismatch=check_templates(SPEECH)
+    if mismatch:
+        sys.exit("Reinstall local speech to update "+mismatch)
+    if not ready(SPEECH/"start"):
+        sys.exit("Could not initialize local speech")
+
+
+def install():
+    uv=shutil.which("uv")
+    if not uv:
+        sys.exit("Install uv before downloading Parakeet, then run --download again.")
+    os.environ.update(UV_CACHE_DIR=str(WORK/"uv"),TMPDIR=str(SPEECH/"tmp"),UV_PYTHON_DOWNLOADS="never")
+    python=SPEECH/"runtime/bin/python"
+    interpreter=python_for_setup(uv,python)
+    missing=[name for name,expected in FILES.items() if digest(MODEL/name)!=expected]
+    # Leave a matching, working install (including pre-marker versions) alone.
+    if not missing and not PENDING.exists() and not check_templates(SPEECH) and ready(SPEECH/"start"):
+        return
+
+    # A retry may already have a marker. Never expose a partial runtime to
+    # Automatic, even if a previous install left an executable behind.
+    if not PENDING.exists():
+        PENDING.open("xb").close()
+    for name in missing:
         temp=WORK/(name+".partial")
         if temp.is_symlink():
             sys.exit("Unexpected temporary link")
         subprocess.run(["/usr/bin/curl","--proto","=https","--fail","--location","--retry","3","-o",temp,BASE+name],check=True)
-        if digest(temp)!=expected:
+        if digest(temp)!=FILES[name]:
             sys.exit("Incorrect SHA-256 for "+name)
-        temp.replace(dest)
-if download:
-    os.environ.update(UV_CACHE_DIR=str(WORK/"uv"),TMPDIR=str(SPEECH/"tmp"),UV_PYTHON_DOWNLOADS="never")
-    python=SPEECH/"runtime/bin/python"
-    if not python.exists():
-        subprocess.run(["uv","venv","--no-project","--python","3.12",SPEECH/"runtime"],check=True)
-    subprocess.run(["uv","pip","install","--python",python,"--only-binary",":all:","--require-hashes","-r",SOURCES/"requirements.txt"],check=True)
-for name in ("recognize.py","start","NOTICE.md"):
-    dest=SPEECH/name
-    if download:
-        temp=WORK/(name+".stage")
-        temp.unlink(missing_ok=True)
-        shutil.copy2(SOURCES/name,temp)
-        temp.replace(dest)
-    if not digest(dest) or digest(dest)!=digest(SOURCES/name):
-        sys.exit("Reinstall local speech to update "+name)
-if subprocess.check_output([SPEECH/"start"],input=b"",timeout=30)!=b"PAR3":
-    sys.exit("Could not initialize local speech")
-print("Verified Parakeet TDT v3 int8 and offline runtime.")
+        temp.replace(MODEL/name)
+    if interpreter:
+        subprocess.run([uv,"venv","--no-project","--python",interpreter,SPEECH/"runtime"],check=True)
+    subprocess.run([uv,"pip","install","--python",python,"--only-binary",":all:","--require-hashes","-r",SOURCES/"requirements.txt"],check=True)
+
+    # The launcher resolves its interpreter and models relative to its own
+    # directory. Probe the candidate scripts against the final data and venv.
+    with tempfile.TemporaryDirectory(prefix=".setup-",dir=SPEECH) as temporary:
+        stage=Path(temporary)
+        for name in TEMPLATES:
+            shutil.copy2(SOURCES/name,stage/name)
+        mismatch=check_templates(stage)
+        if mismatch:
+            sys.exit("Incorrect local speech template: "+mismatch)
+        (stage/"start").chmod(0o700)
+        for name in ("runtime","parakeet","tmp"):
+            (stage/name).symlink_to(SPEECH/name,target_is_directory=True)
+        if not ready(stage/"start"):
+            sys.exit("Could not initialize local speech. Run --download again.")
+        for name in TEMPLATES:
+            (stage/name).replace(SPEECH/name)
+    PENDING.unlink()
+
+
+@contextmanager
+def writer_lock(path,fd=None):
+    # The GUI passes a duplicate of its open file description. Re-taking
+    # the same flock is harmless and rejects a competing independent open.
+    if fd is None:
+        fd=os.open(path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+    else:
+        try:
+            if fd<3:
+                sys.exit("Invalid speech setup lock.")
+            os.set_inheritable(fd,False)
+        except (OSError,OverflowError):
+            sys.exit("Invalid speech setup lock.")
+    try:
+        info=os.fstat(fd)
+        try:
+            expected=path.lstat()
+        except FileNotFoundError:
+            sys.exit("Invalid speech setup lock.")
+        if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info,expected):
+            sys.exit("Invalid speech setup lock.")
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Local speech setup is already running.")
+        yield
+    finally:
+        # LOCK_UN would also release the GUI's lock before its offline probe.
+        os.close(fd)
+
+
+def main():
+    args=argparse.ArgumentParser(description=__doc__)
+    action=args.add_mutually_exclusive_group(required=True)
+    action.add_argument("--download",action="store_true")
+    action.add_argument("--check",action="store_true")
+    args.add_argument("--install-lock-fd",type=int,help=argparse.SUPPRESS)
+    options=args.parse_args()
+    if not options.download and options.install_lock_fd is not None:
+        args.error("--install-lock-fd requires --download")
+    for path in (MODEL,WORK,SPEECH/"tmp",SPEECH/"runtime"):
+        if path.resolve()!=path:
+            sys.exit("Expected regular Cloudy speech directories")
+    if options.download:
+        if options.install_lock_fd is None:
+            WORK.mkdir(parents=True,exist_ok=True)
+        with writer_lock(WORK/"cloudy-install.lock",options.install_lock_fd), writer_lock(WORK/"setup.lock"):
+            validate_marker()
+            for path in (MODEL,SPEECH/"tmp",SPEECH/"runtime"):
+                path.mkdir(parents=True,exist_ok=True)
+            install()
+    else:
+        # Swift already owns both locks while checking. A standalone check
+        # also works with an older install that has no setup directory.
+        check()
+    print("Verified Parakeet TDT v3 int8 and offline runtime.")
+
+
+if __name__=="__main__":
+    main()

@@ -19,7 +19,7 @@ import AssistantCore
     }
 
     static func showsActivity(_ session: ComposerSession, preferences: SettingsStore) -> Bool {
-        session.busy || session.autoAsk || session.pausedRequest != nil ||
+        session.busy || session.autoAsk || session.followUpMic != nil || session.pausedRequest != nil ||
             session.reviewPill != nil || session.isCompact(preferences)
     }
 
@@ -295,16 +295,22 @@ private struct ComposerSurface: View {
     }
 
     private var activityCaption: String? {
+        if let mic=session.followUpMic {
+            return CloudActivity.liveCaption(mic.liveText, speaking:mic.speaking) ??
+                (mic.preparingVoice ? "Starting mic" : mic.mode == .transcribing ? "Finishing…" : mic.controlHint ??
+                 mic.lastVoiceFallback?.caption(for:preferences.profile) ?? "Listening")
+        }
         guard session.reviewPill == nil, session.pausedRequest == nil else { return nil }
         if session.autoAsk, !session.switchingInput,
            let words = CloudActivity.liveCaption(session.liveText, speaking: session.speaking) { return words }
         if let hint = session.controlHint, !hint.isEmpty { return hint }
         if session.autoAsk && session.listeningStatus == "No mic signal" {return "No mic signal"}
-        return session.notice == "Press Escape again to stop" ? "Esc again to stop" : nil
+        if session.notice == "Press Escape again to stop" {return "Esc again to stop"}
+        return session.lastVoiceFallback?.caption(for:preferences.profile)
     }
 
     func escape() {
-        if session.pausedRequest != nil || session.reviewPill != nil { session.cancelOne(preferences) }
+        if session.pausedRequest != nil || session.reviewPill != nil { session.cancelFromEscape(preferences) }
         else { session.escape() }
     }
 
@@ -356,6 +362,12 @@ private struct ComposerSurface: View {
             session.hint(text)
         }
         .onChange(of: preferences.enabled("compactTask")) { _,_ in session.relayout() }
+        .onChange(of: preferences.enabled("addressVoice")) { _,required in
+            if !required {
+                session.clearNamePrompt()
+                session.followUpMic?.clearNamePrompt()
+            }
+        }
         .onChange(of: preferences.value("offset")) { _,_ in session.relayout() }
         .onChange(of: session.draft) { _, _ in session.showOptions(false) }
         .onChange(of: active) { _, showing in
@@ -443,6 +455,7 @@ private struct ComposerSurface: View {
                     .accessibilityIdentifier("composer.menu")
                     .accessibilityValue(session.optionsOpen ? "Expanded" : "Collapsed")
                 icon("Voice input",symbol:"mic.fill") { session.voice(preferences) }
+                    .onHover {over in if over {session.prepareVoiceInput(preferences)}}
                     .disabled(session.preparingVoice).accessibilityIdentifier("mic")
                 }.frame(width:82,alignment:.trailing)
                     .animation(reduced ? nil : .smooth(duration:0.15),value:session.draft.isEmpty)
@@ -563,7 +576,7 @@ private struct PanelActivity: View {
     @AppStorage(MicrophoneRoute.preference) private var selectedInput = ""
 
     private var complete: Bool {
-        !session.busy && !session.autoAsk && session.pausedRequest == nil && session.reviewPill == nil
+        !session.busy && !session.autoAsk && session.followUpMic == nil && session.pausedRequest == nil && session.reviewPill == nil
     }
 
     private var prompt: ActivityPrompt? {
@@ -588,15 +601,21 @@ private struct PanelActivity: View {
         else { session.stop() }
     }
 
+    private var finishTurn:(()->Void)? {
+        guard session.followUpMic==nil,session.reviewPill==nil,let id=session.finishOption else {return nil}
+        return {session.finishRequest(id)}
+    }
+
     var body: some View {
-        let listening = session.mode == .recording || (session.autoAsk && !session.busy)
+        let input=session.followUpMic ?? session
+        let listening = input.mode == .recording || (input.autoAsk && !input.busy)
         CloudActivity(title: complete || session.connectionIssue != nil ? session.activityTitle : "",
                       recording: listening, complete: complete,
-                      level: (listening || session.autoAsk) ? session.meter : 0,
+                      level: (listening || input.autoAsk) ? input.meter : 0,
                       motion: preferences.enabled("motionFX"), expand: open, stop: stop,
-                      handsFree: session.autoAsk, issue: session.connectionIssue != nil,
+                      handsFree: input.autoAsk, issue: session.connectionIssue != nil,
                       sharing: session.agentActive, caption: caption, prompt: prompt, enteringFromBar:true,
-                      stage:session.agentActive ? session.activityStage : nil)
+                      stage:session.agentActive ? session.activityStage : nil,finishTurn:finishTurn)
             .frame(maxWidth: 420)
             .popover(isPresented: $detailsOpen, attachmentAnchor: .point(.bottom), arrowEdge: .bottom) {
                 ActivityDetails(session: session, preferences: preferences)
@@ -627,12 +646,8 @@ private struct ActivityDetails: View {
             if session.autoAsk || clip {
                 MicrophoneStatus(session: session, motion: preferences.enabled("motionFX"))
                 if session.autoAsk {
-                    Label(session.voiceFocusTitle,systemImage:"person.wave.2")
+                    Text("Anyone nearby can give Cloudy a command while the mic is on.")
                         .font(.callout).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("voiceFocus.mode")
-                    if session.voiceSharing.live(for: preferences.profile) {
-                        GuestVoiceControl(session: session, profile: preferences.profile, live: true)
-                    }
                     Toggle("Require “Cloudy”",isOn:Binding(
                         get:{preferences.enabled("addressVoice")},
                         set:{value in preferences.set("addressVoice",value ? "1" : "0")}
@@ -644,7 +659,7 @@ private struct ActivityDetails: View {
                 Label("Screen context · "+session.selectedAgent, systemImage: "rectangle.inset.filled.and.person.filled")
                     .font(.callout.weight(.semibold))
             } else if session.autoAsk {
-                Text("Mac dictation · \(session.hub?.destination ?? "OpenAI"). Desktop tasks share the display. Window tasks share only that window.")
+                Text("\(session.recognitionTitle) · \(session.hub?.destination ?? "OpenAI"). Desktop tasks share the display. Window tasks share only that window.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if clip {
@@ -723,7 +738,7 @@ private struct ActivityDetails: View {
                     }
                     Spacer()
                     Button("Stop listening") { dismiss(); session.stop() }
-                        .accessibilityHint("End voice and stop all requests")
+                        .accessibilityHint("Stop the foreground task and clear queued requests. Background tasks can continue.")
                 }
             }
         }

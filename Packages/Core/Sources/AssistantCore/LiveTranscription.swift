@@ -2,6 +2,7 @@ import Foundation
 
 /// One manually committed microphone turn. The producer awaits each append in order.
 public actor LiveTranscription {
+    public static let modelID = "gpt-live-transcribe"
     private let connect: @Sendable () async throws -> any TranscriptionSocket
     private let timeout: Duration
     private let allowed: @MainActor @Sendable () -> Bool
@@ -102,6 +103,12 @@ public actor LiveTranscription {
     }
 
     public func finish() async throws -> String {
+        try await finish(timeout: timeout)
+    }
+
+    // The in-memory transport can exercise a missing final independently
+    // of the setup and append deadline.
+    func finish(timeout: Duration) async throws -> String {
         guard !closed, !sending else { throw CancellationError() }
         sending = true
         defer { stop() }
@@ -132,7 +139,7 @@ public actor LiveTranscription {
     private static let update = #"""
     {"type":"session.update","session":{"type":"transcription","audio":{"input":{
         "format":{"type":"audio/pcm","rate":24000},
-        "transcription":{"model":"gpt-live-transcribe"},
+        "transcription":{"model":"\#(modelID)"},
         "turn_detection":null
     }}}}
     """#

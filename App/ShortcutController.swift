@@ -63,12 +63,16 @@ final class ShortcutController {
     var reveal: ((UInt64) -> Void)?
 
     // The host shows the panel on talk start. Only a tap calls reveal.
-    @ObservationIgnored var onTalkStart:(()->Void)?
-    @ObservationIgnored var onTalkEnd:(()->Void)?
+    @ObservationIgnored var onTalkStart:(()->UUID?)?
+    @ObservationIgnored var onTalkEnd:((UUID)->Void)?
+    @ObservationIgnored var onTalkCancel:((UUID)->Void)?
+    @ObservationIgnored var onEscapePending:(()->Void)?
     @ObservationIgnored var onEmergencyStop:(()->Void)?
     @ObservationIgnored private var openerDown:UInt64?
     @ObservationIgnored private var holdTask:Task<Void,Never>?
-    @ObservationIgnored private var talking=false
+    @ObservationIgnored private var qualified=false
+    @ObservationIgnored private var captureID:UUID?
+    @ObservationIgnored let helperRelease=OpenerReleaseWatch()
     @ObservationIgnored private var escapes=EscapeSequence()
     @ObservationIgnored private var localEscape:Any?
     @ObservationIgnored private var globalEscape:Any?
@@ -91,36 +95,60 @@ final class ShortcutController {
             }
         case .up:
             guard let down=openerDown,sent>=down else {return}
-            if resetOpener() {
+            let tap = !qualified
+            if let capture=resetOpener() {
                 lastAction="Talk released"
-                onTalkEnd?()
-            } else {
+                onTalkEnd?(capture)
+            } else if tap {
                 perform(.reveal,sent:down)
             }
         }
     }
 
     func qualifyHold(_ down:UInt64) {
-        guard openerDown == down,!talking,let start=onTalkStart,onTalkEnd != nil else {return}
-        talking=true
+        guard openerDown == down,!qualified,let start=onTalkStart,onTalkEnd != nil else {return}
+        qualified=true
+        guard let capture=start() else {return} // Declined holds are not taps.
+        guard openerDown == down else {onTalkCancel?(capture);return}
+        captureID=capture
         received+=1
         lastAction="Talk started"
-        start()
     }
 
-    @discardableResult private func resetOpener() -> Bool {
+    @discardableResult private func resetOpener() -> UUID? {
+        helperRelease.stop()
         holdTask?.cancel()
         holdTask=nil
         openerDown=nil
-        let wasTalking=talking
-        talking=false
-        return wasTalking
+        qualified=false
+        defer {captureID=nil}
+        return captureID
     }
 
-    private func cancelOpener() {
+    func cancelOpener() {
         // A lost registration cannot provide a trustworthy release. Cancel,
         // never submit a partial recording or turn it into a tap.
-        if resetOpener() {perform(.stop)}
+        if let capture=resetOpener() {
+            lastAction="Talk cancelled"
+            onTalkCancel?(capture)
+        }
+    }
+
+    // The helper bank already filters repeats. A newer delivered down proves
+    // that the previous up was missed in transit, even if our timer ran late.
+    func helperOpener(_ edge:OpenerEdge,sent:UInt64) {
+        guard let chord=plan.open else {return}
+        if edge == .down,let previous=openerDown {
+            guard sent>previous else {return}
+            cancelOpener()
+        }
+        opener(edge,sent:sent)
+        if edge == .down,openerDown==sent {
+            helperRelease.start(chord) { [weak self] in
+                guard let self,openerDown==sent else {return}
+                cancelOpener()
+            }
+        }
     }
 
     func installEmergencyStop() {
@@ -203,7 +231,10 @@ final class ShortcutController {
         // A user can still be holding Control while cancelling a voice hold.
         if key.modified && openerDown == nil {escapes.reset();return false}
         if key.repeated {return true}
-        guard escapes.accept(down:key.down,at:key.time) else {return false}
+        guard escapes.accept(down:key.down,at:key.time) else {
+            if key.down {onEscapePending?()}
+            return false
+        }
         emergencyStop()
         return true
     }
@@ -216,7 +247,8 @@ final class ShortcutController {
             lastAction="Stop all requested"
             onEmergencyStop()
         } else {
-            perform(.stop)
+            lastAction = "Stop requested"
+            NotificationCenter.default.post(name: .init("desktop.task.stop"), object: nil)
         }
     }
 
@@ -233,11 +265,13 @@ final class ShortcutController {
            let stored = try? JSONDecoder().decode(ShortcutPlan.self, from: blob), stored.valid {
             plan = stored
         } else { plan = ShortcutPlan() }
+        if InstallLocations.preview { plan.retain=false }
         foregroundKeys.onPress = { [weak self] intent in
             guard let self else {return}
             if intent == .reveal {self.opener(.down,sent:DispatchTime.now().uptimeNanoseconds)}
             else {self.perform(intent)}
         }
+        foregroundKeys.onOpenerLost = { [weak self] in self?.cancelOpener() }
         foregroundKeys.onRelease = { [weak self] intent in
             if intent == .reveal {self?.opener(.up,sent:DispatchTime.now().uptimeNanoseconds)}
         }
@@ -284,7 +318,7 @@ final class ShortcutController {
     }
 
     var available: Bool {
-        SMAppService.agent(plistName: HelperChannel.plistName).status == .enabled
+        !InstallLocations.preview && SMAppService.agent(plistName: HelperChannel.plistName).status == .enabled
     }
 
     func sync(retry: Bool = false) async {
@@ -334,7 +368,7 @@ final class ShortcutController {
         switch event {
         case .action(let intent): perform(intent,sent:sent)
         case .opener(let edge):
-            if plan.open != nil {opener(edge,sent:sent)}
+            helperOpener(edge,sent:sent)
         }
     }
 
@@ -345,10 +379,7 @@ final class ShortcutController {
             lastAction = "Assistant opened"
             reveal?(sent)
         case .stop:
-            resetOpener()
-            escapes.reset()
-            lastAction = "Stop requested"
-            NotificationCenter.default.post(name: .init("desktop.task.stop"), object: nil)
+            emergencyStop()
         }
     }
 
@@ -540,7 +571,9 @@ struct ShortcutRow: View {
     let id: String
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if id == "retainShortcut" {
+            if id == "retainShortcut" && InstallLocations.preview {
+                Text("Keep Cloudy open to use the shortcut in this preview.").font(.caption).foregroundStyle(.secondary)
+            } else if id == "retainShortcut" {
                 Toggle("Keep open shortcut after quitting",
                        isOn: Binding(get: { controller.plan.retain }, set: { controller.keep($0) }))
                     .toggleStyle(.switch).controlSize(.small)

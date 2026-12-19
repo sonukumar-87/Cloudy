@@ -1,6 +1,67 @@
 import AssistantCore
 import SwiftUI
 
+/// Picker identity is the saved preference. Only resolution decides which
+/// decoder actually runs. The automatic case must remain selectable.
+struct LocalVoiceSelection {
+    let choice:LocalSpeechEngine
+    let decoder:LocalSpeechEngine
+    init(_ raw:String,locale:Locale,installed:Bool) {
+        choice=LocalSpeechEngine(rawValue:raw) ?? .automatic
+        decoder=LocalSpeechEngine.resolved(raw,locale:locale,installed:installed)
+    }
+    var showsLanguage:Bool {choice != .parakeet}
+
+    static func setupCommand(bundle: URL) -> String {
+        let script = bundle.appendingPathComponent("Contents/Resources/setup-local-speech")
+        let path = script.path.replacingOccurrences(of: "'", with: "'\\''", options: .literal)
+        return "python3 -IB '\(path)' --download"
+    }
+}
+
+/// Describes only effective opt-ins. A saved key does not imply API access.
+struct SpeechKeyUse:Equatable {
+    let input:String?
+    let replies:Bool
+    let modelIDs:[String]
+    init?(live:Bool,clip:Bool,replies:Bool,
+          clipID:String = ModelDefaults.current.transcription,
+          replyModel:RealtimeReplyModel = .mini) {
+        guard live || clip || replies else {return nil}
+        input=live ? "GPT Live" : clip ? "Recorded clip" : nil
+        self.replies=replies
+        modelIDs = [live ? LiveTranscription.modelID : clip ? clipID : nil,
+                    replies ? replyModel.rawValue : nil].compactMap { $0 }
+    }
+    func status(_ state:KeyState?)->String {
+        let issue:String
+        switch state {
+        case nil:return "Checking key status…"
+        case .present:return "Saved in Keychain"
+        case .empty:issue="No OpenAI API key saved."
+        case .locked:issue="Keychain is locked."
+        case .unavailable:issue="Key status unavailable."
+        }
+        var parts=[issue]
+        if let input {
+            parts.append(input+(state == .empty ? " needs a key to start." : " may be unavailable."))
+        }
+        if replies {
+            parts.append(state == .empty ? "Replies use System voice." : "Replies may use System voice.")
+        }
+        return parts.joined(separator:" ")
+    }
+}
+
+enum ReplyActivation: Equatable {
+    case off, system, confirmPaid
+
+    @MainActor static func choice(enabling: Bool, store: SettingsStore, session: ComposerSession) -> Self {
+        if !enabling { return .off }
+        return session.usesReplyAPI(store) ? .confirmPaid : .system
+    }
+}
+
 @MainActor struct SetupVoiceView: View {
     let session:ComposerSession
     let store:SettingsStore

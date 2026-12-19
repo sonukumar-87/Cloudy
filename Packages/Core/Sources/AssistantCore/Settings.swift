@@ -113,6 +113,8 @@ public enum SettingsRegistry {
             .init("workMode","How Cloudy helps",.choice(["Foreground","Background","Guide","Private"]),"Foreground"),
             .init("speechInput","Speech recognition",.choice(["On this Mac","OpenAI","GPT Live"]),"On this Mac"),
             .init("speechReply","Spoken reply voice",.choice(["On this Mac","OpenAI","Realtime API"]),"On this Mac"),
+            .init("replyModel","Realtime reply model",.choice(RealtimeReplyModel.allCases.map(\.rawValue)),RealtimeReplyModel.mini.rawValue),
+            .init("replyVoice","Realtime voice",.choice(RealtimeVoice.allCases.map(\.rawValue)),RealtimeVoice.marin.rawValue),
             .init("focus", "Focus on open", .choice(["Automatic", "Keep active app", "Focus assistant"]), "Automatic"),
             .init("hidden", "Keep working when hidden", .toggle, "0"),
             .init("voiceStart", "Start in voice mode", .toggle, "0"),
@@ -226,4 +228,15 @@ public enum SettingsRegistry {
     ]
 
     public static let rows = Dictionary(uniqueKeysWithValues: sections.flatMap(\.rows).map { ($0.id, $0) })
+}
+
+/// A voice preference never enables audio or changes a microphone route.
+/// These identifiers are the only model names used to construct a socket URL.
+public enum RealtimeReplyModel: String, CaseIterable, Sendable {
+    case mini = "gpt-realtime-2.1-mini"
+    case standard = "gpt-realtime-2.1"
+}
+
+public enum RealtimeVoice: String, CaseIterable, Sendable {
+    case marin, cedar, alloy, ash, ballad, coral, echo, sage, shimmer, verse
 }
