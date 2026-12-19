@@ -203,24 +203,28 @@ class _Editor:
         created = self._process(pid)
         edit = self._document(hwnd, tid, pid)
         length = self._end(edit, extra)
+        # Picker scans and post-write verification can also outlive the
+        # original window. Recheck before reading or publishing its caption.
+        self._eligible(hwnd, edit, pid, tid, created)
         title = self._caption(hwnd)
         self._inactive(hwnd)
         return _Pin(hwnd, edit, pid, tid, created, hash(title), length), title
 
-    def _eligible(self, pin):
+    def _eligible(self, hwnd, edit, pid, tid, created):
         self.api.session()
-        _check(self._notepad(pin.window) == (pin.thread, pin.pid) and self._process(pin.pid) == pin.created)
-        self._public(pin.window)
-        _check(self._document(pin.window, pin.thread, pin.pid) == pin.edit)
+        _check(self._notepad(hwnd) == (tid, pid) and self._process(pid) == created)
+        self._public(hwnd)
+        _check(self._document(hwnd, tid, pid) == edit)
 
     def _preflight(self, pin, units):
         before, title = self.inspect(pin.window, units)
         _check(before == pin)
-        self._eligible(pin)
+        identity = pin.window, pin.edit, pin.pid, pin.thread, pin.created
+        self._eligible(*identity)
         _check(self._end(pin.edit, units) == pin.length)
         # The window may have changed while waiting for the EDIT replies.
         # Recheck the live window and control without another EDIT round trip.
-        self._eligible(pin)
+        self._eligible(*identity)
         _check(self._caption(pin.window) == title)
         self._inactive(pin.window)
         # A picker refresh or Stop may have revoked this worker's token while

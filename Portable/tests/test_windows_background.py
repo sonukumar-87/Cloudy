@@ -274,6 +274,47 @@ class Background(unittest.TestCase):
         self.assertEqual(bg.targets(), [])
         self.editor.title.assert_not_called()
 
+    def test_picker_rechecks_display_protection_after_edit_replies_before_title(self):
+        token = self.pick()
+        self.editor.title.reset_mock()
+
+        def protect(*args):
+            result = self.send(*args)
+            if args[1] == bg._EM_GETSEL:
+                self.editor.affinity.side_effect = lambda hwnd, out: setattr(out._obj, "value", 17) or 1
+            return result
+
+        self.editor.send.side_effect = protect
+        self.assertEqual(bg.targets(), [])
+        self.editor.title.assert_not_called()
+        with self.assertRaises(ValueError):
+            bg.process_key(token)
+
+    def test_lost_target_during_final_verification_is_unverified_and_never_replayed(self):
+        for obj, name, changed in (
+            (self.api, "visible", lambda hwnd: hwnd != self.window),
+            (self.editor, "_process", lambda pid: 56),
+            (self.api, "child", lambda *args: None),
+        ):
+            with self.subTest(check=name), patch.object(obj, name, wraps=getattr(obj, name)) as query:
+                token = self.pick()
+                self.writes.clear()
+
+                def lose_target(*args):
+                    result = self.send(*args)
+                    if args[1] == bg._EM_GETSEL and self.writes:
+                        self.editor.title.reset_mock()
+                        query.side_effect = changed
+                    return result
+
+                with patch.object(self.editor, "send", side_effect=lose_target):
+                    with self.assertRaisesRegex(RuntimeError, "^background-unverified$"):
+                        bg.append(token, "once")
+                self.editor.title.assert_not_called()
+                with self.assertRaises(ValueError):
+                    bg.process_key(token)
+                self.assertEqual(self.writes, ["once"])
+
     def test_foreground_change_during_final_selection_check_aborts(self):
         token = self.pick()
         selections = 0

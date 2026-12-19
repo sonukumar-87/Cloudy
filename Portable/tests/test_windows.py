@@ -672,6 +672,38 @@ class Windows(unittest.TestCase):
             self.d.shortcut("save", "notes")
         self.a.inject.assert_not_called()
 
+    def test_capture_during_response_check_blocks_pointer_motion_and_wheel(self):
+        for action, args in ((self.d.click, (10, 10)), (self.d.scroll, (1,))):
+            with self.subTest(action=action.__name__):
+                self.a.capture = None
+                self.a.move.reset_mock()
+                self.a.inject.reset_mock()
+                self.a.system_command.side_effect = lambda *args: setattr(self.a, "capture", 77) or 1
+                with self.assertRaisesRegex(RuntimeError, "foreground busy"):
+                    action(*args, expected="notes")
+                self.a.move.assert_not_called()
+                self.a.inject.assert_not_called()
+
+    def test_capture_during_second_response_check_blocks_click_after_motion(self):
+        def capture_after_motion(*args):
+            if self.a.move.called:
+                self.a.capture = 77
+            return 1
+
+        self.a.system_command.side_effect = capture_after_motion
+        with self.assertRaisesRegex(RuntimeError, "foreground busy"):
+            self.d.click(10, 10, expected="notes")
+        self.a.move.assert_called_once_with(10, 10)
+        self.a.inject.assert_not_called()
+
+    def test_pointer_can_use_stable_window_without_keyboard_focus(self):
+        self.a.focus = None
+        self.d.click(10, 10, expected="notes")
+        self.d.scroll(1, expected="notes")
+        self.assertEqual(self.a.inject.call_count, 2)
+        with self.assertRaisesRegex(RuntimeError, "no keyboard focus"):
+            self.d.shortcut("save", "notes")
+
     def test_typing_cancel_before_first_input_and_during_guard(self):
         self.assertIs(w.Desktop.supports_typing_cancel, True)
         stop = threading.Event()

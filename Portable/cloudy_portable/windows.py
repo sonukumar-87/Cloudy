@@ -799,9 +799,12 @@ class _Win32:
         # and never synthesize a key-up for an already held shortcut key.
         _require(not any(self.pressed(k) & 0x8000 for k in _BLOCKING_KEYS + keys),
                  "key or mouse button held")
-        if point is None:
-            _require(target.focus and self._focus(target.window, target.owner) == target.focus,
-                     "keyboard focus changed")
+        # A control can capture the pointer while WM_NULL is outstanding.
+        # A hit test still reports the window under the pointer in that case.
+        # Pointer operations allow a stable absence of keyboard focus.
+        _require((point is not None or target.focus)
+                 and self._focus(target.window, target.owner) == target.focus,
+                 "keyboard focus changed")
         _require(self.foreground() == target.window, "foreground changed")
         if point is not None:
             return rect
