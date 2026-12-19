@@ -1615,6 +1615,9 @@ class _Preview:
             self.setup.cancel()
         if self.current:
             self.current.cancel.set()
+            if self.launch_only and self.current.images:
+                from .wayland import wait_for_picker
+                wait_for_picker(self.current.cancel)
         self.pending.clear()
         for timer in (self._start_timer, self._restore_timer, self._poll_timer):
             self._cancel_timer(timer)

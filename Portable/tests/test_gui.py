@@ -2047,6 +2047,20 @@ class Preview(unittest.TestCase):
         self.assertIn("1 planner call", status)
         self.assertEqual(text, "Example")
 
+    def test_wayland_shutdown_cancels_and_waits_for_picker_before_destroy(self):
+        ui = self.preview(Mock(launch_only=Mock(return_value=True)))
+        job = ui.current = gui._Job("Explain this", False, "ollama", "fixture", True, True)
+
+        def wait(stop):
+            self.assertTrue(stop.is_set())
+            ui.root.destroy.assert_not_called()
+
+        with patch("cloudy_portable.wayland.wait_for_picker", side_effect=wait) as drain:
+            ui._close()
+            ui._close()
+            drain.assert_called_once_with(job.cancel)
+        ui.root.destroy.assert_called_once_with()
+
     def test_wayland_names_recipient_before_chooser_and_ignores_late_status(self):
         ui = self.preview(Mock(launch_only=Mock(return_value=True)))
         ui._select_mode(True)

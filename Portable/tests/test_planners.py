@@ -72,7 +72,7 @@ class ConfigurationTests(OfflineCase):
             allowed.add(key)
         self.assertEqual(advertised, allowed)
 
-    def test_prepare_checks_only_the_selected_key_and_never_contacts_a_provider(self):
+    def test_hosted_prepare_checks_only_the_selected_key_and_never_contacts_a_provider(self):
         for provider, variable in (("openai", "OPENAI_API_KEY"), ("openrouter", "OPENROUTER_API_KEY")):
             self.env.update(OPENAI_API_KEY="ai-fixture", OPENROUTER_API_KEY="router-fixture")
             client = planners.planner_for(provider, "model")
@@ -86,7 +86,6 @@ class ConfigurationTests(OfflineCase):
                     client.prepare(self.cancel)
                 self.assertIn(variable, str(error.exception))
                 self.assertNotIn("private", str(error.exception))
-        planners.planner_for("ollama", "local").prepare(self.cancel)
         self.http.assert_not_called()
         self.https.assert_not_called()
         self.which.assert_not_called()
@@ -101,6 +100,24 @@ class ConfigurationTests(OfflineCase):
         self.which.assert_not_called()
         self.process.assert_not_called()
         self.http.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_ollama_preparation_cannot_authorize_a_different_model_or_task(self):
+        for change in ("model", "task", "close"):
+            with self.subTest(change=change):
+                planner = planners.planner_for("ollama", "local")
+                tags = connection({"models": [{"name": "local"}]})
+                removed = connection({"models": []})
+                self.http.side_effect = [tags, removed]
+                planner.prepare(self.cancel)
+                if change == "model":
+                    planner.model = "other"
+                elif change == "close":
+                    planner.close()
+                cancel = threading.Event() if change == "task" else self.cancel
+                with self.assertRaisesRegex(planners.PlannerReplyError, "Find models"):
+                    planner.next(GOAL, "", (), FRAME, cancel)
+                removed.request.assert_called_once_with("GET", "/api/tags", None, {"Content-Type": "application/json"})
         self.https.assert_not_called()
 
     def test_codex_missing_and_launch_failure_are_distinct_and_safe(self):
@@ -353,6 +370,51 @@ class InterruptTests(unittest.TestCase):
 
 
 class EngineProviderTests(OfflineCase):
+    def test_wayland_rejects_missing_or_remote_ollama_before_window_picker(self):
+        desktop = Mock()
+        desktop.launch_only.return_value = True
+        planner = planners.planner_for("ollama", "fixture")
+        task = Engine(desktop, visual=True, guide=True, planner=planner)
+        for models in ([], [{"name": "fixture", "remote_host": "remote"}],
+                       [{"name": "fixture", "remote_model": "other"}]):
+            with self.subTest(models=models), \
+                    patch("cloudy_portable.engine.portal_frame", return_value=FRAME) as portal:
+                tags = connection({"models": models})
+                self.http.reset_mock()
+                self.http.side_effect = [tags]
+                result = task.run(GOAL, self.cancel)
+                portal.assert_not_called()
+                self.assertEqual((result.outcome, result.calls, result.captures, result.actions),
+                                 ("failed", 0, 0, 0))
+                self.assertIn("Find models", result.text)
+                self.http.assert_called_once_with("127.0.0.1", 11434, timeout=2)
+                tags.request.assert_called_once_with("GET", "/api/tags", None, {"Content-Type": "application/json"})
+        self.https.assert_not_called()
+
+    def test_wayland_checks_ollama_once_before_capture_and_again_on_a_new_run(self):
+        desktop = Mock()
+        desktop.launch_only.return_value = True
+        tags = connection({"models": [{"name": "fixture"}]})
+        chat = connection({"done": True, "message": {"content": REPLY}})
+        removed = connection({"models": []})
+        self.http.side_effect = [tags, chat, removed]
+        task = Engine(desktop, visual=True, guide=True, planner=planners.planner_for("ollama", "fixture"))
+
+        def capture(cancel):
+            tags.close.assert_called_once()
+            chat.request.assert_not_called()
+            return FRAME
+
+        with patch("cloudy_portable.engine.portal_frame", side_effect=capture) as portal:
+            first = task.run(GOAL, self.cancel)
+            self.assertEqual((first.outcome, first.calls, first.captures), ("answer", 1, 1))
+            self.assertEqual(chat.request.call_args.args[:2], ("POST", "/api/chat"))
+            second = task.run(GOAL, self.cancel)
+            self.assertEqual((second.outcome, second.calls, second.captures), ("failed", 0, 0))
+            portal.assert_called_once()
+        self.assertEqual(self.http.call_count, 3)
+        self.https.assert_not_called()
+
     def test_engine_budget_stops_expired_discovery_and_preserves_manual_stop(self):
         from cloudy_portable import engine
         clock = self.replace(planners, "time")
@@ -378,7 +440,7 @@ class EngineProviderTests(OfflineCase):
                 planner = planners.planner_for("ollama", "fixture")
                 result = Engine(desktop, planner=planner, seconds=1).run(GOAL, stop)
                 self.assertEqual(result.outcome, "stopped" if manual else "timeout")
-                self.assertEqual((result.calls, result.captures, result.actions), (1, 0, 0))
+                self.assertEqual((result.calls, result.captures, result.actions), (0, 0, 0))
                 self.http.assert_called_once_with("127.0.0.1", 11434, timeout=1)
                 tags.request.assert_called_once_with("GET", "/api/tags", None, {"Content-Type": "application/json"})
 
