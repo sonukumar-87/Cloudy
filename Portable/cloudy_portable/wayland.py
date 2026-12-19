@@ -64,7 +64,34 @@ def _wayland():
     return sys.platform == "linux" and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
 
 
-def capture_window() -> bytes:
+def _one_window(command, cancel):
+    """Reap our own portal helper promptly when Stop is pressed, even inside the picker."""
+    if cancel.is_set():
+        raise RuntimeError("portal-cancelled-or-denied")
+    until = min(time.monotonic() + 90, cancel.deadline)
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, shell=False)
+    try:
+        while True:
+            if cancel.is_set():
+                raise RuntimeError("portal-cancelled-or-denied")
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("portal-timeout")
+            try:
+                data, _ = process.communicate(timeout=min(.1, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+            if cancel.is_set():
+                raise RuntimeError("portal-cancelled-or-denied")
+            return subprocess.CompletedProcess(command, process.returncode, data)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+
+
+def capture_window(cancel=None) -> bytes:
     """Call only on a user's explicit Guide request. Returns one PNG or raises RuntimeError."""
     if not _wayland():
         raise RuntimeError("wayland-required")
@@ -74,8 +101,11 @@ def capture_window() -> bytes:
     # state. A timeout also ends the bus client's lifetime and its portal grant.
     command = [sys.executable, "-ISB", os.path.abspath(__file__), "--one-window"]
     try:
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=90, check=False, shell=False)
+        if cancel is not None:
+            result = _one_window(command, cancel)
+        else:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=90, check=False, shell=False)
     except subprocess.TimeoutExpired:
         raise RuntimeError("portal-timeout") from None
     except OSError:

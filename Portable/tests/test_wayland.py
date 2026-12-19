@@ -68,6 +68,36 @@ class PublicTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "portal-frame-unavailable"):
                 wl.capture_window()
 
+    def test_stop_reaps_the_chooser_and_drops_late_pixels(self):
+        token = Mock(deadline=wl.time.monotonic() + 10)
+        with patch.object(subprocess, "Popen") as spawn:
+            task = spawn.return_value
+            token.is_set.return_value = True
+            with self.assertRaisesRegex(RuntimeError, "cancelled-or-denied"):
+                wl.capture_window(token)
+            spawn.assert_not_called()
+            token.is_set.side_effect = [False, False, True]
+            task.poll.return_value = None
+            task.communicate.side_effect = [subprocess.TimeoutExpired("window", .1), (_PNG, None)]
+            with self.assertRaisesRegex(RuntimeError, "cancelled-or-denied"):
+                wl.capture_window(token)
+            spawn.assert_called_once()
+            task.kill.assert_called_once()
+            self.assertEqual(task.communicate.call_count, 2)
+            self.run.assert_not_called()
+
+    def test_portal_short_poll_keeps_one_request_until_completion(self):
+        token = Mock(deadline=wl.time.monotonic() + 10)
+        token.is_set.return_value = False
+        with patch.object(subprocess, "Popen") as spawn:
+            task = spawn.return_value
+            task.communicate.side_effect = [subprocess.TimeoutExpired("window", .1), (_PNG, None)]
+            task.returncode = task.poll.return_value = 0
+            self.assertEqual(wl.capture_window(token), _PNG)
+            spawn.assert_called_once()
+            task.kill.assert_not_called()
+            self.run.assert_not_called()
+
     def test_errors_are_sanitized_and_never_retried(self):
         for code, reason in ((20, "portal-dependencies-unavailable"), (22, "portal-cancelled-or-denied"),
                              (23, "single-window-required"), (-1, "portal-capture-failed")):

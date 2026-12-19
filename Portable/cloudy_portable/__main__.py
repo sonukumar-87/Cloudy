@@ -54,8 +54,8 @@ def main(argv=None):
         try:
             from .gui import run
             run(adapter)
-        except ImportError:
-            print("Install Python with Tk support for the Cloudy window.", file=sys.stderr)
+        except (ImportError, RuntimeError):
+            print("Cloudy needs a graphical desktop and Python with Tk support.", file=sys.stderr)
             return 2
         return 0
     planner = None

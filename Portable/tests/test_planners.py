@@ -26,7 +26,7 @@ HISTORY = tuple(f"Step {n}" for n in range(16))
 
 
 def connection(payload, *, status=200):
-    conn = Mock(spec_set=["request", "getresponse", "close"])
+    conn = Mock(spec_set=["connect", "timeout", "sock", "request", "getresponse", "close"])
     response = conn.getresponse.return_value
     response.status = status
     response.read.return_value = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
@@ -240,7 +240,148 @@ class TransportTests(OfflineCase):
                 conn.close.assert_called_once()
 
 
+class InterruptTests(unittest.TestCase):
+    """Use real scoped watchers, but no sockets, processes or HTTP clients."""
+
+    def setUp(self):
+        self.watchers = []
+        thread = threading.Thread
+
+        def track(*args, **kwargs):
+            watcher = thread(*args, **kwargs)
+            self.watchers.append(watcher)
+            return watcher
+
+        change = patch.object(threading, "Thread", side_effect=track)
+        change.start()
+        self.addCleanup(change.stop)
+
+    def tearDown(self):
+        self.assertTrue(self.watchers)
+        for watcher in self.watchers:
+            self.assertFalse(watcher.is_alive())
+
+    def test_stop_interrupts_headers_body_and_rejection_without_reposting(self):
+        for stage in ("headers", "body", "rejection"):
+            with self.subTest(stage=stage):
+                stop = threading.Event()
+                conn = connection({}, status=500 if stage == "rejection" else 200)
+                sock = conn.sock
+                interrupted = threading.Event()
+                sock.shutdown.side_effect = lambda _: interrupted.set()
+
+                def block(*args):
+                    # http.client may detach the socket before a body read.
+                    if stage != "headers":
+                        conn.sock = None
+                    stop.set()
+                    self.assertTrue(interrupted.wait(2), "Stop did not interrupt the read")
+                    raise http.client.IncompleteRead(b"private")
+
+                response = conn.getresponse.return_value
+                if stage == "headers":
+                    conn.getresponse.side_effect = block
+                else:
+                    response.read.side_effect = block
+                with self.assertRaisesRegex(RuntimeError, "^Stopped$"):
+                    planners._json(conn, "POST", "/api/chat", {}, cancel=stop)
+                sock.shutdown.assert_called_once_with(planners.socket.SHUT_RDWR)
+                conn.request.assert_called_once()
+                conn.close.assert_called_once()
+                if stage != "headers":
+                    response.close.assert_called_once()
+
+    def test_absolute_deadline_interrupts_a_stalled_read_without_manual_stop(self):
+        stop = threading.Event()
+        stop.deadline = 101
+        conn = connection({})
+        interrupted = threading.Event()
+        conn.sock.shutdown.side_effect = lambda _: interrupted.set()
+        with patch.object(planners, "time") as clock:
+            clock.monotonic.return_value = 100
+
+            def block(n):
+                clock.monotonic.return_value = 101
+                self.assertTrue(interrupted.wait(2))
+                return b'{"late":true}'
+
+            conn.getresponse.return_value.read.side_effect = block
+            with self.assertRaisesRegex(planners.PlannerReplyError, "timed out"):
+                planners._json(conn, "POST", "/api/chat", {}, cancel=stop)
+        self.assertFalse(stop.is_set())
+        conn.request.assert_called_once()
+        conn.close.assert_called_once()
+
+    def test_success_and_transport_failure_join_without_shutdown_or_retry(self):
+        for fail in (False, True):
+            conn = connection({})
+            if fail:
+                conn.getresponse.side_effect = TimeoutError()
+                with self.assertRaises(TimeoutError):
+                    planners._json(conn, "GET", "/test", cancel=threading.Event())
+            else:
+                self.assertEqual(planners._json(conn, "GET", "/test", cancel=threading.Event()), {})
+            conn.request.assert_called_once()
+            conn.close.assert_called_once()
+            conn.sock.shutdown.assert_not_called()
+
+    def test_stop_breaks_stalled_cli_write_and_retires_the_exchange(self):
+        bridge = planners.CodexBridge.__new__(planners.CodexBridge)
+        bridge.closed, bridge.failed = threading.Event(), threading.Event()
+        bridge.proc, bridge.folder, bridge.reader = Mock(), Mock(), None
+        bridge.folder.name = "/fixture/empty"
+        bridge.proc.poll.return_value = None
+        bridge.count, bridge._prepared = 0, True
+        stopped, aborted = threading.Event(), threading.Event()
+        bridge.proc.kill.side_effect = aborted.set
+
+        def block(row):
+            stopped.set()
+            self.assertTrue(aborted.wait(2))
+            raise BrokenPipeError("private")
+
+        bridge.proc.stdin.write.side_effect = block
+        planner = planners.planner_for("codex")
+        planner._codex = bridge
+        with patch.object(planners, "CodexBridge", side_effect=AssertionError("replayed turn")), \
+                self.assertRaisesRegex(RuntimeError, "^Stopped$"):
+            planner.next(GOAL, "", (), FRAME, stopped)
+        bridge.proc.stdin.write.assert_called_once()
+        bridge.proc.kill.assert_called_once()
+        self.assertTrue(bridge.closed.is_set())
+        self.assertIsNone(planner._codex)
+
+
 class EngineProviderTests(OfflineCase):
+    def test_engine_budget_stops_expired_discovery_and_preserves_manual_stop(self):
+        from cloudy_portable import engine
+        clock = self.replace(planners, "time")
+        self.replace(engine, "time", new=clock)
+        desktop = Mock()
+        desktop.launch_only.return_value = False
+        desktop.active.return_value = "editor"
+        desktop.identity.return_value = ("editor", 12, 13)
+        for manual in (False, True):
+            with self.subTest(manual=manual):
+                clock.monotonic.return_value = 10
+                stop = threading.Event()
+
+                def expire():
+                    clock.monotonic.return_value = 11
+                    if manual:
+                        stop.set()
+
+                tags = connection({"models": [{"name": "fixture"}]})
+                tags.close.side_effect = expire
+                self.http.reset_mock()
+                self.http.side_effect = [tags]
+                planner = planners.planner_for("ollama", "fixture")
+                result = Engine(desktop, planner=planner, seconds=1).run(GOAL, stop)
+                self.assertEqual(result.outcome, "stopped" if manual else "timeout")
+                self.assertEqual((result.calls, result.captures, result.actions), (1, 0, 0))
+                self.http.assert_called_once_with("127.0.0.1", 11434, timeout=1)
+                tags.request.assert_called_once_with("GET", "/api/tags", None, {"Content-Type": "application/json"})
+
     def test_empty_reply_stops_after_one_frame_without_a_second_step(self):
         desktop = Mock()
         desktop.active.return_value = "chrome"
@@ -528,6 +669,101 @@ class ProviderTests(OfflineCase):
         tags.close.assert_called_once()
         self.https.assert_not_called()
 
+    def test_local_chat_extends_only_with_budget_and_spends_discovery_time(self):
+        clock = self.replace(planners, "time")
+        for seconds, expected in ((180, 179), (600, 300), (1.5, .5)):
+            with self.subTest(seconds=seconds):
+                clock.monotonic.return_value = 10
+                self.cancel.deadline = 10 + seconds
+                tags = connection({"models": [{"name": "local"}]})
+                chat = connection({"message": {"content": REPLY}, "done": True})
+                tags.close.side_effect = lambda: setattr(clock.monotonic, "return_value", 11)
+                self.http.reset_mock()
+                self.http.side_effect = [tags, chat]
+                result = planners.planner_for("ollama", "local").next(GOAL, "", (), FRAME, self.cancel)
+                self.assertEqual(result, REPLY)
+                self.assertEqual([c.kwargs["timeout"] for c in self.http.call_args_list],
+                                 [min(2, seconds), expected])
+                self.assertEqual(chat.timeout, min(2, expected))
+                chat.sock.settimeout.assert_called_once_with(expected)
+
+    def test_deadline_after_discovery_prevents_chat_and_after_rejection_prevents_retry(self):
+        clock = self.replace(planners, "time")
+        self.cancel.deadline = 2
+        for stage in ("before", "discovery", "rejection"):
+            with self.subTest(stage=stage):
+                clock.monotonic.return_value = 2 if stage == "before" else 1
+                tags = connection({"models": [{"name": "local"}]})
+                chat = connection({"error": "XML syntax error"}, status=500)
+                last = tags if stage == "discovery" else chat
+                last.close.side_effect = lambda: setattr(clock.monotonic, "return_value", 2)
+                self.http.reset_mock()
+                self.http.side_effect = [tags, chat]
+                planner = planners.planner_for("ollama", "local")
+                with self.assertRaisesRegex(planners.PlannerReplyError, "timed out"):
+                    planner.next(GOAL, "", (), FRAME, self.cancel)
+                self.assertEqual(self.http.call_count, {"before": 0, "discovery": 1, "rejection": 2}[stage])
+                self.assertEqual(planner.retry_count, 0)
+
+    def test_hosted_replies_and_corrections_cannot_outlive_budget(self):
+        clock = self.replace(planners, "time")
+        self.env["OPENROUTER_API_KEY"] = "fixture"
+        self.cancel.deadline = 10
+        for provider in ("openai", "openrouter"):
+            with self.subTest(provider=provider):
+                clock.monotonic.return_value = 9.75
+                response = connection({"error": {"message": "Reasoning is mandatory"}}, status=400)
+                response.getresponse.return_value.close.side_effect = lambda: setattr(clock.monotonic, "return_value", 10)
+                self.https.reset_mock()
+                self.https.side_effect = [response]
+                planner = planners.planner_for(provider, "fixture")
+                with self.assertRaisesRegex(planners.PlannerReplyError, "timed out"):
+                    planner.next(GOAL, "", (), None, self.cancel)
+                self.assertEqual(self.https.call_args.kwargs["timeout"], .25)
+                self.https.assert_called_once()
+                self.assertEqual(planner.retry_count, 0)
+
+    def test_stop_during_connection_wins_over_deadline_and_prevents_post(self):
+        clock = self.replace(planners, "time")
+        clock.monotonic.return_value = 1
+        self.cancel.deadline = 2
+
+        def stop():
+            clock.monotonic.return_value = 2
+            self.cancel.set()
+
+        conn = self.https.return_value = connection({})
+        conn.connect.side_effect = stop
+        with self.assertRaisesRegex(RuntimeError, "^Stopped$"):
+            planners.planner_for("openai", "fixture").next(GOAL, "", (), FRAME, self.cancel)
+        conn.request.assert_not_called()
+        conn.close.assert_called_once()
+
+    def test_local_chat_absolute_cap_discards_a_late_valid_reply(self):
+        clock = self.replace(planners, "time")
+        clock.monotonic.return_value = 10
+        self.cancel.deadline = 610
+        tags = connection({"models": [{"name": "local"}]})
+        chat = connection({"message": {"content": REPLY}, "done": True})
+        chat.getresponse.return_value.close.side_effect = lambda: setattr(clock.monotonic, "return_value", 311)
+        self.http.side_effect = [tags, chat]
+        with self.assertRaisesRegex(planners.PlannerReplyError, "Ollama timed out"):
+            planners.planner_for("ollama", "local").next(GOAL, "", (), FRAME, self.cancel)
+        chat.request.assert_called_once()
+        chat.close.assert_called_once()
+        self.assertFalse(self.cancel.is_set())
+
+    def test_local_timeout_has_specific_guidance_and_no_retry(self):
+        tags = connection({"models": [{"name": "local"}]})
+        chat = connection({})
+        chat.getresponse.side_effect = TimeoutError("private")
+        self.http.side_effect = [tags, chat]
+        with self.assertRaisesRegex(planners.PlannerReplyError, "Ollama timed out") as error:
+            planners.planner_for("ollama", "local").next(GOAL, "", (), FRAME, self.cancel)
+        self.assertNotIn("private", str(error.exception))
+        chat.request.assert_called_once()
+        self.assertEqual(self.http.call_count, 2)
+
     def test_missing_model_never_starts_a_pull_or_sends_the_goal(self):
         tags = connection({"models": [{"name": "other:7b"}]})
         self.http.return_value = tags
@@ -757,9 +993,10 @@ class CodexBridgeTests(OfflineCase):
         self.proc = self.process.return_value
 
     def feed(self, *messages):
-        # Run the reader synchronously over finite input, including EOF.
-        self.proc.stdout.readline.side_effect = [json.dumps(m).encode() + b"\n" for m in messages] + [b""]
-        self.bridge._reader()
+        # These exchanges model a live CLI. EOF is terminal and is covered
+        # separately by the reader and replacement tests.
+        for message in messages:
+            self.bridge.events.put_nowait(message)
 
     def sent(self):
         return [json.loads(c.args[0]) for c in self.proc.stdin.write.call_args_list]
@@ -843,6 +1080,62 @@ class CodexBridgeTests(OfflineCase):
         self.assertEqual(old.stdin.write.call_count, 3)
         self.assertEqual([f["method"] for f in self.sent()],
                          ["initialize", "initialized", "account/read", "thread/start", "turn/start"])
+
+    def test_dead_reader_with_live_process_is_replaced_before_new_input(self):
+        client = planners.planner_for("codex")
+        old = client._codex = self.bridge
+        self.thread.side_effect = lambda **kwargs: Mock()  # distinct watchers and replacement reader
+        self.feed(*start_events()[:2])
+        client.prepare(self.cancel)
+        old.proc.poll.return_value = None
+        old.proc.stdout.readline.side_effect = [b'{"method":"notice"}\n', b""]
+        old._reader()
+        self.assertTrue(old.failed.is_set())
+        self.assertEqual(old.events.get_nowait(), {"method": "notice"})
+        self.proc = self.process.return_value = Mock()
+        self.bridge = planners.CodexBridge()
+        self.feed(*start_events(), item(), completed())
+        factory = self.replace(planners, "CodexBridge", return_value=self.bridge)
+        self.assertEqual(client.next(GOAL, "", (), FRAME, self.cancel), REPLY)
+        factory.assert_called_once()
+        old.proc.terminate.assert_called_once()
+        old.reader.join.assert_called_once()
+        self.assertEqual(old.proc.stdin.write.call_count, 3)
+        self.assertEqual([f["method"] for f in self.sent()],
+                         ["initialize", "initialized", "account/read", "thread/start", "turn/start"])
+
+    def test_reader_failure_mid_exchange_never_replays_the_turn(self):
+        client = planners.planner_for("codex")
+        client._codex = self.bridge
+        self.feed(*start_events())
+
+        def lose_reader():
+            if self.sent()[-1]["method"] == "turn/start":
+                self.bridge.failed.set()
+
+        self.proc.stdin.flush.side_effect = lose_reader
+        factory = self.replace(planners, "CodexBridge", side_effect=AssertionError("replayed turn"))
+        with self.assertRaisesRegex(planners.PlannerReplyError, "closed"):
+            client.next(GOAL, "", (), FRAME, self.cancel)
+        self.assertEqual([f["method"] for f in self.sent()].count("turn/start"), 1)
+        factory.assert_not_called()
+        self.assertIsNone(client._codex)
+        self.proc.terminate.assert_called_once()
+
+    def test_cli_preparation_and_turn_use_remaining_task_time(self):
+        clock = self.replace(planners, "time")
+        clock.monotonic.return_value = 10
+        self.cancel.deadline = 12
+        self.feed(*start_events(), item(), completed())
+        self.bridge.prepare(self.cancel)
+        self.assertEqual(self.bridge.deadline, 12)
+        clock.monotonic.return_value = 11.75
+        self.assertEqual(self.bridge.propose("", GOAL, None, self.cancel), REPLY)
+        self.assertEqual(self.bridge.deadline, 12)
+        clock.monotonic.return_value = 12
+        with self.assertRaisesRegex(planners.PlannerReplyError, "timed out"):
+            self.bridge.propose("", GOAL, None, self.cancel)
+        self.assertEqual([f["method"] for f in self.sent()].count("turn/start"), 1)
 
     def test_stop_as_final_event_arrives_retires_bridge_without_returning_a_reply(self):
         client = planners.planner_for("codex")

@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 # GIO desktop IDs, in preference order. No command line or document arguments.
 _APPS = {
     "browser": (),  # default HTTPS handler
-    "chrome": ("google-chrome", "com.google.Chrome", "chromium", "chromium-browser", "org.chromium.Chromium"),
+    "chrome": ("google-chrome", "com.google.Chrome"),
     "edge": ("microsoft-edge", "com.microsoft.Edge"),
     "firefox": ("firefox", "org.mozilla.firefox", "firefox_firefox", "firefox-esr"),
     "notes": ("org.gnome.Notes", "org.gnome.Gnote", "org.xfce.notes"),
@@ -38,6 +38,9 @@ _CLASSES = {
 }
 _CLASSES.update({
     b"google-chrome-stable": "chrome", b"microsoft-edge-stable": "edge",
+    # Generic browser commands work in Chromium. A named Chrome command
+    # must never open or close a tab in a different browser.
+    b"chromium": "browser", b"chromium-browser": "browser", b"org.chromium.chromium": "browser",
     b"brave-browser": "browser", b"vivaldi-stable": "browser", b"epiphany": "browser",
     b"org.gnome.epiphany": "browser", b"bijiben": "notes", b"gnote": "notes",
     b"gnome-calculator": "calculator", b"kcalc": "calculator", b"nautilus": "files",
@@ -143,14 +146,11 @@ class _Launcher:
         self.start = _bind(gio, "g_app_info_launch", _I, _P, _P, _P, _P)
         self.unref = _bind(gio, "g_object_unref", None, _P)
 
-    def _entry(self, app, *, exact=False):
+    def _entry(self, app):
         if app == "browser":
             entry = self.default(b"https")
         else:
-            # Preserve launch()'s Chromium alternatives, but an explicit
-            # Chrome link must never silently open a different browser.
-            ids = ("google-chrome", "com.google.Chrome") if exact and app == "chrome" else _APPS[app]
-            for name in ids:
+            for name in _APPS[app]:
                 entry = self.lookup((name + ".desktop").encode("ascii"))
                 if entry:
                     break
@@ -161,7 +161,7 @@ class _Launcher:
     def open_web(self, url, browser):
         supports = _bind(self.gio, "g_app_info_supports_uris", _I, _P)
         launch = _bind(self.gio, "g_app_info_launch_uris", _I, _P, ct.POINTER(_Uri), _P, _P)
-        entry = self._entry(browser, exact=True)
+        entry = self._entry(browser)
         try:
             if not supports(entry):
                 raise _Unavailable("browser-uri-unsupported")

@@ -40,6 +40,11 @@
 
 ### Windows and Linux source preview
 
+* Keep a chain of commands on the original window. If focus moves to another window of the same app, stop before sending the next shortcut. Accept confirmed new windows and intentional app launches.
+* Make Stop interrupt blocked planner reads, avoid retries after the task deadline and release the Wayland share helper on cancellation. A timeout now has its own status.
+* Recover from a local speech decoder that misses its deadline. Discard late callbacks and learn a quieter room between requests. A stuck native inference call can still require an app restart.
+* Keep Chrome and Chromium targets distinct on Linux. Use F6 or Shift+F6 to move through available controls and see whether a draft can run before submitting it.
+
 * On Windows, give focus back to the last app before dispatch. Wait for the actual minimize event, handle Stop while the panel is moving and restore only Cloudy’s own window.
 * Run window and speech checks, real desktop commands and tray handoff separately in CI. Each required phase must run and pass.
 

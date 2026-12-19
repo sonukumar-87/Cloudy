@@ -7,19 +7,22 @@ import json
 import os
 import queue
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 
 from .commands import APPS, KEYS, LAYOUTS, SHAPES
 
 _OPENROUTER = "openrouter.ai"
 _CATALOG_LIMIT = 16 * 1024 * 1024
+_LOCAL_CHAT_SECONDS = 300
+_TASK_TIMEOUT = "The task timed out. Try a shorter request."
 
 PROMPT = (
     'You plan one Cloudy desktop step. Return exactly one JSON object, never markdown. '
@@ -101,8 +104,57 @@ def _http_error(response, path):
 
 
 def _check_cancel(cancel):
+    """Return the remaining engine budget, or None for an ordinary Event."""
     if cancel is not None and cancel.is_set():
-        raise RuntimeError("Stopped")
+        raise RuntimeError("Stopped") from None
+    deadline = getattr(cancel, "deadline", None)
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise PlannerReplyError(_TASK_TIMEOUT) from None
+    return remaining
+
+
+def _timeout(cancel, seconds, *, local_chat=False):
+    remaining = _check_cancel(cancel)
+    if remaining is None:
+        return seconds
+    return min(remaining, _LOCAL_CHAT_SECONDS if local_chat else seconds)
+
+
+@contextmanager
+def _interruptible(cancel, abort, *, until, failed=None):
+    """The caller owns the request. A scoped watcher can only interrupt it."""
+    _check_cancel(cancel)
+    finished = threading.Event()
+
+    def check():
+        _check_cancel(cancel)
+        if until is not None and time.monotonic() >= until:
+            raise TimeoutError("Planner operation timed out")
+
+    def watch():
+        while not finished.is_set():
+            delay = .05 if until is None else min(.05, until - time.monotonic())
+            if delay <= 0 or cancel.is_set() or (failed is not None and failed.is_set()):
+                with suppress(OSError):
+                    abort()
+                return
+            finished.wait(delay)
+
+    watcher = threading.Thread(target=watch, name="Cloudy planner interrupt", daemon=True)
+    try:
+        watcher.start()
+        check()
+        yield
+    finally:
+        finished.set()
+        if watcher.ident is not None:
+            watcher.join()
+        # A shutdown may look like EOF, a partial response or a socket error.
+        # Preserve Stop and deadline precedence over all three.
+        check()
 
 
 def _json(conn, method, path, body=None, key=None, *, limit=1_048_576, cancel=None):
@@ -111,15 +163,37 @@ def _json(conn, method, path, body=None, key=None, *, limit=1_048_576, cancel=No
         headers["Authorization"] = "Bearer " + key
     try:
         encoded = None if body is None else json.dumps(body).encode()
-        _check_cancel(cancel)
-        conn.request(method, path, encoded, headers)
-        r = conn.getresponse()
-        _check_cancel(cancel)
-        if r.status != 200:
-            raise _http_error(r, path)
-        data = _read_body(r, limit)
-        _check_cancel(cancel)
+        remaining = _check_cancel(cancel)
+        guard = nullcontext()
+        if cancel is not None:
+            # Keep cold inference time separate from loopback connection time.
+            # The absolute cap also covers a response arriving a byte at a time.
+            until = getattr(cancel, "deadline", None)
+            local_chat = remaining is not None and path == "/api/chat"
+            if local_chat:
+                conn.timeout = min(2, remaining)
+                until = min(until, time.monotonic() + _LOCAL_CHAT_SECONDS)
+            # Connect before sending any data so Stop during setup can still
+            # prevent the POST. Keep the actual socket even if getresponse()
+            # detaches it for a Connection: close response.
+            conn.connect()
+            sock = conn.sock
+            if local_chat:
+                sock.settimeout(_timeout(cancel, 30, local_chat=True))
+            guard = _interruptible(cancel, lambda: sock.shutdown(socket.SHUT_RDWR), until=until)
+        with guard:
+            conn.request(method, path, encoded, headers)
+            _check_cancel(cancel)
+            r = conn.getresponse()
+            try:
+                _check_cancel(cancel)
+                if r.status != 200:
+                    raise _http_error(r, path)
+                data = _read_body(r, limit)
+            finally:
+                r.close()
         result = json.loads(data)
+        _check_cancel(cancel)
         if not isinstance(result, dict):
             raise ValueError("Unexpected response")
         return result
@@ -129,9 +203,10 @@ def _json(conn, method, path, body=None, key=None, *, limit=1_048_576, cancel=No
         conn.close()
 
 
-def installed_models():
+def installed_models(cancel=None):
     """Loopback only. Never request a model pull or enumerate remote accounts."""
-    payload = _json(http.client.HTTPConnection("127.0.0.1", 11434, timeout=2), "GET", "/api/tags")
+    payload = _json(http.client.HTTPConnection("127.0.0.1", 11434, timeout=_timeout(cancel, 2)),
+                    "GET", "/api/tags", cancel=cancel)
     if payload.get("error") is not None or not isinstance(payload.get("models"), list):
         raise ValueError("Invalid Ollama catalog")
     return [m["name"] for m in payload["models"] if isinstance(m, dict)
@@ -276,11 +351,13 @@ class Planner:
         self._reasoning_model = None
         self.retry_count = 0
 
-    def _bridge(self):
+    def _bridge(self, cancel=None):
         # A warm process can exit between observations. Only replace it
         # before starting an exchange, never after sending the new input.
-        if self._codex is not None and isinstance(self._codex.proc.poll(), int):
+        if self._codex is not None and (self._codex.failed.is_set() is True
+                                        or isinstance(self._codex.proc.poll(), int)):
             self.close()
+        _check_cancel(cancel)
         if self._codex is None:
             self._codex = CodexBridge()
         return self._codex
@@ -293,7 +370,7 @@ class Planner:
             if self.provider in _KEY_NAMES:
                 _provider_key(self.provider)
             elif self.provider == "codex":
-                self._bridge().prepare(cancel)
+                self._bridge(cancel).prepare(cancel)
             return
         except _ConfigurationError as exc:
             message = str(exc)
@@ -302,8 +379,7 @@ class Planner:
             message = _CODEX_UNAVAILABLE
         with suppress(Exception):
             self.close()
-        if cancel.is_set():
-            raise RuntimeError("Stopped")
+        _check_cancel(cancel)
         raise PlannerSetupError(message)
 
     def close(self):
@@ -321,7 +397,7 @@ class Planner:
                 "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": content}]}
 
         def request():
-            return _json(http.client.HTTPSConnection(_OPENROUTER, timeout=30),
+            return _json(http.client.HTTPSConnection(_OPENROUTER, timeout=_timeout(cancel, 30)),
                          "POST", "/api/v1/chat/completions", body, key, cancel=cancel)
 
         if self._reasoning_model != self.model:
@@ -347,13 +423,14 @@ class Planner:
                 "options": {"temperature": 0, "num_predict": 384}}
         for attempt in range(2):
             _check_cancel(cancel)
-            if self.model not in installed_models():
+            if self.model not in installed_models(cancel):
                 raise PlannerReplyError("Choose an installed local Ollama model with Find models.")
             _check_cancel(cancel)
             if attempt:
                 self.retry_count += 1
             try:
-                answer = _json(http.client.HTTPConnection("127.0.0.1", 11434, timeout=30),
+                timeout = _timeout(cancel, 30, local_chat=True)
+                answer = _json(http.client.HTTPConnection("127.0.0.1", 11434, timeout=timeout),
                                "POST", "/api/chat", body, cancel=cancel)
                 if _ollama_parse_error(answer):
                     raise _RetryableRejection(_OLLAMA_PARSE)
@@ -374,7 +451,7 @@ class Planner:
         data = base64.b64encode(image).decode() if image else None
         if self.provider == "codex":
             try:
-                return self._bridge().propose(self.model, question, data, cancel)
+                return self._bridge(cancel).propose(self.model, question, data, cancel)
             except Exception:
                 # A cancelled or failed exchange may still have queued output.
                 # Start fresh on the next request, never replay this one.
@@ -394,12 +471,18 @@ class Planner:
                 body = {"model": self.model, "instructions": PROMPT, "store": False,
                         "input": [{"role": "user", "content": content}],
                         "text": {"format": {"type": "json_object"}}}
-                answer = _json(http.client.HTTPSConnection("api.openai.com", timeout=30),
+                answer = _json(http.client.HTTPSConnection("api.openai.com", timeout=_timeout(cancel, 30)),
                                "POST", "/v1/responses", body, key, cancel=cancel)
                 return _openai_text(answer)
         except (KeyError, AttributeError, TypeError, ValueError):
             raise PlannerReplyError("The planner returned an unreadable reply. Check the selected model.") from None
+        except TimeoutError:
+            _check_cancel(cancel)
+            if self.provider == "ollama":
+                raise PlannerReplyError("Ollama timed out. Try a smaller model or turn off images.") from None
+            raise PlannerReplyError("The planner timed out. Check your connection and try again.") from None
         except OSError:
+            _check_cancel(cancel)
             if self.provider == "ollama":
                 raise PlannerReplyError("Check that Ollama is running locally or try a smaller model.") from None
             raise PlannerReplyError("Couldn’t reach the planner. Check your connection and try again.") from None
@@ -438,8 +521,11 @@ class CodexBridge:
         except Exception:
             self.folder.cleanup()
             raise
+        self.reader = None
         try:
-            threading.Thread(target=self._reader, daemon=True).start()
+            reader = threading.Thread(target=self._reader, daemon=True)
+            reader.start()
+            self.reader = reader
         except Exception:
             self.close()
             raise
@@ -464,14 +550,26 @@ class CodexBridge:
             self.count += 1
             frame["id"] = self.count
         row = (json.dumps(frame) + "\n").encode()
-        _check_cancel(self.cancel)
-        self.proc.stdin.write(row)
-        self.proc.stdin.flush()
+        if self.failed.is_set() or self.closed.is_set():
+            raise PlannerReplyError("Codex closed before the reply finished. Check the CLI and try again.")
+        # A large image can fill a pipe if the CLI stops reading. Interrupt
+        # only our own child and never hand an unfinished turn to a new one.
+        try:
+            with _interruptible(self.cancel, self.proc.kill, until=self.deadline, failed=self.failed):
+                self.proc.stdin.write(row)
+                self.proc.stdin.flush()
+        except TimeoutError:
+            raise PlannerReplyError("Codex timed out. Check the CLI and try again.") from None
+        except OSError:
+            raise PlannerReplyError("Codex closed before the reply finished. Check the CLI and try again.") from None
 
     def _event(self):
-        while time.monotonic() < self.deadline and not self.cancel.is_set():
+        while not self.cancel.is_set():
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                break
             try:
-                e = self.events.get(timeout=.05)
+                e = self.events.get(timeout=min(.05, left))
             except queue.Empty:
                 if self.failed.is_set():
                     break
@@ -518,7 +616,7 @@ class CodexBridge:
     def prepare(self, cancel):
         if not self._prepared:
             self.cancel = cancel
-            self.deadline = time.monotonic() + 8
+            self.deadline = time.monotonic() + _timeout(cancel, 8)
             self._check_account()
             if cancel.is_set():
                 raise RuntimeError("Stopped")
@@ -526,7 +624,7 @@ class CodexBridge:
 
     def propose(self, model, question, data, cancel):
         self.cancel = cancel
-        self.deadline = time.monotonic() + 55
+        self.deadline = time.monotonic() + _timeout(cancel, 55)
         try:
             # Consume the preflight once. Every later step still checks the account.
             if not self._prepared:
@@ -600,4 +698,6 @@ class CodexBridge:
             for pipe in (self.proc.stdin, self.proc.stdout):
                 with suppress(OSError):
                     pipe.close()
+            if self.reader is not None:
+                self.reader.join()
             self.folder.cleanup()

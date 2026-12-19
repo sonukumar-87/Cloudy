@@ -1,5 +1,6 @@
 """Offline command, dispatch and capture tests. All desktop effects are mocks."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
@@ -339,7 +340,7 @@ class DispatchTests(unittest.TestCase):
         result = self.dispatch(text)
         self.check_result(result, "ask", calls=1)
         self.assertEqual(result.text, "Which chart?")
-        self.planner.next.assert_called_once_with(text, "chrome", (), None, self.stop)
+        self.planner.next.assert_called_once_with(text, "chrome", (), None, engine.RequestBudget(self.stop, 180))
         self.assertEqual(self.effects(), [])
 
     def test_no_planner_stop_invalid_and_native_guide_do_no_desktop_work(self):
@@ -410,6 +411,135 @@ class DispatchTests(unittest.TestCase):
         self.check_result(self.dispatch("new tab then next tab"), "changed", actions=1)
         self.assertEqual(self.effects(), [call.shortcut("new_tab", expected="chrome")])
 
+    def test_alt_tab_to_same_app_after_move_blocks_follow_up(self):
+        for app, command, replacement in (
+                ("notes", "save", (21, 12)), ("chrome", "close tab", (21, 12)),
+                ("notes", "undo", (11, 22)), ("chrome", "scroll down", (21, 12))):
+            with self.subTest(app=app, command=command):
+                self.desktop.reset_mock()
+                self.desktop.active.return_value = app
+                self.desktop.identity.return_value = (11, 12)
+                self.stop.on_wait = lambda: setattr(self.desktop.identity, "return_value", replacement)
+                self.check_result(self.dispatch("move it to the next display then " + command),
+                                  "changed", actions=1)
+                self.assertEqual(self.effects(), [call.arrange("next_display", expected=app)])
+
+    def test_explicit_and_implicit_launch_retarget_then_allow_child_focus(self):
+        def launch(app):
+            self.desktop.active.return_value = app
+            self.desktop.identity.return_value = (23, 24, 35)
+
+        def change_child(*args, **kwargs):
+            self.desktop.identity.return_value = (23, 24, 36)
+
+        self.desktop.launch.side_effect = launch
+        self.desktop.shortcut.side_effect = change_child
+        for clause in ("open Firefox then new tab", "new tab in Firefox"):
+            with self.subTest(clause=clause):
+                self.desktop.reset_mock()
+                self.desktop.active.return_value = "chrome"
+                self.desktop.identity.return_value = (11, 12, 13)
+                result = self.dispatch("center this window then " + clause + " then reload")
+                self.check_result(result, "sent", actions=4 if clause.startswith("open") else 3)
+                self.assertEqual(self.effects(), [call.arrange("center", expected="chrome"),
+                                                  call.launch("firefox"),
+                                                  call.shortcut("new_tab", expected="firefox"),
+                                                  call.shortcut("reload", expected="firefox")])
+
+    def test_launch_pins_before_settling_for_native_and_planned_requests(self):
+        self.stop.on_wait = lambda: setattr(self.desktop.identity, "return_value", (99, 12))
+        for goal in ("open Chrome then new tab", GOAL):
+            with self.subTest(goal=goal):
+                self.desktop.reset_mock()
+                self.desktop.identity.return_value = (11, 12)
+                self.planner.next.side_effect = [reply("launch", "chrome"), DONE]
+                self.check_result(self.dispatch(goal, visual=True), "changed", actions=1,
+                                  calls=int(goal == GOAL), captures=int(goal == GOAL))
+                self.assertEqual(self.effects(), [call.launch("chrome")])
+
+    def test_new_window_confirmation_cannot_be_reused_after_switch_back(self):
+        old, new = (11, 12, 13), (21, 12, 23)
+        for after in (old, (31, 12, 33), (21, 12, 24)):
+            with self.subTest(after=after):
+                self.desktop.reset_mock()
+                self.desktop.identity.return_value = old
+
+                def open_window(*args, **kwargs):
+                    self.desktop.identity.return_value = new
+
+                self.desktop.shortcut.side_effect = open_window
+                # The user returns to A, selects C, or focuses another child of B.
+                self.stop.on_wait = lambda: setattr(self.desktop.identity, "return_value", after)
+                result = self.dispatch("new window then move it to the next screen")
+                self.desktop.shortcut.assert_called_once_with("new_window", expected="chrome")
+                if after[:2] != new[:2]:
+                    self.check_result(result, "changed", actions=1)
+                    self.desktop.arrange.assert_not_called()
+                else:
+                    self.check_result(result, "sent", actions=2)
+                    self.desktop.arrange.assert_called_once_with("next_display", expected="chrome")
+
+    def test_new_window_may_arrive_after_the_shortcut_returns(self):
+        self.stop.on_wait = lambda: setattr(self.desktop.identity, "return_value", (21, 12))
+        self.check_result(self.dispatch("new window then reload"), "sent", actions=2)
+        self.assertEqual(self.effects(), [call.shortcut("new_window", expected="chrome"),
+                                          call.shortcut("reload", expected="chrome")])
+
+    def test_x11_child_can_change_but_another_top_level_cannot(self):
+        self.desktop.identity.side_effect = [("chrome", 42, 3), ("chrome", 42, 4), ("chrome", 43, 5)]
+        self.check_result(self.dispatch("new tab then reload then close tab"), "changed", actions=2)
+        self.assertEqual(self.effects(), [call.shortcut("new_tab", expected="chrome"),
+                                          call.shortcut("reload", expected="chrome")])
+
+    def test_lost_identity_does_not_fall_back_to_app_name(self):
+        for missing in (RuntimeError("private fixture"), None, (), (11,)):
+            with self.subTest(missing=missing):
+                self.desktop.reset_mock()
+                self.desktop.identity.side_effect = [(11, 12), missing]
+                result = self.dispatch("scroll down then reload")
+                self.check_result(result, "changed", actions=1)
+                self.assertNotIn("private fixture", result.text)
+                self.desktop.shortcut.assert_not_called()
+
+    def test_cancel_or_deadline_during_identity_check_prevents_dispatch(self):
+        def interrupted():
+            if timeout:
+                self.stop.now += 1
+            else:
+                self.stop.set()
+            return (99, 12)
+
+        for timeout in (True, False):
+            with self.subTest(timeout=timeout):
+                self.desktop.reset_mock()
+                self.desktop.identity.side_effect = None
+                self.stop.on_wait = lambda: setattr(self.desktop.identity, "side_effect", interrupted)
+                result = self.dispatch("undo then save", seconds=1)
+                self.check_result(result, "timeout" if timeout else "stopped", actions=1)
+                self.desktop.shortcut.assert_called_once_with("undo", expected="chrome")
+
+    def test_concurrent_request_cannot_rebind_suspended_request(self):
+        waiting, resume = threading.Event(), threading.Event()
+
+        def settle():
+            waiting.set()
+            self.assertTrue(resume.wait(3))
+
+        self.stop.on_wait = settle
+        runner = engine.Engine(self.desktop)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            first = worker.submit(runner.run, "move it to the right then close tab", self.stop)
+            try:
+                self.assertTrue(waiting.wait(3))
+                self.desktop.identity.return_value = (21, 12)
+                self.check_result(runner.run("new tab then reload", VirtualStop()), "sent", actions=2)
+            finally:
+                resume.set()
+            self.check_result(first.result(timeout=3), "changed", actions=1)
+        self.assertEqual(self.effects(), [call.arrange("right", expected="chrome"),
+                                          call.shortcut("new_tab", expected="chrome"),
+                                          call.shortcut("reload", expected="chrome")])
+
     def test_local_and_planner_limits_stop_before_the_next_effect(self):
         for args in ({"max_steps": 0}, {"max_steps": 101}, {"seconds": 0}, {"seconds": 601}):
             with self.subTest(args=args), self.assertRaises(ValueError):
@@ -431,9 +561,9 @@ class DispatchTests(unittest.TestCase):
                                           call.shortcut("undo", expected="editor")])
         typed = "Type the requested text in the editor"
         self.assertEqual(self.planner.next.call_args_list, [
-            call(GOAL, "editor", (), None, self.stop),
-            call(GOAL, "editor", (typed,), None, self.stop),
-            call(GOAL, "editor", (typed, "Use undo"), None, self.stop)])
+            call(GOAL, "editor", (), None, engine.RequestBudget(self.stop, 180)),
+            call(GOAL, "editor", (typed,), None, engine.RequestBudget(self.stop, 180)),
+            call(GOAL, "editor", (typed, "Use undo"), None, engine.RequestBudget(self.stop, 180))])
         self.grab.assert_not_called()
         self.desktop.bounds.assert_not_called()
 
@@ -484,8 +614,8 @@ class DispatchTests(unittest.TestCase):
         self.check_result(result, "answer", actions=1, calls=2, captures=2)
         self.desktop.click.assert_called_once_with(-190, 125, expected="chrome")
         self.assertEqual(self.planner.next.call_args_list, [
-            call(GOAL, "chrome", (), b"first", self.stop),
-            call(GOAL, "chrome", ("Click at 25% from the left, 75% from the top",), b"second", self.stop)])
+            call(GOAL, "chrome", (), b"first", engine.RequestBudget(self.stop, 180)),
+            call(GOAL, "chrome", ("Click at 25% from the left, 75% from the top",), b"second", engine.RequestBudget(self.stop, 180))])
 
     def test_empty_capture_never_authorizes_click_even_in_visual_mode(self):
         self.grab.return_value = b""
@@ -628,7 +758,7 @@ class DispatchTests(unittest.TestCase):
         self.grab.side_effect = None
 
         def propose(goal, app, history, image, cancel):
-            self.assertIs(cancel, self.stop)
+            self.assertIs(cancel.event, self.stop)
             cancel.set()
             return CLICK
 
@@ -642,8 +772,45 @@ class DispatchTests(unittest.TestCase):
             return reply("key", "save")
 
         self.planner.next.side_effect = slow
-        self.check_result(self.dispatch(seconds=1), "stopped", calls=1)
+        self.check_result(self.dispatch(seconds=1), "timeout", calls=1)
         self.assertEqual(self.effects(), [])
+
+    def test_setup_and_planning_use_the_same_budget_without_user_cancellation(self):
+        planner = Mock(spec_set=["next", "prepare"])
+        planner.prepare.side_effect = lambda budget: budget.wait(.5)
+
+        def slow(*args):
+            budget = args[-1]
+            self.assertIs(budget, planner.prepare.call_args.args[0])
+            self.assertFalse(budget.is_set())
+            self.assertTrue(budget.wait(30))
+            raise RuntimeError("late")
+
+        planner.next.side_effect = slow
+        self.check_result(self.dispatch(seconds=1, planner=planner), "timeout", calls=1)
+        self.assertEqual(self.stop.now, 1)
+        self.assertFalse(self.stop.is_set())
+        self.assertFalse(self.effects())
+
+    def test_cancelling_before_the_portal_does_not_show_a_picker(self):
+        self.desktop.launch_only.return_value = True
+        self.status.side_effect = lambda _: self.stop.set()
+        with patch.object(engine, "portal_frame") as chooser:
+            self.check_result(self.dispatch(visual=True, guide=True), "stopped")
+            chooser.assert_not_called()
+        self.planner.next.assert_not_called()
+
+    def test_unavailable_portal_explains_what_went_wrong_without_disclosing_errors(self):
+        self.desktop.launch_only.return_value = True
+        for code, hint in (("portal-cancelled-or-denied", "cancelled"), ("single-window-required", "one window"),
+                           ("portal-timeout", "timed out"), ("portal-frame-unavailable", "frame"),
+                           ("portal-stream-unavailable", "PipeWire"), ("private fixture data", "could not read")):
+            with patch.object(engine, "portal_frame", side_effect=RuntimeError(code)):
+                failure = self.dispatch(visual=True, guide=True)
+                self.check_result(failure, "failed")
+                self.assertIn(hint, failure.text)
+                self.assertNotIn("private fixture", failure.text)
+        self.planner.next.assert_not_called()
 
     def test_adapter_error_never_replays_or_exposes_exception_text(self):
         self.desktop.shortcut.side_effect = [None, OSError("private fixture")]

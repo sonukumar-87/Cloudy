@@ -12,6 +12,24 @@ from .planners import PlannerReplyError, PlannerSetupError
 from .commands import APPS, BROWSERS, LAYOUTS, TAB_KEYS, Action, decode_action, local_plan, request_shape
 
 
+@dataclass(frozen=True)
+class RequestBudget:
+    """A single stop signal and deadline across setup, capture, retries and execution."""
+    event: threading.Event
+    deadline: float
+
+    def is_set(self) -> bool:
+        return self.event.is_set() or time.monotonic() >= self.deadline
+
+    def set(self):
+        self.event.set()
+
+    def wait(self, timeout=None) -> bool:
+        left = max(0, self.deadline - time.monotonic())
+        interval = left if timeout is None else min(left, max(0, timeout))
+        return self.event.wait(interval) or time.monotonic() >= self.deadline
+
+
 class Stopped(RuntimeError):
     pass
 
@@ -78,10 +96,23 @@ def capture(surface: Surface) -> bytes:
         frame.close()
 
 
-def portal_frame():
+_PORTAL_HINTS = {
+    "portal-cancelled-or-denied": "Window sharing was cancelled or denied. Nothing was shared.",
+    "single-window-required": "Choose one window in the picker to use Guide.",
+    "portal-timeout": "The window picker timed out. Try Guide again.",
+    "portal-session-closed": "Window sharing ended before Guide received a frame.",
+    "portal-stream-unavailable": "The window stream stopped. Check PipeWire and try again.",
+    "portal-frame-unavailable": "The selected window did not provide a complete frame.",
+    "portal-dependencies-unavailable": "Install the Wayland portal and PipeWire packages in the Linux guide.",
+    "portal-helper-unavailable": "Run Cloudy from its Python source folder to use the window picker.",
+    "portal-unavailable": "This desktop does not offer a compatible window picker.",
+}
+
+
+def portal_frame(cancel):
     from .wayland import capture_window
     from PIL import Image
-    with Image.open(io.BytesIO(capture_window())) as frame:
+    with Image.open(io.BytesIO(capture_window(cancel))) as frame:
         frame.thumbnail((1024, 1024))
         output = io.BytesIO()
         frame.convert("RGB").save(output, "JPEG", quality=82)
@@ -100,17 +131,21 @@ class Engine:
         self.max_steps, self.seconds, self.settle = max_steps, seconds, settle
 
     def run(self, goal: str, stop: threading.Event | None = None) -> Result:
-        cancel = stop or threading.Event()
-        deadline = time.monotonic() + self.seconds
+        cancel = RequestBudget(stop or threading.Event(), time.monotonic() + self.seconds)
         steps = calls = captures = 0
         history = []
         expected = ""
+        pinned_window = None
 
         def result(outcome, text):
+            if outcome == "stopped" and not cancel.event.is_set() and cancel.is_set():
+                outcome = "timeout"
+                text = ("Time limit reached. Check the last change before continuing." if steps else
+                        "Time limit reached before an action finished. Check the app before retrying.")
             return Result(outcome, steps, calls, captures, text)
 
         def check(delay=0.0):
-            if cancel.wait(delay) or time.monotonic() >= deadline:
+            if cancel.wait(delay):
                 raise Stopped("Stopped before the next action.")
 
         def propose(app, image):
@@ -140,7 +175,21 @@ class Engine:
                 return result("guide", "Guide only. No actions were sent.\n" + hint.value)
             return result("guide", hint.value if hint.kind == "ask" else describe(hint))
 
+        def read_window(app):
+            # HWND/PID on Windows, app/XID on X11. Focus may legitimately
+            # move to another child control between completed actions.
+            try:
+                token = self.desktop.identity()
+            except (AttributeError, RuntimeError, OSError, ValueError):
+                check()
+                raise Changed("Couldn’t verify the active window.") from None
+            check()
+            if not isinstance(token, tuple) or len(token) < 2:
+                raise Changed("Couldn’t verify the active window.")
+            return app, token[:2]
+
         def launch(app):
+            nonlocal pinned_window
             check()
             self.desktop.launch(app)
             # A successful process start is only a request. Wait for real
@@ -150,6 +199,9 @@ class Engine:
                 check()
                 current = self.desktop.active()
                 if current == app or (app == "browser" and current in BROWSERS):
+                    if track_window:
+                        # Bind the confirmed launch before the settling wait.
+                        pinned_window = read_window(current)
                     return current
                 check(.06)
             raise Changed("Launch requested. The app didn’t take focus.")
@@ -164,14 +216,14 @@ class Engine:
                 if current and current != app:
                     break
                 if current == app:
-                    token = self.desktop.identity()
-                    if token and old and token[:2] != old[:2]:
-                        return app, token[:2]
+                    window = read_window(app)
+                    if old and window != old:
+                        return window
                 check(.04)
             raise Changed("Couldn’t confirm a new window. Check the active document.")
 
         def perform(action, surface=None):
-            nonlocal expected
+            nonlocal expected, pinned_window
             check()
             if action.kind == "launch":
                 expected = launch(action.value)
@@ -192,6 +244,13 @@ class Engine:
             if (current not in APPS - {"terminal"} or (action.target and current != action.target
                     and not (action.target == "browser" and current in BROWSERS))):
                 raise Changed("Select the target app first.")
+            # A single-target adapter without identity can perform the first
+            # step, but must never authorize a second foreground action.
+            if track_window and (expected or hasattr(self.desktop, "identity")):
+                window = read_window(current)
+                if pinned_window is not None and window != pinned_window:
+                    raise Changed("The active window changed. Switch back and ask again.")
+                pinned_window = window
             expected = current
             check()
             if action.kind == "key":
@@ -216,9 +275,11 @@ class Engine:
 
         try:
             route = request_shape(goal)
+            track_window = route == "planner"
             check()
             if route == "native":
                 actions = local_plan(goal)
+                track_window = len(actions) > 1
                 if actions[0].kind == "stop":
                     return result("stopped", "Stopped.")
                 if self.guide:
@@ -249,13 +310,14 @@ class Engine:
                         return result("limit", "Step limit reached.")
                     follow = steps + 1 < len(actions)
                     opening = follow and action.kind == "key" and action.value == "new_window"
-                    original = self.desktop.identity() if opening else None
                     perform(action)
                     steps += 1
+                    # Observe the handoff immediately. Waiting first could bind
+                    # a third window selected by the user during the delay.
+                    if opening:
+                        pinned_window = new_window_token(expected, pinned_window)
                     if follow:
                         check(self.settle)
-                        if opening:
-                            new_window_token(expected, original)
                 return result("sent", "Local action sent." if steps == 1 else f"{steps} local actions sent.")
             if not self.planner:
                 return result("ask", "Choose a planner for this request. Nothing was shared.")
@@ -279,14 +341,20 @@ class Engine:
                 image = None
                 if self.visual:
                     self.status("Choose one window to share with the planner")
-                    image = portal_frame()
+                    check()
+                    try:
+                        image = portal_frame(cancel)
+                    except (RuntimeError, ValueError, OSError) as problem:
+                        check()
+                        hint = _PORTAL_HINTS.get(str(problem), "Guide could not read the selected window.")
+                        return result("failed", hint)
                     captures += 1
+                check()
                 return guide_result(decode_action(propose("", image), bool(image)))
             previous = None
             prior_scroll = None
             # Remember only a short, in-memory observation history for this run.
             recent = deque(maxlen=4)
-            pinned_window = None
             while steps < self.max_steps:
                 check()
                 self.status("Checking the active window" if self.visual else "Planning with text")
@@ -308,6 +376,7 @@ class Engine:
                 window = (app, token[:2]) if token else None
                 if pinned_window and pinned_window != window:
                     raise Changed("The active window changed. Switch back and ask again.")
+                pinned_window = window
                 image = None
                 if surface:
                     check()
@@ -351,17 +420,15 @@ class Engine:
                 self.status("Working")
                 perform(action, surface)
                 steps += 1
-                retarget = action.kind == "launch" or (action.kind == "key" and expected != app)
-                pinned_window = None if retarget else window
                 if surface:
                     recent.append((action, window, image))
                     if action.kind == "scroll":
                         prior_scroll = image
                 previous = action
                 history.append(describe(action))
-                check(self.settle)
                 if action.kind == "key" and action.value == "new_window":
-                    pinned_window = new_window_token(app, token)
+                    pinned_window = new_window_token(app, window)
+                check(self.settle)
             return result("limit", "Step limit reached.")
         except Stopped:
             return result("stopped", "Task stopped.")

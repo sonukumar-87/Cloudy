@@ -3,7 +3,7 @@ import io
 import json
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -12,6 +12,21 @@ from cloudy_portable import __main__ as app, engine
 
 
 class Entry(unittest.TestCase):
+    def test_missing_tk_reports_setup_instead_of_a_traceback(self):
+        with patch.object(app, "desktop", return_value=Mock()), redirect_stderr(io.StringIO()) as errors, \
+                patch("cloudy_portable.gui.run", side_effect=RuntimeError("local details")):
+            self.assertEqual(app.main([]), 2)
+        self.assertIn("Tk support", errors.getvalue())
+        self.assertNotIn("local details", errors.getvalue())
+
+    def test_expired_planning_deadline_returns_nonzero(self):
+        expired = engine.Result("timeout", 0, 1, 0, "Time limit reached.")
+        with patch.object(app, "desktop", return_value=Mock()), redirect_stdout(io.StringIO()) as out, \
+                patch.object(app, "planner_for") as planner, patch.object(engine.Engine, "run", return_value=expired):
+            self.assertEqual(app.main(["--run", "what is this?", "--provider", "ollama"]), 1)
+        self.assertEqual(json.loads(out.getvalue())["outcome"], "timeout")
+        planner.return_value.close.assert_called_once()
+
     def test_plan_only_never_opens_desktop(self):
         with patch.object(app, 'desktop', side_effect=AssertionError), redirect_stdout(io.StringIO()) as out:
             self.assertEqual(app.main(['--plan', 'Open Chrome then open a new tab']), 0)
@@ -70,7 +85,7 @@ class Entry(unittest.TestCase):
         with patch.object(engine, 'portal_frame', return_value=b'one') as grab:
             result = engine.Engine(desktop, planner=planner, visual=True, guide=True).run('click the box')
         self.assertEqual((result.outcome, result.calls, result.captures, result.actions), ('guide', 1, 1, 0))
-        grab.assert_called_once_with()
+        grab.assert_called_once_with(planner.next.call_args.args[-1])
         desktop.click.assert_not_called()
         desktop.active.assert_not_called()
         self.assertEqual(planner.next.call_args.args[1:4], ('', (), b'one'))

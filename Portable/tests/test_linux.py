@@ -169,6 +169,20 @@ class SessionTests(unittest.TestCase):
             gio.g_app_info_get_default_for_uri_scheme.assert_not_called()
             self.assertEqual(gio.g_object_unref.call_args_list, [call(42), call(42)])
 
+    def test_wayland_chrome_launch_never_substitutes_chromium(self):
+        gio = Mock()
+        gio.g_desktop_app_info_new.side_effect = lambda name: 7 if name == b"chromium.desktop" else None
+        env = {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":99"}
+        with patch.object(sys, "platform", "linux"), patch.dict(os.environ, env, clear=True), \
+                patch.object(linux, "_connect", side_effect=AssertionError("X11 access")), \
+                patch.object(linux, "_library", return_value=gio):
+            with self.assertRaisesRegex(RuntimeError, "app-unavailable"):
+                linux.Desktop().launch("chrome")
+        self.assertEqual(gio.g_desktop_app_info_new.call_args_list,
+                         [call(b"google-chrome.desktop"), call(b"com.google.Chrome.desktop")])
+        gio.g_app_info_get_default_for_uri_scheme.assert_not_called()
+        gio.g_app_info_launch.assert_not_called()
+
     def test_wayland_missing_gio_never_attempts_x11(self):
         env = {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0"}
         with patch.object(sys, "platform", "linux"), patch.dict(os.environ, env, clear=True), \
@@ -469,6 +483,76 @@ class DesktopTests(unittest.TestCase):
         self.desktop.shortcut("previous_tab", "firefox")
         self.desktop.shortcut("zoom_in")
         self.assertEqual([(e[1], e[11]) for e in self.x.events()[::2]], [(23, 5), (21, 5)])
+
+    def test_chromium_keeps_generic_tabs_but_rejects_named_chrome_input(self):
+        self.table.update({"t": (28, 0), "w": (25, 0)})
+        for wm_class in (b"Chromium", b"chromium-browser", b"org.chromium.Chromium"):
+            with self.subTest(wm_class=wm_class):
+                self.x.wm_class = b"google-chrome\0" + wm_class + b"\0"
+                self.x.send.reset_mock()
+                self.assertEqual(self.desktop.active(), "browser")
+                self.assertEqual(self.desktop.identity(), ("browser", self.x.window, self.x.focus))
+                for action in ("new_tab", "close_tab"):
+                    with self.assertRaisesRegex(RuntimeError, "wrong-app"):
+                        self.desktop.shortcut(action, "chrome")
+                self.x.send.assert_not_called()
+                self.desktop.shortcut("new_tab", "browser")
+                self.assertEqual([(e[0], e[1], e[5], e[11]) for e in self.x.events()],
+                                 [(2, 28, self.x.focus, 4), (3, 28, self.x.focus, 4)])
+
+    def test_chrome_tab_commands_cannot_act_on_foreground_chromium(self):
+        with patch.object(sys, "path", [str(_path.parents[1]), *sys.path]):
+            from cloudy_portable.engine import Engine
+        self.table.update({"t": (28, 0), "w": (25, 0)})
+        self.x.wm_class = b"fixture\0Chromium\0"
+        gio = Mock()
+        gio.g_desktop_app_info_new.side_effect = lambda name: 7 if name == b"chromium.desktop" else None
+        runner = Engine(self.desktop, planner=Mock(spec_set=[]))
+        with patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11"}, clear=True), \
+                patch.object(linux, "_library", return_value=gio):
+            for goal in ("Close this tab in Chrome", "Open a new tab in Google Chrome", "Open Chrome"):
+                with self.subTest(goal=goal):
+                    result = runner.run(goal)
+                    self.assertIn(result.outcome, ("changed", "failed"))
+                    self.assertEqual((result.actions, result.captures, result.calls), (0, 0, 0))
+                    self.x.send.assert_not_called()
+                    gio.g_app_info_launch.assert_not_called()
+            gio.g_app_info_get_default_for_uri_scheme.assert_not_called()
+
+            # A successful launch can leave Chromium in front for a while.
+            # Advance focus only at the engine's first wait, without sleeping.
+            def wait(delay):
+                if delay:
+                    gio.g_app_info_launch.assert_called_once_with(11, None, None, None)
+                    self.x.send.assert_not_called()
+                    self.assertEqual(self.x.focus, 0x10005)
+                    self.x.window = self.x.parent = 0x20003
+                    self.x.focus = 0x20005
+                    self.x.wm_class = b"fixture\0Google-chrome\0"
+                return False
+
+            stop = Mock(spec_set=["wait", "is_set"])
+            stop.is_set.return_value = False
+            stop.wait.side_effect = wait
+            gio.g_desktop_app_info_new.side_effect = [None, 11]
+            gio.g_app_info_launch.return_value = 1
+            result = runner.run("Open a new tab in Google Chrome", stop)
+            self.assertEqual((result.outcome, result.actions, result.captures, result.calls), ("sent", 1, 0, 0))
+            gio.g_app_info_launch.assert_called_once_with(11, None, None, None)
+            gio.g_object_unref.assert_called_once_with(11)
+            self.assertEqual([(e[0], e[1], e[5], e[11]) for e in self.x.events()],
+                             [(2, 28, 0x20005, 4), (3, 28, 0x20005, 4)])
+
+    def test_chrome_switch_to_chromium_during_keyboard_setup_blocks_first_pair(self):
+        self.x.wm_class = b"fixture\0Google-chrome-stable\0"
+
+        def switch():
+            self.x.wm_class = b"fixture\0Chromium\0"
+
+        with patch.object(linux, "_keyboard", return_value=nullcontext(({"t": (28, 0)}, switch))):
+            with self.assertRaisesRegex(RuntimeError, "wrong-app"):
+                self.desktop.shortcut("new_tab", "chrome")
+        self.x.send.assert_not_called()
 
     def test_reopen_tab_and_reload_are_directed_browser_shortcuts(self):
         self.table.update({"r": (27, 0), "t": (28, 0)})
