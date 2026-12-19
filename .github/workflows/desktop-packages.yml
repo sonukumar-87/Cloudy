@@ -1,0 +1,123 @@
+name: Cloudy desktop downloads
+
+# A branch build only produces temporary test artifacts. A preview tag
+# stages the same tested downloads as a draft for release review.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'codex/cloudy-desktop-preview-*']
+    tags: ['v*-preview.*']
+    paths:
+      - 'Portable/**'
+      - 'App/Resources/CloudMark.png'
+      - 'LICENSE*'
+      - 'THIRD_PARTY.md'
+      - 'tools/local-speech/NOTICE.md'
+      - '.github/workflows/desktop-packages.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            platform: windows
+            suffix: windows-x64.exe
+          - os: ubuntu-24.04
+            platform: linux
+            suffix: linux-x64.tar.gz
+    name: Build and open Cloudy on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: Portable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Get the Linux display and audio libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth openbox x11-utils libxkbcommon-x11-0 libportaudio2 libasound2t64
+      - name: Install runtime and packaging dependencies
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements-optional.txt pyinstaller==6.22.3
+          python -m pip check
+      - name: Test packaging and syntax
+        run: |
+          python -IB ci/lint.py
+          python -IB -m unittest discover -s ci -v
+      - name: Build and smoke test Windows
+        if: runner.os == 'Windows'
+        run: python -IB ci/build_desktop.py
+      - name: Build and smoke test Linux on a disposable display
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x900x24 -nolisten tcp" python -IB ci/build_desktop.py
+      - name: Check package names and compute SHA-256
+        shell: bash
+        env:
+          SUFFIX: ${{ matrix.suffix }}
+        run: |
+          set -euo pipefail
+          cd ci/dist
+          files=(Cloudy-*"-$SUFFIX")
+          test "${#files[@]}" -eq 1
+          file="${files[0]}"
+          test -s "$file"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            test "$file" = "Cloudy-${GITHUB_REF_NAME#v}-$SUFFIX"
+          fi
+          sha256sum "$file" > "$file.sha256"
+          sha256sum -c "$file.sha256"
+          cat "$file.sha256" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloudy-${{ matrix.platform }}
+          path: |
+            Portable/ci/dist/Cloudy-*-${{ matrix.suffix }}
+            Portable/ci/dist/Cloudy-*-${{ matrix.suffix }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
+
+  draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'sonukumar-87/Cloudy'
+    needs: desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cloudy-*
+          merge-multiple: true
+          path: bundles
+      - name: Check the two packages and create a draft for manual publication
+        working-directory: bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]
+          version="${GITHUB_REF_NAME#v}"
+          assets=()
+          for suffix in windows-x64.exe linux-x64.tar.gz; do
+            file="Cloudy-$version-$suffix"
+            test -s "$file"
+            test "$(sha256sum "$file")" = "$(cat "$file.sha256")"
+            assets+=("$file" "$file.sha256")
+          done
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --prerelease \
+            --title "Cloudy $version" --notes "Awaiting Mac package verification and release notes." "${assets[@]}"
