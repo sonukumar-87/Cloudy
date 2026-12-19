@@ -624,7 +624,9 @@ struct DictationTurn {
         let allowed:@MainActor ()->Bool
     }
     private var local:LocalCaptionStream?
-    var localRetryRevision:Int {local?.retryRevision ?? 0}
+    var localProgress:(loading:Bool,parts:Int,retries:Int) {
+        (state == .preparing && local != nil,local?.completedParts ?? 0,local?.retryRevision ?? 0)
+    }
     private let cloud:CloudLiveCaption?
     let hosted:Hosted?
     let engine:LocalSpeechEngine
@@ -902,11 +904,11 @@ struct DictationTurn {
                 appleCompletion=nil
                 (appleMissing ?? empty)(end)
             case .skippedPreview(let end):
-                // Independent hands-free commands survive a lost preview.
-                // An open clause cannot consume a suffix across that gap.
-                guard let previous=appleCompletion else {continue}
-                appleCompletion=nil
+                // A hold can lose its opening qualifier before the first
+                // final. Only an open hands-free clause needs a live miss.
                 skippedHeldPhrase=true
+                let previous=appleCompletion
+                appleCompletion=nil
                 if previous == .needsMore {(appleMissing ?? empty)(end)}
             }
         }

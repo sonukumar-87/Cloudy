@@ -962,17 +962,19 @@ struct SpeechLevels {
         guard let decoder=caption else {return false}
         let timeout:Duration
         if decoder.hosted != nil {timeout = .seconds(12*2+2)}
-        else if decoder.engine == .parakeet {timeout = .seconds(10*2+2)}
+        else if decoder.engine == .parakeet {timeout = SpeechPipe.decodeLimit * 2 + .seconds(2)}
         else {timeout = .seconds(6)}
         let source=inputGeneration
         // A queue of valid pauses can take longer than a single decode.
         // Only time out if the same input has stopped making progress.
         while !Task.isCancelled,!done,source==inputGeneration,caption === decoder {
-            // A bounded retry is decoder progress, never a second final.
-            let revision=finalRevision,retry=decoder.localRetryRevision
-            do {try await sleep(timeout)} catch {return false}
+            // Key-up can precede the cold model handshake. Completing it,
+            // a split or a retry makes progress without publishing a final.
+            let revision=finalRevision,progress=decoder.localProgress
+            let budget=progress.loading ? SpeechPipe.startupLimit + .seconds(2) : timeout
+            do {try await sleep(budget)} catch {return false}
             guard !Task.isCancelled,!done,source==inputGeneration,caption === decoder else {return false}
-            if revision==finalRevision,retry==decoder.localRetryRevision {return true}
+            if revision==finalRevision,progress==decoder.localProgress {return true}
         }
         return false
     }

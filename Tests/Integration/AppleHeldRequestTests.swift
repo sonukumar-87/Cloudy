@@ -125,6 +125,25 @@ import Testing
         #expect(input.finals.isEmpty && input.misses==0 && input.held.words.isEmpty)
     }
 
+    @Test(arguments:[false,true])
+    func heldOpeningQualifierMustResolveBeforeTheSuffix(resolved:Bool) async throws {
+        let input=try Hold()
+        defer {input.session.stop()}
+        let first=input.advance(12000)
+        input.emit("Do not",first,final:false)
+        input.pause()
+        let second=input.advance(12000)
+        input.emit("Open Mail",second,final:false)
+        if resolved {input.emit("Do not",first,final:true)}
+        input.pause()
+        input.emit("Open Mail",second,final:true)
+        await input.session.waitForCaptions()
+        // Key-up checks completeness before the composer may use these words.
+        #expect(input.held.words == (resolved ? "Do not Open Mail":"Open Mail"))
+        let complete=input.caption.retireApple(through:input.session.activity.submitted)
+        #expect(complete == resolved)
+    }
+
     @Test func handsFreePreviewDoesNotInvalidateIndependentFinals() async throws {
         let input=try Hold()
         defer {input.session.stop()}
