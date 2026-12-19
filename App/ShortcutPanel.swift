@@ -304,7 +304,6 @@ private struct ComposerSurface: View {
         if session.autoAsk, !session.switchingInput,
            let words = CloudActivity.liveCaption(session.liveText, speaking: session.speaking) { return words }
         if let hint = session.controlHint, !hint.isEmpty { return hint }
-        if session.autoAsk && session.listeningStatus == "No mic signal" {return "No mic signal"}
         if session.notice == "Press Escape again to stop" {return "Esc again to stop"}
         return session.lastVoiceFallback?.caption(for:preferences.profile)
     }
@@ -615,7 +614,9 @@ private struct PanelActivity: View {
                       motion: preferences.enabled("motionFX"), expand: open, stop: stop,
                       handsFree: input.autoAsk, issue: session.connectionIssue != nil,
                       sharing: session.agentActive, caption: caption, prompt: prompt, enteringFromBar:true,
-                      stage:session.agentActive ? session.activityStage : nil,finishTurn:finishTurn)
+                      stage:session.agentActive ? session.activityStage : nil,finishTurn:finishTurn,
+                      inputStatus:input.switchingInput ? "Switching microphone" :
+                          input.preparingVoice ? "Starting mic" : input.autoAsk ? input.listeningStatus : nil)
             .frame(maxWidth: 420)
             .popover(isPresented: $detailsOpen, attachmentAnchor: .point(.bottom), arrowEdge: .bottom) {
                 ActivityDetails(session: session, preferences: preferences)
