@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
+from .scroll_feedback import verify_scroll
 from .planners import PlannerReplyError, PlannerSetupError
 from .commands import APPS, BROWSERS, LAYOUTS, TAB_KEYS, Action, decode_action, local_plan, request_shape
 
@@ -38,6 +39,13 @@ class Changed(RuntimeError):
     pass
 
 
+class Unverified(RuntimeError):
+    """An input was sent, but dependent work cannot rely on its effect."""
+
+
+EDIT_WARNING = "Some text may have been entered. Check the editor before retrying."
+
+
 @dataclass(frozen=True)
 class Result:
     outcome: str
@@ -45,6 +53,7 @@ class Result:
     calls: int
     captures: int
     text: str
+    typing_started: bool = False
 
 
 @dataclass(frozen=True)
@@ -133,6 +142,8 @@ class Engine:
     def run(self, goal: str, stop: threading.Event | None = None) -> Result:
         cancel = RequestBudget(stop or threading.Event(), time.monotonic() + self.seconds)
         steps = calls = captures = 0
+        tab_change = False
+        typing_started = False
         history = []
         expected = ""
         pinned_window = None
@@ -142,7 +153,9 @@ class Engine:
                 outcome = "timeout"
                 text = ("Time limit reached. Check the last change before continuing." if steps else
                         "Time limit reached before an action finished. Check the app before retrying.")
-            return Result(outcome, steps, calls, captures, text)
+            if typing_started and outcome in ("stopped", "timeout", "failed", "changed"):
+                text = EDIT_WARNING
+            return Result(outcome, steps, calls, captures, text, typing_started)
 
         def check(delay=0.0):
             if cancel.wait(delay):
@@ -223,7 +236,7 @@ class Engine:
             raise Changed("Couldn’t confirm a new window. Check the active document.")
 
         def perform(action, surface=None):
-            nonlocal expected, pinned_window
+            nonlocal expected, pinned_window, tab_change, typing_started
             check()
             if action.kind == "launch":
                 expected = launch(action.value)
@@ -256,7 +269,13 @@ class Engine:
             if action.kind == "key":
                 if action.value in TAB_KEYS and current not in BROWSERS:
                     raise Changed("Select the requested browser first.")
+                if action.value == "close_tab" and tab_change:
+                    # Child focus and top-level identity cannot distinguish
+                    # the tab we requested from the original one.
+                    raise Unverified("I couldn’t verify the tab change, so I left the tab open.")
                 self.desktop.shortcut(action.value, expected=current)
+                if action.value in {"next_tab", "previous_tab", "new_tab", "reopen_tab", "close_tab"}:
+                    tab_change = True
             elif action.kind == "window":
                 try:
                     self.desktop.arrange(action.value, expected=current)
@@ -267,7 +286,11 @@ class Engine:
             elif action.kind == "type":
                 if current not in {"editor", "notes"}:
                     raise Changed("Select a supported text editor first.")
-                self.desktop.type_text(action.value, expected=current)
+                typing_started = True
+                if getattr(self.desktop, "supports_typing_cancel", False) is True:
+                    self.desktop.type_text(action.value, expected=current, cancel=cancel)
+                else:
+                    self.desktop.type_text(action.value, expected=current)
             elif action.kind == "click" and surface and self.visual:
                 self.desktop.click(*surface.point(action), expected=current)
             else:
@@ -295,6 +318,7 @@ class Engine:
                     except (OSError, RuntimeError, ValueError):
                         return result("failed", "Couldn’t open the requested link. Check the selected browser.")
                     steps += 1
+                    check()
                     return result("sent", "Request sent to the browser.")
                 if (any(a.kind != "draw" for a in actions)
                         and getattr(self.desktop, "launch_only", lambda: False)() is True):
@@ -303,6 +327,7 @@ class Engine:
                     check()
                     self.desktop.launch(actions[0].value)
                     steps += 1
+                    check()
                     return result("sent", "Launch request sent. Wayland does not report focus.")
                 self.status("On this computer")
                 for action in actions:
@@ -312,6 +337,7 @@ class Engine:
                     opening = follow and action.kind == "key" and action.value == "new_window"
                     perform(action)
                     steps += 1
+                    check()
                     # Observe the handoff immediately. Waiting first could bind
                     # a third window selected by the user during the delay.
                     if opening:
@@ -386,18 +412,22 @@ class Engine:
                     if not isinstance(image, bytes) or not image:
                         raise ValueError("The screenshot was unavailable.")
                     if prior_scroll is not None:
-                        frame, prior_scroll = prior_scroll, None
-                        # Reuse the next planned observation, checking one more
-                        # time locally only if the app has yet to repaint.
-                        if image == frame:
+                        frame, rect, amount = prior_scroll
+                        prior_scroll = None
+                        if rect != surface.rect:
+                            raise Changed("Window moved or resized after scrolling. Check the page.")
+                        # Reuse the next planned observation. One late local
+                        # read is allowed. Never repeat the wheel event or
+                        # send failed observations to the planner.
+                        if not verify_scroll(frame, image, amount):
                             check(0.14)
                             surface.validate(self.desktop)
                             image = self.grab(surface)
                             captures += 1
                             surface.validate(self.desktop)
                             check()
-                            if not isinstance(image, bytes) or not image or image == frame:
-                                raise Changed("No visible change after scrolling. Check the page or scroll area.")
+                            if not verify_scroll(frame, image, amount):
+                                raise Changed("Couldn’t verify the scroll. Check the page or scroll area.")
                 reply = propose(app, image)
                 if surface:
                     surface.validate(self.desktop)
@@ -405,6 +435,11 @@ class Engine:
                 if self.guide:
                     return guide_result(action)
                 if action.kind in ("done", "ask"):
+                    if action.kind == "done" and previous is not None:
+                        if previous.kind == "type" and (not surface or (recent and recent[-1][2] == image)):
+                            raise Unverified("Typing sent. Check the editor before continuing.")
+                        if previous.kind == "scroll" and not surface:
+                            raise Unverified("Scroll sent. I couldn’t verify movement without a view of the page.")
                     return result("answer" if action.kind == "done" else "ask", action.value)
                 # A second scroll is useful only after observing fresh pixels.
                 if action == previous and not (surface and action.kind == "scroll"):
@@ -415,7 +450,10 @@ class Engine:
                     if not token or app != self.desktop.active() or token != self.desktop.identity():
                         raise Changed("Switch back to the original window.")
                     expected = app
-                if not surface and action.kind == "key" and action.value == "enter":
+                # A screenshot alone does not identify which field will
+                # accept Return. Direct keyboard requests are handled locally.
+                if (action.kind == "key" and action.value == "enter" and
+                        (not surface or app not in {"editor", "notes"})):
                     raise Changed("Confirm the change yourself in the app.")
                 self.status("Working")
                 perform(action, surface)
@@ -423,7 +461,7 @@ class Engine:
                 if surface:
                     recent.append((action, window, image))
                     if action.kind == "scroll":
-                        prior_scroll = image
+                        prior_scroll = image, surface.rect, int(action.value)
                 previous = action
                 history.append(describe(action))
                 if action.kind == "key" and action.value == "new_window":
@@ -432,6 +470,8 @@ class Engine:
             return result("limit", "Step limit reached.")
         except Stopped:
             return result("stopped", "Task stopped.")
+        except Unverified as exc:
+            return result("unverified", str(exc))
         except Changed as exc:
             return result("changed", str(exc))
         except (PlannerSetupError, PlannerReplyError) as exc:

@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import struct
+import zlib
 from pathlib import Path
 import sys
 import threading
@@ -22,6 +24,21 @@ def reply(kind, value):
 GOAL = "Help me work through this task."
 CLICK = '{"action":"click","x":250,"y":750}'
 DONE = reply("done", "Finished")
+
+
+def page_frame(offset, seed=17):
+    """Small, in-memory grayscale page with fixed chrome and unique rows."""
+    def chunk(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+    width, height = 64, 160
+    raw = bytearray()
+    for row in range(height):
+        y = row - offset
+        raw.append(0)
+        raw.extend((234 if row < 12 or row > height - 12 else
+                    (y * y * seed + (x // 8 + 1) * (y * 7 + seed)) % 256 for x in range(width)))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b""))
 
 
 class LocalGrammarTests(unittest.TestCase):
@@ -184,6 +201,75 @@ class DispatchTests(unittest.TestCase):
         return [c for c in self.desktop.method_calls
                 if c[0] in {"launch", "shortcut", "type_text", "scroll", "click", "arrange"}]
 
+    def test_cancel_between_characters_is_not_hidden_by_a_generic_stop(self):
+        self.desktop = Mock(spec_set=["active", "identity", "type_text",
+                                      "supports_typing_cancel", "launch_only"])
+        self.desktop.launch_only.return_value = False
+        self.desktop.active.return_value = "editor"
+        self.desktop.identity.return_value = ("editor", 1, 2)
+        self.desktop.supports_typing_cancel = True
+        for deadline in (True, False):
+            with self.subTest(deadline=deadline):
+                self.stop.clear()
+
+                def text(value, *, expected, cancel):
+                    self.assertIs(cancel.event, self.stop)
+                    self.assertEqual(expected, "editor")
+                    if deadline:
+                        self.stop.now = cancel.deadline
+                    else:
+                        self.stop.set()
+                    self.assertTrue(cancel.is_set())
+                    raise InterruptedError(value)
+
+                self.desktop.type_text.side_effect = text
+                result = self.dispatch("Type fixture-content")
+                self.check_result(result, "timeout" if deadline else "stopped")
+                self.assertTrue(result.typing_started)
+                self.assertEqual(result.text, engine.EDIT_WARNING)
+                self.assertNotIn("fixture-content", str(result))
+                self.grab.assert_not_called()
+
+    def test_stop_during_last_dispatch_preserves_completed_count_and_edit_warning(self):
+        self.desktop.active.return_value = "editor"
+        self.desktop.type_text.side_effect = lambda *args, **kw: self.stop.set()
+        result = self.dispatch("Type fixture-content")
+        self.check_result(result, "stopped", actions=1)
+        self.assertEqual(result.text, engine.EDIT_WARNING)
+        self.assertNotIn("fixture-content", str(result))
+
+    def test_lost_focus_during_typing_never_suggests_a_blind_retry(self):
+        self.desktop.active.return_value = "editor"
+        self.desktop.type_text.side_effect = RuntimeError("private content")
+        result = self.dispatch("Type fixture-content")
+        self.check_result(result, "failed")
+        self.assertEqual(result.text, engine.EDIT_WARNING)
+        self.assertNotIn("private", str(result))
+
+    def test_planner_cannot_verify_typing_from_a_delivery_ack_or_static_view(self):
+        self.desktop.active.return_value = "notes"
+        for visual in (False, True):
+            with self.subTest(visual=visual):
+                self.planner.next.side_effect = [reply("type", "test"), DONE]
+                result = self.dispatch(visual=visual)
+                self.check_result(result, "unverified", actions=1, calls=2, captures=2 if visual else 0)
+                self.assertNotIn("Finished", result.text)
+                self.assertTrue(result.typing_started)
+
+    def test_planner_cannot_verify_text_only_scroll_from_an_ack(self):
+        self.planner.next.side_effect = [reply("scroll", "-1"), DONE]
+        result = self.dispatch()
+        self.check_result(result, "unverified", actions=1, calls=2)
+        self.assertIn("Scroll sent", result.text)
+        self.grab.assert_not_called()
+
+    def test_visual_return_in_an_unknown_field_needs_a_handoff(self):
+        self.planner.next.side_effect = [reply("key", "enter"), DONE]
+        self.check_result(self.dispatch(visual=True), "changed", calls=1, captures=1)
+        self.desktop.shortcut.assert_not_called()
+        self.check_result(self.dispatch("press enter"), "sent", actions=1)
+        self.desktop.shortcut.assert_called_once_with("enter", expected="chrome")
+
     def test_placement_is_local_and_never_needs_a_screenshot(self):
         result = self.dispatch("Move Chrome to the left half of the screen then move it to the next display",
                                visual=True)
@@ -270,7 +356,7 @@ class DispatchTests(unittest.TestCase):
         def change_child(*args, **kw):
             self.desktop.identity.return_value = ("chrome", 25, 9)
         self.desktop.scroll.side_effect = change_child
-        self.grab.side_effect = [b"old", b"new"]
+        self.grab.side_effect = [page_frame(0), page_frame(17)]
         self.planner.next.side_effect = [reply("scroll", "4"), DONE]
         self.check_result(self.dispatch(visual=True), "answer", actions=1, calls=2, captures=2)
 
@@ -297,6 +383,23 @@ class DispatchTests(unittest.TestCase):
         self.planner.next.side_effect = [reply("key", "find"), DONE]
         self.check_result(self.dispatch(visual=True), "answer", actions=1, calls=2, captures=2)
 
+    def test_resizing_cannot_confirm_scroll_even_if_the_pixels_appear_to_move(self):
+        self.planner.next.side_effect = [reply("scroll", "4"), DONE]
+        self.grab.side_effect = [page_frame(0), page_frame(17)]
+        self.desktop.scroll.side_effect = lambda *args, **kw: setattr(
+            self.desktop.bounds, "return_value", (-240, 50, 201, 121))
+        self.check_result(self.dispatch(visual=True), "changed", actions=1, calls=1, captures=2)
+        self.desktop.scroll.assert_called_once()
+
+    def test_opposite_and_unrelated_motion_cannot_confirm_scroll(self):
+        for frame in (page_frame(-17), page_frame(0, 23), b"no usable frame"):
+            with self.subTest(size=len(frame)):
+                self.desktop.scroll.reset_mock()
+                self.planner.next.side_effect = [reply("scroll", "4"), DONE]
+                self.grab.side_effect = [page_frame(0), frame, frame]
+                self.check_result(self.dispatch(visual=True), "changed", actions=1, calls=1, captures=3)
+                self.desktop.scroll.assert_called_once()
+
     def test_unchanged_visual_scroll_does_not_resubmit(self):
         self.planner.next.side_effect = [reply("scroll", "-4"), DONE]
         result = self.dispatch(visual=True)
@@ -306,13 +409,13 @@ class DispatchTests(unittest.TestCase):
 
     def test_delayed_repaint_is_rechecked_locally(self):
         self.planner.next.side_effect = [reply("scroll", "4"), DONE]
-        self.grab.side_effect = [b"old", b"old", b"new"]
+        self.grab.side_effect = [page_frame(0), page_frame(0), page_frame(17)]
         self.check_result(self.dispatch(visual=True), "answer", actions=1, calls=2, captures=3)
-        self.assertEqual(self.planner.next.call_args.args[3], b"new")
+        self.assertEqual(self.planner.next.call_args.args[3], page_frame(17))
 
     def test_repeated_scroll_can_continue_when_content_advances(self):
         self.planner.next.side_effect = [reply("scroll", "4"), reply("scroll", "4"), DONE]
-        self.grab.side_effect = [b"one", b"two", b"three"]
+        self.grab.side_effect = [page_frame(0), page_frame(17), page_frame(35)]
         self.check_result(self.dispatch(visual=True), "answer", actions=2, calls=3, captures=3)
 
     def test_alternating_steps_on_static_content_stop_before_retyping(self):
