@@ -35,6 +35,29 @@
   <a href="https://cloudy-for-mac.netlify.app/#four-moves"><img src="Website/assets/cloudy-guide.webp" width="850" alt="Choose a model, say “Play chess while I work,” then keep editing a poster while Cloudy plays in Apple Chess."></a>
 </p>
 
+### Try the Windows and Linux preview
+
+Open the [source preview](Portable/README.md) and choose **Set up**. It works with a keyboard before you install a model. The Mac installer and the timings below only cover macOS.
+
+| Start here | What to try |
+| --- | --- |
+| **Native** | Say or type “Open Chrome and search NASA satellite photos.” Google receives the query. This path uses no planner or screenshots. |
+| **Choose a planner** | Connect Ollama, Codex, OpenAI or OpenRouter. The guide links to Ollama and explains how to install and select a model. |
+| **Voice options** | Download Parakeet v3 under **Set up → Listening**. Hold **F8** in Cloudy for one turn. [GPT Live and GPT voices](Portable/docs/voice.md#voice-options) are separate paid options, off by default. |
+| **Work mode** | Switch between Act, Guide and Background for supported text editors. On Windows or X11, “Move Chrome to the left monitor” changes displays. “Put Chrome on the left half” tiles the window. Wayland has [more limited controls](Portable/docs/linux.md). |
+
+## In the Mac development build
+
+**Stay in your app.** Click the Cloudy menu bar icon or choose **Cloudy → Quick Controls**. Type a request or press **Talk**. Choose Auto, Background, Guide or Private. **Dry run** previews the route locally without sending the draft or running anything. The recent list shows action categories, times and status. Open the bookmark icon and choose **Pin draft** to keep up to six requests until you quit. Pick one to edit before sending. Right-click the icon for the classic menu.
+
+**Adjust a running task.** When one window task is eligible, set its action pace in Quick Controls. Click the active microphone meter to mute it while the task keeps going. Use Stop to cancel work.
+
+**Use OpenRouter.** Open **Agents & MCP → Models → Other providers**. If **Local only** is on, choose **Allow hosted providers** first. Click **Add OpenRouter…**. Fetch models, choose one and enter its OpenRouter API key. The main bar needs image support. Text-only models can use supported window controls. The public model list needs no key. Requests can go to OpenRouter and the selected model provider, who may charge for use. Fully local mode blocks this option.
+
+**Try it on a line of code.** Select a formula or an error, or point to a single line. Select **Auto** in Quick Controls with drawing on and ask “Can you explain this line?” Cloudy can mark it on screen while the answer appears. If an app hides the selection or there isn’t room for a mark, you may get text alone. The selected planner can receive the current screen and window text. Choose Local only to keep that step on this Mac.
+
+**Check the microphone mid-task.** Say “Can you hear me?” while listening. Cloudy writes back on screen without calling the planner. To stop just one game, say “Cancel Chess.”
+
 ## New in Preview 3
 
 **Start talking sooner.** With on-device recognition and spoken replies off, Cloudy received audio in **1.50 s** on the first try and **0.57 s** and **0.36 s** on two restarts. These were three starts on one Mac. Direct input can pick up more room noise.
@@ -103,33 +126,41 @@ Pick a window in **Settings → Agents → Background**. For voice control, choo
 
 ## Choose a model
 
-In **Welcome → Model**, check the **Main bar** line to see which model is active.
+In **Welcome → Model**, check **Main bar** to see which planner will handle requests. Pick the microphone and voice separately under **Voice**. Reopen the tour from **Cloudy → Welcome and practice**.
 
 <p align="center">
-  <a href="Website/assets/cloudy-settings.webp"><img src="Website/assets/cloudy-settings.webp" width="444" alt="Cloudy settings showing ChatGPT plan, OpenAI API key, Other providers and Fully local, with Fully local selected"></a>
-  <br><sub>Model picker in Settings. Some labels differ in Preview 3.</sub>
+  <a href="Website/assets/model-setup.png"><img src="Website/assets/model-setup.png" width="48%" alt="Cloudy model setup with separate downloads for Qwen alone or Qwen with the optional chess engine"></a>
+  <a href="Website/assets/voice-setup.png"><img src="Website/assets/voice-setup.png" width="48%" alt="Cloudy voice setup showing local Parakeet, microphone selection and spoken replies"></a>
+  <br><sub>Mac development build. Preview 3 has the earlier setup screens.</sub>
 </p>
 
 | Option | How to start |
 | --- | --- |
-| **Fully local** | [Download Qwen and Stockfish][local] (1.05 GB). Qwen3.5 0.8B handles requests. Stockfish plays chess. No subscription or key needed. |
-| **ChatGPT plan** | Sign in to the [Codex CLI](https://developers.openai.com/codex/cli/) with ChatGPT. Click **Check again**, choose **ChatGPT plan** and look for **Codex in use**. Plan limits apply. |
+| **Fully local** | Download **Qwen only** (967 MB) or [Qwen and Stockfish][local] (1.05 GB) for chess. Preview 3 offers the combined download. No subscription or key needed. |
+| **ChatGPT plan** | Sign in to the [Codex CLI](https://developers.openai.com/codex/cli/) with ChatGPT. Choose **ChatGPT plan**. If prompted, finish signing in and click **Check again**. Look for **Codex in use**. Plan limits apply. |
 | **Existing local server** | Start Ollama, LM Studio or llama.cpp. Choose **Fully local → Add a local model…**. Use **Fetch models** and [check image support](Website/assets/add-model.png). |
-| **API key** | Choose **OpenAI API key → Use for main bar** or **Other providers → Add model…**. Check the [provider][providers] before entering a key. Charges can apply. |
+| **API key** | Choose **OpenAI API key → Use for main bar** or **Other providers → Allow hosted providers** (if prompted) **→ Add model…**. Check the [provider][providers] before entering a key. Charges can apply. |
 
 **Smart routing** pairs installed Qwen with Codex or your chosen hosted vision model. Verified shortcuts and simple field edits can skip both models. Qwen gets short requests or matching button labels. Your hosted planner handles other work and may see the current screen for verification, even after a local action. [Setup and privacy](CLOUDY.md#smart-routing)
 
 ### Live voice and replies
 
-In **Settings → Voice**, set **Listen with** to **Automatic**. Cloudy uses [Parakeet v3][speech] for English if installed, and Apple Speech otherwise. For spoken answers, enable **Speak brief replies** and choose **System voice**.
+In the Mac development build, open **Welcome → Voice** or **Settings → Voice**. Leave listening off if you prefer typing.
 
-**Voice options marked API cost extra**, even with a ChatGPT plan. They require separate consent and an OpenAI API key. Check both **Listen with** and **Reply voice** when switching models.
+| What you want | Choose |
+| --- | --- |
+| Local speech input | **Download Parakeet** for NVIDIA Parakeet v3, our recommended local recognizer. Allow about 670 MB for the model plus its runtime. Expand **Python 3.12 and uv required** for installation links. With **Automatic**, English uses Parakeet when installed and Apple Speech otherwise. [Manual setup][speech] |
+| Check the mic | With local input selected, pick a microphone and choose **Check this microphone**. The level check works without Parakeet. The recognition checks need it installed. Automatic prefers the built-in input. If you choose a specific device, reconnect it or change the selection if it disappears. |
+| Read short replies aloud | Stop listening, enable **Speak brief replies** and choose **System voice**. For a hosted voice, select **GPT Realtime · API**, a reply model and a voice. |
+| Stream speech to OpenAI | Turn off **Local only**, choose **GPT Live** under **Listen with** and confirm the paid option. For individual recordings, use **Recorded clip · API**. This option requires a planner other than Codex. |
+
+**API speech costs extra**, including with a ChatGPT plan. Both input and replies need your explicit choice and an OpenAI API key. **Test** checks whether the selected models are listed for that key. It sends no speech and does not confirm that a live session will work.
 
 ## What leaves your Mac
 
 - **Offline use.** After setup, use built-in Qwen with **Local only**, on-device recognition and System voice. Websites and connected apps can still use the internet.
 - **Screen.** A hosted model can receive your request, an image of the active display and text from the focused window. **Guide** can read the display too. Pick **Private** to share one window. [Screen access][screen]
-- **Voice.** **GPT Live · API** sends speech to OpenAI before speaker filtering, so nearby voices can be included. **GPT Realtime · API** sends brief reply text. [Voice settings][speech]
+- **Voice.** **GPT Live · API** sends speech to OpenAI, so nearby voices can be included. **GPT Realtime · API** sends brief reply text. [Voice settings][speech]
 - **Task history.** Cloudy saves an encrypted journal by default. Turn off **Save task history** before a new foreground task to keep its journal in memory. Earlier entries remain. [Storage and limits][storage]
 
 ## Connect an MCP client
@@ -165,7 +196,8 @@ Based on OpenAI’s [Mac guide][skydive-guide] and [launch article][skydive]. Cl
 | Continuous local run | 90 minutes 11 seconds, 205 rounds without relaunching. Qwen answered 351 of 410 repeats across eight questions correctly. |
 | Harder tasks on test controls | Local Qwen finished 3/11. Codex with Terra finished 10/11. Smart routing finished 10/11 with Terra and 8/11 with Luna. Both hosted models missed the calculator. |
 | Windows | All 12 two-display moves and resizes passed. One background menu check failed at minute 75 and passed on repeat. |
-| Recorded voices | 312/320 clips produced a caption in separate sessions per reader. With speaker focus on, only 21/320 did when readers alternated. A caption can contain mistakes. |
+| Recorded voices (earlier build) | 312/320 clips produced a caption in separate sessions per reader. With speaker focus on, only 21/320 did when readers alternated. The development build removes speaker matching. These figures describe the older filter. |
+| Continuous captions (development build) | Parakeet v3 delivered a caption for 320/320 LibriSpeech clips over 55 minutes, up from 318/320 before the empty-result retry. We alternated 40 readers and included three one-minute breaks. This checks caption delivery from recorded audio. It does not measure microphone pickup, word accuracy or task completion. |
 | Release checks | 1,244 passed, one skipped. All 22 MCP checks passed. Three speech tests failed during builds and passed when repeated separately. |
 
 These results come from one M4 Pro. Microphone startup ends at first audio. Task times exclude speech. The hosted comparison was shorter than the continuous local run. Fast failures count toward the median.
@@ -203,7 +235,7 @@ Finish running tasks and stop listening. Open **Settings → Agents → Models**
 <details>
 <summary><b>The level bars move. Why didn’t Cloudy act?</b></summary>
 
-Stop listening, wait for the bar to be idle and open **Cloudy → Recent Activity…**. Check your input device and preferred language. Hold the shortcut through the whole request. [Speaker matching][office] can miss your voice or accept someone else’s.
+In the development build, **Starting mic** means the first audio buffer is still pending. If the stream stalls, **No mic signal** replaces the last reading. Recorded clips use the selected mic too. Check that it is connected before starting a clip. For a missed command, stop listening, wait for the bar to be idle and open **Cloudy → Recent Activity…**. Check your input device and preferred language. Hold the shortcut through the whole request. The [development build][office] accepts any speaker. A wake name is optional. In **Assistant → Voice check**, test captions without actions or play six requests to check real launches of Calculator and Chess.
 
 </details>
 
@@ -219,12 +251,11 @@ Say “Hold on” to pause and “Continue” to resume. Say “After this, open
 <details>
 <summary><b>Build Preview 3 from the tagged source</b></summary>
 
-Use Apple silicon, macOS 26 or later, Apple Command Line Tools, Swift 6.2 or later and Python 3.9 or later. Clone the tag or extract the [source ZIP][source]. From the project folder, fetch the speaker model from Hugging Face and verify the project.
+Use Apple silicon, macOS 26 or later, Apple Command Line Tools, Swift 6.2 or later and Python 3.9 or later. Clone the project and verify it before building. The development build no longer requires a separate voice matching model.
 
 ```sh
-git clone --branch v0.1.0-preview.3 https://github.com/sonukumar-87/Cloudy.git
+git clone https://github.com/sonukumar-87/Cloudy.git
 cd Cloudy
-python3 -IB tools/fetch_speaker_model.py --fetch
 python3 -IB tools/verify_project.py
 ```
 
