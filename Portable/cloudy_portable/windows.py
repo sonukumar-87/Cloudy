@@ -39,6 +39,7 @@ class _MonitorInfo(C.Structure):
 
 
 _MonitorProc = getattr(C, "WINFUNCTYPE", C.CFUNCTYPE)(_I, _P, _P, C.POINTER(_Rect), C.c_ssize_t)
+_WindowProc = getattr(C, "WINFUNCTYPE", C.CFUNCTYPE)(_I, _P, C.c_ssize_t)
 
 
 class _Display(NamedTuple):
@@ -374,6 +375,7 @@ class _Win32:
         self.desktop = _bind(u, "GetThreadDesktop", _P, _D)
         self.object_info = _bind(u, "GetUserObjectInformationW", _I, _P, _I, _P, _D, _P)
         self.foreground = _bind(u, "GetForegroundWindow", _P)
+        self.enumerate_windows = _bind(u, "EnumWindows", _I, _WindowProc, C.c_ssize_t)
         self.gui = _bind(u, "GetGUIThreadInfo", _I, _D, _P)
         self.tid = _bind(u, "GetWindowThreadProcessId", _D, _P, _P)
         self.visible = _bind(u, "IsWindowVisible", _I, _P)
@@ -623,6 +625,21 @@ class _Win32:
             _require(self._owner(hwnd) == (tid, pid) and self.foreground() == hwnd, "foreground changed")
             return _Target(hwnd, pid, tid, owner, focus, app, created, owner_created)
 
+    def window_inventory(self):
+        # Include hidden and minimized top levels. A restored window is not
+        # new. No titles, document data or other process details are needed.
+        handles = set()
+
+        @_WindowProc
+        def collect(hwnd, data):
+            if not hwnd or hwnd in handles or len(handles) >= 4096:
+                return 0
+            handles.add(hwnd)
+            return 1
+
+        _require(self.enumerate_windows(collect, 0) and handles, "window enumeration failed")
+        return frozenset(handles)
+
     def bounds(self, target):
         r = _Rect()
         if (self.frame(target.window, 9, C.byref(r), C.sizeof(r)) != 0
@@ -868,6 +885,12 @@ class Desktop:
             target = self._target(api, "", keyboard=True)
             _require(api.target() == target, "foreground changed")
             return tuple(target)
+
+    def window_inventory(self) -> frozenset[int]:
+        with _LOCK:
+            api = self._native()
+            api.session()
+            return api.window_inventory()
 
     def launch(self, app: str) -> None:
         if type(app) is not str or app not in _APPS:

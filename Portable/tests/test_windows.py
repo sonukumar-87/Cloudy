@@ -165,6 +165,7 @@ class Platform(unittest.TestCase):
                    api.hit, api.dpi):
             self.assertIs(fn.restype, C.c_void_p)
         self.assertEqual(api.dpi.argtypes, (C.c_void_p,))
+        self.assertEqual(api.enumerate_windows.argtypes, (w._WindowProc, C.c_ssize_t))
         self.assertEqual(api.frame.argtypes[0], C.c_void_p)
         self.assertEqual(api.image_name.argtypes[0], C.c_void_p)
         self.assertIs(api.hit, exports.WindowFromPhysicalPoint)
@@ -292,6 +293,46 @@ class Windows(unittest.TestCase):
         self.a.image_name = lambda *args: 0
         self.assertEqual(self.d.active(), "")
         self.assertEqual([c.args for c in self.a.close.call_args_list], [(37,), (37,)])
+
+    def test_inventory_keeps_hidden_and_minimized_handles_without_reading_their_content(self):
+        handles = (self.a.hwnd, self.a.hwnd + 1, self.a.hwnd + 2)
+        self.a.enumerate_windows = lambda callback, arg: all(callback(h, arg) for h in handles)
+        self.a.visible = lambda hwnd: hwnd != handles[1]
+        self.a.minimized = lambda hwnd: hwnd == handles[2]
+        self.a._identify = Mock(side_effect=AssertionError("unexpected process inspection"))
+        self.assertEqual(self.d.window_inventory(), frozenset(handles))
+        self.a.console = lambda: 3
+        with self.assertRaises(RuntimeError):
+            self.d.window_inventory()
+
+    def test_partial_window_enumeration_stops_before_the_shortcut(self):
+        def partial(callback, arg):
+            callback(self.a.hwnd, arg)
+            return 0
+        self.a.enumerate_windows = partial
+        result = Engine(self.d, settle=0).run("new window")
+        self.assertEqual((result.outcome, result.actions), ("changed", 0))
+        self.a.inject.assert_not_called()
+
+    def test_new_window_does_not_send_backspace_to_an_existing_notepad(self):
+        source = self.a.hwnd
+        existing, fresh = source + 1, source + 2
+        for destination in (existing, fresh):
+            with self.subTest(destination=destination):
+                self.a.hwnd = source
+                windows = {source, existing}
+                self.a.enumerate_windows = lambda callback, arg: all(callback(h, arg) for h in windows)
+                def switch(n, batch, size):
+                    windows.add(fresh)
+                    self.a.hwnd = destination
+                    return n
+                self.a.inject.reset_mock()
+                self.a.inject.side_effect = switch
+                result = Engine(self.d, settle=0).run("new window then press backspace")
+                expected = ("changed", 1) if destination == existing else ("sent", 2)
+                self.assertEqual((result.outcome, result.actions), expected)
+                self.assertEqual(self.a.inject.call_count, expected[1])
+                self.a.move.assert_not_called()
 
     def test_identity_stable_then_changes_without_title(self):
         before = self.d.identity()

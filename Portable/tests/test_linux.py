@@ -320,6 +320,8 @@ class FakeX(linux._X11):
             _, xid, atom, kind, _, _ = args
             if (xid, atom, kind) == (self.root, self.active_atom, 33):
                 return _property(struct.pack("=I", self.window), 33, 32)
+            if (xid, atom, kind) == (self.root, self._atoms.get("_NET_CLIENT_LIST"), 33):
+                return self.client_list
             # SwitchingX can leave the old client mapped behind the new one.
             if (atom, kind) == (68, 33) and xid not in (0, 1, self.root):
                 return bytes(32) if self.transient_for is None else _property(struct.pack("=I", self.transient_for), 33, 32)
@@ -381,6 +383,48 @@ class DesktopTests(unittest.TestCase):
             replacement = patch.object(linux, name, return_value=value)
             replacement.start()
             self.addCleanup(replacement.stop)
+
+    def test_inventory_uses_managed_clients_and_rejects_unavailable_or_truncated_lists(self):
+        with self.assertRaises(RuntimeError):
+            self.desktop.window_inventory()
+        self.x._atoms["_NET_CLIENT_LIST"] = 400
+        clients = (self.x.window, self.x.window + 10)
+        reply = _property(struct.pack("=II", *clients), 33, 32)
+        self.x.client_list = reply
+        self.assertEqual(self.desktop.window_inventory(), frozenset(clients))
+        partial = bytearray(reply)
+        struct.pack_into("=I", partial, 12, 4)  # bytes_after
+        for invalid in (partial, bytes(32), _property(struct.pack("=II", *clients), 6, 32),
+                        _property(struct.pack("=II", self.x.window, self.x.root), 33, 32)):
+            self.x.client_list = invalid
+            with self.assertRaises(RuntimeError):
+                self.desktop.window_inventory()
+        self.x.send.assert_not_called()
+
+    def test_new_window_requires_a_new_managed_client_before_backspace(self):
+        with patch.object(sys, "path", [str(_path.parents[1]), *sys.path]):
+            from cloudy_portable.engine import Engine
+        self.table.update({"n": (57, 0), "BackSpace": (22, 0)})
+        self.x._atoms["_NET_CLIENT_LIST"] = 400
+        self.x.wm_class = b"fixture\0gedit\0"
+        source = self.x.window
+        existing, fresh = source + 10, source + 20
+        for destination in (existing, fresh):
+            with self.subTest(destination=destination), patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11"}, clear=True):
+                self.x.window = self.x.focus = source
+                self.x.client_list = _property(struct.pack("=II", source, existing), 33, 32)
+                def switch(*args):
+                    if args[-1][0] == 3:  # key release
+                        self.x.window = self.x.focus = destination
+                        self.x.client_list = _property(struct.pack("=III", source, existing, fresh), 33, 32)
+                    return 17
+                self.x.send.reset_mock()
+                self.x.send.side_effect = switch
+                result = Engine(self.desktop, settle=0).run("new window then press backspace")
+                expected = ("changed", 1) if destination == existing else ("sent", 2)
+                self.assertEqual((result.outcome, result.actions), expected)
+                targets = [event[5] for event in self.x.events()]
+                self.assertEqual(targets, [source, source] + ([fresh, fresh] if destination == fresh else []))
 
     def test_x11_launch_still_requires_session(self):
         with patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11"}, clear=True), \

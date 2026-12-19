@@ -333,6 +333,18 @@ class _X11:
             raise _Unavailable("no-foreground")
         return window
 
+    def window_inventory(self):
+        # Managed client XIDs include minimized windows. Root children can
+        # instead be window-manager frames, which cannot prove a new client.
+        atom = self.atom("_NET_CLIENT_LIST")
+        if not atom:
+            raise _Unavailable("no-client-list")
+        raw = self._property(self.root, atom, 33, 32)  # WINDOW, rejects truncated lists
+        clients = frozenset(xid for xid, in struct.iter_unpack("=I", raw))
+        if not clients or len(clients) * 4 != len(raw) or clients.intersection((0, 1, self.root)):
+            raise _Unavailable("invalid-client-list")
+        return clients
+
     def target(self, expected):
         window = self._foreground()
         parts = self._property(window, 67, 31, 8).split(b"\0")  # WM_CLASS, STRING
@@ -836,6 +848,10 @@ class Desktop:
     def identity(self) -> tuple:
         with _connect() as x:
             return tuple(x.target(""))
+
+    def window_inventory(self) -> frozenset[int]:
+        with _connect() as x:
+            return x.window_inventory()
 
     def launch(self, app: str) -> None:
         if type(app) is not str or app not in _APPS:
