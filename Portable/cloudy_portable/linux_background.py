@@ -5,6 +5,8 @@ import os
 import re
 import sys
 import threading
+import time
+import unicodedata
 import weakref
 
 
@@ -69,6 +71,9 @@ def _document(api, frame):
         "ROLE_PANEL", "ROLE_FILLER", "ROLE_SPLIT_PANE", "ROLE_PAGE_TAB_LIST",
         "ROLE_PAGE_TAB", "ROLE_VIEWPORT", "ROLE_SCROLL_PANE", "ROLE_ROOT_PANE",
         "ROLE_LAYERED_PANE", "ROLE_GROUPING") if hasattr(api, name)}
+    excluded = {getattr(api, name) for name in (
+        "ROLE_PASSWORD_TEXT", "ROLE_TERMINAL", "ROLE_DIALOG", "ROLE_ALERT",
+        "ROLE_FILE_CHOOSER") if hasattr(api, name)}
     pending = [(frame, False)]
     found = None
     budget = 256
@@ -77,10 +82,10 @@ def _document(api, frame):
         for node in _children(parent, budget):
             budget -= 1
             role = node.getRole()
-            if role in (api.ROLE_PASSWORD_TEXT, api.ROLE_TERMINAL, api.ROLE_DIALOG):
+            if role in excluded:
                 return None
             has = _state(node)
-            if has(api.STATE_FOCUSED):
+            if has(api.STATE_FOCUSED) or has(api.STATE_MODAL):
                 return None
             if has(api.STATE_EDITABLE):
                 if (found is not None or role != api.ROLE_TEXT or not scrolled
@@ -93,8 +98,21 @@ def _document(api, frame):
     return found
 
 
-def _windows(api):
+def _owner(node):
+    # Older pyatspi wrappers can lack process metadata. Never mix a known
+    # process with an unbound proxy, or trust a recycled proxy after restart.
+    get_pid = getattr(node, "get_process_id", None)
+    if get_pid is None:
+        return None
+    pid = get_pid()
+    if type(pid) is not int or pid <= 0:
+        raise RuntimeError
+    return pid
+
+
+def _inventory(api):
     active = []
+    registered = False
     candidates = []
     desktop = api.Registry.getDesktop(0)
     for app in _children(desktop, 256):
@@ -109,35 +127,68 @@ def _windows(api):
             if editor:
                 frames.append((window, has))
         # One top-level frame only. Never guess through a dialog or popup.
+        registered |= bool(frames)
         if len(frames) == 1:
             window, has = frames[0]
             if (window.getRole() == api.ROLE_FRAME and _visible(api, has)
                     and has(api.STATE_ENABLED) and has(api.STATE_SENSITIVE)
                     and not has(api.STATE_ACTIVE) and not has(api.STATE_FOCUSED)):
                 candidates.append((app, window, editor))
-    if len(active) != 1:
-        raise RuntimeError
-    foreground, front = active[0]
-    front_state = _state(front)
-    if (front.getRole() not in (api.ROLE_FRAME, api.ROLE_DIALOG)
-            or not all(front_state(flag) for flag in (api.STATE_ACTIVE, api.STATE_VISIBLE, api.STATE_SHOWING))
-            or front_state(api.STATE_DEFUNCT) or front_state(api.STATE_ICONIFIED)):
+    return active, candidates, registered
+
+
+def _controller_active():
+    # Some Tk desktops expose no active AT-SPI frame when the picker is
+    # foreground. Never infer that the editor is inactive from silence alone.
+    from .linux import _connect
+    with _connect() as x:
+        return x.controller_active()
+
+
+def _windows(api, *, picker=False):
+    active, candidates, registered = _inventory(api)
+    # The bus can publish the desktop before an editor has registered a
+    # frame. Only the explicit picker waits. Never retry an edit or ambiguity.
+    if picker:
+        for _ in range(3):
+            if len(active) > 1 or (active and registered):
+                break
+            time.sleep(0.1)
+            active, candidates, registered = _inventory(api)
+    if len(active) == 1:
+        foreground, front = active[0]
+        front_state = _state(front)
+        if (front.getRole() not in (api.ROLE_FRAME, api.ROLE_DIALOG)
+                or not all(front_state(flag) for flag in (api.STATE_ACTIVE, api.STATE_VISIBLE, api.STATE_SHOWING))
+                or front_state(api.STATE_DEFUNCT) or front_state(api.STATE_ICONIFIED)):
+            raise RuntimeError
+        front_pid = _owner(foreground)
+        if _owner(front) != front_pid:
+            raise RuntimeError
+    elif not active and candidates and _controller_active():
+        foreground, front_pid = None, os.getpid()
+    else:
         raise RuntimeError
 
     rows = {}
+    labels = set()
     for app, frame, editor in candidates:
-        if app is foreground:
+        pid = _owner(app)
+        if (app is foreground or (foreground is None and pid is None)
+                or (pid is not None and pid == front_pid) or _owner(frame) != pid):
             continue
         doc = _document(api, frame)
-        if doc is None:
+        if doc is None or _owner(doc) != pid:
             continue
         title = frame.name
         if not title or not title.strip() or len(title) > 240 or not title.isprintable():
             continue
         label = f"{editor} — {title}"
-        if label in rows:
+        key = unicodedata.normalize("NFC", label).casefold()
+        if key in labels:
             raise RuntimeError
-        rows[label] = (app, frame, doc)
+        labels.add(key)
+        rows[label] = (app, frame, doc, pid)
     return rows
 
 
@@ -157,7 +208,7 @@ def _digest(value):
 
 
 def _same(refs, current):
-    return all(a is b for a, b in zip(refs, current, strict=True))
+    return refs[3] == current[3] and all(a is b for a, b in zip(refs[:3], current[:3], strict=True))
 
 
 def _remember(refs, label, content):
@@ -175,15 +226,24 @@ def targets() -> list[tuple[object, str]]:
     with _lock:
         try:
             rows = []
-            for label, refs in _windows(_api()).items():
-                doc = refs[2]
-                if doc.queryEditableText() is None:
+            unavailable = False
+            api = _api()
+            for label, refs in _windows(api, picker=True).items():
+                _, frame, doc, _ = refs
+                try:
+                    if doc.queryEditableText() is None:
+                        continue
+                    _check_inactive(api, frame, doc)
+                    content = _read(doc)
+                except Exception:
+                    # A selection or an unavailable Text interface in another
+                    # editor must not remove a separate valid picker choice.
+                    unavailable = True
                     continue
-                content = _read(doc)
-                if len(content) == _MAX_DOCUMENT:
-                    continue
-                rows.append((_remember(refs, label, content), label))
-            return rows
+                if len(content) < _MAX_DOCUMENT:
+                    rows.append((_remember(refs, label, content), label))
+            if rows or not unavailable:
+                return rows
         except Exception:
             pass
     raise RuntimeError("background-unavailable")
@@ -223,24 +283,31 @@ def append(token, text: str) -> None:
     with _lock:
         try:
             pin = _pins.pop(token)
-            (_, frame, _), _, original_digest = pin
+            (_, frame, _, _), _, original_digest = pin
             api = _api()
             doc = _locate(api, pin)
             before = _read(doc)
             if _digest(before) != original_digest or len(before) + len(text) > _MAX_DOCUMENT:
                 raise RuntimeError
             editable = doc.queryEditableText()
-            if editable is None or _locate(api, pin) is not doc or _read(doc) != before:
+            _check_inactive(api, frame, doc)
+            if editable is None or _read(doc) != before or _locate(api, pin) is not doc:
                 raise RuntimeError
             _check_inactive(api, frame, doc)
             # Offsets are characters. GTK's insertion length is UTF-8 bytes.
             reason = "background-unverified"
             if not editable.insertText(len(before), text, len(text.encode("utf-8"))):
                 raise RuntimeError
-            if _read(_locate(api, pin, written=True)) != before + text:
-                raise RuntimeError
-            _check_inactive(api, frame, doc)
-            return
+            # An editor can acknowledge an insertion before its accessibility
+            # tree updates. Wait only on the original snapshot, never write twice.
+            for attempt in range(5):
+                observed = _read(_locate(api, pin, written=True))
+                _check_inactive(api, frame, doc)
+                if observed == before + text:
+                    return
+                if observed != before or attempt == 4:
+                    break
+                time.sleep(0.05)
         except Exception:
             pass
     raise RuntimeError(reason)

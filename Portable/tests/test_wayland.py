@@ -62,6 +62,12 @@ class PublicTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "portal-frame-unavailable"):
                 wl.capture_window()
 
+    def test_incomplete_or_corrupt_first_frame_does_not_count_as_capture(self):
+        for png in (_PNG[:33] + _PNG[-12:], _PNG[:-13] + b"x" + _PNG[-12:], _PNG + _PNG):
+            self.run.return_value = subprocess.CompletedProcess([], 0, png)
+            with self.assertRaisesRegex(RuntimeError, "portal-frame-unavailable"):
+                wl.capture_window()
+
     def test_errors_are_sanitized_and_never_retried(self):
         for code, reason in ((20, "portal-dependencies-unavailable"), (22, "portal-cancelled-or-denied"),
                              (23, "single-window-required"), (-1, "portal-capture-failed")):
@@ -102,6 +108,9 @@ class PortalTests(unittest.TestCase):
         lib.gst_parse_launch.return_value = 31
         lib.gst_bin_get_by_name.return_value = 32
         lib.gst_element_set_state.return_value = 1
+        lib.gst_element_get_bus.return_value = 35
+        lib.gst_bus_pop_filtered.return_value = None
+        lib.gst_app_sink_is_eos.return_value = 0
         lib.gst_app_sink_try_pull_sample.return_value = 33
         lib.gst_sample_get_buffer.return_value = 34
         lib.gst_buffer_get_size.return_value = len(_PNG)
@@ -131,7 +140,9 @@ class PortalTests(unittest.TestCase):
         self.assertIn(b"pipewiresrc fd=42 target-object=9876543210 num-buffers=1", description)
         self.assertIn(b"pngenc snapshot=true", description)
         self.assertNotIn(b"path=", description)
-        lib.gst_app_sink_try_pull_sample.assert_called_once_with(32, 5_000_000_000)
+        self.assertIn(b"node.dont-fallback=(string)true", description)
+        self.assertIn(b"node.dont-reconnect=(string)true", description)
+        lib.gst_app_sink_try_pull_sample.assert_called_once_with(32, 100_000_000)
         self.assertEqual(lib.gst_element_set_state.call_args_list, [call(31, 4), call(31, 1)])
         lib.gst_mini_object_unref.assert_called_once_with(33)
         self.close.assert_called_once_with(42)
@@ -139,10 +150,50 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(lib.g_object_unref.call_args_list, [call(13), call(11)])
         self.assertCountEqual([c.args[0] for c in lib.g_variant_unref.call_args_list], range(21, 27))
 
+    def test_missing_portal_size_waits_for_first_sample_without_reconnecting(self):
+        lib = self.lib
+        lib.gst_app_sink_try_pull_sample.side_effect = [None, None, 33]
+        self.assertEqual(wl._capture(), _PNG)
+        self.assertEqual(lib.gst_app_sink_try_pull_sample.call_count, 3)
+        lib.xdp_session_open_pipewire_remote.assert_called_once_with(13)
+        lib.gst_parse_launch.assert_called_once()
+        lib.gst_buffer_extract.assert_called_once()
+
+    def test_stream_error_stops_without_waiting_out_the_frame_timeout(self):
+        lib = self.lib
+        lib.gst_app_sink_try_pull_sample.return_value = None
+        lib.gst_bus_pop_filtered.return_value = 36
+        with self.assertRaisesRegex(wl._Failure, "25"):
+            wl._capture()
+        lib.gst_bus_pop_filtered.assert_called_once_with(35, 2)
+        lib.gst_mini_object_unref.assert_called_once_with(36)
+        lib.gst_app_sink_try_pull_sample.assert_called_once()
+        lib.gst_object_unref.assert_any_call(35)
+        lib.gst_buffer_extract.assert_not_called()
+        lib.xdp_session_close.assert_called_once_with(13)
+        self.close.assert_called_once_with(42)
+
+    def test_closed_during_wait_or_early_eos_discards_the_stream(self):
+        lib = self.lib
+        lib.gst_app_sink_try_pull_sample.return_value = None
+        lib.xdp_session_get_session_state.side_effect = [1, 2]
+        with self.assertRaisesRegex(wl._Failure, "24"):
+            wl._capture()
+        lib.xdp_session_get_session_state.side_effect = None
+        lib.gst_app_sink_is_eos.return_value = 1
+        with self.assertRaisesRegex(wl._Failure, "26"):
+            wl._capture()
+        self.assertEqual(lib.gst_app_sink_try_pull_sample.call_count, 2)
+        self.assertEqual(self.close.call_count, 2)
+        lib.gst_buffer_extract.assert_not_called()
+
     def test_older_portal_uses_only_node_on_restricted_connection(self):
         del self.props[b"pipewire-serial"]
         self.assertEqual(wl._capture(), _PNG)
-        self.assertIn(b"fd=42 path=81 num-buffers=1", self.lib.gst_parse_launch.call_args.args[0])
+        description = self.lib.gst_parse_launch.call_args.args[0]
+        self.assertIn(b"fd=42 path=81 num-buffers=1", description)
+        self.assertIn(b"node.dont-fallback=(string)true", description)
+        self.assertIn(b"node.dont-reconnect=(string)true", description)
 
     def test_no_plugins_no_portal(self):
         self.lib.gst_element_factory_find.return_value = None
@@ -179,11 +230,20 @@ class PortalTests(unittest.TestCase):
         self.lib.gst_parse_launch.assert_not_called()
 
     def test_revocation_discards_even_a_complete_frame(self):
-        self.lib.xdp_session_get_session_state.side_effect = [1, 2]
+        self.lib.xdp_session_get_session_state.side_effect = [1, 1, 2]
         with self.assertRaisesRegex(wl._Failure, "24"):
             wl._capture()
+        self.lib.gst_buffer_extract.assert_called_once()
         self.close.assert_called_once_with(42)
         self.lib.xdp_session_close.assert_called_once_with(13)
+
+    def test_sample_racing_stream_error_is_discarded_and_released(self):
+        self.lib.gst_bus_pop_filtered.return_value = 36
+        with self.assertRaisesRegex(wl._Failure, "25"):
+            wl._capture()
+        self.lib.gst_buffer_extract.assert_not_called()
+        self.assertCountEqual(self.lib.gst_mini_object_unref.call_args_list, [call(33), call(36)])
+        self.close.assert_called_once_with(42)
 
     def test_bad_fd_and_injected_or_wildcard_selection_never_start(self):
         for args in ((-1, 1, None), (3, 0xFFFFFFFF, None), (10, 1, 0),

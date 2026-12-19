@@ -32,6 +32,11 @@
 
 ### Windows and Linux source preview
 
+* Open an explicit website or web search directly in a selected browser. Keep the address intact, avoid typing into the active field and skip both screen capture and planning. Refresh or restore a tab using the focused browser’s shortcut.
+* Count format retries as model requests without replaying desktop actions. Clarify model errors, limits and incomplete responses. Guide labels replies as advice even if a planner says it completed a task.
+* Request concise responses from OpenRouter and local Ollama. Handle an explicit format rejection with one retry. Keep a warm local model available for the next request and reconnect to an exited Codex process before a new turn.
+* Check the running process and foreground editor on Windows. Stop targeting an X11 window if it becomes hidden or a dialog takes over. Close Wayland streams when the portal ends and reject incomplete frames.
+
 * Recover once from a missing input stream at startup or during an idle pause when the same device can be confirmed. Clear the level meter while reconnecting. Keep separate phrases distinct as speech fades into steady background noise.
 * Keep text requests on the selected window during Codex startup. If a new window fails to open, stop before editing the original document.
 * Check left and right tiling, maximize, restore and typing through the local dispatcher on disposable Windows and X11 desktops. A missing desktop now fails the hosted checks.

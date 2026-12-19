@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from .planners import PlannerSetupError
+from .planners import PlannerReplyError, PlannerSetupError
 from .commands import APPS, BROWSERS, LAYOUTS, TAB_KEYS, Action, decode_action, local_plan, request_shape
 
 
@@ -113,6 +113,33 @@ class Engine:
             if cancel.wait(delay) or time.monotonic() >= deadline:
                 raise Stopped("Stopped before the next action.")
 
+        def propose(app, image):
+            nonlocal calls
+            check()
+            # A planner may retry a rejected *format* before returning a
+            # proposal. Count those attempts even on failure, but never replay
+            # an action or spend another step for them.
+            prior = getattr(self.planner, "retry_count", 0)
+            calls += 1
+            instruction = goal
+            if self.guide:
+                instruction = ("Guide only. Suggest the next step or explain what is visible. "
+                               "No actions have been taken. Do not claim completion. Request: " + goal)
+            try:
+                reply = self.planner.next(instruction, app, tuple(history), image, cancel)
+            finally:
+                after = getattr(self.planner, "retry_count", 0)
+                if type(after) is int and type(prior) is int:
+                    calls += max(0, after - prior)
+            check()
+            return reply
+
+        def guide_result(hint):
+            if hint.kind == "done":
+                # A planner's description isn't evidence of a completed task.
+                return result("guide", "Guide only. No actions were sent.\n" + hint.value)
+            return result("guide", hint.value if hint.kind == "ask" else describe(hint))
+
         def launch(app):
             check()
             self.desktop.launch(app)
@@ -196,6 +223,18 @@ class Engine:
                     return result("stopped", "Stopped.")
                 if self.guide:
                     return result("guide", " → ".join(describe(a) for a in actions))
+                if len(actions) == 1 and actions[0].kind == "web":
+                    # Only the final user request can create a web action.
+                    # Hand one validated URL to the requested browser. Do not
+                    # type into an arbitrary field or claim that a page loaded.
+                    self.status("Opening in browser")
+                    check()
+                    try:
+                        self.desktop.open_web(actions[0].value, browser=actions[0].target)
+                    except (OSError, RuntimeError, ValueError):
+                        return result("failed", "Couldn’t open the requested link. Check the selected browser.")
+                    steps += 1
+                    return result("sent", "Request sent to the browser.")
                 if (any(a.kind != "draw" for a in actions)
                         and getattr(self.desktop, "launch_only", lambda: False)() is True):
                     if len(actions) != 1 or actions[0].kind != "launch":
@@ -242,12 +281,7 @@ class Engine:
                     self.status("Choose one window to share with the planner")
                     image = portal_frame()
                     captures += 1
-                check()
-                calls += 1
-                reply = self.planner.next(goal, "", (), image, cancel)
-                check()
-                hint = decode_action(reply, bool(image))
-                return result("guide", hint.value if hint.kind in ("done", "ask") else describe(hint))
+                return guide_result(decode_action(propose("", image), bool(image)))
             previous = None
             prior_scroll = None
             # Remember only a short, in-memory observation history for this run.
@@ -295,17 +329,14 @@ class Engine:
                             check()
                             if not isinstance(image, bytes) or not image or image == frame:
                                 raise Changed("No visible change after scrolling. Check the page or scroll area.")
-                check()
-                calls += 1
-                reply = self.planner.next(goal, app, tuple(history), image, cancel)
-                check()
+                reply = propose(app, image)
                 if surface:
                     surface.validate(self.desktop)
                 action = decode_action(reply, bool(image))
+                if self.guide:
+                    return guide_result(action)
                 if action.kind in ("done", "ask"):
                     return result("answer" if action.kind == "done" else "ask", action.value)
-                if self.guide:
-                    return result("guide", describe(action))
                 # A second scroll is useful only after observing fresh pixels.
                 if action == previous and not (surface and action.kind == "scroll"):
                     return result("ask", "The planner repeated its last step. Check the app before continuing.")
@@ -336,7 +367,7 @@ class Engine:
             return result("stopped", "Task stopped.")
         except Changed as exc:
             return result("changed", str(exc))
-        except PlannerSetupError as exc:
+        except (PlannerSetupError, PlannerReplyError) as exc:
             if cancel.is_set():
                 return result("stopped", "Task stopped.")
             return result("failed", str(exc))
@@ -350,6 +381,10 @@ class Engine:
 
 
 def describe(a: Action) -> str:
+    if a.kind == "web":
+        from urllib.parse import urlsplit
+        browser = {"chrome": "Chrome", "edge": "Edge", "firefox": "Firefox"}.get(a.target, "your default browser")
+        return f"Open {urlsplit(a.value).hostname} in {browser}"
     if a.kind == "window":
         label = LAYOUTS[a.value]
         return label.replace("the window", f"the {a.target} window") if a.target else label

@@ -2,9 +2,11 @@
 
 from contextlib import contextmanager, nullcontext
 import ctypes as C
+import multiprocessing
 import os
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -256,51 +258,122 @@ class Platform(unittest.TestCase):
             dll.assert_not_called()
 
 
-@unittest.skipUnless(sys.platform == "win32" and os.environ.get("CLOUDY_PORT_SMOKE") == "1",
-                     "requires Windows and CLOUDY_PORT_SMOKE=1")
-class NativeBackground(unittest.TestCase):
-    def test_owned_inactive_multiline_edit(self):
-        # Only the disposable STATIC container stands in for Notepad. Never
-        # enumerate a user's windows or allow any other PID through this test.
-        win = bg.win
-        api = win._Win32()
-        try:
-            api.session()
-        except win._NoConsole:
-            self.skipTest("requires an interactive Windows console")
-        if not api.foreground():
-            self.skipTest("no separate foreground window")
-        u = win._dll("user32")
-        p, d, i, s = win._P, win._D, win._I, win._S
-        create = win._bind(u, "CreateWindowExW", p, d, s, s, d, i, i, i, i, p, p, p, p)
-        destroy = win._bind(u, "DestroyWindow", i, p)
-        get_text = win._bind(u, "GetWindowTextW", i, p, s, i)
-        # WS_EX_NOACTIVATE. Do not hide, activate, focus or move other windows.
+_SMOKE = sys.platform == "win32" and os.environ.get("CLOUDY_PORT_SMOKE") == "1"
+
+
+def _own_editor(pipe):
+    """The spawned process alone creates, reads and destroys the fixture."""
+    if not _SMOKE:
+        raise RuntimeError("native editor disabled")
+    win = bg.win
+    api = win._Win32()
+    api.session()
+    u = win._dll("user32")
+    p, d, i, s = win._P, win._D, win._I, win._S
+    create = win._bind(u, "CreateWindowExW", p, d, s, s, d, i, i, i, i, p, p, p, p)
+    destroy = win._bind(u, "DestroyWindow", i, p)
+    get_text = win._bind(u, "GetWindowTextW", i, p, s, i)
+    send = win._bind(u, "SendMessageW", C.c_ssize_t, p, d, C.c_size_t, C.c_ssize_t)
+    peek = win._bind(u, "PeekMessageW", i, p, p, d, d, d)
+    dispatch = win._bind(u, "DispatchMessageW", C.c_ssize_t, p)
+    msg = (C.c_size_t * 16)()
+    with pipe, api.pixels():
+        # WS_EX_NOACTIVATE. Only this window is ever exposed to the picker.
         root = create(0x08000000, "STATIC", "Cloudy background test", 0x10CF0000,
                       80, 80, 420, 160, None, None, None, None)
-        self.assertTrue(root)
+        if not root:
+            raise RuntimeError("cannot create fixture window")
         try:
             edit = create(0, "EDIT", "", 0x50800004, 10, 10, 350, 72, root, None, None, None)
-            self.assertTrue(edit)
-            self.assertNotEqual(api.foreground(), root)
+            if not edit or api.foreground() == root:
+                raise RuntimeError("inactive editor unavailable")
+            pipe.send((root, edit, api.thread()))
+            deadline = time.monotonic() + 15
+            for stage in ("select", "finish"):
+                # Pump cross-process SendMessageTimeout requests, including
+                # the marshalled EM_REPLACESEL text, until the next barrier.
+                while not pipe.poll():
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("fixture timed out")
+                    if peek(msg, None, 0, 0, 1):
+                        dispatch(msg)
+                    else:
+                        time.sleep(0.005)
+                if pipe.recv() != stage:
+                    raise RuntimeError("unexpected fixture step")
+                buf = C.create_unicode_buffer(64)
+                if (get_text(edit, buf, len(buf)) != 8 or buf.value != "Cloudy Ω"
+                        or api.foreground() == root):
+                    raise RuntimeError("fixture text or focus changed")
+                if stage == "select":
+                    send(edit, 0x00B1, 0, 2)  # EM_SETSEL in our disposable EDIT only
+                if send(edit, 0x00B0, 0, 0) != 2 << 16:
+                    raise RuntimeError("fixture selection changed")
+                pipe.send(stage)
+        finally:
+            if not destroy(root):
+                raise RuntimeError("cannot destroy fixture window")
+
+
+@unittest.skipUnless(_SMOKE, "requires Windows and CLOUDY_PORT_SMOKE=1")
+class NativeBackground(unittest.TestCase):
+    def test_owned_inactive_multiline_edit(self):
+        api = bg.win._Win32()
+        try:
+            api.session()
+        except bg.win._NoConsole:
+            self.skipTest("requires an interactive Windows console")
+        # The preceding Tk smoke just closed its window. Windows can briefly
+        # report a null foreground during that transition.
+        deadline = time.monotonic() + 2
+        while not api.foreground():
+            if time.monotonic() >= deadline:
+                self.fail("no separate foreground window")
+            time.sleep(0.02)
+        context = multiprocessing.get_context("spawn")
+        pipe, other = context.Pipe()
+        process = context.Process(target=_own_editor, args=(other,))
+        process.start()
+        other.close()
+        try:
+            self.assertTrue(pipe.poll(10), "fixture did not start")
+            root, edit, thread = pipe.recv()
+            self.assertNotEqual(process.pid, os.getpid())
+            self.assertEqual(api._owner(root), (thread, process.pid))
+            self.assertEqual(api._owner(edit), (thread, process.pid))
 
             class OwnEditor(bg._Editor):
                 def windows(self):
                     return [root]
 
                 def _notepad(self, hwnd):
-                    bg._check(hwnd == root)
-                    tid, pid = self.api._owner(hwnd)
-                    bg._check(pid == os.getpid() and tid == api.thread())
-                    return tid, pid
+                    # Only replace the app allowlist. Check the actual child
+                    # process, thread and handles on every inspection.
+                    bg._check(hwnd == root and process.is_alive()
+                              and self.api._owner(hwnd) == (thread, process.pid)
+                              and self.api.child(hwnd, None, "EDIT", None) == edit)
+                    return thread, process.pid
 
             with patch.object(bg, "_Editor", OwnEditor), patch.object(bg, "_issued", {}):
                 [(token, _)] = bg.targets()
                 bg.append(token, "Cloudy")
                 bg.append(token, " Ω")
                 self.assertNotEqual(api.foreground(), root)
-                buf = C.create_unicode_buffer(64)
-                get_text(edit, buf, len(buf))
-                self.assertEqual(buf.value, "Cloudy Ω")
+                pipe.send("select")
+                self.assertTrue(pipe.poll(3))
+                self.assertEqual(pipe.recv(), "select")
+                with self.assertRaises(RuntimeError):
+                    bg.append(token, "must not replace")
+                self.assertNotIn(token, bg._issued)
+                pipe.send("finish")
+                self.assertTrue(pipe.poll(3))
+                self.assertEqual(pipe.recv(), "finish")
+            process.join(3)
+            self.assertEqual(process.exitcode, 0)
         finally:
-            destroy(root)
+            pipe.close()
+            process.join(1)
+            if process.is_alive():
+                process.terminate()
+                process.join(3)
+            process.close()

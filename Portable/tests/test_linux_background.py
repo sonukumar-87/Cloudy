@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 _path = Path(__file__).resolve().parents[1] / "cloudy_portable" / "linux_background.py"
@@ -76,13 +76,14 @@ class BackgroundTests(unittest.TestCase):
         self.desktop = Node("DESKTOP", self.app, self.other)
         self.api = SimpleNamespace(Registry=SimpleNamespace(getDesktop=lambda _: self.desktop))
         for prefix, names in (
-            ("ROLE", "FRAME APPLICATION TEXT SCROLL_PANE PANEL TERMINAL PASSWORD_TEXT DIALOG"),
+            ("ROLE", "FRAME APPLICATION TEXT SCROLL_PANE PANEL TERMINAL PASSWORD_TEXT DIALOG ALERT FILE_CHOOSER"),
             ("STATE", "VISIBLE SHOWING ENABLED SENSITIVE ACTIVE FOCUSED EDITABLE MULTI_LINE "
                       "ICONIFIED PROTECTED MODAL DEFUNCT STALE BUSY SINGLE_LINE READ_ONLY"),
         ):
             for name in names.split():
                 setattr(self.api, prefix + "_" + name, name)
         for item in (patch.object(sys, "platform", "linux"),
+                     patch.object(bg.time, "sleep"), patch.object(bg, "_controller_active", return_value=False),
                      patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0"}, clear=True),
                      patch.dict(sys.modules, {"pyatspi": self.api})):
             item.start()
@@ -96,6 +97,105 @@ class BackgroundTests(unittest.TestCase):
         self.assertNotIn("αβ", repr(token))
         self.assertEqual(self.doc.inserts, [])
         return token
+
+    def test_picker_waits_for_registration_but_append_does_not_retry(self):
+        partial = Node("DESKTOP", self.other)
+        registry = Mock(side_effect=[partial, partial, self.desktop, partial])
+        self.api.Registry.getDesktop = registry
+        with patch.object(bg.time, "sleep") as pause:
+            token = self.pick()
+            with self.assertRaisesRegex(RuntimeError, "background-changed"):
+                bg.append(token, "never")
+            self.assertEqual(registry.call_count, 4)
+            self.assertEqual(pause.call_count, 2)
+        self.assertEqual(self.doc.inserts, [])
+
+    def test_late_duplicate_is_ambiguous_before_any_read(self):
+        clone = Node("FRAME", Node("SCROLL_PANE", document()), name="sample.txt")
+        self.desktop.children.append(Node("APPLICATION", clone, name="gedit"))
+        registry = Mock(side_effect=[Node("DESKTOP", self.other), self.desktop])
+        self.api.Registry.getDesktop = registry
+        with patch.object(bg.time, "sleep") as pause, self.assertRaisesRegex(RuntimeError, "background-unavailable"):
+            bg.targets()
+        pause.assert_called_once()
+        self.assertEqual(self.doc.reads, 0)
+
+    def test_unusable_editor_does_not_hide_an_independent_document(self):
+        doc = document("selected")
+        doc.selection = 1
+        frame = Node("FRAME", Node("SCROLL_PANE", doc), name="Other.txt")
+        self.desktop.children.insert(0, Node("APPLICATION", frame, name="mousepad"))
+        bg.append(self.pick(), "!")
+        self.assertEqual(self.doc.value, "αβ!")
+        self.assertEqual(doc.inserts, [])
+        self.assertEqual(doc.reads, 0)
+
+    def test_owner_mismatch_and_recycled_proxy_are_rejected(self):
+        for node in (self.app, self.frame, self.doc):
+            node.get_process_id = Mock(return_value=456)
+        self.doc.get_process_id.return_value = 789
+        self.assertEqual(bg.targets(), [])
+        self.assertEqual(self.doc.reads, 0)
+        self.doc.get_process_id.return_value = 456
+        token = self.pick()
+        for node in (self.app, self.frame, self.doc):
+            node.get_process_id.return_value = 789
+        with self.assertRaisesRegex(RuntimeError, "background-changed"):
+            bg.append(token, "!")
+        self.assertEqual(self.doc.inserts, [])
+
+    def test_dialog_siblings_reject_document_even_after_last_read(self):
+        for role in ("ALERT", "FILE_CHOOSER"):
+            with patch.object(self.frame, "children", self.frame.children + [Node(role)]):
+                self.assertEqual(bg.targets(), [])
+        self.assertEqual(self.doc.reads, 0)
+        token = self.pick()
+        original = self.doc.getText
+
+        def show_dialog(*args):
+            value = original(*args)
+            if self.doc.reads == 3:
+                self.frame.children.append(Node("DIALOG"))
+            return value
+
+        self.doc.getText = show_dialog
+        with self.assertRaisesRegex(RuntimeError, "background-changed"):
+            bg.append(token, "x")
+        self.assertEqual(self.doc.inserts, [])
+
+    def test_absent_accessible_foreground_requires_controller_and_distinct_editor_pid(self):
+        self.front.flags.remove("ACTIVE")
+        with patch.object(bg, "_controller_active", return_value=True), patch.object(os, "getpid", return_value=99):
+            self.assertEqual(bg.targets(), [])
+            for node in (self.app, self.frame, self.doc):
+                node.get_process_id = Mock(return_value=99)
+            self.assertEqual(bg.targets(), [])
+            for node in (self.app, self.frame, self.doc):
+                node.get_process_id.return_value = 100
+            token = self.pick()
+            with patch.object(bg, "_controller_active", return_value=False), self.assertRaises(RuntimeError):
+                bg.append(token, "lost focus")
+            self.assertEqual(self.doc.inserts, [])
+            bg.append(self.pick(), "!")
+            self.assertEqual(self.doc.value, "αβ!")
+
+    def test_delayed_readback_polls_without_inserting_twice(self):
+        token = self.pick()
+
+        def hide_result():
+            self.doc.value = "αβ"
+
+        self.doc.on_insert = hide_result
+        with patch.object(bg.time, "sleep", side_effect=lambda _: setattr(self.doc, "value", "αβ!")) as pause:
+            bg.append(token, "!")
+        pause.assert_called_once()
+        self.assertEqual(self.doc.inserts, [(2, "!", 1)])
+        token = bg.targets()[0][0]
+        self.doc.on_insert = lambda: setattr(self.doc, "value", "αβ!")
+        with patch.object(bg.time, "sleep") as pause, self.assertRaisesRegex(RuntimeError, "unverified"):
+            bg.append(token, "?")
+        self.assertEqual(pause.call_count, 4)
+        self.assertEqual(len(self.doc.inserts), 2)
 
     def test_picker_tokens_are_stable_and_only_the_chosen_editor_changes(self):
         doc = document("other")

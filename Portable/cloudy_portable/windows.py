@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as C
+import ipaddress
 import ntpath
 import os
 import re
@@ -12,6 +13,7 @@ import threading
 import time
 from contextlib import ExitStack, contextmanager
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 
 # Windows uses LLP64. Fixed-width fields also let the ABI tests run on Unix.
@@ -78,6 +80,7 @@ _EXTENDED, _UP, _UNICODE = 1, 2, 4
 _LEFT_DOWN, _LEFT_UP, _WHEEL = 2, 4, 0x800
 _CHORDS = {
     "new_tab": (_CTRL, ord("T")), "next_tab": (_CTRL, 9),
+    "reload": (_CTRL, ord("R")), "reopen_tab": (_CTRL, _SHIFT, ord("T")),
     "previous_tab": (_CTRL, _SHIFT, 9), "close_tab": (_CTRL, ord("W")),
     "location": (_CTRL, ord("L")), "zoom_in": (_CTRL, 0x6B),
     "zoom_out": (_CTRL, 0x6D), "zoom_reset": (_CTRL, ord("0")),
@@ -136,6 +139,8 @@ _USER_INSTALLS = {
     "editor": (r"Programs\Microsoft VS Code\Code.exe", "Microsoft Corporation"),
 }
 _BROWSERS = ("chrome", "edge", "firefox")
+_BROWSER_KEYS = {"new_tab", "next_tab", "previous_tab", "close_tab", "location",
+                 "back", "forward", "reload", "reopen_tab"}
 _APPS = set(_FIXED) | set(_PACKAGED) | {"browser", "blender"}
 # Packaged app executables can live under a versioned WindowsApps directory.
 _PACKAGES = {
@@ -146,7 +151,8 @@ _PACKAGES = {
     # excludes Terminal, even for an empty expected slug.
     "terminal": ("Microsoft.WindowsTerminal", ("windowsterminal.exe",)),
 }
-_CAPABILITIES = ("active", "launch", "shortcut", "type_text", "click", "scroll", "bounds", "arrange")
+_CAPABILITIES = ("active", "launch", "open_web", "shortcut", "type_text", "click", "scroll",
+                 "bounds", "arrange")
 _LAYOUTS = ("left", "right", "maximize", "restore", "center",
             "next_display", "previous_display", "main_display")
 _LOCK = threading.RLock()
@@ -159,10 +165,13 @@ class _Target(NamedTuple):
     owner: int
     focus: int | None
     app: str
+    created: int
+    owner_created: int
 
 
-class _BrowserLaunch(NamedTuple):
-    path: str
+class _Launch(NamedTuple):
+    app: str
+    path: str | None
     expires: float
     confirmed: _Target | None = None
 
@@ -170,6 +179,31 @@ class _BrowserLaunch(NamedTuple):
 def _require(ok, reason="Windows operation unavailable"):
     if not ok:
         raise RuntimeError(reason)
+
+
+def _web_url(url):
+    # Validate the exact argument before urlsplit can strip whitespace. Never
+    # rebuild the path or query, or echo a submitted search in a diagnostic.
+    if (type(url) is not str or not 0 < len(url) <= 8192 or not url.isprintable()
+            or re.search(r'[\s"<>\\`{}|^]|%(?![0-9a-f]{2})|%(?:[01][0-9a-f]|7f)', url, re.I)):
+        return False
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or not parts.hostname or "@" in parts.netloc
+                or "%" in parts.netloc or parts.netloc.endswith(":") or parts.port == 0):
+            return False
+        if "[" in parts.netloc or "]" in parts.netloc:
+            return bool(re.fullmatch(r"\[[0-9A-Fa-f:.]+\](?::[0-9]{1,5})?", parts.netloc)
+                        and ipaddress.IPv6Address(parts.hostname))
+        host = parts.hostname.encode("idna").decode("ascii").removesuffix(".")
+        if re.fullmatch(r"[0-9.]+", host):
+            return bool(ipaddress.IPv4Address(host))
+        labels = host.split(".")
+        return (len(host) <= 253 and len(labels) >= 2 and not labels[-1].isdigit()
+                and all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                        for label in labels))
+    except ValueError:
+        return False
 
 
 def _overlap(a, b):
@@ -325,6 +359,8 @@ class _Win32:
         self.console = _bind(k, "WTSGetActiveConsoleSessionId", _D)
         self.session_id = _bind(k, "ProcessIdToSessionId", _I, _D, _P)
         self.open_process = _bind(k, "OpenProcess", _P, _D, _I, _D)
+        self.times = _bind(k, "GetProcessTimes", _I, _P, _P, _P, _P, _P)
+        self.wait = _bind(k, "WaitForSingleObject", _D, _P, _D)
         self.close = _bind(k, "CloseHandle", _I, _P)
         self.image_name = _bind(k, "QueryFullProcessImageNameW", _I, _P, _D, _S, _P)
         self.family_name = _bind(k, "GetPackageFamilyName", _I, _P, _P, _S)
@@ -437,26 +473,46 @@ class _Win32:
                     return app, path
         raise RuntimeError("unsupported default browser")
 
+    def executable(self, app):
+        if app == "browser":
+            _, path = self.browser()
+            _require(os.path.isfile(path), "default browser unavailable")
+            return path
+        for path, publisher in self.paths(app):
+            if os.path.isfile(path):
+                self.approve(path, publisher)
+                return path
+        _require(app == "notes", "app unavailable")
+
     def launch(self, app):
         if app in _PACKAGED:
             _activate(_PACKAGED[app])
             return
-        if app == "browser":
-            _, path = self.browser()
-            _require(os.path.isfile(path), "default browser unavailable")
-        else:
-            candidate = next((pair for pair in self.paths(app) if os.path.isfile(pair[0])), None)
-            if not candidate and app == "notes":
-                self.session()
-                _activate(_NOTEPAD_ID)
-                return
-            _require(candidate, "app unavailable")
-            path, publisher = candidate
-            self.approve(path, publisher)
+        path = self.executable(app)
         self.session()
+        if not path:
+            _activate(_NOTEPAD_ID)
+            return
         subprocess.Popen([path], executable=path, cwd=ntpath.dirname(path), shell=False)
-        if app == "browser" or app in _BROWSERS:
+        # System Notepad may delegate to its Store package.
+        if app != "notes":
             return path.casefold()
+
+    @contextmanager
+    def running(self, pid):
+        # Keep the process object alive while reading its identity. A queryable
+        # process can already have exited. Only WAIT_TIMEOUT means still live.
+        handle = self.open_process(0x101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+        _require(handle, "process unavailable")
+        try:
+            times = (C.c_uint64 * 4)()
+            _require(self.wait(handle, 0) == 0x102 and
+                     self.times(handle, *(C.byref(times, 8 * i) for i in range(4))) and times[0],
+                     "process identity unavailable")
+            yield handle, times[0]
+            _require(self.wait(handle, 0) == 0x102, "process exited")
+        finally:
+            self.close(handle)
 
     def _owner(self, hwnd):
         pid = _D()
@@ -493,10 +549,13 @@ class _Win32:
         _require(cls.value != "#32770", "dialog not supported")
         owner = pid
         if path == ntpath.join(self.folder(_SYSTEM), "ApplicationFrameHost.exe").casefold():
+            _require(cls.value == "ApplicationFrameWindow", "unsupported app frame")
             core = "Windows.UI.Core.CoreWindow"
             child = self.child(hwnd, None, core, None)
-            _require(child and not self.child(hwnd, child, core, None), "ambiguous app frame")
+            _require(child and not self.child(hwnd, child, core, None) and self.visible(child)
+                     and self.enabled(child) and self.root(child, 2) == hwnd, "ambiguous app frame")
             _, owner = self._owner(child)
+            _require(owner != pid, "app owner unavailable")
             path = self._image(owner)
         if path == ntpath.join(self.folder(_WINDOWS), r"ImmersiveControlPanel\SystemSettings.exe").casefold():
             return owner, "settings"
@@ -519,7 +578,7 @@ class _Win32:
                         return owner, app
         raise RuntimeError("unsupported foreground app")
 
-    def _focus(self, hwnd, pid, owner):
+    def _focus(self, hwnd, owner):
         info = _GUI(C.sizeof(_GUI))
         _require(self.gui(0, C.byref(info)) and info.active == hwnd and not info.capture
                  and not info.menu and not info.move and not (info.flags & 0x1E),
@@ -527,19 +586,27 @@ class _Win32:
         if info.focus:
             _require(self.enabled(info.focus) and self.visible(info.focus)
                      and self.root(info.focus, 2) == hwnd
-                     and self._owner(info.focus)[1] in (pid, owner), "foreign focus")
+                     and self._owner(info.focus)[1] == owner, "foreign focus")
         return info.focus
 
     def target(self):
         self.session()
         hwnd = self.foreground()
+        cloaked = _D()
         _require(hwnd and self.visible(hwnd) and self.enabled(hwnd)
-                 and not self.minimized(hwnd), "foreground unavailable")
+                 and not self.minimized(hwnd)
+                 and self.frame(hwnd, 14, C.byref(cloaked), C.sizeof(cloaked)) == 0
+                 and not cloaked.value, "foreground unavailable")
         tid, pid = self._owner(hwnd)
-        owner, app = self._identify(hwnd, pid)
-        focus = self._focus(hwnd, pid, owner)
-        _require(self.foreground() == hwnd, "foreground changed")
-        return _Target(hwnd, pid, tid, owner, focus, app)
+        with ExitStack() as stack:
+            _, created = stack.enter_context(self.running(pid))
+            owner, app = self._identify(hwnd, pid)
+            owner_created = created
+            if owner != pid:
+                _, owner_created = stack.enter_context(self.running(owner))
+            focus = self._focus(hwnd, owner)
+            _require(self._owner(hwnd) == (tid, pid) and self.foreground() == hwnd, "foreground changed")
+            return _Target(hwnd, pid, tid, owner, focus, app, created, owner_created)
 
     def bounds(self, target):
         r = _Rect()
@@ -686,7 +753,7 @@ class _Win32:
         _require(not any(self.pressed(k) & 0x8000 for k in _BLOCKING_KEYS + keys),
                  "key or mouse button held")
         if point is None:
-            _require(target.focus and self._focus(target.window, target.pid, target.owner) == target.focus,
+            _require(target.focus and self._focus(target.window, target.owner) == target.focus,
                      "keyboard focus changed")
         _require(self.foreground() == target.window, "foreground changed")
         if point is not None:
@@ -696,6 +763,8 @@ class _Win32:
         batch = (_Input * len(events))(*events)
         keys = tuple(e.key.vk for e in events if e.kind == 1 and e.key.vk
                      and not e.key.flags & _UP and e.key.vk not in _BLOCKING_KEYS)
+        if batch[0].kind == 1 and batch[0].key.flags & _UNICODE:
+            keys += (0x1B,)  # Stop on held Escape even when the same field still has focus.
         self.guard(target, point, frame, keys)
         if point is not None:
             _require(self.pointer() == point, "cursor moved")
@@ -771,31 +840,43 @@ class Desktop:
             raise ValueError("unsupported app")
         with _LOCK, self._native().operation() as api:
             api.session()
-            self._worker.browser = None
+            self._worker.launch = None
             try:
-                browser_path = api.launch(app)
+                path = api.launch(app)
             except OSError:
                 raise RuntimeError("launch failed") from None
-            if browser_path:
-                # Cover the engine's four-second focus poll and first action
-                # without sleeping here or ever forcing a window to the front.
-                self._worker.browser = _BrowserLaunch(browser_path, time.monotonic() + 5)
+            # Cover the engine's four-second poll and first action. Terminal
+            # is launch-only, so it can never receive a follow-up action.
+            if app != "terminal":
+                self._worker.launch = _Launch(app, path, time.monotonic() + 5)
+
+    def open_web(self, url: str, *, browser: str) -> None:
+        """Ask the selected browser to open exactly one explicit HTTPS URL."""
+        if type(browser) is not str or browser not in ("browser", *_BROWSERS) or not _web_url(url):
+            raise ValueError("invalid browser or HTTPS URL")
+        with _LOCK, self._native().operation() as api:
+            api.session()
+            try:
+                path = api.executable(browser)
+                api.session()
+                subprocess.Popen([path, url], executable=path, cwd=ntpath.dirname(path), shell=False)
+            except OSError:
+                raise RuntimeError("browser launch failed") from None
+            self._worker.launch = None
 
     def _observed(self, api):
-        pending = getattr(self._worker, "browser", None)
+        pending = getattr(self._worker, "launch", None)
         if pending and time.monotonic() >= pending.expires:
-            self._worker.browser = pending = None
+            self._worker.launch = pending = None
         target = api.target()
         if pending:
-            # The engine accepts any browser slug after a generic launch. An
-            # already open browser, even a different install of the same app,
-            # must not satisfy that poll or take the first shortcut.
-            _require(target.app in _BROWSERS and target.focus
-                     and api._image(target.owner) == pending.path, "browser launch pending")
+            matches = target.app in _BROWSERS if pending.app == "browser" else target.app == pending.app
+            _require(matches and target.focus and
+                     (pending.path is None or api._image(target.owner) == pending.path), "app launch pending")
             if pending.confirmed is None:
-                self._worker.browser = pending._replace(confirmed=target)
+                self._worker.launch = pending._replace(confirmed=target)
             else:
-                _require(target == pending.confirmed, "launched browser focus changed")
+                _require(target == pending.confirmed, "launched app focus changed")
         return target
 
     def _target(self, api, expected, *, keyboard=False):
@@ -816,7 +897,7 @@ class Desktop:
         with _LOCK, self._native().operation() as api:
             yield api
             # A successful shortcut can itself change focus, e.g. a new tab.
-            self._worker.browser = None
+            self._worker.launch = None
 
     def shortcut(self, action: str, expected: str = "") -> None:
         if type(action) is not str or action not in _CHORDS:
@@ -825,14 +906,20 @@ class Desktop:
         events = [_key(v) for v in chord] + [_key(v, flags=_UP) for v in reversed(chord)]
         with self._input() as api:
             target = self._target(api, expected, keyboard=True)
+            _require(action not in _BROWSER_KEYS or target.app in _BROWSERS, "browser required")
             api.send(target, events)
 
     def type_text(self, text: str, expected: str = "") -> None:
-        if type(text) is not str or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]", text):
+        if (type(text) is not str or len(text) > 1000 or
+                re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]", text)):
             raise ValueError("unsupported text")
         with self._input() as api:
             target = self._target(api, expected, keyboard=True)
-            for events in _unicode(text):
+            for index, events in enumerate(_unicode(text)):
+                # Give a busy editor time to consume the preceding scalar.
+                # send() checks the target after the pause, before each batch.
+                if index:
+                    time.sleep(0.015)
                 api.send(target, events)
 
     def click(self, x: int, y: int, expected: str = "") -> None:

@@ -55,6 +55,14 @@ def fake_api():
     api.tid = lambda hwnd, out: setattr(out._obj, "value", api.pid) or 27
     api.root = lambda hwnd, kind: api.hwnd
     api.open_process = lambda rights, inherit, pid: pid
+    api.created = {}
+    api.wait = lambda handle, timeout: 0x102
+
+    def process_times(handle, created, *_):
+        created._obj[0] = api.created.get(handle, (1 << 40) + handle)
+        return 1
+
+    api.times = process_times
     api.close = Mock()
     api.image = r"C:\Windows\System32\notepad.exe"
     api.image_name = lambda handle, kind, buf, n: setattr(buf, "value", api.image) or 1
@@ -71,6 +79,9 @@ def fake_api():
         return 1
 
     def frame(hwnd, attr, out, size):
+        if attr == 14:
+            out._obj.value = 0
+            return 0
         rect = out._obj
         rect.left, rect.top, rect.right, rect.bottom = -640, -30, 500, 390
         return 0
@@ -100,6 +111,8 @@ class Platform(unittest.TestCase):
         api = w._Win32()
         self.assertEqual(api.process(), os.getpid())
         self.assertEqual(api.thread(), threading.get_native_id())
+        with api.running(api.process()) as (_, started):
+            self.assertGreater(started, 1 << 32)
         # Exercise the actual Windows calling convention and INPUT array stride.
         # This callback is the only destination, never user32.SendInput.
         batches = []
@@ -284,7 +297,7 @@ class Windows(unittest.TestCase):
         self.a.object_info = fake_api().object_info
         self.a.image_name = lambda *args: 0
         self.assertEqual(self.d.active(), "")
-        self.a.close.assert_called_once_with(37)
+        self.assertEqual([c.args for c in self.a.close.call_args_list], [(37,), (37,)])
 
     def test_identity_stable_then_changes_without_title(self):
         before = self.d.identity()
@@ -312,6 +325,36 @@ class Windows(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 method()
 
+    def test_process_instance_and_cloaking_block_stale_foreground(self):
+        before = self.d.identity()
+        self.a.created[self.a.pid] = 123456
+        self.assertNotEqual(before, self.d.identity())
+
+        def replace_process(n, records, size):
+            self.a.created[self.a.pid] += 1
+            return n
+
+        self.a.inject.side_effect = replace_process
+        with self.assertRaisesRegex(RuntimeError, "foreground changed"):
+            self.d.type_text("ab", "notes")
+        self.a.inject.assert_called_once()
+        self.a.frame = lambda h, attr, out, size: setattr(out._obj, "value", 1) or 0
+        self.assertEqual(self.d.active(), "")
+        with self.assertRaises(RuntimeError):
+            self.d.shortcut("save", "notes")
+        self.a.inject.assert_called_once()
+
+    def test_running_requires_live_process_and_closes_on_all_paths(self):
+        for waits, created in (([0], 9), ([0xFFFFFFFF], 9), ([0x102, 0], 9), ([0x102], 0)):
+            with self.subTest(waits=waits, created=created):
+                self.a.created[37] = created
+                self.a.wait = Mock(side_effect=waits)
+                self.a.close.reset_mock()
+                with self.assertRaises(RuntimeError), self.a.running(37):
+                    pass
+                self.a.close.assert_called_once_with(37)
+                self.assertTrue(all(call.args == (37, 0) for call in self.a.wait.call_args_list))
+
     def test_recognition_filters_non_apps_and_foreign_focus(self):
         for image, cls, expected in [
             (r"C:\tmp\notepad.exe", "Notepad", ""),
@@ -333,13 +376,24 @@ class Windows(unittest.TestCase):
         self.a.inject.assert_not_called()
 
     def test_hosted_camera_requires_unique_child(self):
+        self.a.cls = "ApplicationFrameWindow"
         self.a.family = "Microsoft.WindowsCamera_8wekyb3d8bbwe"
         self.a._image = lambda pid: (
             r"c:\windows\system32\applicationframehost.exe" if pid == self.a.pid else
             r"c:\program files\windowsapps\microsoft.windowscamera_1_x64__8wekyb3d8bbwe\windowscamera.exe")
         self.a.child = lambda hwnd, prev, *unused: None if prev else 72
-        self.a.tid = lambda hwnd, out: setattr(out._obj, "value", 48 if hwnd == 72 else self.a.pid) or 1
+        self.a.tid = lambda hwnd, out: setattr(out._obj, "value", 48 if hwnd in (72, 52) else self.a.pid) or 1
         self.assertEqual(self.d.active(), "camera")
+        first = self.d.identity()
+        self.a.created[48] = 999
+        self.assertNotEqual(first, self.d.identity())
+        self.a.focus = self.a.hwnd  # frame host rather than the application's control
+        self.assertEqual(self.d.active(), "")
+        self.a.focus = 52
+        with patch.object(self.a, "cls", "Other"):
+            self.assertEqual(self.d.active(), "")
+        with patch.object(self.a, "visible", side_effect=lambda h: h != 72):
+            self.assertEqual(self.d.active(), "")
         self.a.child = lambda *unused: 72
         self.assertEqual(self.d.active(), "")
 
@@ -457,8 +511,9 @@ class Windows(unittest.TestCase):
         self.a.inject.assert_not_called()
 
     def test_named_chords(self):
+        self.a.image = self.a.default
         for name, chord in w._CHORDS.items():
-            self.d.shortcut(name, "notes")
+            self.d.shortcut(name, "chrome")
             n, group, stride = self.a.inject.call_args.args
             self.assertEqual(stride, C.sizeof(w._Input))
             self.assertEqual(n, len(chord) * 2)
@@ -469,6 +524,31 @@ class Windows(unittest.TestCase):
         self.assertEqual([e.key.flags for e in self.a.inject.call_args.args[1]], [0, 1, 3, 2])
         with self.assertRaises(ValueError):
             self.d.shortcut("alt+f4")
+
+    def test_reload_and_reopen_tab_require_browser_focus(self):
+        for action in w._BROWSER_KEYS:
+            with self.assertRaises(RuntimeError):
+                self.d.shortcut(action)
+        self.a.inject.assert_not_called()
+        self.a.image = self.a.default
+        for action, chord in (("reload", [17, 82]), ("reopen_tab", [17, 16, 84])):
+            self.d.shortcut(action, expected="browser")
+            batch = self.a.inject.call_args.args[1]
+            self.assertEqual([e.key.vk for e in batch], chord + chord[::-1])
+        self.assertEqual(self.a.inject.call_count, 2)
+
+    def test_browser_command_chain_rechecks_target_between_shortcuts(self):
+        self.a.image = self.a.default
+
+        def lose_browser(count, events, size):
+            self.a.image = r"C:\Windows\System32\notepad.exe"
+            return count
+
+        self.a.inject.side_effect = lose_browser
+        result = Engine(self.d, settle=0).run("refresh this page then reopen the last tab")
+        self.assertEqual((result.outcome, result.actions, result.calls), ("changed", 1, 0))
+        self.a.inject.assert_called_once()
+        self.assertEqual([e.key.vk for e in self.a.inject.call_args.args[1]], [17, 82, 82, 17])
 
     def test_unicode_no_clipboard_or_physical_enter(self):
         self.d.type_text("a界🙂\n")
@@ -492,6 +572,20 @@ class Windows(unittest.TestCase):
             self.d.type_text("ab", "notes")
         self.a.inject.assert_called_once()
 
+    def test_typing_pauses_between_scalars_and_stops_on_held_escape(self):
+        with patch.object(w.time, "sleep") as pause:
+            self.d.type_text("a🙂b", "notes")
+        self.assertEqual([call.args for call in pause.call_args_list], [(0.015,), (0.015,)])
+        self.assertEqual([call.args[0] for call in self.a.inject.call_args_list], [2, 4, 2])
+        self.a.inject.reset_mock()
+        self.a.pressed = lambda vk: -32768 if self.a.inject.called and vk == 0x1B else 0
+        with patch.object(w.time, "sleep"), self.assertRaises(RuntimeError):
+            self.d.type_text("abc", "notes")
+        self.a.inject.assert_called_once()
+        with self.assertRaises(ValueError):
+            self.d.type_text("x" * 1001, "notes")
+        self.a.inject.assert_called_once()
+
     def test_partial_input_not_replayed(self):
         self.a.inject.side_effect = lambda *a: 1
         with self.assertRaises(RuntimeError):
@@ -499,6 +593,7 @@ class Windows(unittest.TestCase):
         self.a.inject.assert_called_once()
 
     def test_partial_chord_releases_only_unmatched_keys(self):
+        self.a.image = self.a.default
         for sent in (2, 4):
             self.a.inject.reset_mock()
             self.a.inject.side_effect = [sent, 2]
@@ -579,6 +674,101 @@ class Windows(unittest.TestCase):
         with patch.object(w, "_activate") as activate:
             self.d.launch("terminal")
             activate.assert_called_once_with("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
+
+    def test_web_uses_selected_executable_and_one_unchanged_https_argument(self):
+        url = "https://example.org:443/search?q=tea+%26+caf%C3%A9&lang=en#top"
+        self.a.foreground = Mock(side_effect=AssertionError("web launch queried focus"))
+        self.a.default = r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe"
+        with patch.object(w.os.path, "isfile", return_value=True), patch.object(w.subprocess, "Popen") as start:
+            for name, path in (
+                ("browser", self.a.default),
+                ("chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                ("edge", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+                ("firefox", r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+            ):
+                self.assertIsNone(self.d.open_web(url, browser=name))
+                start.assert_called_once_with([path, url], executable=path,
+                                              cwd=w.ntpath.dirname(path), shell=False)
+                start.reset_mock()
+        self.a.inject.assert_not_called()
+        self.a.move.assert_not_called()
+
+    def test_explicit_web_requests_reach_windows_without_foreground_or_planner(self):
+        self.a.foreground = Mock(side_effect=AssertionError("queried focus"))
+        runner = Engine(self.d, settle=0)
+        with patch.object(w.os.path, "isfile", return_value=True), patch.object(w.subprocess, "Popen") as start:
+            for request, program, address in (
+                ("open example.org in Edge", "msedge.exe", "https://example.org"),
+                ("search Google for mountain bikes in Firefox", "firefox.exe",
+                 "https://www.google.com/search?q=mountain+bikes"),
+            ):
+                with self.subTest(request=request):
+                    result = runner.run(request)
+                    self.assertEqual((result.outcome, result.actions, result.calls, result.captures),
+                                     ("sent", 1, 0, 0))
+                    args, = start.call_args.args
+                    self.assertEqual(args, [start.call_args.kwargs["executable"], address])
+                    self.assertEqual(w.ntpath.basename(args[0]), program)
+            self.assertEqual(start.call_count, 2)
+        self.a.inject.assert_not_called()
+
+    def test_web_invalid_arguments_never_reach_windows(self):
+        url = "https://example.org"
+        invalid = (None, [], "", "http://example.org", "file:///example", "--new-window",
+                   "https:///missing", "https://user:pass@example.org", "https://@example.org",
+                   "https://example.org:65536", "https://example.org:", "https://[::1]other",
+                   "https://bad-.test", "https://bad..test", "https://exa%40mple.org",
+                   url + "\\path", url + "/x y", url + "/%0a", url + "/%xz", url + '/"arg',
+                   url + "\n", " " + url, url + "/\ud800", url + "/" + "x" * 8192)
+        with patch.object(self.d, "_native", side_effect=AssertionError("unexpected native call")):
+            for bad in invalid:
+                with self.subTest(url=bad), self.assertRaises(ValueError):
+                    self.d.open_web(bad, browser="edge")
+            for name in (None, [], "notes", "Chrome", "chrome.exe", ""):
+                with self.assertRaises(ValueError):
+                    self.d.open_web(url, browser=name)
+
+    def test_web_requires_trusted_install_and_reports_launch_failure(self):
+        path = r"C:\Local\Google\Chrome\Application\chrome.exe"
+        self.a.default = path
+        url = "https://example.org/?q=sample"
+        with patch.object(w.os.path, "isfile", side_effect=lambda p: p == path), \
+             patch.object(w, "_signed_image", side_effect=RuntimeError("denied")) as sign, \
+             patch.object(w.subprocess, "Popen") as start:
+            with self.assertRaises(RuntimeError):
+                self.d.open_web(url, browser="browser")
+            sign.assert_called_once_with(path, "Google LLC")
+            with self.assertRaises(RuntimeError):
+                self.d.open_web(url, browser="edge")
+            self.a.default = r"C:\Other\Chrome.exe"
+            with self.assertRaises(RuntimeError):
+                self.d.open_web(url, browser="browser")
+            start.assert_not_called()
+            sign.side_effect = None
+            start.side_effect = OSError(url)
+            with self.assertRaisesRegex(RuntimeError, "^browser launch failed$"):
+                self.d.open_web(url, browser="chrome")
+            start.assert_called_once()
+
+    def test_editor_launch_pins_install_process_and_first_focused_control(self):
+        with patch.object(w.os.path, "isfile", return_value=True), patch.object(w.subprocess, "Popen"):
+            self.d.launch("editor")
+        self.assertEqual(self.d.active(), "")
+        self.a.image = r"C:\Program Files (x86)\Microsoft VS Code\Code.exe"
+        self.assertEqual(self.d.active(), "")
+        self.a.image = r"C:\Program Files\Microsoft VS Code\Code.exe"
+        self.assertEqual(self.d.active(), "editor")
+        with patch.object(self.a, "focus", 999), self.assertRaises(RuntimeError):
+            self.d.type_text("x", expected="editor")
+        self.a.created[self.a.pid] = 777
+        with self.assertRaises(RuntimeError):
+            self.d.type_text("x", expected="editor")
+        self.a.inject.assert_not_called()
+        self.a.created.clear()
+        self.d.type_text("x", expected="editor")
+        self.a.focus = 999
+        self.d.shortcut("left", "editor")
+        self.assertEqual(self.a.inject.call_count, 2)
 
     def test_default_launch_does_not_send_repeated_commands_to_previous_browser(self):
         previous = r"C:\Program Files\Mozilla Firefox\firefox.exe"
@@ -908,7 +1098,7 @@ class Arrangement(unittest.TestCase):
             self.arrange("left")
         self.api.position_window.assert_not_called()
         self.api.window_rect = self.outer
-        self.api.frame = lambda *args: -1
+        self.api.frame = lambda hwnd, attr, *args: -1 if attr == 9 else 0
         with patch.object(w.time, "monotonic", side_effect=[10, 11]):
             with self.assertRaises(w._FrameUnavailable):
                 self.api._wait_frame(self.api.target())

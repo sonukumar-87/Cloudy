@@ -65,6 +65,12 @@ On Windows or X11, put the target window in front, then open Cloudy. Start with 
 
 These commands run locally, even with a visual planner selected. If the app changes, the layout is unsupported or the desktop cannot confirm the new position, Cloudy stops. Check the position before retrying. Wayland supports a preview in Guide only.
 
+## Open a website or search the web
+
+Try **Open Chrome and search NASA satellite photos**, **Visit example.org in Firefox**, or **Search YouTube for lunar eclipses**. Cloudy sends a single HTTPS address to the requested browser, even on Wayland. Without a browser name, the system chooses. **Reload this tab** and **Reopen the last tab** need a focused browser on Windows or X11.
+
+These direct commands skip the planner and screen capture. The browser contacts the site, and Google or YouTube receives your search. Guide shows the destination without opening it. A browser accepting a request does not confirm that the page loaded. If you include another task or refer to the contents of an app, the whole request may need your selected planner.
+
 ## Run a request
 
 Open the window with `python -m cloudy_portable`. Select **Guide only**, type **Open calculator** and press **Guide**. Select **Act** to request a real launch. The equivalent one-shot command is `python -m cloudy_portable --run "Open calculator"`.

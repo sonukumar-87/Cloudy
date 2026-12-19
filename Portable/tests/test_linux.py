@@ -44,6 +44,8 @@ class SessionTests(unittest.TestCase):
                            lambda: desktop.scroll(-1), lambda: desktop.shortcut("enter")):
                     with self.assertRaisesRegex(RuntimeError, reason):
                         op()
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    desktop.open_web("https://example.org", browser="browser")
                 load.assert_not_called()
 
     def test_native_wayland_allows_only_gio_launch_even_with_x_display(self):
@@ -75,6 +77,97 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(gio.g_app_info_launch.call_count, 2)
                 self.assertEqual(set(c.args[0] for c in load.call_args_list), {"libgio-2.0.so.0"})
                 x11.assert_not_called()
+
+    def test_open_web_preserves_one_https_uri_and_exact_handler_without_focus(self):
+        url = "https://example.org/search?q=one%20two%2B%26&lang=en#results"
+        for session in ("wayland", "x11"):
+            for browser, desktop_id in (("browser", None), ("chrome", b"google-chrome.desktop"),
+                                        ("edge", b"microsoft-edge.desktop"), ("firefox", b"firefox.desktop")):
+                gio, x = Mock(), FakeX()
+                gio.g_app_info_get_default_for_uri_scheme.return_value = 11
+                gio.g_desktop_app_info_new.return_value = 22
+                env = dict(XDG_SESSION_TYPE=session, DISPLAY=":99")
+                with self.subTest(session=session, browser=browser), patch.object(sys, "platform", "linux"), \
+                        patch.dict(os.environ, env, clear=True), patch.object(linux, "_X11", return_value=x) as connect, \
+                        patch.object(linux, "_library", return_value=gio):
+                    linux.Desktop().open_web(url, browser=browser)
+                    if desktop_id:
+                        gio.g_desktop_app_info_new.assert_called_once_with(desktop_id)
+                        gio.g_app_info_get_default_for_uri_scheme.assert_not_called()
+                    else:
+                        gio.g_app_info_get_default_for_uri_scheme.assert_called_once_with(b"https")
+                        gio.g_desktop_app_info_new.assert_not_called()
+                    gio.g_app_info_launch_uris.assert_called_once()
+                    entry, pointer, context, error = gio.g_app_info_launch_uris.call_args.args
+                    self.assertEqual((entry, context, error), (22 if desktop_id else 11, None, None))
+                    item = pointer.contents
+                    self.assertEqual((item.data, item.next, item.prev), (url.encode(), None, None))
+                    gio.g_object_unref.assert_called_once_with(entry)
+                    gio.g_app_info_launch.assert_not_called()
+                    self.assertEqual(connect.call_count, int(session == "x11"))
+                    self.assertEqual(x.calls, [])
+                    x.send.assert_not_called()
+
+    def test_user_search_reaches_gio_once_with_encoded_terms_and_no_input(self):
+        with patch.object(sys, "path", [str(_path.parents[1]), *sys.path]):
+            from cloudy_portable.engine import Engine
+        gio = Mock()
+        gio.g_desktop_app_info_new.return_value = 17
+        with patch.object(sys, "platform", "linux"), patch.dict(os.environ, XDG_SESSION_TYPE="wayland"), \
+                patch.object(linux, "_library", return_value=gio), \
+                patch.object(linux, "_connect", side_effect=AssertionError("desktop access")):
+            runner = Engine(linux.Desktop(), planner=Mock(spec_set=[]))
+            result = runner.run("Search YouTube for Saturn V in Microsoft Edge")
+            self.assertEqual((result.outcome, result.actions, result.calls, result.captures), ("sent", 1, 0, 0))
+            gio.g_desktop_app_info_new.assert_called_once_with(b"microsoft-edge.desktop")
+            gio.g_app_info_launch_uris.assert_called_once()
+            entry, uri, _, _ = gio.g_app_info_launch_uris.call_args.args
+            self.assertEqual((entry, uri.contents.data), (17, b"https://www.youtube.com/results?search_query=Saturn+V"))
+            self.assertNotIn("Saturn", result.text)
+
+    def test_open_web_rejects_unsafe_input_before_any_io(self):
+        desktop = linux.Desktop()
+        with patch.object(linux, "_connect") as connect, patch.object(linux, "_Launcher") as launcher:
+            for browser in ("editor", "terminal", "--browser", "", [], None, "Firefox"):
+                with self.assertRaisesRegex(ValueError, "^unsupported-browser$"):
+                    desktop.open_web("https://example.org", browser=browser)
+            for url in (None, "", [], "http://example.org", "file:///tmp/a", "https:example.org",
+                        "https://", " https://example.org", "https://example.org/\n--flag",
+                        "https://example.org/ --flag", "https://u:p@example.org", "https://@example.org",
+                        "https://localhost", "https://127.0.0.1", "https://[::1]", "https://app.local",
+                        "https://example.org:443", "https://example.org:0", "https://example.org:65536", "https://example.org:",
+                        "https://[::1]suffix", "https://-bad.org", "https://ex..org", "https://ex%40ample.org",
+                        "https://example.org/%0A", "https://example.org/\\abc", "https://example.org/%ZZ",
+                        "https://example.org/" + "a" * 2048):
+                with self.subTest(url_length=len(str(url))), self.assertRaisesRegex(ValueError, "^unsupported-url$"):
+                    desktop.open_web(url, browser="browser")
+            connect.assert_not_called()
+            launcher.assert_not_called()
+
+    def test_open_web_never_retries_or_substitutes_a_browser(self):
+        gio = Mock()
+        with patch.object(sys, "platform", "linux"), patch.dict(os.environ, XDG_SESSION_TYPE="wayland"), \
+                patch.object(linux, "_library", return_value=gio):
+            def open_chrome():
+                linux.Desktop().open_web("https://example.org", browser="chrome")
+
+            gio.g_desktop_app_info_new.return_value = None
+            with self.assertRaisesRegex(RuntimeError, "app-unavailable"):
+                open_chrome()
+            self.assertEqual(gio.g_desktop_app_info_new.call_args_list,
+                             [call(b"google-chrome.desktop"), call(b"com.google.Chrome.desktop")])
+            gio.g_desktop_app_info_new.return_value = 42
+            gio.g_app_info_supports_uris.return_value = 0
+            with self.assertRaisesRegex(RuntimeError, "browser-uri-unsupported"):
+                open_chrome()
+            gio.g_app_info_launch_uris.assert_not_called()
+            gio.g_app_info_supports_uris.return_value = 1
+            gio.g_app_info_launch_uris.return_value = 0
+            with self.assertRaisesRegex(RuntimeError, "^launch-failed$"):
+                open_chrome()
+            gio.g_app_info_launch_uris.assert_called_once()
+            gio.g_app_info_get_default_for_uri_scheme.assert_not_called()
+            self.assertEqual(gio.g_object_unref.call_args_list, [call(42), call(42)])
 
     def test_wayland_missing_gio_never_attempts_x11(self):
         env = {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0"}
@@ -125,6 +218,7 @@ class FakeX(linux._X11):
         self.conn = 11
         self.disconnect = Mock()
         self.active_atom = 101
+        self._atoms = {}
         self.root = 42
         self.size = (1920, 1080)
         self.id_mask = 0xFFFF
@@ -133,6 +227,8 @@ class FakeX(linux._X11):
         self.parent = self.window
         self.wm_class = b"instance\0Firefox\0"
         self.viewable = True
+        self.transient_for = None
+        self.override_redirect = False
         self.frame, self.control = 300, 0x10006
         self.children = {self.root: self.frame, self.frame: self.window, self.window: self.control}
         self.cursor = (70, 90)
@@ -150,6 +246,9 @@ class FakeX(linux._X11):
             _, xid, atom, kind, _, _ = args
             if (xid, atom, kind) == (self.root, self.active_atom, 33):
                 return _property(struct.pack("=I", self.window), 33, 32)
+            # SwitchingX can leave the old client mapped behind the new one.
+            if (atom, kind) == (68, 33) and xid not in (0, 1, self.root):
+                return bytes(32) if self.transient_for is None else _property(struct.pack("=I", self.transient_for), 33, 32)
             if (xid, atom, kind) == (self.window, 67, 31):
                 return _property(self.wm_class, 31, 8)
         if name == "get_input_focus":
@@ -157,7 +256,7 @@ class FakeX(linux._X11):
         if name == "query_tree":
             return struct.pack("=8xII16x", self.root, self.parent)
         if name == "get_window_attributes":
-            return struct.pack("=26xB5x", 2 if self.viewable else 0)
+            return struct.pack("=26xBB4x", 2 if self.viewable else 0, int(self.override_redirect))
         if name == "get_geometry":
             return struct.pack("=8xIhhHH12x", self.root, 5, 8, 800, 600)
         if name == "translate_coordinates":
@@ -243,7 +342,63 @@ class DesktopTests(unittest.TestCase):
         self.x.parent = self.x.window
         self.assertNotEqual(self.desktop.identity(), before)
         self.assertEqual(self.desktop.bounds(), (-10, 20, 800, 600))
-        self.assertTrue(all(args[2] in (67, 101) for op, args in self.x.calls if op == "get_property"))
+        self.assertTrue(all(args[2] in (67, 68, 101) for op, args in self.x.calls if op == "get_property"))
+
+    def test_controller_evidence_requires_own_pid_and_focused_window(self):
+        self.x.wm_class = b"fixture\0Cloudy\0"
+        self.x._atoms["_NET_WM_PID"] = 501
+        original = self.x._property
+
+        def read(window, atom, kind, bits, **kwargs):
+            if atom == 501:
+                self.assertEqual((window, kind, bits), (self.x.window, 6, 32))
+                return struct.pack("=I", 91)
+            return original(window, atom, kind, bits, **kwargs)
+
+        with patch.object(self.x, "_property", side_effect=read):
+            with patch.object(os, "getpid", return_value=92):
+                self.assertFalse(self.x.controller_active())
+            with patch.object(os, "getpid", return_value=91):
+                self.assertTrue(self.x.controller_active())
+                self.assertEqual(self.desktop.active(), "")
+                self.x.focus = self.x.root
+                with self.assertRaisesRegex(RuntimeError, "focus-mismatch"):
+                    self.x.controller_active()
+        self.x.send.assert_not_called()
+
+    def test_exact_xfce_editor_alias_without_instance_or_title_guessing(self):
+        self.x.wm_class = b"instance\0Org.Xfce.Mousepad\0"
+        self.assertEqual(self.desktop.active(), "editor")
+        self.x.wm_class = b"Org.Xfce.Mousepad\0Org.Xfce.Mousepad-dialog\0"
+        self.assertEqual(self.desktop.active(), "")
+
+    def test_dialog_or_hidden_client_is_not_an_input_target(self):
+        for field, value in (("transient_for", self.x.root), ("override_redirect", True),
+                             ("props", {211: [213, 212]}), ("props", {211: [999]}),
+                             ("props", {201: [205]}), ("props", {201: [206]}), ("props", {201: [214]})):
+            x = ManagedX()
+            if field == "props":
+                x.props.update(value)
+            else:
+                setattr(x, field, value)
+            with self.subTest(field=field, value=value), patch.object(linux, "_X11", return_value=x):
+                self.assertEqual(self.desktop.active(), "")
+                for op in (self.desktop.identity, self.desktop.bounds,
+                           lambda: self.desktop.shortcut("tab", "firefox"),
+                           lambda: self.desktop.click(200, 200, "browser"),
+                           lambda: self.desktop.type_text("a", "browser"),
+                           lambda: self.desktop.arrange("left", expected="browser")):
+                    with self.assertRaisesRegex(RuntimeError, "unsupported-window-state"):
+                        op()
+                x.send.assert_not_called()
+
+    def test_repeated_text_stops_when_same_client_becomes_modal(self):
+        x = ManagedX()
+        x.send.side_effect = lambda *_: x.props.update({201: [214]})
+        with patch.object(linux, "_X11", return_value=x), self.assertRaisesRegex(
+                RuntimeError, "unsupported-window-state"):
+            self.desktop.type_text("aaa", "firefox")
+        self.assertEqual([event[0] for event in x.events()], [2, 3])
 
     def test_unstable_foreground_is_not_reported(self):
         for field in ("focus", "window"):
@@ -307,6 +462,19 @@ class DesktopTests(unittest.TestCase):
         self.desktop.shortcut("zoom_in")
         self.assertEqual([(e[1], e[11]) for e in self.x.events()[::2]], [(23, 5), (21, 5)])
 
+    def test_reopen_tab_and_reload_are_directed_browser_shortcuts(self):
+        self.table.update({"r": (27, 0), "t": (28, 0)})
+        self.desktop.shortcut("reload", "browser")
+        self.desktop.shortcut("reopen_tab", "firefox")
+        self.assertEqual([(e[0], e[1], e[11]) for e in self.x.events()],
+                         [(2, 27, 4), (3, 27, 4), (2, 28, 5), (3, 28, 5)])
+        self.x.wm_class = b"i\0gedit\0"
+        for action in ("reload", "reopen_tab", "new_tab", "back"):
+            for expected in ("editor", ""):
+                with self.assertRaisesRegex(RuntimeError, "wrong-app"):
+                    self.desktop.shortcut(action, expected)
+        self.assertEqual(len(self.x.events()), 4)
+
     def test_entire_text_preflight_and_stop_on_focus_change(self):
         with self.assertRaisesRegex(RuntimeError, "unmapped-key"):
             self.desktop.type_text("a☃")
@@ -360,10 +528,11 @@ class ManagedX(FakeX):
         super().__init__()
         names = ("SUPPORTED", "WM_STATE", "WM_STATE_MAXIMIZED_HORZ", "WM_STATE_MAXIMIZED_VERT",
                  "WM_STATE_FULLSCREEN", "WM_STATE_HIDDEN", "WM_STATE_SHADED", "CURRENT_DESKTOP",
-                 "WORKAREA", "FRAME_EXTENTS", "MOVERESIZE_WINDOW")
+                 "WORKAREA", "FRAME_EXTENTS", "MOVERESIZE_WINDOW", "WM_WINDOW_TYPE",
+                 "WM_WINDOW_TYPE_NORMAL", "WM_WINDOW_TYPE_DIALOG", "WM_STATE_MODAL")
         self.atoms = {"_NET_" + key: i for i, key in enumerate(names, 200)}
         self.props = {200: list(self.atoms.values()), 201: [], 207: [1],
-                      208: [0, 0, 1920, 1080, 0, 30, 1920, 1050], 209: [3, 4, 22, 3]}
+                      208: [0, 0, 1920, 1080, 0, 30, 1920, 1050], 209: [3, 4, 22, 3], 211: [212]}
         self.rect = (140, 110, 500, 400)
         self.rows = [((901, 0, 1019, 1080), True), ((0, 0, 901, 1080), False)]
         self.send.side_effect = self.accept
@@ -374,8 +543,8 @@ class ManagedX(FakeX):
             return struct.pack("=8xI20x", self.atoms[args[2].decode()])
         if name == "get_property" and args[2] in self.props:
             _, xid, atom, kind, _, _ = args
-            assert xid == (self.window if atom in (201, 209) else self.root)
-            assert kind == (4 if atom in (200, 201) else 6)
+            assert xid == (self.window if atom in (201, 209, 211) else self.root)
+            assert kind == (4 if atom in (200, 201, 211) else 6)
             values = self.props[atom]
             if not values:
                 return bytes(32)
@@ -869,6 +1038,17 @@ class LinuxSmoke(unittest.TestCase):
                     restore.result()
                     wait_for(lambda: desktop.bounds() == right_half,
                              "Restore lost the original half-screen placement")
+                    center = worker.submit(send_local, "Center this window")
+                    wait_for(center.done, "Center did not finish")
+                    center.result()
+                frame_width = right_half[2] + left + right
+                frame_height = right_half[3] + top + bottom
+                centered = ((screen[0] - frame_width) // 2 + left,
+                            (screen[1] - frame_height) // 2 + top, *right_half[2:])
+                wait_for(lambda: (root.winfo_rootx(), root.winfo_rooty(),
+                                  root.winfo_width(), root.winfo_height()) == centered,
+                         "Center did not preserve the restored editor size")
+                self.assertEqual(desktop.bounds(), centered)
                 self.assertEqual(desktop.identity(), pinned)
                 send_local("Type xy")
                 wait_for(lambda: entry.get() == "xy", "Typing after a move did not reach the same editor")

@@ -491,6 +491,46 @@ class DispatchTests(unittest.TestCase):
         self.grab.assert_not_called()
         self.planner.next.assert_not_called()
 
+    def test_guide_does_not_record_a_planner_claim_as_a_completed_action(self):
+        for portal in (False, True):
+            self.desktop.launch_only.return_value = portal
+            self.planner.next.side_effect = [reply("done", "The task is complete.")]
+            result = self.dispatch(guide=True)
+            self.check_result(result, "guide", calls=1)
+            self.assertIn("No actions were sent", result.text)
+            self.assertIn("Guide only", self.planner.next.call_args.args[0])
+            self.assertIn(GOAL, self.planner.next.call_args.args[0])
+            self.assertEqual(self.effects(), [])
+
+    def test_format_retry_counts_as_a_call_and_not_as_an_extra_action(self):
+        planner = Mock(spec_set=["next", "retry_count"])
+        planner.retry_count = 4
+
+        def propose(*args):
+            if planner.next.call_count == 1:
+                planner.retry_count += 1
+                return reply("key", "new_tab")
+            return DONE
+
+        planner.next.side_effect = propose
+        outcome = self.dispatch(planner=planner, max_steps=2)
+        self.check_result(outcome, "answer", actions=1, calls=3)
+        self.assertEqual(self.effects(), [call.shortcut("new_tab", expected="chrome")])
+
+    def test_provider_failure_after_retry_includes_attempts_and_plain_language_reason(self):
+        planner = Mock(spec_set=["next", "retry_count"])
+        planner.retry_count = 0
+
+        def fail(*args):
+            planner.retry_count += 1
+            raise engine.PlannerReplyError("Select an installed model.")
+
+        planner.next.side_effect = fail
+        result = self.dispatch(planner=planner)
+        self.check_result(result, "failed", calls=2)
+        self.assertEqual(result.text, "Select an installed model.")
+        self.assertFalse(self.effects())
+
     def test_visual_guide_describes_one_action_without_clicking(self):
         self.planner.next.side_effect = [CLICK]
         guide = self.dispatch(visual=True, guide=True)

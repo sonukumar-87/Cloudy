@@ -8,6 +8,8 @@ import os
 import struct
 import subprocess
 import sys
+import time
+import zlib
 
 
 _MAX_BYTES = 32 * 1024 * 1024
@@ -35,7 +37,27 @@ def _valid_png(data):
             data.endswith(b"\0\0\0\0IEND\xaeB\x60\x82")):
         return False
     width, height = struct.unpack_from(">II", data, 16)
-    return 0 < width <= _MAX_EDGE and 0 < height <= _MAX_EDGE
+    if not (0 < width <= _MAX_EDGE and 0 < height <= _MAX_EDGE):
+        return False
+    # The helper's encoder emits a single RGB8 PNG. Check chunk boundaries,
+    # checksums and the presence of pixels before handing it to the decoder.
+    if data[24:29] != bytes((8, 2, 0, 0, 0)):
+        return False
+    view = memoryview(data)
+    offset, image_bytes = 8, 0
+    while offset + 12 <= len(data):
+        size, kind = struct.unpack_from(">I4s", data, offset)
+        end = offset + 8 + size
+        if end + 4 > len(data) or zlib.crc32(view[offset + 4:end]) != struct.unpack_from(">I", data, end)[0]:
+            return False
+        if kind == b"IHDR" and offset != 8:
+            return False
+        if kind == b"IDAT":
+            image_bytes += size
+        if kind == b"IEND":
+            return size == 0 and image_bytes > 0 and end + 4 == len(data)
+        offset = end + 4
+    return False
 
 
 def _wayland():
@@ -166,7 +188,10 @@ def _pipeline(fd, node, serial):
         target = f"target-object={serial}"
     else:
         raise _Failure(23)
-    return (f"pipewiresrc fd={fd} {target} num-buffers=1 ! "
+    # Ask the session manager to stop if the selected target disappears.
+    # A plugin that cannot set these properties must not get a second pipeline.
+    return (f"pipewiresrc fd={fd} {target} num-buffers=1 "
+            'stream-properties="props,node.dont-fallback=(string)true,node.dont-reconnect=(string)true" ! '
             f"video/x-raw,width=(int)[1,{_MAX_EDGE}],height=(int)[1,{_MAX_EDGE}] ! "
             "videoconvert ! video/x-raw,format=RGB ! pngenc snapshot=true ! "
             "appsink name=frame max-buffers=1 sync=false wait-on-eos=false").encode("ascii")
@@ -182,6 +207,9 @@ class _Media:
         self.sink = _bind(lib, "gst_bin_get_by_name", _P, _P, _S)
         self.state = _bind(lib, "gst_element_set_state", _I, _P, _I)
         self.pull = _bind(lib, "gst_app_sink_try_pull_sample", _P, _P, _U64)
+        self.bus = _bind(lib, "gst_element_get_bus", _P, _P)
+        self.pop = _bind(lib, "gst_bus_pop_filtered", _P, _P, _I)
+        self.eos = _bind(lib, "gst_app_sink_is_eos", _I, _P)
         self.buffer = _bind(lib, "gst_sample_get_buffer", _P, _P)
         self.size = _bind(lib, "gst_buffer_get_size", _N, _P)
         self.extract = _bind(lib, "gst_buffer_extract", _N, _P, _N, _P, _N)
@@ -195,7 +223,7 @@ class _Media:
                 raise _Failure(20)
             self.unref(factory)
 
-    def frame(self, description):
+    def frame(self, description, check_active):
         with ExitStack() as stack:
             error = _P()
             pipeline = self.parse(description, ct.byref(error))
@@ -211,13 +239,35 @@ class _Media:
             if not sink:
                 raise _Failure(25)
             stack.callback(self.unref, sink)
+            bus = self.bus(pipeline)
+            if not bus:
+                raise _Failure(25)
+            stack.callback(self.unref, bus)
             stack.callback(self.state, pipeline, 1)  # GST_STATE_NULL
             if not self.state(pipeline, 4):  # GST_STATE_PLAYING
                 raise _Failure(25)
-            sample = self.pull(sink, 5_000_000_000)
-            if not sample:
+            # The chooser may return before the first frame exists. Keep
+            # dispatching Closed notifications during negotiation and fail
+            # promptly on a GStreamer error, without exposing native messages.
+            deadline = time.monotonic_ns() + 5_000_000_000
+            for _ in range(50):
+                remaining = deadline - time.monotonic_ns()
+                if remaining <= 0:
+                    raise _Failure(26)
+                sample = self.pull(sink, min(100_000_000, remaining))
+                if sample:
+                    stack.callback(self.release, sample)
+                check_active()
+                message = self.pop(bus, 2)  # GST_MESSAGE_ERROR
+                if message:
+                    self.release(message)
+                    raise _Failure(25)
+                if sample:
+                    break
+                if self.eos(sink):
+                    raise _Failure(26)
+            else:
                 raise _Failure(26)
-            stack.callback(self.release, sample)
             buffer = self.buffer(sample)
             size = self.size(buffer) if buffer else 0
             if not 0 < size <= _MAX_BYTES:
@@ -252,7 +302,7 @@ def _capture():
         if fd < 0:
             raise _Failure(25)
         stack.callback(os.close, fd)
-        frame = media.frame(_pipeline(fd, node, serial))
+        frame = media.frame(_pipeline(fd, node, serial), lambda: portal.check_active(session))
         portal.check_active(session)
         return frame
 

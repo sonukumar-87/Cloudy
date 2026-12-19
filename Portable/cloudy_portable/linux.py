@@ -10,6 +10,7 @@ import sys
 import time
 from contextlib import ExitStack, contextmanager
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 
 # GIO desktop IDs, in preference order. No command line or document arguments.
@@ -26,7 +27,7 @@ _APPS = {
     "blender": ("blender", "org.blender.Blender"),
     "chess": ("org.gnome.Chess", "gnome-chess", "org.kde.knights"),
     "camera": ("org.gnome.Snapshot", "org.gnome.Cheese", "cheese", "org.kde.kamoso"),
-    "editor": ("org.gnome.TextEditor", "org.gnome.gedit", "gedit", "org.kde.kate", "mousepad", "xed"),
+    "editor": ("org.gnome.TextEditor", "org.gnome.gedit", "gedit", "org.kde.kate", "mousepad", "org.xfce.mousepad", "xed"),
 }
 
 # Match only the class (second WM_CLASS string), never the instance or title.
@@ -47,7 +48,10 @@ _CLASSES.update({
 _BROWSERS = frozenset(("browser", "chrome", "edge", "firefox"))
 
 _SHIFT, _CTRL, _ALT = 1, 4, 8
+_BROWSER_KEYS = frozenset(("new_tab", "next_tab", "previous_tab", "close_tab", "location",
+                           "back", "forward", "reload", "reopen_tab"))
 _SHORTCUTS = {
+    "reload": ("r", _CTRL), "reopen_tab": ("t", _CTRL | _SHIFT),
     "new_tab": ("t", _CTRL), "next_tab": ("Tab", _CTRL),
     "previous_tab": ("Tab", _CTRL | _SHIFT), "close_tab": ("w", _CTRL),
     "location": ("l", _CTRL), "zoom_in": ("+", _CTRL), "zoom_out": ("-", _CTRL),
@@ -106,24 +110,69 @@ def _bind(lib, name, result, *args):
     return fn
 
 
+def _valid_web_url(url):
+    # Validate the original text before parsing. urlsplit drops some whitespace.
+    if (type(url) is not str or not 1 <= len(url) <= 2048
+            or not re.fullmatch(r"[a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=%-]+", url)
+            or re.search(r"%(?![0-9a-fA-F]{2})|%(?:[01][0-9a-fA-F]|7[fF])", url)):
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    # The user-only web dispatcher accepts a DNS name without credentials,
+    # a port or a local address. Preserve the original path and query bytes.
+    host = parts.netloc.lower()
+    labels = host.split(".")
+    return (parts.scheme == "https" and len(host) <= 253 and len(labels) >= 2
+            and re.fullmatch("[a-z]{2,24}", labels[-1]) is not None
+            and labels[-1] not in {"local", "localdomain", "localhost", "test", "invalid", "lan", "internal"}
+            and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels))
+
+
+class _Uri(ct.Structure):
+    """One borrowed GList node kept alive through the synchronous GIO call."""
+    _fields_ = [("data", ct.c_char_p), ("next", _P), ("prev", _P)]
+
+
 class _Launcher:
     def __init__(self):
-        gio = _library("libgio-2.0.so.0")
+        self.gio = gio = _library("libgio-2.0.so.0")
         self.default = _bind(gio, "g_app_info_get_default_for_uri_scheme", _P, ct.c_char_p)
         self.lookup = _bind(gio, "g_desktop_app_info_new", _P, ct.c_char_p)
         self.start = _bind(gio, "g_app_info_launch", _I, _P, _P, _P, _P)
         self.unref = _bind(gio, "g_object_unref", None, _P)
 
-    def launch(self, app):
+    def _entry(self, app, *, exact=False):
         if app == "browser":
             entry = self.default(b"https")
         else:
-            for name in _APPS[app]:
+            # Preserve launch()'s Chromium alternatives, but an explicit
+            # Chrome link must never silently open a different browser.
+            ids = ("google-chrome", "com.google.Chrome") if exact and app == "chrome" else _APPS[app]
+            for name in ids:
                 entry = self.lookup((name + ".desktop").encode("ascii"))
                 if entry:
                     break
         if not entry:
             raise _Unavailable("app-unavailable")
+        return entry
+
+    def open_web(self, url, browser):
+        supports = _bind(self.gio, "g_app_info_supports_uris", _I, _P)
+        launch = _bind(self.gio, "g_app_info_launch_uris", _I, _P, ct.POINTER(_Uri), _P, _P)
+        entry = self._entry(browser, exact=True)
+        try:
+            if not supports(entry):
+                raise _Unavailable("browser-uri-unsupported")
+            uri = _Uri(url.encode("ascii"), None, None)
+            if not launch(entry, ct.pointer(uri), None, None):
+                raise _Unavailable("launch-failed")
+        finally:
+            self.unref(entry)
+
+    def launch(self, app):
+        entry = self._entry(app)
         try:
             if not self.start(entry, None, None, None):
                 raise _Unavailable("launch-failed")
@@ -186,8 +235,8 @@ class _X11:
             self.id_mask = _U.from_address(info + 16).value  # setup.resource_id_mask
             if self._reply("query_extension", 8, b"XWAYLAND")[8]:
                 raise _Unavailable("wayland")
-            atom = b"_NET_ACTIVE_WINDOW"
-            self.active_atom = self._id("intern_atom", 1, len(atom), atom)
+            self._atoms = {}
+            self.active_atom = self.atom("_NET_ACTIVE_WINDOW")
         except BaseException:
             self.disconnect(self.conn)
             raise
@@ -221,6 +270,29 @@ class _X11:
             raise _Unavailable("invalid-property")
         return data[32:32 + length]
 
+    def atom(self, name):
+        if name not in self._atoms:
+            self._atoms[name] = self._id("intern_atom", 1, len(name), name.encode("ascii"))
+        return self._atoms[name]
+
+    def _client_window(self, window):
+        # File choosers and prompts can inherit the editor/browser WM_CLASS.
+        # Re-read the window properties on each check, even for the same XID.
+        if self._property(window, 68, 33, 32, optional=True):  # WM_TRANSIENT_FOR
+            raise _Unavailable("unsupported-window-state")
+        kind = self.atom("_NET_WM_WINDOW_TYPE")
+        if kind:
+            types = self._property(window, kind, 4, 32, optional=True)
+            if types and types != struct.pack("=I", self.atom("_NET_WM_WINDOW_TYPE_NORMAL")):
+                raise _Unavailable("unsupported-window-state")
+        state = self.atom("_NET_WM_STATE")
+        if state:
+            flags = self._property(window, state, 4, 32, optional=True)
+            if flags:
+                blocked = {self.atom("_NET_WM_STATE_" + suffix) for suffix in ("HIDDEN", "SHADED", "MODAL")}
+                if any(value in blocked for value, in struct.iter_unpack("=I", flags)):
+                    raise _Unavailable("unsupported-window-state")
+
     def _foreground(self):
         if not self.active_atom:
             raise _Unavailable("no-ewmh")
@@ -239,20 +311,37 @@ class _X11:
             raise _Unavailable("unknown-app")
         if expected and app != expected and not (expected == "browser" and app in _BROWSERS):
             raise _Unavailable("wrong-app")
+        return _Target(app, window, self._focused_child(window))
+
+    def controller_active(self):
+        # Tk need not appear on the accessibility bus. Only attest our own
+        # process here. This is never an alternate way to obtain an input target.
+        window = self._foreground()
+        atom = self.atom("_NET_WM_PID")
+        if not atom or self._property(window, atom, 6, 32) != struct.pack("=I", os.getpid()):
+            return False
+        self._focused_child(window)
+        return True
+
+    def _focused_child(self, window):
         focus = self._id("get_input_focus")
         current = focus
         for _ in range(32):
             if current <= 1 or current == self.root or (current ^ window) & ~self.id_mask:
                 break
-            if self._reply("get_window_attributes", current)[26] != 2:  # map_state: Viewable
+            attrs = self._reply("get_window_attributes", current)
+            if attrs[26] != 2:  # map_state: Viewable
                 break
             if current == window:
+                if attrs[27]:  # override_redirect
+                    raise _Unavailable("unsupported-window-state")
+                self._client_window(window)
                 # A viewable parent chain can survive a focus switch. Bracket
                 # the walk with both IDs, leaving keyboard focus as the last
                 # read. Never adopt a new target partway through an action.
                 if self._foreground() != window or self._id("get_input_focus") != focus:
                     raise _Unavailable("target-changed")
-                return _Target(app, window, focus)
+                return focus
             current = struct.unpack_from("=I", self._reply("query_tree", current), 12)[0]
         raise _Unavailable("focus-mismatch")
 
@@ -488,27 +577,21 @@ class _WindowManager:
 
     def __init__(self, x):
         self.x = x
-        self.atoms = {}
         self.supported = set(self.values(x.root, "_NET_SUPPORTED", 4))
         self.state_atom = self.require("_NET_WM_STATE")
         self.axes = (self.require("_NET_WM_STATE_MAXIMIZED_HORZ"),
                      self.require("_NET_WM_STATE_MAXIMIZED_VERT"))
-        self.excluded = {self.atom("_NET_WM_STATE_" + flag)
+        self.excluded = {self.x.atom("_NET_WM_STATE_" + flag)
                          for flag in ("HIDDEN", "FULLSCREEN", "SHADED")}
 
-    def atom(self, name):
-        if name not in self.atoms:
-            self.atoms[name] = self.x._id("intern_atom", 1, len(name), name.encode("ascii"))
-        return self.atoms[name]
-
     def require(self, name):
-        atom = self.atom(name)
+        atom = self.x.atom(name)
         if not atom or atom not in self.supported:
             raise _Unavailable("unsupported-window-manager")
         return atom
 
     def values(self, window, name, kind=6, *, optional=False):
-        atom = self.atom(name)
+        atom = self.x.atom(name)
         if not atom:
             raise _Unavailable("unsupported-window-manager")
         data = self.x._property(window, atom, kind, 32, optional=optional)
@@ -685,6 +768,18 @@ class Desktop:
         with _connect():
             _Launcher().launch(app)
 
+    def open_web(self, url: str, *, browser: str) -> None:
+        """Request one HTTPS URI from GIO. No input, activation check or retry."""
+        if type(browser) is not str or browser not in _BROWSERS:
+            raise ValueError("unsupported-browser")
+        if not _valid_web_url(url):
+            raise ValueError("unsupported-url")
+        if self.launch_only():
+            _Launcher().open_web(url, browser)
+            return
+        with _connect():
+            _Launcher().open_web(url, browser)
+
     def bounds(self) -> tuple[int, int, int, int]:
         with _connect() as x:
             pinned = x.target("")
@@ -707,7 +802,7 @@ class Desktop:
         if type(action) is not str or action not in _SHORTCUTS:
             raise ValueError("unsupported-shortcut")
         key, modifiers = _SHORTCUTS[action]
-        self._keys((key,), modifiers, expected)
+        self._keys((key,), modifiers, expected, browser_only=action in _BROWSER_KEYS)
 
     def type_text(self, text: str, expected: str = "") -> None:
         # Never turn untrusted text into Enter, Tab or an accelerator.
@@ -715,10 +810,12 @@ class Desktop:
             raise ValueError("unsupported-text")
         self._keys(text, 0, expected)
 
-    def _keys(self, keys, modifiers, expected):
+    def _keys(self, keys, modifiers, expected, *, browser_only=False):
         _validate_expected(expected)
         with _connect() as x:
             pinned = x.target(expected)
+            if browser_only and pinned.app not in _BROWSERS:
+                raise _Unavailable("wrong-app")
             with _keyboard(x.conn) as (table, check_state):
                 if any(key not in table for key in keys):
                     raise _Unavailable("unmapped-key")

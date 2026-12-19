@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from .web_requests import web_request
+
 BROWSERS = frozenset(("chrome", "edge", "firefox", "browser"))
 NAMES = {
     "browser": "browser", "web browser": "browser", "chrome": "chrome",
@@ -21,6 +23,10 @@ KEYS = {
     "next_tab": ("next tab", "switch to the next tab", "go to the next tab"),
     "previous_tab": ("previous tab", "switch to the previous tab", "go to the previous tab"),
     "close_tab": ("close this tab", "close the tab", "close tab"),
+    "reopen_tab": ("reopen tab", "reopen the last tab", "reopen the closed tab", "undo close tab",
+                   "reopen last closed tab", "reopen the last closed tab"),
+    "reload": ("reload", "refresh", "reload page", "refresh page", "reload the page", "refresh the page",
+               "reload this page", "refresh this page", "refresh this tab", "reload this tab"),
     "location": ("focus the address bar", "address bar"),
     "zoom_in": ("zoom in",), "zoom_out": ("zoom out",), "zoom_reset": ("reset zoom",),
     "find": ("open find",), "back": ("go back",), "forward": ("go forward",),
@@ -31,7 +37,8 @@ KEYS = {
                                      "down", "space", "delete", "backspace")},
 }
 BY_WORDS = {s: k for k, forms in KEYS.items() for s in forms}
-TAB_KEYS = {"new_tab", "next_tab", "previous_tab", "close_tab", "location", "back", "forward"}
+_WEB_NAMES = {name: app for name, app in NAMES.items() if app in BROWSERS}
+TAB_KEYS = {"reload", "reopen_tab", "new_tab", "next_tab", "previous_tab", "close_tab", "location", "back", "forward"}
 SHAPES = ("star", "circle", "arrow", "check", "clear")
 LAYOUTS = {
     "left": "Tile the window on the left half",
@@ -157,6 +164,10 @@ def local_plan(text: str) -> tuple[Action, ...] | None:
         return (Action("stop"),)
     if normalized.startswith("type ") and text.lower().startswith("type ") and "\n" not in text:
         return (Action("type", text[5:]),) if text[5:].strip() else None
+    if normalized.startswith(("in ", "open ", "launch ", "go to ", "visit ", "search ")):
+        link = web_request(text, _WEB_NAMES)
+        if link:
+            return (Action("web", *link),)
     clauses = normalized.replace(", and then ", " then ").replace(" and then ", " then ")
     clauses = clauses.replace(", then ", " then ").replace(" and ", " then ").split(" then ")
     if len(clauses) > 8:
@@ -206,7 +217,7 @@ def decode_action(reply: str, visual: bool) -> Action:
         kind, value = obj["action"], obj["value"]
         if kind == "launch" and value in APPS - {"terminal"}:
             return Action(kind, value)
-        if kind == "key" and value in KEYS and value not in {"paste", "copy", "delete", "backspace", "close_tab"}:
+        if kind == "key" and value in KEYS and value not in {"paste", "copy", "delete", "backspace", "close_tab", "reload", "reopen_tab"}:
             return Action(kind, value)
         if kind == "scroll" and value in {"1", "-1", "4", "-4"}:
             return Action(kind, value)

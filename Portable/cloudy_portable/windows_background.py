@@ -53,7 +53,6 @@ class _Editor:
         self.title = win._bind(u, "GetWindowTextW", _I, _P, _S, _I)
         self.send = win._bind(u, "SendMessageTimeoutW", C.c_ssize_t, _P, _D, C.c_size_t,
                               C.c_ssize_t, _D, _D, _P)
-        self.times = win._bind(k, "GetProcessTimes", _I, _P, _P, _P, _P, _P)
         self.current = win._bind(k, "GetCurrentProcess", _P)
         self.open_token = win._bind(adv, "OpenProcessToken", _I, _P, _D, _P)
         self.token_info = win._bind(adv, "GetTokenInformation", _I, _P, _I, _P, _D, _P)
@@ -83,16 +82,10 @@ class _Editor:
             self.api.close(token)
 
     def _process(self, pid):
-        handle = self.api.open_process(0x1000, False, pid)
-        _check(handle)
-        try:
+        with self.api.running(pid) as (handle, created):
             mine, theirs = self._user(self.current()), self._user(handle)
             _check(self.equal_sid(_P.from_buffer(mine), _P.from_buffer(theirs)))
-            stamps = (C.c_uint64 * 4)()
-            _check(self.times(handle, *(C.byref(stamps, i * 8) for i in range(4))) and stamps[0])
-            return stamps[0]
-        finally:
-            self.api.close(handle)
+            return created
 
     def _class(self, hwnd):
         name = C.create_unicode_buffer(256)

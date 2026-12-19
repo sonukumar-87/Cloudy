@@ -60,6 +60,18 @@ class OfflineCase(unittest.TestCase):
 
 
 class ConfigurationTests(OfflineCase):
+    def test_prompt_key_list_matches_planner_parser_and_excludes_native_browser_commands(self):
+        advertised = set(planners.PROMPT.split("; key=")[1].split(";")[0].split(","))
+        self.assertTrue({"close_tab", "reopen_tab", "reload"}.isdisjoint(advertised))
+        allowed = set()
+        for key in planners.KEYS:
+            try:
+                decode_action(json.dumps({"action": "key", "value": key}), False)
+            except ValueError:
+                continue
+            allowed.add(key)
+        self.assertEqual(advertised, allowed)
+
     def test_prepare_checks_only_the_selected_key_and_never_contacts_a_provider(self):
         for provider, variable in (("openai", "OPENAI_API_KEY"), ("openrouter", "OPENROUTER_API_KEY")):
             self.env.update(OPENAI_API_KEY="ai-fixture", OPENROUTER_API_KEY="router-fixture")
@@ -171,6 +183,20 @@ class ConfigurationTests(OfflineCase):
 
 
 class TransportTests(OfflineCase):
+    def test_short_http_body_cannot_finish_a_step_or_trigger_a_retry(self):
+        self.env["OPENROUTER_API_KEY"] = "fixture"
+        for status, payload in ((400, {"error": {"message": "Reasoning is mandatory"}}),
+                                (200, {"choices": [{"finish_reason": "stop", "message": {"content": REPLY}}]})):
+            with self.subTest(status=status):
+                conn = connection(payload, status=status)
+                response = conn.getresponse.return_value
+                response.length = len(response.read.return_value) + 1
+                self.https.side_effect = [conn]
+                with self.assertRaisesRegex(planners.PlannerReplyError, "cut short"):
+                    planners.planner_for("openrouter", "fixture").next(GOAL, "", (), FRAME, self.cancel)
+                conn.request.assert_called_once()
+                conn.close.assert_called_once()
+
     def test_response_at_the_size_boundary_and_authorization(self):
         conn = connection(b'{"ok":true}'.ljust(1_048_576))
         self.assertEqual(planners._json(conn, "POST", "/test", {"q": "Ω"}, "fixture"), {"ok": True})
@@ -215,6 +241,51 @@ class TransportTests(OfflineCase):
 
 
 class EngineProviderTests(OfflineCase):
+    def test_empty_reply_stops_after_one_frame_without_a_second_step(self):
+        desktop = Mock()
+        desktop.active.return_value = "chrome"
+        desktop.identity.return_value = (10, 11)
+        desktop.bounds.return_value = (0, 0, 320, 200)
+        self.env["OPENROUTER_API_KEY"] = "fixture"
+        for provider, payload in (
+                ("openai", {"status": "completed", "output": [{"type": "reasoning"}]}),
+                ("openrouter", {"choices": [{"finish_reason": "stop", "message": {"content": " "}}]}),
+                ("ollama", {"done": True, "message": {"content": ""}})):
+            with self.subTest(provider=provider):
+                conn = connection(payload)
+                if provider == "ollama":
+                    self.http.side_effect = [connection({"models": [{"name": "fixture"}]}), conn]
+                else:
+                    self.https.side_effect = [conn]
+                grab = Mock(return_value=FRAME)
+                client = planners.planner_for(provider, "fixture")
+                task = Engine(desktop, visual=True, grab=grab, planner=client, settle=0)
+                result = task.run(GOAL, self.cancel)
+                self.assertEqual((result.outcome, result.actions, result.calls, result.captures),
+                                 ("failed", 0, 1, 1))
+                grab.assert_called_once()
+                conn.request.assert_called_once()
+                self.assertEqual(client.retry_count, 0)
+
+    def test_corrected_local_reply_yields_one_action_and_one_new_observation(self):
+        desktop = Mock()
+        desktop.active.return_value = "chrome"
+        desktop.identity.return_value = (10, 11)
+        desktop.bounds.return_value = (0, 0, 320, 200)
+        tags = connection({"models": [{"name": "fixture"}]})
+        rejected = connection({"error": "tool call parsing failed"}, status=500)
+        click = connection({"done": True, "message": {"content": '{"action":"click","x":500,"y":500}'}})
+        done = connection({"done": True, "message": {"content": REPLY}})
+        self.http.side_effect = [tags, rejected, tags, click, tags, done]
+        planner = planners.planner_for("ollama", "fixture")
+        task = Engine(desktop, visual=True, grab=Mock(side_effect=[FRAME, b"next"]), planner=planner, settle=0)
+        result = task.run("Choose the middle option in the displayed list.", self.cancel)
+        self.assertEqual((result.outcome, result.actions, result.captures), ("answer", 1, 2))
+        self.assertEqual(planner.retry_count, 1)
+        desktop.click.assert_called_once_with(160, 100, expected="chrome")
+        self.assertEqual(tags.request.call_count, 3)
+        self.https.assert_not_called()
+
     def test_configured_provider_never_sees_a_local_request(self):
         desktop = Mock()
         desktop.active.return_value = "chrome"
@@ -263,6 +334,67 @@ class EngineProviderTests(OfflineCase):
 
 
 class OpenRouterTests(OfflineCase):
+    def test_mandatory_reasoning_corrects_one_rejection_then_remembers_only_this_model(self):
+        self.env["OPENROUTER_API_KEY"] = "router-fixture"
+        planner = planners.planner_for("openrouter", "vendor/first")
+        refusal = connection({"error": {"message": "Reasoning is mandatory for this model"}}, status=400)
+        ok = {"choices": [{"finish_reason": "stop", "message": {"content": REPLY}}]}
+        requests = [refusal, connection(ok), connection(ok), connection(ok)]
+        self.https.side_effect = requests
+        for image in (FRAME, None):
+            self.assertEqual(planner.next(GOAL, "chrome", HISTORY, image, self.cancel), REPLY)
+        self.assertEqual(planner.retry_count, 1)
+        planner.prepare(self.cancel)
+        self.assertEqual(planner.retry_count, 0)
+        planner.model = "vendor/second"
+        self.assertEqual(planner.next(GOAL, "chrome", (), None, self.cancel), REPLY)
+        first, corrected, later, changed = [json.loads(c.request.call_args.args[2]) for c in requests]
+        self.assertEqual(first["reasoning"], {"enabled": False})
+        self.assertEqual(corrected, dict(first, reasoning={"effort": "low", "exclude": True}))
+        self.assertEqual(later["reasoning"], corrected["reasoning"])
+        self.assertNotIn(ENCODED, str(later))
+        self.assertEqual(changed["reasoning"], first["reasoning"])
+        self.assertEqual(self.https.call_args_list, [call("openrouter.ai", timeout=30)] * 4)
+        for conn in requests:
+            self.assertEqual(conn.request.call_args.args[3]["Authorization"], "Bearer router-fixture")
+            conn.close.assert_called_once()
+        self.http.assert_not_called()
+
+    def test_reasoning_retry_is_bounded_and_cancelable(self):
+        self.env["OPENROUTER_API_KEY"] = "fixture"
+        payload = {"error": {"message": "Reasoning is mandatory"}}
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                planner = planners.planner_for("openrouter", "vendor/model")
+                first, second = connection(payload, status=400), connection(payload, status=400)
+                if stop:
+                    first.close.side_effect = self.cancel.set
+                self.https.side_effect = [first, second]
+                with self.assertRaises(RuntimeError):
+                    planner.next(GOAL, "", (), FRAME, self.cancel)
+                self.assertEqual(planner.retry_count, int(not stop))
+                self.assertEqual(second.request.call_count, int(not stop))
+                first.getresponse.return_value.read.assert_called_once_with(8193)
+
+    def test_no_repost_for_unrelated_errors_timeouts_or_ambiguous_replies(self):
+        self.env["OPENROUTER_API_KEY"] = "fixture"
+        mandatory = {"error": {"message": "Reasoning is mandatory"}}
+        for status, payload in ((400, {"error": {"message": "private"}}), (400, b"<html>"),
+                                (400, dict(mandatory, choices=[])), (400, json.dumps(mandatory).encode().ljust(8193)),
+                                (403, mandatory), (429, mandatory), (503, mandatory), (200, mandatory), (None, {})):
+            with self.subTest(status=status):
+                conn = connection(payload, status=status)
+                if status is None:
+                    conn.getresponse.side_effect = TimeoutError("private")
+                self.https.return_value = conn
+                planner = planners.planner_for("openrouter", "vendor/model")
+                with self.assertRaises(planners.PlannerReplyError) as error:
+                    planner.next(GOAL, "", (), FRAME, self.cancel)
+                self.assertNotIn("private", str(error.exception))
+                self.assertEqual(planner.retry_count, 0)
+                conn.request.assert_called_once()
+                conn.close.assert_called_once()
+
     def test_catalog_is_public_bounded_and_filters_image_inputs_only_when_requested(self):
         self.env["OPENROUTER_API_KEY"] = "unused"
         visual = {"id": "vendor/vision:free", "architecture": {"input_modalities": ["text", "image"],
@@ -386,7 +518,8 @@ class ProviderTests(OfflineCase):
     def test_loopback_discovery_filters_cloud_remote_and_malformed_entries(self):
         tags = connection({"models": [
             {"name": "local:7b"}, {"name": "CLOUD:latest"}, {"name": "remote", "remote_host": "host"},
-            None, 4, {"name": 7}, {}, {"name": "vision:latest"},
+            None, 4, {"name": 7}, {}, {"name": "vision:latest"}, {"name": " "},
+            {"name": "alias:latest", "remote_model": "upstream"},
         ]})
         self.http.return_value = tags
         self.assertEqual(planners.installed_models(), ["local:7b", "vision:latest"])
@@ -422,6 +555,8 @@ class ProviderTests(OfflineCase):
                 body = json.loads(raw)
                 self.assertEqual((body["model"], body["format"], body["stream"]), ("local:7b", "json", False))
                 self.assertEqual(body["options"]["temperature"], 0)
+                self.assertIs(body["think"], False)
+                self.assertEqual(body["keep_alive"], "5m")
                 system, user = body["messages"]
                 self.assertEqual(system, {"role": "system", "content": planners.PROMPT})
                 self.assertEqual(user["role"], "user")
@@ -433,6 +568,88 @@ class ProviderTests(OfflineCase):
                 tags.close.assert_called_once()
                 chat.close.assert_called_once()
         self.https.assert_not_called()
+
+    def test_stop_during_ollama_discovery_never_sends_prompt_or_frame(self):
+        tags = connection({"models": [{"name": "local"}]})
+        tags.close.side_effect = self.cancel.set
+        self.http.side_effect = [tags]
+        with self.assertRaisesRegex(RuntimeError, "Stopped"):
+            planners.planner_for("ollama", "local").next(GOAL, "", (), FRAME, self.cancel)
+        self.http.assert_called_once()
+        tags.request.assert_called_once_with("GET", "/api/tags", None, {"Content-Type": "application/json"})
+
+    def test_ollama_parser_rejection_rechecks_locality_then_corrects_only_the_format(self):
+        for status, reason in ((500, "XML syntax error on line 3"), (200, "Qwen tool call parsing failed")):
+            with self.subTest(status=status):
+                tags = connection({"models": [{"name": "local"}]})
+                first = connection({"error": reason}, status=status)
+                second = connection({"done": True, "done_reason": "stop", "message": {"content": REPLY}})
+                self.http.side_effect = [tags, first, tags, second]
+                planner = planners.planner_for("ollama", "local")
+                self.assertEqual(planner.next(GOAL, "chrome", HISTORY, FRAME, self.cancel), REPLY)
+                self.assertEqual((planner.retry_count, tags.request.call_count), (1, 2))
+                sent, retried = [json.loads(c.request.call_args.args[2]) for c in (first, second)]
+                self.assertIn("XML", retried["messages"][0]["content"])
+                retried["messages"][0] = sent["messages"][0]
+                self.assertEqual(sent, retried)
+                self.assertEqual(sent["messages"][1]["images"], [ENCODED])
+                for conn in (first, second):
+                    conn.request.assert_called_once()
+                    self.assertNotIn("Authorization", conn.request.call_args.args[3])
+                    conn.close.assert_called_once()
+                self.https.assert_not_called()
+
+    def test_ollama_retry_stops_on_second_failure_removed_model_or_cancel(self):
+        for case in ("twice", "removed", "stop"):
+            with self.subTest(case=case):
+                tags = connection({"models": [{"name": "local"}]})
+                error = connection({"error": "tool call parsing failed: private"}, status=500)
+                again = connection({"models": []}) if case == "removed" else tags
+                if case == "stop":
+                    error.close.side_effect = self.cancel.set
+                self.http.reset_mock()
+                self.http.side_effect = [tags, error, again, error]
+                planner = planners.planner_for("ollama", "local")
+                with self.assertRaises(RuntimeError) as raised:
+                    planner.next(GOAL, "", (), FRAME, self.cancel)
+                self.assertNotIn("private", str(raised.exception))
+                self.assertEqual(self.http.call_count, {"twice": 4, "removed": 3, "stop": 2}[case])
+                self.assertEqual(planner.retry_count, int(case == "twice"))
+
+    def test_ollama_never_accepts_or_retries_a_conflicting_or_truncated_result(self):
+        good = {"done": True, "message": {"role": "assistant", "content": REPLY}}
+        for payload in (dict(good, error="XML syntax error"), dict(good, done_reason="length"),
+                        dict(good, done_reason="load"), {"error": "unknown failure"},
+                        *(dict(good, message=msg) for msg in (
+                            {"content": "  "}, {"content": REPLY, "role": "user"},
+                            {"tool_calls": [{}], "content": REPLY}, {"content": REPLY, "refusal": "private"}))):
+            with self.subTest(payload=payload):
+                chat = connection(payload)
+                self.http.side_effect = [connection({"models": [{"name": "local"}]}), chat]
+                with self.assertRaises(planners.PlannerReplyError):
+                    planners.planner_for("ollama", "local").next(GOAL, "", (), FRAME, self.cancel)
+                chat.close.assert_called_once()
+
+    def test_openai_rejects_mixed_refusal_incomplete_and_spliced_output(self):
+        part = {"type": "output_text", "text": REPLY}
+        message = {"type": "message", "content": [part]}
+        good = {"status": "completed", "output": [message]}
+        for payload in (dict(good, error={"message": "private"}), dict(good, incomplete_details={}),
+                        dict(good, output=[{"type": "reasoning"}]),
+                        dict(good, output=[{"type": "function_call"}, message]),
+                        dict(good, output=[dict(message, content=[dict(part, text=REPLY[:10])]),
+                                           dict(message, content=[dict(part, text=REPLY[10:])])]),
+                        *(dict(good, output=[msg]) for msg in (
+                            dict(message, status="incomplete"), dict(message, role="user"),
+                            dict(message, phase="commentary"), dict(message, content=[dict(part, text=" ")]),
+                            dict(message, content=[part, {"type": "refusal", "refusal": "private"}])))):
+            with self.subTest(payload=payload):
+                conn = connection(payload)
+                self.https.return_value = conn
+                with self.assertRaises(planners.PlannerReplyError) as raised:
+                    planners.planner_for("openai", "fixture").next(GOAL, "", (), None, self.cancel)
+                self.assertNotIn("private", str(raised.exception))
+                conn.request.assert_called_once()
 
     def test_openai_text_and_image_requests_and_output_parts(self):
         planner = planners.planner_for("openai", "fixture-model")
@@ -547,6 +764,104 @@ class CodexBridgeTests(OfflineCase):
     def sent(self):
         return [json.loads(c.args[0]) for c in self.proc.stdin.write.call_args_list]
 
+    def test_fast_notifications_before_turn_ack_require_matching_ids_and_a_complete_reply(self):
+        *before, ack = start_events()
+        self.feed(*before, item(turn="old"), item(thread="other"), item(), completed(), ack)
+        self.assertEqual(self.bridge.propose("", GOAL, None, self.cancel), REPLY)
+        self.assertEqual([f["method"] for f in self.sent()].count("turn/start"), 1)
+
+    def test_codex_internal_retry_discards_failed_attempt_without_resending_the_turn(self):
+        retry = {"method": "error", "params": {"threadId": "t", "turnId": "u",
+                 "willRetry": True, "error": {"message": "private"}}}
+        stale = item(text='{"action":"key","value":"new_tab"}')
+        self.feed(*start_events(), stale, retry, item(), completed(),
+                  *start_events(first=False), stale, retry, completed())
+        self.assertEqual(self.bridge.propose("", GOAL, ENCODED, self.cancel), REPLY)
+        with self.assertRaisesRegex(planners.PlannerReplyError, "no text"):
+            self.bridge.propose("", GOAL, None, self.cancel)
+        self.assertEqual([f["method"] for f in self.sent()].count("turn/start"), 2)
+
+    def test_terminal_codex_errors_beat_queued_success_and_hide_provider_text(self):
+        detail = {"message": 'private {"error":{"code":"model_not_found"}}'}
+        failed = completed("failed")
+        failed["params"]["turn"]["error"] = detail
+        for event in ({"method": "error", "params": {"threadId": "t", "turnId": "u", "willRetry": False,
+                                                    "error": detail}}, failed):
+            with self.subTest(event=event):
+                self.proc.reset_mock()
+                self.bridge = planners.CodexBridge()
+                self.feed(*start_events(), item(), event, completed())
+                with self.assertRaisesRegex(planners.PlannerReplyError, "model blank") as raised:
+                    self.bridge.propose("fixture", GOAL, None, self.cancel)
+                self.assertNotIn("private", str(raised.exception))
+                self.assertEqual([f["method"] for f in self.sent()].count("turn/start"), 1)
+
+    def test_unexpected_selected_model_stops_before_sharing_input(self):
+        events = start_events()
+        events[2]["result"]["model"] = "replacement"
+        self.feed(*events, item(), completed())
+        with self.assertRaisesRegex(planners.PlannerReplyError, "model blank"):
+            self.bridge.propose("selected", GOAL, ENCODED, self.cancel)
+        self.assertNotIn("turn/start", [f["method"] for f in self.sent()])
+        self.assertNotIn(ENCODED, str(self.sent()))
+
+    def test_failed_warm_account_restarts_only_on_next_request(self):
+        client = planners.planner_for("codex")
+        client._codex = self.bridge
+        self.feed(*start_events(), item(), completed(), {"id": 5, "result": {"account": None}})
+        client.prepare(self.cancel)
+        self.assertEqual(client.next(GOAL, "", (), None, self.cancel), REPLY)
+        with self.assertRaisesRegex(planners.PlannerReplyError, "codex login"):
+            client.next(GOAL, "", (), FRAME, self.cancel)
+        self.proc.terminate.assert_called_once()
+        self.assertEqual([f["method"] for f in self.sent()].count("turn/start"), 1)
+        self.assertNotIn(ENCODED, str(self.sent()))
+        self.process.assert_called_once()
+        self.bridge = planners.CodexBridge()
+        self.feed(*start_events(), item(), completed())
+        factory = self.replace(planners, "CodexBridge", return_value=self.bridge)
+        client.prepare(self.cancel)
+        self.assertEqual(client.next(GOAL, "", (), None, self.cancel), REPLY)
+        factory.assert_called_once()
+        self.assertEqual([f["method"] for f in self.sent()].count("initialize"), 2)
+        self.http.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_exited_prepared_cli_is_replaced_before_input_and_rechecks_account(self):
+        client = planners.planner_for("codex")
+        client._codex = self.bridge
+        self.feed(*start_events()[:2])
+        client.prepare(self.cancel)
+        old = self.proc
+        old.poll.return_value = 1
+        self.proc = self.process.return_value = Mock()
+        self.bridge = planners.CodexBridge()
+        self.feed(*start_events(), item(), completed())
+        self.replace(planners, "CodexBridge", return_value=self.bridge)
+        self.assertEqual(client.next(GOAL, "", (), FRAME, self.cancel), REPLY)
+        old.terminate.assert_called_once()
+        self.assertEqual(old.stdin.write.call_count, 3)
+        self.assertEqual([f["method"] for f in self.sent()],
+                         ["initialize", "initialized", "account/read", "thread/start", "turn/start"])
+
+    def test_stop_as_final_event_arrives_retires_bridge_without_returning_a_reply(self):
+        client = planners.planner_for("codex")
+        client._codex = self.bridge
+        events = iter([*start_events(), item(), completed()])
+
+        def read(timeout):
+            event = next(events)
+            if event.get("method") == "turn/completed":
+                self.cancel.set()
+            return event
+
+        self.replace(self.bridge.events, "get", side_effect=read)
+        with self.assertRaisesRegex(RuntimeError, "Stopped"):
+            client.next(GOAL, "", (), None, self.cancel)
+        self.assertTrue(self.bridge.closed.is_set())
+        self.proc.terminate.assert_called_once()
+        self.assertEqual([f["method"] for f in self.sent()].count("turn/start"), 1)
+
     def test_prepare_reuses_handshake_and_first_account_read_only(self):
         factory = self.replace(planners, "CodexBridge", return_value=self.bridge)
         client = planners.planner_for("codex")
@@ -600,6 +915,8 @@ class CodexBridgeTests(OfflineCase):
         self.assertNotIn("private", str(error.exception))
         client.close()
         self.proc.terminate.assert_called_once()
+        self.proc.stdout.close.assert_called_once()
+        self.folder.return_value.cleanup.assert_called_once()
 
     def test_cancel_during_prepare_retires_bridge_without_starting_a_turn(self):
         self.replace(planners, "CodexBridge", return_value=self.bridge)
@@ -696,6 +1013,8 @@ class CodexBridgeTests(OfflineCase):
 
     def test_completion_requires_exactly_one_final_message_and_no_side_effects(self):
         for events in ((completed(),), (item(), item(), completed()), (item(text=""), completed()),
+                       (item(text=" \n"), completed()), (item(text=7), completed()),
+                       (dict(item("commandExecution"), method="item/started"), item(), completed()),
                        (item(), completed("failed")), (item("commandExecution"), completed()),
                        ({"method": "account/updated", "params": {"authMode": "other"}},),
                        ({"method": "requestApproval", "id": 45},), ({"error": "private"},),
