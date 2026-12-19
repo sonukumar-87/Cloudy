@@ -17,12 +17,18 @@ ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "ci" / "dist" / "Cloudy-Portable-preview.zip"
 PREFIX = "Cloudy-Portable/"
 _ICON = "cloudy_portable/CloudMark.png"
-_REQUIRED = ("cloudy_portable/__init__.py", "cloudy_portable/__main__.py",
+_NOTICES = ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY.md",
+            "tools/local-speech/NOTICE.md")
+_REQUIRED = (*_NOTICES, "cloudy_portable/__init__.py", "cloudy_portable/__main__.py",
+             "cloudy_portable/commands.py", "cloudy_portable/engine.py", "cloudy_portable/planners.py",
+             "cloudy_portable/display_target.py", "cloudy_portable/scroll_feedback.py",
+             "cloudy_portable/web_requests.py", "cloudy_portable/tray.py",
              "cloudy_portable/gui.py", "cloudy_portable/welcome.py", "tests/test_welcome.py",
              "cloudy_portable/speech_options.py", "cloudy_portable/live_input.py",
              "cloudy_portable/openai_speech.py", "cloudy_portable/replies.py", "cloudy_portable/voice.py",
-             "requirements-optional.txt", "docs/voice.md",
+             "README.md", "requirements-optional.txt", "docs/voice.md", "docs/tray.md",
              "cloudy_portable/linux.py", "cloudy_portable/windows.py",
+             "cloudy_portable/linux_background.py", "cloudy_portable/windows_background.py",
              "cloudy_portable/wayland.py", "tests/test_wayland.py",
              "tests/test_linux.py", "tests/test_windows.py", "docs/linux.md", "docs/windows.md", _ICON)
 _LICENSE = re.compile(r"(?:licen[cs]e|copying|notice|copyright|third[-_]party[-_](?:licen[cs]es|notices))"
@@ -61,6 +67,17 @@ Run the offline tests with `python -IB -m unittest discover -s tests`.
 Leave CLOUDY_PORT_SMOKE unset for normal use. The opt-in native tests require
 an isolated disposable desktop. No Python interpreter, models or OS libraries
 are bundled.
+
+## Licenses and credits
+
+See [LICENSE](LICENSE) for the [MIT](LICENSE-MIT) and [Apache 2.0](LICENSE-APACHE)
+options. The Cloudy mark is outside that grant.
+
+[Third-party credits](THIRD_PARTY.md) cover the whole repository. For links
+to files outside this ZIP, use the [online credits](https://github.com/sonukumar-87/Cloudy/blob/main/THIRD_PARTY.md).
+The [Parakeet notice](tools/local-speech/NOTICE.md) credits the optional
+model. Use the [voice guide](docs/voice.md#install-the-model) and
+requirements-optional.txt for Windows and Linux setup.
 """
 
 
@@ -109,7 +126,17 @@ def collect(root=ROOT):
         path = root / name
         if _regular(path).is_file():
             files[name] = path.read_bytes()
+    # Preserve the links from LICENSE to the credits and from there to the
+    # Parakeet notice. Never walk the repository's tools tree.
+    for name in _NOTICES:
+        path = root.parent
+        for part in PurePosixPath(name).parts:
+            path = _regular(path / part)
+        if path.is_file():
+            files[name] = path.read_bytes()
     for path in root.parent.iterdir():
+        if path.name in _NOTICES:
+            continue
         if _LICENSE.fullmatch(path.name) and _regular(path).is_file():
             files[path.name] = path.read_bytes()
         elif path.name.lower() == "licenses" and _regular(path).is_dir():
@@ -130,6 +157,9 @@ def archive(files):
     missing = sorted(set(_REQUIRED) - files.keys())
     if missing:
         raise ValueError("missing source preview inputs: " + ", ".join(missing))
+    for name in _NOTICES:
+        if not files[name].strip():
+            raise ValueError(f"empty source preview notice: {name}")
     seen = set()
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as output:
