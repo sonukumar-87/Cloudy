@@ -95,21 +95,17 @@ class FirstRunLayoutTests(unittest.TestCase):
         parent.winfo_width.return_value, parent.winfo_height.return_value = 150, 50
         button.winfo_class.return_value = "Button"
         button.winfo_reqwidth.return_value, button.winfo_reqheight.return_value = 120, 30
-        check = self.smoke["_check_box"]
-        for visible, x, y, width, height in (
-            (True, 30, 20, 120, 30), (False, 30, 20, 120, 30),
-            (True, 31, 20, 120, 30), (True, 30, 21, 120, 30), (True, -1, 0, 120, 30),
-            (True, 30, 20, 119, 30), (True, 30, 20, 120, 29),
-        ):
+
+        def check(visible=True, x=30, y=20, width=120, height=30):
             button.winfo_viewable.return_value = visible
             button.winfo_x.return_value, button.winfo_y.return_value = x, y
             button.winfo_width.return_value, button.winfo_height.return_value = width, height
-            with self.subTest(visible=visible, x=x, y=y, width=width, height=height):
-                if visible and (x, y, width, height) == (30, 20, 120, 30):
-                    check(button, parent)
-                else:
-                    with self.assertRaises(AssertionError):
-                        check(button, parent)
+            self.smoke["_check_box"](button, parent)
+
+        check()
+        for change in ({"visible": False}, {"x": 31}, {"y": 21}, {"x": -1}, {"width": 119}, {"height": 29}):
+            with self.subTest(**change), self.assertRaises(AssertionError):
+                check(**change)
 
     def test_tab_click_targets_reject_missing_truncated_or_split_titles(self):
         centers = self.smoke["_tab_centers"]

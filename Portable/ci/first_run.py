@@ -11,8 +11,7 @@ from unittest.mock import DEFAULT, Mock, patch
 
 def _click(widget, point=None):
     """Run Tk's class bindings without warping the pointer or sending OS input."""
-    if not widget.winfo_viewable():
-        raise AssertionError(f"Unmapped click target {widget}")
+    _check_box(widget, widget.master)
     x, y = point or (widget.winfo_width() // 2, widget.winfo_height() // 2)
     widget.event_generate("<Enter>", x=x, y=y)
     widget.event_generate("<ButtonPress-1>", x=x, y=y)
@@ -37,7 +36,7 @@ def _tab_centers(hits, widths):
     centers = []
     for index, needed in enumerate(widths):
         pixels = [x for x, hit in enumerate(hits) if hit == index]
-        if len(pixels) < needed or not pixels or pixels[-1] - pixels[0] + 1 != len(pixels):
+        if not pixels or len(pixels) < needed or pixels[-1] - pixels[0] + 1 != len(pixels):
             raise AssertionError(f"Missing or clipped notebook tab {index}")
         centers.append(pixels[len(pixels) // 2])
     return centers
@@ -56,7 +55,7 @@ class FirstRunSmoke(unittest.TestCase):
         self.assertGreaterEqual(min(win.winfo_rootx(), win.winfo_rooty()), 0)
         self.assertLessEqual(win.winfo_rootx() + win.winfo_width(), sw)
         self.assertLessEqual(win.winfo_rooty() + win.winfo_height(), sh)
-        page = tabs.nametowidget(tabs.select())
+        page = tabs.nametowidget(str(tabs.select()))
 
         def check_children(parent):
             for child in parent.winfo_children():
@@ -145,8 +144,9 @@ class FirstRunSmoke(unittest.TestCase):
             _click(setup.next)
             yield lambda: setup.index == 1
             self._layout(setup)
-            for name in ("Ollama", "OpenRouter"):
-                setup.provider.current(tuple(setup.provider["values"]).index(name))
+            options = setup.provider.tk.splitlist(setup.provider["values"])
+            for name in ("Codex", "OpenAI", "Ollama", "OpenRouter"):
+                setup.provider.current(options.index(name))
                 setup.provider.event_generate("<<ComboboxSelected>>")
                 yield lambda: setup.apply_planner["text"] == f"Use {name}"
                 self.assertIn(name, setup.detail["text"])
@@ -178,6 +178,10 @@ class FirstRunSmoke(unittest.TestCase):
             _click(setup.next)
             yield lambda: setup.index == 3
             self._layout(setup)
+            _click(setup.back)
+            yield lambda: setup.index == 2
+            _click(setup.next)
+            yield lambda: setup.index == 3
             _click(setup.next)
             yield lambda: setup.index == 4 and setup.next["text"] == "Done"
             self._layout(setup)
@@ -194,7 +198,7 @@ class FirstRunSmoke(unittest.TestCase):
                 _click(setup.tabs, points[index])
                 yield lambda: setup.index == index and setup.tabs.index("current") == index
                 if index == 1:
-                    setup.provider.set("Ollama")
+                    setup.provider.current(options.index("Ollama"))
                     setup.provider.event_generate("<<ComboboxSelected>>")
                     yield lambda: setup.ollama_download.winfo_viewable()
                     self.assertEqual(app.provider, "openrouter")
