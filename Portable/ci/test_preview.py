@@ -240,6 +240,25 @@ class NativeGateTests(unittest.TestCase):
                 native["main"]()
                 self.assertEqual(events, expected)
 
+    def test_linux_package_build_runs_inside_managed_desktop(self):
+        events = []
+
+        @contextmanager
+        def manager():
+            events.append("start")
+            try:
+                yield
+            finally:
+                events.append("end")
+
+        env = {"CLOUDY_PORT_SMOKE": "1", "RUNNER_ENVIRONMENT": "github-hosted"}
+        with patch.dict(os.environ, env, clear=True), patch.object(sys, "platform", "linux"), \
+                patch.dict(native["main"].__globals__, _window_manager=manager), \
+                patch.object(subprocess, "run", side_effect=lambda *a, **kw: events.append((a, kw))):
+            native["main"]("package")
+        self.assertEqual(events, ["start", (([sys.executable, "-IB", str(CI / "build_desktop.py")],),
+                                            {"check": True}), "end"])
+
     def test_no_interactive_windows_desktop_cannot_pass_the_hosted_job(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "platform", "win32"), \
                 patch.object(unittest, "TestLoader") as loader, patch.object(unittest, "TextTestRunner") as runner, \

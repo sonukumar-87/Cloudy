@@ -62,7 +62,9 @@ jobs:
         run: python -IB ci/build_desktop.py
       - name: Build and smoke test Linux on a disposable display
         if: runner.os == 'Linux'
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x900x24 -nolisten tcp" python -IB ci/build_desktop.py
+        env:
+          CLOUDY_PORT_SMOKE: '1'
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x900x24 -nolisten tcp" python -IB ci/native.py package
       - name: Check package names and compute SHA-256
         shell: bash
         env:
