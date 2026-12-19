@@ -22,6 +22,19 @@ struct CursorFlight {
         guard d >= 12 else {return 0}
         return min(fast ? 0.036 : 0.063,0.020+d/11000)
     }
+    enum Placement: Equatable { case direct, continueFlight, depart }
+
+    static func placement(to target:CGPoint, destination:CGPoint?, crossing:Bool,
+                          instant:Bool, held:Bool, animated:Bool) -> Placement {
+        guard animated else {return .direct}
+        // A click at the logical destination may arrive ahead of the mark.
+        if target == destination {return .continueFlight}
+        guard !held else {return .direct}
+        if instant || crossing {return .depart}
+        // Ordinary motion supplies intermediate points. Track the newest one
+        // without restarting the short flight between the two displays.
+        return destination == nil ? .direct : .continueFlight
+    }
     static func departure(from a:CGPoint,to b:CGPoint,fraction t:Double) -> CGPoint {
         guard t>0 else {return a}
         guard t<1 else {return b}
@@ -84,10 +97,51 @@ struct CursorFlight {
     }
 }
 
+/// The path, rotation and momentary press animations all pivot at local (0,0).
+/// Only the pointer preference affects point size. AppKit owns the pixel density.
+struct CursorLayout {
+    static let bounds = CGRect(x:-32,y:-32,width:64,height:64)
+    let pointerScale: CGFloat
+
+    init(pointerScale:CGFloat) {
+        self.pointerScale = pointerScale.isFinite ? min(4,max(1,pointerScale)) : 1
+    }
+
+    func frame(at point:CGPoint) -> CGRect {
+        let inset = ceil(Self.bounds.width * 0.5 * pointerScale)
+        return CGRect(x:point.x.rounded()-inset,y:point.y.rounded()-inset,width:2*inset,height:2*inset)
+    }
+
+    @MainActor func apply(to body:CALayer, mark:CAShapeLayer, at point:CGPoint,
+                          frame:CGRect, angle:Double, backing:CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // AppKit can round a window origin. Keep the fractional remainder in
+        // the layer, including when the panel straddles two backing scales.
+        body.position = CGPoint(x:point.x-frame.minX,y:point.y-frame.minY)
+        body.setAffineTransform(CGAffineTransform(rotationAngle:-angle * .pi / 180)
+            .scaledBy(x:pointerScale,y:pointerScale))
+        let density = backing.isFinite && backing > 0 ? backing : 1
+        if body.contentsScale != density {body.contentsScale = density}
+        if mark.contentsScale != density {mark.contentsScale = density}
+        CATransaction.commit()
+    }
+}
+
+private extension UserDefaults {
+    // Read-only KVO bridge. The accessibility suite/key can be unavailable.
+    @objc dynamic var mouseDriverCursorSize: Double { double(forKey:"mouseDriverCursorSize") }
+}
+
 @MainActor final class AgentCursor {
     private let mark = CAShapeLayer()
     private let body = CALayer()
     private var panel: NSPanel?
+    private lazy var accessibility = UserDefaults(suiteName:"com.apple.universalaccess")
+    private var sizeObservation: NSKeyValueObservation?
+    private var observations: [(NotificationCenter,NSObjectProtocol)] = []
+    private var layout = CursorLayout(pointerScale:1)
+    private var lastDisplay: CGDirectDisplayID?
     private var departing:Task<Void,Never>?
     private(set) var destination:CGPoint?
     private var retract: Task<Void,Never>?
@@ -108,7 +162,9 @@ struct CursorFlight {
         CursorFlight.appKit(pixel,space:space,screen:screen)
     }
     func origin(space: PictureSpace, screen: NSScreen, animated: Bool) -> CGPoint {
+        let changed = animated != animates
         animates = animated
+        if changed && !animated { refreshAppearance() }
         let display = screen.frame
         if let home = ShortcutPanel.cursorHome,display.contains(home) { dock = home }
         else if dock.map({display.contains($0)}) != true {
@@ -117,9 +173,9 @@ struct CursorFlight {
         let start = (destination ?? position).flatMap { display.contains($0) ? $0 : nil } ?? dock ?? CGPoint(x:display.midX,y:display.midY)
         return CursorFlight.picture(start,space:space,screen:display)
     }
-    private func surface(screen:NSScreen) -> NSPanel {
+    private func surface() -> NSPanel {
         if let panel {return panel}
-        let frame = NSRect(x:0,y:0,width:64,height:64)
+        let frame = NSRect(origin:.zero,size:CursorLayout.bounds.size)
         let w = NSPanel(contentRect:frame,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         w.ignoresMouseEvents = true
         w.isReleasedWhenClosed = false
@@ -135,8 +191,7 @@ struct CursorFlight {
         view.layer?.masksToBounds = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        body.bounds = CGRect(x:-32,y:-32,width:64,height:64)
-        body.position = CGPoint(x:32,y:32)
+        body.bounds = CursorLayout.bounds
         mark.bounds = body.bounds
         mark.position = .zero
         mark.lineJoin = .round
@@ -148,7 +203,6 @@ struct CursorFlight {
         mark.shadowOpacity = 0.38
         mark.shadowRadius = 2.1
         mark.shadowOffset = .init(width:0,height:-1.3)
-        mark.contentsScale = screen.backingScaleFactor
         mark.path = CursorFlight.outline(contact:false)
         body.addSublayer(mark)
         view.layer?.addSublayer(body)
@@ -157,20 +211,64 @@ struct CursorFlight {
         panel = w
         return w
     }
+    private var preferredLayout: CursorLayout {
+        CursorLayout(pointerScale:CGFloat(accessibility?.mouseDriverCursorSize ?? 1))
+    }
+    private func observeAppearance(in window:NSPanel) {
+        guard observations.isEmpty else {return}
+        // Read current state on the main actor after AppKit finishes changing
+        // the frame. A callback queued before hide cannot resurrect the panel.
+        let refresh: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor [weak self] in self?.refreshAppearance() }
+        }
+        func observe(_ name:Notification.Name, object:AnyObject? = nil, center:NotificationCenter = .default) {
+            let token = center.addObserver(forName:name,object:object,queue:nil) { _ in refresh() }
+            observations.append((center,token))
+        }
+        observe(NSWindow.didChangeBackingPropertiesNotification,object:window)
+        observe(NSWindow.didChangeScreenNotification,object:window)
+        observe(NSApplication.didChangeScreenParametersNotification)
+        observe(NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,center:NSWorkspace.shared.notificationCenter)
+        sizeObservation = accessibility?.observe(\.mouseDriverCursorSize) { _,_ in refresh() }
+        layout = preferredLayout
+    }
+    private func refreshAppearance() {
+        guard let panel,let position else {return}
+        layout = preferredLayout
+        var anchor = position
+        if !animate {
+            if returning {hide();return}
+            anchor = destination ?? position
+            cancelDeparture()
+            lift?.cancel()
+            lift = nil
+            mark.removeAllAnimations()
+            shape(pressed,duration:0)
+        }
+        move(anchor,in:panel)
+    }
     private func move(_ p:CGPoint,in panel:NSPanel) {
         position = p
-        panel.setFrameOrigin(CGPoint(x:p.x-32,y:p.y-32))
+        let frame = layout.frame(at:p)
+        if panel.frame.size != frame.size {panel.setFrame(frame,display:false)}
+        else if panel.frame.origin != frame.origin {panel.setFrameOrigin(frame.origin)}
+        layout.apply(to:body,mark:mark,at:p,frame:panel.frame,angle:lastAngle,backing:panel.backingScaleFactor)
     }
-    private func place(_ target:CGPoint,in window:NSPanel,screen:NSScreen,instant:Bool,fast:Bool,down:Bool) {
-        // A down/up arriving during a visual flight is already at its
-        // logical destination. Keep the flight and morph in place. The
-        // next different position of a real drag takes over immediately.
-        if target == destination,departing != nil {return}
+    private func cancelDeparture() {
         departing?.cancel()
         departing = nil
         destination = nil
-        guard instant,animate,!down,!pressed,let start=position ?? dock,
-              screen.frame.contains(start) else {move(target,in:window);return}
+    }
+    private func place(_ target:CGPoint,in window:NSPanel,screen:NSScreen,crossing:Bool,instant:Bool,fast:Bool,down:Bool) {
+        let placement = CursorFlight.placement(to:target,destination:destination,crossing:crossing,
+                                               instant:instant,held:down || pressed,animated:animate)
+        if placement == .continueFlight {
+            destination = target
+            if let position {move(position,in:window)}
+            return
+        }
+        cancelDeparture()
+        guard placement == .depart,let start=position ?? dock else {move(target,in:window);return}
         let duration=CursorFlight.departureSeconds(from:start,to:target,fast:fast)
         guard duration>0 else {move(target,in:window);return}
         let dt = 1.0/Double(min(120,max(60,screen.maximumFramesPerSecond)))
@@ -184,9 +282,9 @@ struct CursorFlight {
                     do { try await Task.sleep(for:.seconds(min(dt,duration-elapsed)),tolerance:.zero) }
                     catch {return}
                 }
-                guard !Task.isCancelled,let self,let window,destination == target else {return}
-                let t = min(1,(CACurrentMediaTime()-began)/duration)
-                move(CursorFlight.departure(from:start,to:target,fraction:t),in:window)
+                guard !Task.isCancelled,let self,let window,let goal = destination else {return}
+                let t = animate ? min(1,(CACurrentMediaTime()-began)/duration) : 1
+                move(CursorFlight.departure(from:start,to:goal,fraction:t),in:window)
                 if t>=1 {destination=nil;departing=nil;return}
             }
         }
@@ -199,18 +297,20 @@ struct CursorFlight {
             retract = nil
         }
         let point = Self.anchor(pixel,space:space,screen:screen.frame)
-        let w = surface(screen:screen)
+        let w = surface()
         let launch = !w.isVisible || returning
-        returning = false
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        mark.contentsScale = screen.backingScaleFactor
-        if launch || angle != lastAngle {
-            body.setAffineTransform(.init(rotationAngle: -angle * .pi / 180))
-            lastAngle = angle
+        let crossing: Bool
+        if returning,let position {
+            // The trip home may already have crossed away from the last click.
+            crossing = !screen.frame.contains(position)
+        } else {
+            crossing = lastDisplay != nil && lastDisplay != space.displayID
         }
-        CATransaction.commit()
-        place(point,in:w,screen:screen,instant:instant,fast:fast,down:down)
+        returning = false
+        observeAppearance(in:w)
+        lastDisplay = space.displayID
+        lastAngle = angle
+        place(point,in:w,screen:screen,crossing:crossing,instant:instant,fast:fast,down:down)
         if launch {
             w.alphaValue = 1
             w.orderFrontRegardless()
@@ -292,15 +392,14 @@ struct CursorFlight {
                 do {try await Task.sleep(for:.seconds(remaining))} catch {return}
             }
             guard !Task.isCancelled,let self,!pressed,let w = panel,let start = position else {return}
-            departing?.cancel()
-            departing = nil
-            destination = nil
+            cancelDeparture()
             guard animate,let target = ShortcutPanel.cursorHome ?? dock else { hide();return }
             returning = true
             let startTime = CACurrentMediaTime()
             let baseline = w.alphaValue
             let dt = 1.0/Double(min(120,max(60,w.screen?.maximumFramesPerSecond ?? 60)))
             while !Task.isCancelled {
+                guard animate else {hide();return}
                 let t = min(1,(CACurrentMediaTime()-startTime)/CursorFlight.returnSeconds)
                 move(CursorFlight.returning(from:start,to:target,fraction:t),in:w)
                 w.alphaValue = baseline * min(1,(1-t)*4)
@@ -310,9 +409,12 @@ struct CursorFlight {
         }
     }
     func hide() {
-        departing?.cancel()
-        departing = nil
-        destination = nil
+        sizeObservation?.invalidate()
+        sizeObservation = nil
+        for (center,token) in observations {center.removeObserver(token)}
+        observations.removeAll()
+        lastDisplay = nil
+        cancelDeparture()
         lift?.cancel()
         lift = nil
         retract?.cancel()

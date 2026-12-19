@@ -315,7 +315,18 @@ import AssistantCore
             if section == .tasks {
                 hint("Say “Play Chess” or name an open app and say “in the background”. For several tasks, choose one window per app. Use another app while Cloudy works.")
             } else {
-                hint("Choose a window. Create a session, then copy its configuration into your MCP client.")
+                HStack {
+                    if let issue=hub.mcpIssue {
+                        hint(issue.rawValue)
+                        if issue != .checking {
+                            Button("Check again") {Task {await hub.checkMCP()}}.buttonStyle(SoftButton())
+                        }
+                    } else {
+                        hint("Choose a window. Create a session, then copy its configuration into your MCP client.")
+                    }
+                }.task {
+                    if InstallLocations.packaged {await hub.checkMCP()}
+                }
             }
             Group {
                 VStack(alignment:.leading,spacing:10) {
@@ -359,7 +370,8 @@ import AssistantCore
                         Text("External agents").font(.body.weight(.medium))
                         Spacer()
                         Button("Connect MCP…"){sharing=true}.buttonStyle(SoftButton())
-                            .disabled(target==nil || hub.restrictedMode).accessibilityIdentifier("agents.share")
+                            .disabled(target==nil || hub.restrictedMode || hub.mcpIssue != nil)
+                            .accessibilityIdentifier("agents.share")
                     }
                     .confirmationDialog("Share this window with an MCP client?",isPresented:$sharing) {
                         Button("Create session"){share()}

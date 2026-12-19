@@ -53,7 +53,7 @@ enum AgentPolicy {
     }
 }
 
-@MainActor final class AgentDesktop:AgentWorld {
+@MainActor final class AgentDesktop:ShortcutMenuWorld {
     private let capture:AgentCapture
     private var motionContext:DesktopMotion?
     func includeMotion() {motionContext=DesktopMotion()}
@@ -75,64 +75,67 @@ enum AgentPolicy {
         capture = AgentCapture(settings)
         self.onTakeover = onTakeover
     }
-    private var prefetch:Task<AgentFrame,Error>?
     func startObservation(_ request:String) {
-        capture.longest = 1024
         capture.menuGoal=request
-        prefetch = Task { [capture] in try await capture.next() }
+        // A shortcut question may finish from the menu alone. A miss still
+        // obtains a full, fresh observation through capture.next().
+        if LiveMenu.shortcutTitle(request)==nil {capture.prepare()}
+    }
+    func shortcutOwner() async throws -> (app:String,lease:FocusLease) {
+        try await AgentCapture.shortcutOwner()
+    }
+    func shortcutCatalog(pid:pid_t,goal:String) async -> LiveMenu.Catalog {
+        await LiveMenu.scan(pid:pid,goal:goal)
+    }
+    func browserTabs(in frame:AgentFrame) async -> BrowserTabState? {
+        await BrowserTabState.read(pid:frame.ax.lease.pid,for:.newTab)
     }
     func rankMenus(for query:String) {capture.menuGoal=query}
+    func cancelPreparation() { capture.cancelPreparation() }
     func prepareNext() {
-        prefetch?.cancel()
-        prefetch = Task { [capture,pace] in
-            try await Task.sleep(for:.milliseconds(pace == .faster ? 17 : 35))
-            return try await capture.next()
-        }
+        guard !interrupted else { return }
+        capture.prepare(after:.milliseconds(pace == .faster ? 17 : 35))
     }
     func observe() async throws -> AgentFrame {
         try Task.checkCancellation()
-        let pending = prefetch
-        prefetch = nil
-        let sample:AgentFrame
-        if let pending,let early = try? await pending.value,ProcessInfo.processInfo.systemUptime-early.time < 0.22,
-           (try? await capture.validateObservation(early)) != nil,ProcessInfo.processInfo.systemUptime-early.time < 0.22 {
-            sample = early
-        } else {
-            try Task.checkCancellation()
-            sample = try await capture.next()
-        }
+        guard !interrupted else {throw AgentFailure.interrupted}
+        var frame = try await capture.next()
         try Task.checkCancellation()
-        let screen = try AgentCapture.screen(sample.space)
-        let start = marker.origin(space:sample.space,screen:screen,animated:settings.enabled("motionFX"))
-        let prior = marker.isVisible ? lastPoint.flatMap { $0.0 == sample.space ? $0.1 : nil } : nil
-        var frame=sample
-        frame.pointer=prior ?? start
-        if input != nil {
-            release()
-            guard !takenOver else { throw AgentFailure.interrupted }
-        }
+        guard !interrupted else {throw AgentFailure.interrupted}
         if let motionContext {
             await motionContext.attach(to:&frame)
             try Task.checkCancellation()
-            try capture.validate(frame)
+            try validate(frame)
         }
-        try arm(frame)
+        let screen = try AgentCapture.screen(frame.space)
+        let start = marker.origin(space:frame.space,screen:screen,animated:settings.enabled("motionFX"))
+        let prior = marker.isVisible ? lastPoint.flatMap { $0.0 == frame.space ? $0.1 : nil } : nil
+        frame.pointer=prior ?? start
+        // Keep the old input monitor armed across every suspension above.
+        if input != nil {release()}
+        guard !takenOver else {throw AgentFailure.interrupted}
+        try arm(frame,screen:screen)
         return frame
     }
-    private func arm(_ frame:AgentFrame) throws {
-        let screen = try AgentCapture.screen(frame.space)
+    private func arm(_ frame:AgentFrame,screen:NSScreen) throws {
+        let lease = frame.ax.lease, space = frame.space
         let motion = settings.value("motion")
-        let input = DesktopInput(space:frame.space,pointer:frame.pointer,motion:motion,
+        let input = DesktopInput(space:space,pointer:frame.pointer,motion:motion,
                         keyDelay:settings.enabled("instant") ? 0 : (Double(settings.value("delay")) ?? 0.25),
                         pressMS:Double(settings.value("press")) ?? 30,symbolic:settings.enabled("symbolic"),
                         guardTarget:{ [weak self] in
                             guard let self, !self.takenOver else { throw AgentFailure.interrupted }
                             let front = try AgentCapture.foreground()
-                            guard front.processIdentifier == frame.ax.lease.pid else { throw AgentFailure.stale }
+                            guard front.processIdentifier == lease.pid else { throw AgentFailure.stale }
+                        },guardButtonDown:{
+                            // Hover may change the focused child. A sibling window
+                            // or a move to another display invalidates the point.
+                            let current = try WindowReader.lease(pid:lease.pid)
+                            try AgentCapture.validateWindow(lease,current:current,focus:false)
                         },cursor:{ [weak self] point,angle,press in
                             guard let self else { return }
-                            self.lastPoint = (frame.space,point)
-                            self.marker.show(point,angle:angle,pressed:press,screen:screen,space:frame.space,
+                            self.lastPoint = (space,point)
+                            self.marker.show(point,angle:angle,pressed:press,screen:screen,space:space,
                                              instant:motion == "Instant" && self.pace != .slower,fast:self.pace == .faster)
                         })
         input.pace = pace
@@ -169,13 +172,20 @@ enum AgentPolicy {
         if completed { marker.rest() } else { marker.hide() }
     }
     func release() {
-        prefetch?.cancel();prefetch = nil
+        cancelPreparation()
         watchdog?.cancel()
         watchdog = nil
         if input?.interrupted == true { takenOver = true }
         input?.stop()
         input = nil
         if takenOver { marker.hide() }
+    }
+    func executeMenu(_ command:DesktopCommand,on frame:AgentFrame,selection:WindowText.Editor? = nil) async throws -> String {
+        guard let input,!interrupted else {throw AgentFailure.interrupted}
+        guard command.kind == .hotkey,let raw=command.options["menu"] else {throw AgentFailure.invalid}
+        let item=try LiveMenu.select(raw,in:frame.offeredMenus,pid:frame.ax.lease.pid)
+        return try await LiveMenu.perform(item,in:frame.menuItems,lease:frame.ax.lease,input:input,
+                                          selection:selection,validate:{try self.validate(frame)})
     }
     func execute(_ command:DesktopCommand,on frame:AgentFrame) async throws -> String {
         guard let input,!interrupted else { throw AgentFailure.interrupted }
@@ -189,19 +199,16 @@ enum AgentPolicy {
             guard command.kind == .hotkey,let placement=WindowPlacement(rawValue:raw) else {throw AgentFailure.invalid}
             let result=try await placement.apply(to:frame,validate:{try self.validate(frame)},checkActivity:{
                 guard self.input === input,!self.interrupted else {throw AgentFailure.interrupted}
+                if placement.changesDisplay && self.settings.enabled("oneDisplay") {throw AgentFailure.stale}
             })
             MicTrace.shared.event("window_placement")
             return result
         }
-        if let raw=command.options["menu"] {
-            guard command.kind == .hotkey else {throw AgentFailure.invalid}
-            let item=try LiveMenu.select(raw,in:frame.offeredMenus,pid:frame.ax.lease.pid)
-            return try await LiveMenu.perform(item,in:frame.menuItems,lease:frame.ax.lease,input:input,
-                                              validate:{try self.validate(frame)})
+        if command.options["menu"] != nil {
+            return try await executeMenu(command,on:frame)
         }
         if let name = command.options["openApp"] {
             guard command.kind == .hotkey else {throw AgentFailure.invalid}
-            try validate(frame)
             _ = try await InstantCommand.open(name).run()
             return "App launch requested. Verify the foreground in the next picture."
         }

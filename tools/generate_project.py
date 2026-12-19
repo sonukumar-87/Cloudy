@@ -112,7 +112,7 @@ for name in TARGETS:
     for module, ref in modules.items():
         if name == TESTS[1] or (name == HELPER and module != 'ShortcutKit'):
             continue
-        if name == TESTS[0] and module not in ('ShortcutKit', 'System', 'Core', 'Permissions', 'Control', 'ScreenText'):
+        if name == TESTS[0] and module not in ('ShortcutKit', 'System', 'Core', 'Permissions', 'Control', 'ScreenText', 'Capture'):
             continue
         label = name + '/' + module
         product = add('XCSwiftPackageProductDependency', label, productName='Assistant' + module, package=ref)

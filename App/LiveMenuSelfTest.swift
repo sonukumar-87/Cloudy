@@ -7,6 +7,54 @@ import AssistantControl
 /// Only called by the isolated signed integration fixtures. No text, image,
 /// speech or other user data is transmitted or written by these checks.
 @MainActor enum LiveMenuSelfTest {
+    /// Read the menus of unlaunched, system-provided apps. No windows, labels,
+    /// documents or account data are included in the output. No actions are sent.
+    static func checkSystemMenus() async -> Int32 {
+        guard AXIsProcessTrusted() else {print("Menu audit needs Accessibility access.");return 2}
+        let items:[(String,String,[String])]=[
+            ("Calculator","com.apple.calculator",["Basic","Scientific","Programmer","Show History"]),
+            ("Freeform","com.apple.freeform",["New Board","Zoom In","Zoom Out","Actual Size"]),
+            ("Notes","com.apple.Notes",["New Note","Zoom In","Zoom Out","Make Text Smaller"]),
+            ("TextEdit","com.apple.TextEdit",["New","Bigger","Smaller","Zoom In"])
+        ]
+        let workspace=NSWorkspace.shared
+        let initial=workspace.frontmostApplication?.processIdentifier
+        print("app,goal,budget_ms,elapsed_ms,items,complete,timed_out,matched,shortcut")
+        for (name,identifier,goals) in items {
+            let url=URL(fileURLWithPath:"/System/Applications/\(name).app")
+            guard NSRunningApplication.runningApplications(withBundleIdentifier:identifier).isEmpty,
+                  Bundle(url:url)?.bundleIdentifier==identifier else {print("Skipped \(name)");continue}
+            let options=NSWorkspace.OpenConfiguration()
+            options.activates=false
+            options.hides=true
+            options.addsToRecentItems=false
+            options.promptsUserIfNeeded=false
+            guard let app=try? await workspace.openApplication(at:url,configuration:options) else {
+                print("Unavailable \(name)");continue
+            }
+            defer {
+                if app.isHidden && !app.isActive && !app.isTerminated {app.terminate()}
+            }
+            try? await Task.sleep(for:.seconds(2))
+            for budget in [85,240,800] {
+                for goal in goals {
+                    guard !app.isTerminated,!app.isActive,
+                          initial==workspace.frontmostApplication?.processIdentifier else {
+                        print("Foreground changed");return 3
+                    }
+                    let pid=app.processIdentifier,start=ContinuousClock.now
+                    let scan=await LiveMenu.scan(pid:pid,budget:.milliseconds(budget),goal:goal)
+                    let choices=LiveMenu.choices(scan.items,pid:pid,goal:goal,includeBindings:true)
+                    let found=LiveMenu.direct(goal,catalog:scan.items,offered:choices,pid:pid,app:name,lookup:true)
+                    let bound=found.map{choices[$0-1].binding != nil} ?? false
+                    let time=Int(start.duration(to:.now) / .milliseconds(1))
+                    print("\(name),\(goal),\(budget),\(time),\(scan.items.count),\(scan.complete),\(scan.timedOut),\(found != nil),\(bound)")
+                }
+            }
+        }
+        return 0
+    }
+
     private final class Ephemeral:UserDefaults {
         override func data(forKey key:String)->Data? {nil}
         override func set(_ value:Any?,forKey key:String) {}

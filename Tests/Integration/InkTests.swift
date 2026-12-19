@@ -2,10 +2,12 @@
 import Testing
 import AppKit
 import SwiftUI
-import AssistantCore
+@testable import AssistantCore
 @testable import DesktopAssistant
 
 @MainActor struct InkTests {
+    private static let illustration = ##"{"summary":"Star","marks":[{"kind":"fill","points":[[500,260],[570,430],[740,430],[610,550],[660,730],[500,620],[340,730],[390,550],[260,430],[430,430]],"color":"#FFDB36","width":null,"text":null},{"kind":"line","points":[[430,510],[500,550],[570,510]],"color":"#262626","width":5,"text":null}]}"##
+    private static let wireframe = #"{"summary":"Pyramid","vertices":[[0,1,0],[-1,-1,0],[1,-1,0],[0,-1,1]],"edges":[[0,1],[0,2],[0,3],[1,2],[2,3],[3,1]]}"#
     @Test func routing() {
         #expect(InkIntent.parse("Play stone paper scissors") == .face)
         #expect(InkIntent.parse("Draw me a crown on my face") == .face)
@@ -22,6 +24,29 @@ import AssistantCore
         #expect(LocalRequest.parse("Open report.pdf") == nil)
         #expect(LocalRequest.publicHomepage("amazon-.com",name:"Amazon") == nil)
     }
+
+    @Test func standaloneNeedsACompleteIndependentRequest() {
+        #expect(InkIntent.standalone("Hey Cloudy, could you draw me a purple triangle, please?") == .basic("triangle","purple"))
+        #expect(InkIntent.standalone("Show a 3D cube") == .cube)
+        #expect(InkIntent.standalone("Draw a melon on my screen.") == .sketch)
+        #expect(InkIntent.standalone("Draw a picture of a cup of water") == .sketch)
+        #expect(InkIntent.standalone("Create a diagram of the water cycle") == .sketch)
+        #expect(InkIntent.standalone("Sketch a wireframe pyramid") == .solid(false))
+        for goal in ["Explain this diagram","How do I draw a cube?","Is there a star on my screen?",
+                     "Draw what you see","Draw this","Draw something","Draw it again","Draw the same cat",
+                     "Draw me a crown on my face","Make a 3D model of this video","Draw my window",
+                     "Draw a star next to the selected text","Draw a line under the heading",
+                     "Draw a diagram of the data on my screen","Draw a sketch of the image",
+                     "Draw a bar chart of column B","Sketch rows 3 through 5","Draw a pie chart of sales",
+                     "Draw a diagram of B12","Draw a histogram of expenses","Sketch the values in Sheet1",
+                     "Draw a circle around Submit","Draw an arrow pointing to Save","Sketch a cat in Preview",
+                     "Draw a cube using Blender","In Notes draw a cube","Open Figma and draw a cube","Draw a cat with Photoshop",
+                     "Draw a star and open Finder","Draw a star; click Save","Draw a dog\npress return",
+                     "Draw conclusions","Don't draw a cube","He said draw a cube","Write Hello on my screen"] {
+            #expect(InkIntent.standalone(goal)==nil,Comment(rawValue:goal))
+        }
+    }
+
     @Test func editorStaysAnchoredAndOnlyGrowsVertically() {
         let session = ComposerSession()
         let bounds = CGRect(x:-1810,y:72,width:1810,height:908)
@@ -46,7 +71,10 @@ import AssistantCore
         page.motion = false
         let cube = InkScene(marks:SolidInk.cube(),summary:"Cube",isotropic:true)
         let request = try FaceInk.nameScene("Cloudy",face:CGRect(x:360,y:465,width:130,height:190),size:CGSize(width:900,height:540))
-        for sample in [cube,request,InkScene.basic("star","red"),nil] {
+        let generated=try InkDocument.decode(Self.illustration,solid:false,standalone:true)
+        let solid=try InkDocument.decode(Self.wireframe,solid:true)
+        #expect(generated.isotropic && solid.isotropic && solid.marks.count==6)
+        for sample in [cube,request,InkScene.basic("star","red"),generated,solid,nil] {
             page.scene = sample
             page.text = sample == nil ? "A visible answer" : ""
             let renderer = ImageRenderer(content:InkSurface(page:page).frame(width:900,height:540))
@@ -94,7 +122,7 @@ import AssistantCore
         })
         let world = SimulatedDesktop()
         session.injectedWorld = world
-        session.draft = "Draw a cartoon star with a face"
+        session.draft = "Draw a cartoon star with a face next to the selected text"
         session.send(settings)
         await session.waitForTask()
         #expect(session.answer == "Star")
@@ -118,7 +146,7 @@ import AssistantCore
         let all = ComposerSession.paginate(words,size:CGSize(width:1024,height:768))
         #expect(all.count > 1)
         #expect(all.joined() == words)
+        #expect(ComposerSession.paginate(words,size:CGSize(width:1024,height:768),firstOnly:true) == Array(all.prefix(1)))
     }
-
 }
 #endif

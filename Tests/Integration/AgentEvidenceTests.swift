@@ -38,6 +38,12 @@ import AssistantScreenText
             AgentLoop.selectedGoal(request,frame:frame,verification:nil) != nil
         }
         #expect(selected("Please switch to Blue",original))
+        for label in ["Tabs","Next tab","Tab 3"] {
+            world.fixedLabel=label
+            let tabs=try await world.observe()
+            #expect(!selected("Switch to "+label,tabs))
+        }
+        world.fixedLabel="Blue"
         for request in ["Choose Blue and open it","Choose Blue then print","Do not choose Blue",
                         "Choose Blue. Select Blue","Choose Blue in A","Choose Blue twice"] {
             #expect(!selected(request,original),Comment(rawValue:request))
@@ -52,6 +58,40 @@ import AssistantScreenText
             let next=try await world.observe()
             #expect(!selected("Choose Blue",next),Comment(rawValue:state))
         }
+    }
+
+    @Test func untargetedHashesBelongToExactlyOneObservation() async throws {
+        let world=SimulatedDesktop()
+        world.fixedLabel="Panel"
+        world.state="AXPress"
+        world.tickingClock=true
+        let first=try await world.observe()
+        let next=try await world.observe()
+        let pixelsOnly=frame(next,nodes:first.ax.nodes)
+        let rowsOnly=frame(first,nodes:next.ax.nodes)
+        let commands=try CommandParser.parse("press a\npress right\npress #1",size:first.space.size,pointer:first.pointer)
+        let cases:[(AgentFrame,AgentEvidence.Finding)] = [
+            (first,.unchanged),(first,.unchanged),(pixelsOnly,.changed),(rowsOnly,.changed)
+        ]
+        for (current,finding) in cases {
+            var observation=AgentEvidence.Observation(current)
+            #expect(observation.untargeted == nil)
+            for key in commands.prefix(2) {
+                let result=AgentEvidence(command:key,observation:&observation)
+                let evidence=try #require(result)
+                #expect(observation.untargeted != nil)
+                #expect(evidence.compare(to:current) == .unchanged)
+                #expect(evidence.compare(to:first) == finding)
+            }
+            // A whole-frame digest must never stand in for target-specific AX evidence.
+            let result=AgentEvidence(command:commands[2],observation:&observation,goal:"Open the panel")
+            let button=try #require(result)
+            #expect(button.compare(to:next) == .unchanged)
+            #expect(button.compare(to:first) == .unchanged)
+        }
+        var targeted=AgentEvidence.Observation(first)
+        _=AgentEvidence(command:commands[2],observation:&targeted,goal:"Open the panel")
+        #expect(targeted.untargeted == nil)
     }
 
     @Test func deliveredButtonPressCannotReplayOnTheSameUnchangedTarget() async throws {
@@ -359,7 +399,7 @@ import AssistantScreenText
                 for inset in [CGPoint(x:0,y:33),CGPoint(x:64,y:26),CGPoint(x:0,y:79)] {
                     let area=CGRect(x:origin.x+inset.x,y:origin.y+inset.y,width:size.width-inset.x,height:size.height-inset.y)
                     for initial in [area,area.insetBy(dx:203,dy:111),CGRect(x:area.midX-174,y:area.maxY-400,width:630,height:380)] {
-                        for mode in WindowPlacement.allCases {
+                        for mode in WindowPlacement.layouts {
                             var box=initial
                             var writes=0
                             let expected=try #require(WindowPlacement.target(mode,in:area,current:initial))

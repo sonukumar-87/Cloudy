@@ -86,6 +86,7 @@ extension DesktopInputDevice {
     private let pressMS: Double
     private let symbolic: Bool
     private let guardTarget: @MainActor () throws -> Void
+    private let guardButtonDown: @MainActor () throws -> Void
     private let cursor: @MainActor (CGPoint, Double, Bool) -> Void
     private let device: any DesktopInputDevice
     public var pace: TaskPace = .normal
@@ -129,13 +130,16 @@ extension DesktopInputDevice {
     public convenience init(space: PictureSpace, pointer: CGPoint, motion: String,
                             keyDelay: Double, pressMS: Double, symbolic: Bool,
                             guardTarget: @escaping @MainActor () throws -> Void,
+                            guardButtonDown: @escaping @MainActor () throws -> Void = {},
                             cursor: @escaping @MainActor (CGPoint, Double, Bool) -> Void) {
         self.init(space: space, pointer: pointer, motion: motion, keyDelay: keyDelay, pressMS: pressMS,
-                  symbolic: symbolic, guardTarget: guardTarget, cursor: cursor, device: MacInputDevice())
+                  symbolic: symbolic, guardTarget: guardTarget, guardButtonDown: guardButtonDown,
+                  cursor: cursor, device: MacInputDevice())
     }
 
     init(space: PictureSpace, pointer: CGPoint, motion: String, keyDelay: Double, pressMS: Double,
          symbolic: Bool, guardTarget: @escaping @MainActor () throws -> Void,
+         guardButtonDown: @escaping @MainActor () throws -> Void = {},
          cursor: @escaping @MainActor (CGPoint, Double, Bool) -> Void, device: any DesktopInputDevice) {
         self.space = space
         self.pointer = pointer
@@ -144,6 +148,7 @@ extension DesktopInputDevice {
         self.pressMS = pressMS
         self.symbolic = symbolic
         self.guardTarget = guardTarget
+        self.guardButtonDown = guardButtonDown
         self.cursor = cursor
         self.device = device
     }
@@ -294,8 +299,6 @@ extension DesktopInputDevice {
             defer { reviewing = false }
             try await move(to: target, duration: duration(to: target, speed: nil, dragging: false))
             try await pause(numbers[0] / 1000)
-            guard !reviewCancelled else { throw CancellationError() }
-            reviewing = false
             try await click(.left)
         case .hold, .press:
             if command.kind == .hold, let mouse = Self.mouse(command.name),
@@ -421,7 +424,12 @@ extension DesktopInputDevice {
         let send = try await prepareDown(.button(mouse, down: true, count: count))
         let point = space.global(pointer)
         let up = try device.prepare(.button(mouse, down: false, count: count), at: point)
+        // A preflight retry can suspend even after a confirmation countdown.
+        // Check the observed window once at delivery, never on a matching up.
+        if reviewing && reviewCancelled { throw CancellationError() }
+        try guardButtonDown()
         try checkActive()
+        reviewing = false
         try send(point, flags)
         holds.append(Hold(button: mouse, up: up))
         publish()

@@ -29,7 +29,18 @@ public struct ChromeProfileRequest: Equatable, Sendable {
         let prefix = remove(#"^(?:profile|account) (?:called |named )?"#)
         let suffix = !prefix && remove(#" (?:profile|account)$"#)
         if suffix, remove(#" (?:google )?chrome$"#), !launch { scope = .frontmost }
-        guard prefix || suffix || (launch && verb) || (recentChrome && text.range(of:#"(?i)^(?:choose|pick|select|switch to) "#,options:.regularExpression) != nil) else { return nil }
+        if !prefix && !suffix {
+            let followUp = recentChrome && text.range(of:#"(?i)^(?:choose|pick|select|switch to) "#,options:.regularExpression) != nil
+            guard (launch && verb) || followUp else { return nil }
+            // A launch or recent Chrome session permits a bare profile name.
+            // A tab target needs an explicit profile or account qualifier.
+            let words = s.lowercased().split { !$0.isLetter && !$0.isNumber }
+            if words.contains("tab") || words.contains("tabs") {
+                // Keep a malformed compound account request local and inert.
+                guard words.contains("profile") || words.contains("account") else { return nil }
+                return Self(name:"",scope:scope)
+            }
+        }
         s = s.trimmingCharacters(in:CharacterSet(charactersIn:" \"“”"))
         // Keep unsupported and ambiguous account commands local. Never pass
         // the label through public home-page resolution or a text completion.

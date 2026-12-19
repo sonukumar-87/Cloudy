@@ -12,6 +12,7 @@ import Accelerate
     let profiles:AgentProfiles
     let custom:AgentProfile?
     let localHelper:AgentProfile?
+    let smartHelper:AgentProfile?
     let model:String
     private let eligibleModel:Bool
     let speed:String
@@ -55,7 +56,8 @@ import Accelerate
         self.owner=store.profile
         self.profiles=profiles
         self.custom=custom
-        localHelper=profiles.helper(owner:store.profile,primary:custom)
+        smartHelper=profiles.smartHelper(owner:store.profile,primary:custom)
+        localHelper=smartHelper == nil ? profiles.helper(owner:store.profile,primary:custom) : nil
         let selected=custom?.model ?? store.value("agent")
         model=selected
         // Restored IDs can predate role checks. Custom servers own their model names.
@@ -76,18 +78,57 @@ import Accelerate
     /// Only the current request crosses this boundary. Never send the primary
     /// trial, history, screen pixels, app names from the scene or a bearer key.
     func localProposal(_ goal:String) async throws -> String? {
-        guard let entry=localHelper, entry.runsLocally,
-              let endpoint=try? CompatibleEndpoint(baseURL:entry.baseURL),endpoint.isLocal,
-              profiles.helper(owner:owner,primary:custom)==entry else {throw AgentFailure.cancelled}
+        guard let entry=localHelper else {throw AgentFailure.cancelled}
+        return try await propose(entry,goal,instructions:Self.helperInstructions,smart:false)
+    }
+
+    // The local helper never receives a screen, private task history, or a key.
+    // A small, independently checkable selection can use numbered labels.
+    // Skip cold launches entirely. The next eligible task can use the warm worker.
+    func smartReply(_ goal:String,choice:LocalDesktopPrompt? = nil) async throws -> String? {
+        guard let entry=smartHelper,entry == .onDevice,!profiles.coolingDown(entry),
+              let runtime=entry.runtime else {return nil}
+        try checkDispatch()
+        guard profiles.smartHelper(owner:owner,primary:custom)==entry else {throw AgentFailure.cancelled}
+        guard runtime.available else {runtime.prewarm();return nil}
+        if let choice {
+            guard choice.kind == .choose || choice.kind == .editor,
+                  choice.labelsOnly,choice.input.utf8.count<=1536 else {return nil}
+            return try await propose(entry,choice.input,instructions:choice.instructions,smart:true)
+        }
+        guard Self.smallIntent(goal) else {return nil}
+        return try await propose(entry,goal,instructions:Self.helperInstructions,smart:true)
+    }
+
+    // Eligibility for a text-only proposal, never authority to act. The proposed
+    // command must subsequently agree with the complete goal and observed host.
+    static func smallIntent(_ goal:String)->Bool {
+        guard let words=NativeShortcut.words(goal),(2...10).contains(words.count),
+              let lead=words.first,!AgentEvidence.hasMoreSteps(goal),!SpokenInstruction(goal).reported,
+              AgentPolicy.sensitive.isDisjoint(with:words),
+              Set(words).isDisjoint(with:["if","unless","except","not","never","don't","without","it",
+                  "that","this","these","those","screen","display","selected","visible","highlighted",
+                  "image","picture","profile","account","once","again","twice","or","while","when","&"]),
+              LogRedactor.clean(goal)==goal else {return false}
+        if words.contains("shortcut") {return LiveMenu.shortcutTitle(goal) != nil}
+        return ["open","launch","activate","focus","start","switch","bring"].contains(lead)
+    }
+
+    private func propose(_ entry:AgentProfile,_ goal:String,instructions:String,smart:Bool) async throws -> String? {
+        func current()->Bool {
+            let selected=smart ? profiles.smartHelper(owner:owner,primary:custom) : profiles.helper(owner:owner,primary:custom)
+            return selected==entry
+        }
+        guard entry.runsLocally,let endpoint=try? CompatibleEndpoint(baseURL:entry.baseURL),
+              endpoint.isLocal,current() else {throw AgentFailure.cancelled}
         try Task.checkCancellation()
         MicTrace.shared.event("local_model_dispatch")
         let answer:String?
         do {
-            // No discovery probe, speculative paid call or per-token timeout reset.
             answer = try await withThrowingTaskGroup(of:String.self) { group in
                 group.addTask {
-                    try await endpoint.stream(key:nil,model:entry.model,instructions:Self.helperInstructions,
-                                              input:goal,images:[]) { _ in try Task.checkCancellation() }
+                    try await endpoint.stream(key:nil,model:entry.model,instructions:instructions,
+                                              input:goal,images:[],localThinking:smart ? false:nil) { _ in try Task.checkCancellation() }
                 }
                 group.addTask {
                     try await Task.sleep(for:.milliseconds(450))
@@ -102,7 +143,7 @@ import Accelerate
             answer=nil
         }
         try Task.checkCancellation()
-        guard profiles.helper(owner:owner,primary:custom)==entry else {throw AgentFailure.cancelled}
+        guard current() else {throw AgentFailure.cancelled}
         return answer
     }
 
@@ -169,7 +210,6 @@ actor LocalWindowIntent {
     static let shared=LocalWindowIntent()
     private var embedding:NLEmbedding?
     private var loaded=false
-    private var examples=[[Double]]()
     enum Proposal: Equatable, Sendable {
         case application(name:String, bundleID:String)
         case shortcut(String)
@@ -199,10 +239,6 @@ actor LocalWindowIntent {
         if !loaded {
             loaded=true
             embedding=NLEmbedding.sentenceEmbedding(for:.english)
-            examples=["make the tab half the size of the screen","make the window half the screen",
-                      "move the window to the right half","snap this window to the left",
-                      "put this window on the right half","center this window","fill this screen",
-                      "maximize the window","move to top left","tile right","tile left"].compactMap(vector)
             activation=["launch the application","open application","bring application to the front",
                         "switch to the application","pull up the application","activate application",
                         "focus application","bring up application","return to the application"].compactMap(vector)
@@ -215,12 +251,6 @@ actor LocalWindowIntent {
             }
         }
     }
-    func matches(_ goal:String)->Bool {
-        prepare()
-        guard let query=vector(goal.lowercased()) else {return false}
-        return examples.contains{vDSP.dot(query,$0)>0.58}
-    }
-
     private func score(_ query:[Double],_ samples:[[Double]]) -> Double {
         samples.reduce(-1) {max($0,vDSP.dot(query,$1))}
     }
@@ -247,6 +277,32 @@ actor LocalWindowIntent {
         return .application(name:name,bundleID:id)
     }
 
+    private static let larger:Set<String>=["enlarge","bigger","larger","magnify","increase","in"]
+    private static let smaller:Set<String>=["shrink","smaller","reduce","decrease","out"]
+
+    /// Opposite directions can have nearly identical embedding scores.
+    /// A unit change is unambiguous only when both the scope and axis are
+    /// explicit. Multiple steps, targets, percentages and corrections stay
+    /// with the planner.
+    static func singlePageStep(_ words:[String])->NativeShortcut? {
+        guard (3...12).contains(words.count),
+              let first=words.first,["zoom","make","enlarge","magnify","shrink","reduce","increase","decrease"].contains(first),
+              let last=words.last,["level","step","increment","notch"].contains(last) else {return nil}
+        var core=words.dropLast()
+        if core.last=="zoom" {core=core.dropLast()}
+        if core.suffix(2).elementsEqual(["a","single"]) {core=core.dropLast(2)}
+        else if core.last=="one" || core.last=="1" {core=core.dropLast()}
+        else {return nil}
+        if core.last=="by" {core=core.dropLast()}
+        let terms=Set(core)
+        let scope:Set<String>=["page","webpage","zoom","magnification"]
+        let joiners:Set<String>=["make","the","this","current","web","browser","of","on","my"]
+        let axis=terms.intersection(larger.union(smaller))
+        guard axis.count==1,!scope.isDisjoint(with:terms),terms.isSubset(of:scope.union(axis).union(joiners)),
+              terms.contains("zoom") || terms.isDisjoint(with:["in","out"]) else {return nil}
+        return axis.isDisjoint(with:larger) ? .zoomOut:.zoomIn
+    }
+
     func propose(_ words:[String], menus:Bool) -> Proposal? {
         guard (2...14).contains(words.count),words.allSatisfy({$0.allSatisfy{$0.isLetter || $0.isNumber || $0=="-"}}),
               Set(words).isDisjoint(with:["no","not","never","dont","without","except","instead","unless",
@@ -267,8 +323,7 @@ actor LocalWindowIntent {
         // scope independently, and never infer an edit from similarity.
         let page:Set<String>=["page","webpage","view","zoom","magnification"]
         let modifiers:Set<String>=["make","the","a","this","current","web","browser","of","on","to","my","it","size"]
-        let bigger:Set<String>=["enlarge","bigger","larger","magnify","increase","in"]
-        let smaller:Set<String>=["shrink","smaller","reduce","decrease","out"]
+        let bigger=Self.larger,smaller=Self.smaller
         let zoom=terms.isSubset(of:page.union(modifiers).union(bigger).union(smaller)) && !terms.isDisjoint(with:page)
         guard lookup || zoom else {return nil}
         prepare()
