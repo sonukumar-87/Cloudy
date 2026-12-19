@@ -1631,14 +1631,19 @@ import Testing
             if held {
                 try await session.drainHeldSpeech(stopInput:{})
             } else {
-                // Keep the test burst inside the three-second live input buffer.
-                let tail=try #require(AVAudioPCMBuffer(pcmFormat:file.processingFormat,frameCapacity:9600))
-                tail.frameLength=9600
-                tail.floatChannelData![0].initialize(repeating:0,count:9600)
-                input.append(tail)
-                for _ in 0..<180 {
-                    if !errors.isEmpty || !results.isEmpty {break}
-                    try await Task.sleep(for:.milliseconds(15))
+                // A working mic keeps delivering quiet packets while Parakeet
+                // starts. A single tail and no more callbacks instead simulate
+                // unplugging the device and trip the real 3 s watchdog under load.
+                let frames=AVAudioFrameCount(file.processingFormat.sampleRate / 50)
+                let tail=try #require(AVAudioPCMBuffer(pcmFormat:file.processingFormat,frameCapacity:frames))
+                tail.frameLength=frames
+                for channel in 0..<Int(file.processingFormat.channelCount) {
+                    tail.floatChannelData![channel].initialize(repeating:0,count:Int(frames))
+                }
+                let deadline=ContinuousClock.now.advanced(by:.seconds(15))
+                while errors.isEmpty && results.isEmpty && ContinuousClock.now < deadline {
+                    try await Task.sleep(for:.milliseconds(20))
+                    input.append(tail)
                 }
                 await session.waitForCaptions()
             }

@@ -90,12 +90,40 @@ import AssistantCore
         trial.bind(voice,store:store)
         defer {voice.stop()}
         voice.receiveCaption("Open Chess",final:true)
-        #expect(trial.accepted==0 && trial.last=="Wake name required")
+        #expect(trial.accepted==0 && trial.outcomes[.name]==1)
+        #expect(trial.listeningMessage(seconds:5,requireName:true).contains("Wake name required"))
         voice.receiveCaption("Cloudy, open Chess",final:true)
         #expect(trial.accepted==1 && trial.intent==1 && store.enabled("addressVoice"))
         #expect(store.set("addressVoice","0"))
         voice.receiveCaption("Play chess",final:true)
         #expect(trial.accepted==2 && trial.intent==1 && !store.enabled("addressVoice"))
+    }
+    @Test func disablingWakeNameClearsTheReminderBeforeTheNextOfThirtyTwoTurns() {
+        final class Memory:UserDefaults {
+            var saved:Data?
+            override func data(forKey key:String)->Data? {saved}
+            override func set(_ value:Any?,forKey key:String) {saved=value as? Data}
+        }
+        let memory=Memory()
+        let store=SettingsStore(defaults:memory)
+        for key in ["spokenStatus","addressVoice"] { #expect(store.set(key,key=="spokenStatus" ? "0":"1")) }
+        let voice=VoiceSession(),trial=LocalVoiceTrial()
+        trial.bind(voice,store:store)
+        defer {voice.stop()}
+        voice.receiveCaption("Open Chess",final:true)
+        #expect(trial.outcomes[.name]==1 && trial.accepted==0)
+        #expect(store.set("addressVoice","0"))
+        let changed=trial.listeningMessage(seconds:55,requireName:store.enabled("addressVoice"))
+        #expect(changed.contains("Wake name optional") && changed.contains("Ready for the next request"))
+        #expect(!changed.contains("Wake name required") && !changed.contains("Start with"))
+        let commands=["Open Chess","Play chess","Open a new tab","Open Notes"]
+        for index in 0..<32 {
+            voice.receiveCaption(commands[index % commands.count],final:true)
+            #expect(trial.accepted == index+1)
+        }
+        #expect(trial.count==33 && trial.outcomes[.name]==1)
+        let restored=SettingsStore(defaults:memory)
+        #expect(!restored.enabled("addressVoice") && !restored.enabled("spokenStatus"))
     }
     @Test func diagnosticOwnsMicrophoneUntilCancellation() async throws {
         let composer=ComposerSession(),store=SettingsStore(defaults:Defaults())

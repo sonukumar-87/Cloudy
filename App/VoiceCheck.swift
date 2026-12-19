@@ -268,7 +268,7 @@ extension VoiceDiagnostics {
     private let filter=ComposerSession()
     enum Outcome:String,CaseIterable {
         case passed="Passed voice checks", unfinished="Unfinished", tooLong="Too long"
-        case name="Wake name required", indirect="No direct request", conversation="Side conversation"
+        case name="Skipped for missing wake name", indirect="No direct request", conversation="Side conversation"
         case background="Background speech", reported="Reported speech", filler="Filler"
         case invalid="Invalid request", empty="No words recognized"
     }
@@ -303,6 +303,16 @@ extension VoiceDiagnostics {
             return "\(outcome.rawValue) \(n)"
         }
         return ([totals]+reasons).joined(separator:" · ")
+    }
+    func listeningMessage(seconds:Int, requireName:Bool)->String {
+        let policy=requireName ? "Wake name required" : "Wake name optional"
+        // The previous refusal still belongs in the totals. It must never be
+        // displayed as the instruction for the next turn after the toggle changes.
+        let latest = last == Outcome.name.rawValue
+            ? (requireName ? "Start with “Cloudy”." : "Ready for the next request.")
+            : last
+        let detail=started>0 || count>0 ? "\n"+summary : ""
+        return "Listening · \(seconds)s left · Level \(level)%\n\(policy)\n\(latest)\(detail)"
     }
     private func record(_ outcome:Outcome) {
         guard !ended,!failed else {return}
@@ -416,9 +426,7 @@ extension VoiceDiagnostics {
                 try Task.checkCancellation()
                 if let seconds=trial.secondsLeft(at:.now) {
                     if seconds==0 {break}
-                    let name=store.enabled("addressVoice") ? "Wake name required" : "Wake name optional"
-                    let detail=trial.started>0 || trial.count>0 ? "\n"+trial.summary : ""
-                    update("Listening · \(seconds)s left · Level \(trial.level)%\n\(name)\n\(trial.last)\(detail)")
+                    update(trial.listeningMessage(seconds:seconds,requireName:store.enabled("addressVoice")))
                 } else {
                     guard ContinuousClock.now<startupLimit else {return "Parakeet didn’t become ready. Check Voice settings."}
                     update("Starting Parakeet… · Level \(trial.level)%\nWait for Listening before speaking.")
