@@ -375,6 +375,10 @@ struct LiveSpeechGate {
                lastEmpty-latestStart>=VoiceExcerpt.rate*3/2 &&
                signalEnd-lastEmpty<VoiceExcerpt.rate
     }
+    fileprivate var emptyCoverage:Int? {
+        guard repeatedEmpty,let lastEmpty,let latestStart else {return nil}
+        return lastEmpty-latestStart
+    }
     private(set) var signalEnd=0
     private(set) var latestStart:Int?
     private(set) var submitted=0
@@ -433,9 +437,12 @@ struct LiveSpeechGate {
                 return .began(nextID)
             }
         } else if !idle {
-            // Before onset only consecutive signal counts. Once confirmed,
-            // preserve short breaths and the original minimum voiced time.
-            guard let speaking else {close();return nil}
+            // Bridge one 10 ms dip without crediting it as voiced time.
+            guard let speaking else {
+                if active>=Self.onsetSamples/2,samples.count<=VoiceExcerpt.rate/100,
+                   let latestStart,samples.lowerBound-latestStart==active {return nil}
+                close();return nil
+            }
             quiet += samples.count
             if quiet>=pauseLimit {
                 defer {close()}
@@ -476,13 +483,13 @@ struct SteadyRoomTone {
     private var power=0.0,low=0.0,high=0.0
     private var count=0,stable=0
     private var contrast=RoomContrast()
-    mutating func observe(_ rms:Double,samples:Int,foreground:Double,empty:Bool=false)->Double? {
+    mutating func observe(_ rms:Double,samples:Int,foreground:Double)->Double? {
         power+=rms*rms*Double(samples)
         count+=samples
         guard count>=VoiceExcerpt.rate*30/1000 else {return nil}
         let level=sqrt(power/Double(count))
         defer {power=0;count=0}
-        let quiet=contrast.observe(level,empty:empty)
+        let quiet=contrast.observe(level)
         guard level>=Self.releaseFloor,level<=foreground*0.316 else {stable=0;return quiet} // 10 dB drop
         if stable==0 || max(high,level)>min(low,level)*2 { // 6 dB spread
             low=level;high=level;stable=0
@@ -495,45 +502,157 @@ struct SteadyRoomTone {
     }
 }
 
-/// A quiet voice over a fan can be only 6 dB louder than the fan. Keep a
-/// 120 ms speech reference rather than letting it decay into that pause.
+/// A quiet voice can be only a few dB above the fan. Keep a 120 ms
+/// speech reference rather than letting it decay into that pause.
 /// The weaker contrast requires a much narrower, longer-lived lower band.
 /// A sustained vowel or a single click alone cannot establish both levels.
 private struct RoomContrast {
     private var recent=[Double](),band=[Double]()
     private var sustained=0.0,prior=0.0
 
-    mutating func observe(_ level:Double,empty:Bool)->Double? {
+    mutating func observe(_ level:Double)->Double? {
         recent.append(level)
         if recent.count>4 {recent.removeFirst()}
-        if recent.count==4 {sustained=max(sustained,recent.min() ?? 0)}
+        // Require three of four blocks. A single dip between syllables
+        // shouldn't erase the reference, nor can a click establish it.
+        if recent.count==4 {sustained=max(sustained,recent.sorted()[1])}
         guard level>=SteadyRoomTone.releaseFloor else {band.removeAll(keepingCapacity:true);return nil}
-        if let start=band.first, max(start,level)>min(start,level)*1.35 {
-            band.removeAll(keepingCapacity:true)
-        }
         band.append(level)
         if band.count>42 {band.removeFirst()}
-        guard band.count >= (prior>0 ? 5 : 25) else {return nil}
+        // A return to an already measured room needs only 150 ms. Use
+        // the recent blocks, independent of the earlier, louder words.
+        if prior>0,band.count>=5,level<sustained*0.70 {
+            let tail=band.suffix(5).sorted(),median=tail[2]
+            if tail[4]<=tail[0]*1.30,median<=sustained*0.60,
+               max(median,prior)<=min(median,prior)*1.30 {return median}
+        }
+        guard band.count>=25 else {return nil}
         let levels=band.sorted(), n=levels.count
-        guard levels[n-1-n/10]<=levels[n/10]*1.30 else {return nil}
         let typical=levels[n/2]
-        // Parakeet heard no words in multiple overlapping previews.
-        // A low, steady band can now be learned even without a prior rise.
-        // The normal pause and final decode still run, preserving any words.
+        let tight=levels[n-1-n/10]<=levels[n/10]*1.30
         // A steady tail below the original onset threshold is audible
         // only because the release threshold is lower. Let the normal
         // pause resume even when the last word already yielded a caption.
         if n==42,levels[n-1]<0.001,levels[n-1]<=levels[0]*1.15 {return levels[n-1]}
-        if empty,n==42,typical<0.018,levels[n-1]<=levels[0]*1.30 {return typical}
-        // It takes 750 ms to learn the original band. Once there has
-        // been a clear rise, five matching blocks can confirm its return.
-        let known=prior>0 && max(typical,prior)<=min(typical,prior)*1.30
-        if known,typical<=sustained*0.60,level<sustained*0.70 {return typical}
-        // Without a baseline, require a six dB fall and 1.26 s in the
-        // lower band. Do not classify a quieter sustained vowel by itself.
-        if n>=42,typical<=sustained*0.51,level<sustained*0.65 {return typical}
-        if n>=25 && typical>sustained*0.60 && (prior==0 || typical<prior) {prior=typical}
+        // Measure the whole 1.26 s interval, not its distance from an
+        // arbitrary first block. Even one foreground return vetoes it.
+        // Allow a wider room distribution only with a full 6 dB drop.
+        if n==42,levels[n-1]<=typical*1.35,levels[0]>=typical*0.65 {
+            if typical<=sustained*0.51,levels[n-1-n/10]<=levels[n/10]*1.50 {return typical}
+            if tight,typical<=sustained*0.60,levels[n-1]<=sustained*0.75 {return typical}
+        }
+        if tight,levels[n-1]<=levels[0]*1.35,typical>sustained*0.60,
+           prior==0 || typical<prior {prior=typical}
         return nil
+    }
+}
+
+/// A few loud 10 ms frames can dominate every power average. Look for
+/// agreement between successive 100 ms bands instead. A click cannot set
+/// the speech reference, and a returning syllable vetoes the lower band.
+private struct RoomReturn {
+    private struct Band {
+        let median,upper,crest:Double
+    }
+    private var frames=[Double]()
+    private var bands=[Band]()
+    private var elapsed=0
+    private var speaking=false
+    private var reference=0.0
+
+    mutating func observe(_ rms:Double,samples:Int,confirmed:Bool,verified:Double)
+        -> (median:Double,upper:Double)? {
+        if confirmed != speaking {
+            self=RoomReturn()
+            speaking=confirmed
+        }
+        // Outside a turn only lower a previously established room level.
+        // Never carry a loud word across a final into the next request.
+        guard confirmed || verified>0 else {return nil}
+        frames.append(rms)
+        elapsed+=samples
+        guard elapsed>=VoiceExcerpt.rate/10 else {return nil}
+        elapsed=0
+        frames.sort()
+        let last=frames.count-1
+        let band=Band(median:frames[last/2],upper:frames[last*8/10],crest:frames[last*9/10])
+        frames.removeAll(keepingCapacity:true)
+        reference=confirmed ? max(reference,band.median) : verified
+        bands.append(band)
+        if bands.count>6 {bands.removeFirst()}
+        // A 10 dB drop needs three consistent blocks. Give weaker
+        // contrast twice as long. The gate still owns the entire pause.
+        let count=band.median<=reference*0.316 ? 3:6
+        guard bands.count>=count else {return nil}
+        let tail=bands.suffix(count)
+        let centers=tail.map{$0.median}.sorted()
+        let median=centers[count/2]
+        guard median>=SteadyRoomTone.releaseFloor,median<0.018,
+              median<=reference*(count==3 ? 0.316:0.45),
+              centers[count-1]<=centers[0]*1.5,
+              tail.allSatisfy({$0.upper<=median*1.8}) else {return nil}
+        // Paired ticks affect p90 but needn't invalidate the central band.
+        let upper=min(median*1.8,tail.map{$0.crest}.sorted()[count/2])
+        // Spend the reference once. A softer continuation must not keep
+        // getting compared with a much louder word from the same turn.
+        reference=0
+        bands.removeAll(keepingCapacity:true)
+        return (median,upper)
+    }
+}
+
+/// Use only levels covered by explicit blank previews. Each new half
+/// second of evidence can replace a disturbed opening, but a sustained
+/// rise from the original room cannot become the new baseline.
+private struct OpeningRoom {
+    private struct Block {
+        let end:Int
+        let low,median,high:Double
+    }
+    private var frames=[Double]()
+    private var blocks=[Block]()
+    private var first:Block?
+    private var elapsed=0,assessedThrough=0
+    private var learned=false
+
+    mutating func observe(_ rms:Double,samples:Int,activity:LiveSpeechGate) -> (median:Double,upper:Double)? {
+        guard !learned else {return nil}
+        elapsed+=samples
+        frames.append(rms)
+        if elapsed % (VoiceExcerpt.rate/2) < samples {
+            frames.sort()
+            let n=frames.count
+            let block=Block(end:elapsed,low:frames[(n-1)/10],
+                            median:frames[(n-1)/2],high:frames[(n-1)*9/10])
+            if first==nil {first=block}
+            blocks.append(block)
+            // Three analysis blocks plus the gate's one-second freshness margin.
+            if blocks.count>5 {blocks.removeFirst()}
+            frames.removeAll(keepingCapacity:true)
+        }
+        guard let covered=activity.emptyCoverage,let first,
+              let i=blocks.lastIndex(where:{$0.end<=covered}),i>=2,
+              blocks[i].end>assessedThrough else {return nil}
+        assessedThrough=blocks[i].end
+        let recent=blocks[(i-2)...i]
+        let centers=recent.map{$0.median}.sorted()
+        let median=centers[1]
+        // Compare centers across time, not the extremes of individual
+        // 10 ms frames. A noisy room can span 10 dB within each block.
+        // A quieter opening can still overlap the later room distribution.
+        guard median>=SteadyRoomTone.releaseFloor,
+              centers[2]<=centers[0]*1.55,median<=max(first.median*1.50,first.high),
+              recent.allSatisfy({$0.high<=$0.low*3.55 && $0.high<=$0.median*2.0})
+        else {return nil}
+        // A loud opening needs a narrow, sustained band from the start.
+        // A quieter prefix followed by speech must not raise the ceiling.
+        let highs=recent.map{$0.high}.sorted()
+        if median>=0.018 {
+            guard first.median>=0.018,median<=0.032,
+                  recent.allSatisfy({$0.high<=0.036 && $0.high<=$0.low*1.65}) else {return nil}
+        }
+        learned=true
+        return (median,median>=0.018 ? highs[2]:highs[1])
     }
 }
 
@@ -543,8 +662,13 @@ struct SpeechLevels {
     private var floor=0.0013
     private var foreground=0.0
     private var room=SteadyRoomTone()
+    private var roomReturn=RoomReturn()
+    private var opening=OpeningRoom()
+    private var roomPeak=0.0
+    private var previousRMS=0.0,penultimateRMS=0.0
+    // Snapshot on the closing window, before hear() retires this turn.
+    private(set) var calibratedQuiet=false
     private var verifiedRoom=0.0
-    private var leadingLow=0.0,leadingHigh=0.0
     private var leadingLimit:Double?
     private var quietLow=0.0,quietHigh=0.0
     private var quietCount=0
@@ -570,6 +694,7 @@ struct SpeechLevels {
         if verifiedRoom==0 || fall {
             floor=typical
             verifiedRoom=typical
+            roomPeak=0
             leadingLimit=nil
         }
         quietCount=0
@@ -582,29 +707,37 @@ struct SpeechLevels {
         // and allow a ~22 dB drop to count towards the same pause timer.
         if activity.idle {
             foreground=0;room=SteadyRoomTone()
-            leadingLow=rms;leadingHigh=rms
-        } else {
-            leadingLow=min(leadingLow,rms);leadingHigh=max(leadingHigh,rms)
+            opening=OpeningRoom()
+            calibratedQuiet=false
         }
         let empty=activity.repeatedEmpty
         let ceiling=0.018
-        if activity.confirmed,let ambient=room.observe(rms,samples:samples,foreground:foreground,empty:empty) {
+        // Include the 60 ms onset in the reference for fast speakers.
+        // A failed onset discards its history on the next idle window.
+        let ambient=room.observe(rms,samples:samples,foreground:foreground)
+        let lower=roomReturn.observe(rms,samples:samples,confirmed:activity.confirmed,verified:verifiedRoom)
+        if let estimate=opening.observe(rms,samples:samples,activity:activity) {
+            // Keep the upper noise envelope separate from the median.
+            // Do not multiply occasional peaks by the onset multiplier.
+            floor=estimate.median
+            verifiedRoom=estimate.median
+            roomPeak=estimate.upper
+            // A small margin above an elevated room keeps soft onsets audible.
+            leadingLimit=estimate.median>=ceiling ? estimate.upper*1.10 : ceiling
+            calibratedQuiet=true
+        } else if let lower {
+            floor=lower.median
+            verifiedRoom=lower.median
+            roomPeak=lower.upper
+            leadingLimit=nil
+        } else if activity.confirmed,let ambient {
             floor=max(floor,ambient)
+            if ambient<verifiedRoom*0.90 {roomPeak=0}
             verifiedRoom=ambient
             leadingLimit=nil
-        } else if empty,leadingLimit==nil,let start=activity.latestStart,
-                  activity.signalEnd-start>=VoiceExcerpt.rate*3,
-                  leadingHigh>=ceiling,leadingHigh<=ceiling*1.30,leadingHigh<=leadingLow*1.20 {
-            // Near the ceiling, require three seconds of steady levels from
-            // onset and explicit empty previews. Keep the ordinary pause and
-            // full final. A 1.6× threshold here could hide a soft first word.
-            verifiedRoom=(leadingLow+leadingHigh)*0.5
-            leadingLimit=leadingHigh*1.10
         }
-        // An elevated room requires two separate thresholds. The old
-        // 2.65× floor could suppress the next request at twice room level.
-        // Retain the verified level when the running average dips between
-        // intermittent room ticks. Otherwise each tick opens a fresh onset.
+        // Keep separate onset and release thresholds above the verified
+        // room even as the running average dips between ticks.
         let baseline=verifiedRoom>0 ? max(verifiedRoom,floor) : floor
         let multiplier=verifiedRoom>0 ? (activity.confirmed ? 1.4 : 1.6) : (activity.confirmed ? 1.95 : 2.65)
         let limit=leadingLimit ?? max(ceiling,verifiedRoom*1.6)
@@ -612,8 +745,20 @@ struct SpeechLevels {
         // Let the end of an already-started whisper fall a little below
         // the onset floor. Room tone and a recent loud voice still win.
         let minimum=activity.confirmed && verifiedRoom>0 ? SteadyRoomTone.releaseFloor : 0.0010
-        let cutoff=min(limit,max(minimum,relative,baseline*multiplier))
+        var cutoff=min(limit,max(minimum,relative,baseline*multiplier,roomPeak*1.25))
+        // A room tick can straddle two frames. Only after a clear drop
+        // from loud speech require a third frame for moderate excursions.
+        // Strong attacks still pass immediately, as do new idle onsets.
+        let brief=previousRMS<cutoff || (foreground>baseline*4 && penultimateRMS<cutoff)
+        if activity.confirmed,roomPeak>0,brief,
+           samples<activity.untilPause || samples<VoiceExcerpt.rate/100 {
+            // An isolated -30 dB peak is common in a -43 dB room.
+            cutoff=max(cutoff,min(ceiling*2,max(roomPeak*4,verifiedRoom*5)))
+        }
+        penultimateRMS=previousRMS
+        previousRMS=rms
         let signal=rms>=cutoff
+        if signal || !empty {calibratedQuiet=false}
         let ticks=Double(samples)/Double(VoiceExcerpt.rate/50)
         if signal {
             quietCount=0
@@ -651,6 +796,9 @@ struct SpeechLevels {
     var onMiss:()->Void = {}
     var onNameRequired:()->Void = {}
     var onFocusMiss:(VoiceFocus.Result)->Void = {_ in}
+    // Report one decision per rejected final, even if two UI hints apply.
+    // Keep words out of the diagnostic callback.
+    var onDeclined:(VoiceFocus.Result,VoiceIntent.Rejection?)->Void = {_,_ in}
     private let continuity = SpeechContinuity()
     private(set) var activity=LiveSpeechGate()
     func requestFinish(_ id:UUID) {
@@ -660,14 +808,32 @@ struct SpeechLevels {
     private var inputResampler=VoiceResampler()
     private var window=Data()
     private var levels=SpeechLevels()
+    /// Enabled only by the local voice trial. Summarize the same RMS slices
+    /// used by endpoint detection, and discard each half-second of levels.
+    var checkingInput=false
+    private var checkLevels=[Double]()
+    private func reportCheckLevels() {
+        guard checkingInput,!checkLevels.isEmpty else {return}
+        checkLevels.sort()
+        for (name,decile) in [("check_rms_p10" as StaticString,1),("check_rms_p50",5),("check_rms_p90",9)] {
+            let rms=checkLevels[(checkLevels.count-1)*decile/10]
+            MicTrace.shared.event(name,Int(20*log10(max(0.00001,rms))))
+        }
+        MicTrace.shared.event("check_empty_previews",activity.repeatedEmpty ? 1:0)
+        checkLevels.removeAll(keepingCapacity:true)
+    }
     private var lastThreshold=0
     private struct Pause {
-        let id:Int, start:Int, end:Int, background:Bool
+        let id:Int, start:Int, end:Int, background:Bool, ambient:Bool
     }
     private var pauses=[Pause]()
     private var previewTurn:Int?
     func hasNewerPreview(than turn:Int)->Bool { (previewTurn ?? 0)>turn }
     var onEmptyResult:()->Void = {}
+    /// A gap in a pending command always invalidates the clause. Standalone
+    /// calibrated room noise should not prompt the user to repeat it.
+    var needsEmptyResult:()->Bool = {true}
+    var onCalibratedRoom:()->Void = {}
     private var signalBackground=false
     var reception:((String,Bool)->Reception)?
     var holdChanged:(Bool)->Void = {_ in}
@@ -687,44 +853,19 @@ struct SpeechLevels {
     private weak var liveSample:VoiceSample?
     private var packets:VoicePacketBuffer?
     private var pump:Task<Void,Never>?
-    private var focus=VoiceFocus()
     private var previewJob:Task<Void,Never>?
     private var finalJob:Task<Void,Never>?
     private var finalRevision=0
     private var inputGeneration=UUID()
     private var revision=0
-    var focusChanged:(String)->Void = {_ in}
-    var awaitingAnswer:()->Bool = {false}
-    var recognizeVoice:@Sendable (VoiceExcerpt) async throws -> VoiceFeatures = {try await VoiceEncoder.shared.extract($0)}
-    // Holding the shortcut identifies the audience, not the speaker.
     var explicitlyAddressed=false
     var personalSpeech:@Sendable (String) async -> Bool = {await SpeechAudience.shared.soundsPersonal($0)}
-    func configureFocus(_ reference:VoiceReference?,guest:Bool = false) {
-        focus=VoiceFocus(reference,guest:guest)
-        focusChanged(focus.description)
-        MicTrace.shared.event(focus.reference == nil ? "speaker_automatic" : "speaker_saved")
-    }
-    var hasTemporaryVoice:Bool {
-        !done && !explicitlyAddressed && !focus.guest && focus.reference?.enrolled == false
-    }
-    /// The user can correct a session lock without reopening the device,
-    /// reloading Parakeet, or changing a saved speaker or guest assignment.
-    func forgetTemporaryVoice()->Bool {
-        guard hasTemporaryVoice,!hearing,!holding,activity.idle else {return false}
-        retirePendingSpeech()
-        focus.changeInput()
-        continuity.reset()
-        signalBackground=false
-        focusChanged(focus.description)
-        MicTrace.shared.event("session_voice_reset")
-        return true
-    }
     // The input device stays attached across a manual Stop. Revoke work
-    // already queued for speaker checks and decoder callbacks that still
+    // already queued for intent checks and decoder callbacks that still
     // belong to audio submitted before that stop. Sample clocks restart
     // when the input itself changes.
     private var retiredThrough:Int?
-    // Resolve in sample order at enqueue time, before speaker verification.
+    // Resolve in sample order at enqueue time, before intent classification.
     // Apple can report missing words after a final within the same pause.
     private var resolvedCut:(end:Int,missed:Bool)?
     func retirePendingSpeech() {
@@ -777,25 +918,7 @@ struct SpeechLevels {
     }
     func suspendInput() {
         detachDecoder()
-        focus.changeInput()
-        focusChanged(focus.description)
         onDisplay("Switching input","",false)
-    }
-    /// Keep the requested microphone open, but start a new recognition
-    /// timeline. A final queued by the old decoder cannot cross this boundary.
-    @discardableResult func setGuest(_ enabled:Bool)->Bool {
-        guard !done,focus.setGuest(enabled) else {return false}
-        let sample=liveSample
-        detachDecoder()
-        focusChanged(focus.description)
-        onDisplay("Listening","",false)
-        if let sample {
-            // The old reader is stopped. Discard any blocks that arrived
-            // during the handoff before starting the next reader.
-            while sample.nextBlock() != nil {}
-            replaceInput(sample)
-        }
-        return true
     }
     // Run alongside release, never on its success path. Parakeet may finish
     // a preview before decoding the final (10 s each). GPT Live may still
@@ -868,6 +991,7 @@ struct SpeechLevels {
         inputResampler=VoiceResampler()
         window=Data()
         levels=SpeechLevels()
+        checkLevels.removeAll()
         lastThreshold=0
         pauses.removeAll()
         previewTurn=nil
@@ -990,6 +1114,7 @@ struct SpeechLevels {
                     // from the actual input blocks, independent of that view.
                     MicTrace.shared.event("mic_peak_dbfs",Int(20*log10(max(0.00001,peak))))
                     MicTrace.shared.event("packets",packetCount)
+                    reportCheckLevels()
                     packetCount = 0;peak = 0
                     nextLevel = .now.advanced(by:.milliseconds(500))
                 }
@@ -1052,6 +1177,7 @@ struct SpeechLevels {
     }
     private func analyzeWindow(_ samples:Range<Int>,finalize:()->Void) -> Double {
         let rms=Self.rms(window)
+        if checkingInput && checkLevels.count<100 {checkLevels.append(rms)}
         let (signal,cutoff)=levels.observe(rms,samples:samples.count,activity:activity)
         continuity.feed(window,rate:VoiceExcerpt.rate,signal:signal)
         // The acoustic hint expires after one second of silence. Keep the
@@ -1067,6 +1193,8 @@ struct SpeechLevels {
         return rms
     }
     func observeSpeech(_ signal:Bool,samples:Range<Int>,finalize:()->Void) {
+        let ambient = levels.calibratedQuiet && activity.repeatedEmpty && !explicitlyAddressed &&
+            hosted==nil && caption?.engine == .parakeet && !signal
         switch activity.hear(signal,samples:samples) {
         case .began(let turn):
             caption?.beganSpeech(at:activity.latestStart ?? samples.lowerBound)
@@ -1074,16 +1202,16 @@ struct SpeechLevels {
             VoiceTimeline.mark(.speechStart,turn)
             onLocalSpeech()
         case .quiet(let turn,let flush):
-            endSpeech(turn,through:samples.upperBound,flush:flush,finalize:finalize)
+            endSpeech(turn,through:samples.upperBound,flush:flush,ambient:ambient,finalize:finalize)
         case nil:break
         }
     }
-    private func endSpeech(_ turn:Int,through end:Int,flush:Bool,finalize:()->Void) {
+    private func endSpeech(_ turn:Int,through end:Int,flush:Bool,ambient:Bool=false,finalize:()->Void) {
         VoiceTimeline.mark(.speechEnd,turn)
         guard flush else {caption?.discardNoise(through:end);return}
         if let onset=activity.latestStart {
             // Local results end at the cut, hosted ones at the last voiced sample.
-            pauses.append(Pause(id:turn,start:onset,end:end,background:signalBackground))
+            pauses.append(Pause(id:turn,start:onset,end:end,background:signalBackground,ambient:ambient))
         }
         MicTrace.shared.event("local_pause")
         let source=inputGeneration
@@ -1111,6 +1239,11 @@ struct SpeechLevels {
         }
         // A subsequent rejected turn can still have its own final pending.
         if withdrawnAt==nil || heldTurn==previewTurn {
+            // A replacement preview may still be awaiting verification.
+            // Retire its revision without disturbing queued finals.
+            revision+=1
+            previewJob?.cancel()
+            previewJob=nil
             preview = ""
             hearing = false
             previewTurn=nil
@@ -1125,7 +1258,11 @@ struct SpeechLevels {
             guard appleMissing,end==resolvedCut.end,!resolvedCut.missed else {return}
         }
         let active=activity.ownsLatest(endingAt:end) ? activity.speaking : nil
-        guard let turn=pauses.last(where:{$0.end==end})?.id ?? active else {return}
+        let boundary=pauses.last(where:{$0.end==end})
+        guard let turn=boundary?.id ?? active else {return}
+        // Never suppress a missing piece of long speech or a forced cut.
+        let ambient = !appleMissing && boundary?.ambient==true &&
+            end-(boundary?.start ?? 0) < VoiceExcerpt.rate*8
         resolvedCut=(end,true)
         MicTrace.shared.event("local_empty_final",turn)
         // Retire the acoustic cut now, while it still owns these samples.
@@ -1139,20 +1276,23 @@ struct SpeechLevels {
                 continuity.finish(accepted:false)
             }
         }
-        // The preceding words may still be in speaker verification. A
+        // The preceding words may still be in intent classification. A
         // missing middle must reach the composer after them and before
         // any suffix, including when there was no preview for this cut.
-        if finalJob == nil {deliverEmpty(through:turn)}
-        else {scheduleCaption(final:true) { [weak self] in self?.deliverEmpty(through:turn) }}
+        if finalJob == nil {deliverEmpty(through:turn,ambient:ambient)}
+        else {scheduleCaption(final:true) { [weak self] in self?.deliverEmpty(through:turn,ambient:ambient) }}
     }
-    private func deliverEmpty(through turn:Int) {
+    private func deliverEmpty(through turn:Int,ambient:Bool) {
         let source=inputGeneration
-        onEmptyResult()
+        if ambient && !needsEmptyResult() {
+            MicTrace.shared.event("room_rearmed",turn)
+            onCalibratedRoom()
+        } else {onEmptyResult()}
         guard !done,inputGeneration==source else {return}
         clearPreview(through:turn)
     }
     /// A decoder may return nothing for several consecutive cuts. Resolve
-    /// each result by sample position, before awaiting the speaker checks.
+    /// each result by sample position, before awaiting the intent checks.
     private func beginCaption(_ words:String,final:Bool,endingAt end:Int?) -> (turn:Int,background:Bool?) {
         let pause=end.flatMap { sample in pauses.last {sample>$0.start && sample<=$0.end} }
         let latest=activity.ownsLatest(endingAt:end)
@@ -1197,49 +1337,35 @@ struct SpeechLevels {
     }
     /// Coalesce provisional revisions and serialize final turns. Neither an
     /// old partial nor a late model result can reach a replacement device.
+    private var handledSpeech:(input:UUID,end:Int)?
+    // Claim the audio range before awaiting verification. A late callback
+    // must never cancel a later preview, run an old action a second time or
+    // resurrect a closed turn. Equal words at a *new* position are valid.
+    private func claimCaption(through end:Int?,final:Bool)->Bool {
+        guard !done else {return false}
+        guard let end else {return true}
+        if let retiredThrough,end<=retiredThrough {return false}
+        if let handledSpeech,handledSpeech.input==inputGeneration,end<=handledSpeech.end {return false}
+        if let resolvedCut,resolvedCut.missed,end<=resolvedCut.end {return false}
+        if final {handledSpeech=(inputGeneration,end)}
+        return true
+    }
     func enqueueCaption(_ words:String,final:Bool,audio:VoiceExcerpt?,endingAt end:Int? = nil) {
-        guard !done else {return}
-        if let retiredThrough,let end,end<=retiredThrough {return}
+        guard claimCaption(through:end,final:final) else {return}
         let (turn,background)=beginCaption(words,final:final,endingAt:end)
         let stamp=revision,source=inputGeneration
         let addressed=explicitlyAddressed
         scheduleCaption(final:final) { [weak self] in
             guard let self else {return}
-            let started=DispatchTime.now().uptimeNanoseconds
-            // Provisional text must not mute a reply or hold a task on
-            // behalf of someone standing next to the person using Cloudy.
-            let assessVoice=final || focus.reference != nil
-            if !final,assessVoice,(audio?.voicedSeconds ?? 0)<0.38 {return}
             let check=personalSpeech
             async let likelyPersonal=addressed ? false : check(words)
             async let contextual = Self.contextual(words,final:final)
-            var features:VoiceFeatures?
-            if assessVoice,let audio {
-                do {features=try await recognizeVoice(audio)}
-                catch is CancellationError {return}
-                catch {
-                    guard !done,source==inputGeneration,!Task.isCancelled else {return}
-                    MicTrace.shared.event("speaker_model_error")
-                    abort("Voice focus couldn’t start. Reopen Cloudy and check Voice settings.")
-                    return
-                }
-            }
             let personal=await likelyPersonal
             let evidence=await contextual
             guard !done,source==inputGeneration,!Task.isCancelled,final || revision==stamp else {return}
-            let result=focus.assess(words,features:features,personal:personal,answering:final && awaitingAnswer())
-            if final {
-                MicTrace.shared.event("speaker_ms",Int((DispatchTime.now().uptimeNanoseconds-started)/1_000_000))
-                MicTrace.shared.event("voiced_ms",Int(((features?.seconds ?? 0)*1000).rounded()))
-                switch result {
-                case .otherSpeaker:MicTrace.shared.event("other_speaker",turn)
-                case .multipleSpeakers:MicTrace.shared.event("mixed_speakers",turn)
-                case .unclearSpeaker:MicTrace.shared.event("speaker_unclear",turn)
-                case .conversation:MicTrace.shared.event("side_conversation",turn)
-                case .pass:if focus.reference != nil && features != nil {MicTrace.shared.event("speaker_match",turn)}
-                }
-            }
-            deliver(words,final:final,turn:turn,result:result,features:features,contextual:evidence,
+            let result=VoiceFocus.assess(words,personal:personal)
+            if final && result == .conversation {MicTrace.shared.event("side_conversation",turn)}
+            deliver(words,final:final,turn:turn,result:result,contextual:evidence,
                     endingAt:end,backgroundHint:background ?? false)
         }
     }
@@ -1273,12 +1399,12 @@ struct SpeechLevels {
         onLocalEnd()
         VoiceTimeline.mark(.finalText,sequence)
     }
-    func receiveCaption(_ words:String,final:Bool,features:VoiceFeatures? = nil,personal:Bool = false,contextual:Bool=false,
+    func receiveCaption(_ words:String,final:Bool,personal:Bool = false,contextual:Bool=false,
                         endingAt end:Int? = nil) {
-        guard !done else {return}
+        guard claimCaption(through:end,final:final) else {return}
         let (turn,background)=beginCaption(words,final:final,endingAt:end)
-        let result=focus.assess(words,features:features,personal:personal && !explicitlyAddressed,answering:final && awaitingAnswer())
-        deliver(words,final:final,turn:turn,result:result,features:features,contextual:contextual,
+        let result=VoiceFocus.assess(words,personal:personal && !explicitlyAddressed)
+        deliver(words,final:final,turn:turn,result:result,contextual:contextual,
                 endingAt:end,backgroundHint:background)
     }
     // With names optional, a corrected address may be classified as
@@ -1291,20 +1417,20 @@ struct SpeechLevels {
         return !prefix.addressed && prefix.body.count==1 &&
             SpeechPhrase.terms(String(words[words.index(after:comma)...]))==prior.body
     }
-    private func deliver(_ words:String,final:Bool,turn:Int,result:VoiceFocus.Result,features:VoiceFeatures?,contextual:Bool=false,
+    private func deliver(_ words:String,final:Bool,turn:Int,result:VoiceFocus.Result,contextual:Bool=false,
                          endingAt end:Int? = nil,backgroundHint:Bool? = nil) {
         guard !done else {return}
         requestInContext=final && result == .pass && contextual
         defer {requestInContext=false;acceptedDirective=nil}
         if (previewTurn ?? 0)<=turn {lastWords = .now}
-        let background=focus.reference==nil && (backgroundHint ?? continuity.likelyBackground)
+        let background=backgroundHint ?? continuity.likelyBackground
         let policy:Reception
-        if result == .pass, !focus.awaitingGuest || final {
+        if result == .pass {
             policy=reception?(words,background) ?? Reception(accept:true,hold:true)
         }
         else {policy=Reception(accept:false,hold:false)}
         // A short turn can reach its final before any preview passes the
-        // speaker and intent checks. Interrupt the old reply before dispatch.
+        // intent checks. Interrupt the old reply before dispatch.
         if policy.accept && !hearing {
             let source=inputGeneration
             onBarge()
@@ -1329,26 +1455,21 @@ struct SpeechLevels {
             onDisplay(hearing ? "Hearing you" : "Listening",preview,hearing)
             return
         }
-        // Before a guest is bound, stop controls must not seed a baseline
-        // that could bias the first actual request.
         if activity.latestStart == nil || activity.ownsLatest(endingAt:end) {
-            continuity.finish(accepted:policy.accept && !background && !focus.awaitingGuest)
+            continuity.finish(accepted:policy.accept && !background)
         }
         if policy.accept {
-            if !background,focus.learn(words,features:features) {
-                focusChanged(focus.description)
-                MicTrace.shared.event("speaker_locked",turn)
-            }
             MicTrace.shared.event("local_dispatch",turn)
             if requestInContext {MicTrace.shared.event("request_in_context",turn)}
             acceptedDirective=policy.directive
             onWords(turn,words)
         } else {
+            onDeclined(result,policy.rejection)
             if let reason=policy.rejection {MicTrace.shared.event(reason.event,turn)}
             // Conflicting audience and request evidence can prompt the
-            // matched speaker to address us. It never authorizes a task.
+            // user to address us. It never authorizes a task.
             let ambiguous=result == .conversation && contextual && !SpokenInstruction(words).reported
-            if policy.rejection == .indirect || ambiguous,focus.reference != nil,features != nil {onMiss()}
+            if policy.rejection == .indirect || ambiguous {onMiss()}
             if policy.rejection == .name,!background {
                 let instruction=SpokenInstruction(words)
                 if !instruction.reported && (instruction.direct || contextual) {onNameRequired()}
@@ -1385,7 +1506,6 @@ struct SpeechLevels {
         guard !done else {return}
         done = true
         detachDecoder()
-        focus=VoiceFocus()
         VoiceTimeline.mark(.stopped)
     }
 }

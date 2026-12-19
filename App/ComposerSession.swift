@@ -169,6 +169,8 @@ import Observation
     }
     @ObservationIgnored var readScreen: @Sendable (Data) async throws -> VisibleText = { try await VisibleText.scan($0) }
     private(set) var autoAsk = false
+    var checkingMicrophone = false
+    @ObservationIgnored var cancelMicrophoneCheck:(()->Void)?
     private(set) var actionSummary = ""
     // A one-turn reference to the app we opened. No titles, account labels,
     // screenshots or history are retained as conversation context.
@@ -184,15 +186,6 @@ import Observation
     var timing = ""
     var meter = 0.0
     private(set) var inputTitle = "Default microphone"
-    private(set) var voiceFocusTitle = "Listening for your first request"
-    private(set) var hasTemporaryVoice=false
-    /// A one-shot choice in this composer, never a preference. A live
-    /// switch is offered only after the current profile's saved voice loaded.
-    enum VoiceSharing:Equatable {
-        case off, next(UUID), owner(UUID), guest(UUID)
-        func live(for profile:UUID)->Bool {self == .owner(profile) || self == .guest(profile)}
-    }
-    private(set) var voiceSharing:VoiceSharing = .off
     var settings: () -> Void = {}
     var agents: () -> Void = {}
     var hub:AgentHub? {
@@ -241,7 +234,7 @@ import Observation
     }
     // A held follow-up can outlive the task that opened it.
     var mayChangeVoiceInput:Bool {
-        !busy && !preparingVoice && followUpMic == nil && !autoAsk
+        !checkingMicrophone && !busy && !preparingVoice && followUpMic == nil && !autoAsk
     }
     var mayChangeDestination:Bool {
         mayChangeVoiceInput && !agentActive && pausedRequest==nil &&
@@ -514,51 +507,6 @@ import Observation
         restoreTypedDraft()
         relayout()
     }
-    private var speakerHandoffIdle:Bool {
-        // hasOngoingTask includes pauses and the actual cancellation handoff.
-        // A completed closingWork handle can outlive an ended session.
-        !switchingInput && !hasOngoingTask && reviewPill == nil && upcoming.isEmpty
-    }
-    var canArmGuest:Bool {
-        mayChangeVoiceInput && handsFree == nil && speakerHandoffIdle
-    }
-    func setNextGuest(_ enabled:Bool,profile:UUID) {
-        if enabled {
-            guard canArmGuest else {return}
-            voiceSharing = .next(profile)
-        } else if voiceSharing == .next(profile) {voiceSharing = .off}
-    }
-    func canSwitchGuest(profile:UUID)->Bool {
-        voiceSharing.live(for:profile) && mode == .recording && autoAsk && !preparingVoice &&
-        speakerHandoffIdle && draft.isEmpty && handsFree != nil
-    }
-    func canRelearnVoice(profile:UUID)->Bool {
-        hasTemporaryVoice && liveInput?.profile==profile && voiceSharing == .off &&
-        mode == .recording && autoAsk && !preparingVoice && heldKey==nil && heldRelease==nil &&
-        !speaking && speakerHandoffIdle && draft.isEmpty && unfinished==nil && !pendingQuestion
-    }
-    @discardableResult func relearnVoice(profile:UUID)->Bool {
-        guard canRelearnVoice(profile:profile),let input=handsFree else {return false}
-        guard input.forgetTemporaryVoice(),handsFree === input else {
-            signalControl("Wait for a pause and try again.")
-            return false
-        }
-        clearSpeakerContext()
-        clearVoiceMiss()
-        finishOption=nil
-        signalControl("Say one clear request to set the session voice.")
-        return true
-    }
-    @discardableResult func setLiveGuest(_ enabled:Bool,profile:UUID)->Bool {
-        guard canSwitchGuest(profile:profile),let input=handsFree,
-              input.setGuest(enabled),handsFree === input else {return false}
-        clearSpeakerContext()
-        voiceSharing=enabled ? .guest(profile) : .owner(profile)
-        return true
-    }
-    /// A speaker change is a conversation boundary, not a task cancellation.
-    /// Never give the next speaker a dangling clause, implicit “again”, or
-    /// the previous speaker's follow-up context. Leave the parked draft alone.
     private func clearSpeakerContext() {
         brokenClause=nil
         clearPhrase()
@@ -731,13 +679,33 @@ import Observation
         !agentActive && pausedRequest == nil && (pendingQuestion || answer.last == "?") &&
             (lastVoiceTime.map{$0.duration(to:clock) < Self.followUpPeriod} ?? false)
     }
-    /// Use the same boundary when deciding whether a name is needed and when
-    /// assembling the final request. A partial or rejected turn cannot consume
-    /// the pending object, even if it sounds like a separate command.
-    private func startsNewPhrase(_ incoming:SpokenInstruction, at clock:ContinuousClock.Instant) -> Bool {
-        guard unfinished != nil, !incoming.body.isEmpty else { return false }
+    /// A decoder restart can repeat a bare verb. Never discard an object,
+    /// a dictation prefix or part of a compound request.
+    static func repeatsOpening(_ prefix:String, with text:String) -> Bool {
+        guard let head=NativeShortcut.words(prefix),head.count==1,let verb=head.first,
+              ["open","launch","make"].contains(verb),
+              let words=NativeShortcut.words(text),words.count>1,words.first==verb else {return false}
+        if let request=NativeShortcut.request(text) {
+            return request.action == .newTab && (request.app?.browser ?? true)
+        }
+        let name=words.dropFirst().joined(separator:" ")
+        guard verb != "make",name.allSatisfy({$0.isLetter || $0.isNumber || " -+".contains($0)}),
+              let app=InstalledApp.resolve(name),
+              let id=Bundle(url:app)?.bundleIdentifier else {return false}
+        return InstantCommand.allowed(id)
+    }
+
+    /// Within the ordinary joining interval a repeated verb is still part of
+    /// the addressed turn. Only repair the wording after final acceptance.
+    private func startsNewPhrase(_ incoming:SpokenInstruction, at clock:ContinuousClock.Instant,
+                                 checkingIntent:Bool=false) -> Bool {
+        guard let unfinished, !incoming.body.isEmpty else { return false }
         if incoming.addressed { return true }
-        guard let lastFragment, lastFragment.duration(to:clock) > .seconds(12) else { return false }
+        guard let lastFragment else {return false}
+        if lastFragment.duration(to:clock) <= .seconds(12) {
+            return !checkingIntent && incoming.plan == .ordinary && incoming.direct && !incoming.reported &&
+                Self.repeatsOpening(unfinished,with:incoming.raw)
+        }
         switch incoming.plan {
         case .ordinary: return incoming.direct && !SpeechPhrase.shortAnswer(incoming.raw)
         case .replace, .later, .pause, .resume, .pace: return true
@@ -761,7 +729,7 @@ import Observation
             }
         }
         if let lastFragment,lastFragment.duration(to:clock) > Self.followUpPeriod {clearPhrase()}
-        let continuing = unfinished != nil && !startsNewPhrase(SpokenInstruction(text), at:clock)
+        let continuing = unfinished != nil && !startsNewPhrase(SpokenInstruction(text), at:clock,checkingIntent:true)
         let fresh=lastFragment.map{$0.duration(to:clock) <= .seconds(12)} ?? false
         let awaitingAnswer=awaitingVoiceAnswer(at:clock)
         let fragment=(continuing && SpeechPhrase.shortAnswer(text)) ||
@@ -1386,7 +1354,7 @@ import Observation
         heldKey=id
         held=HeldUtterance(target:hub?.pinned)
         mode = .recording
-        bindLiveVoice(VoiceSession(),store:store,reference:nil)
+        bindLiveVoice(VoiceSession(),store:store)
         source.begin(id)
         return id
     }
@@ -1414,7 +1382,7 @@ import Observation
         guard acceptingHold else {return nil}
         if autoAsk {
             // A physical hold can silence a reply without taking over the
-            // live mic, bypassing its speaker checks or ending it on key-up.
+            // live mic, bypassing intent checks or ending it on key-up.
             if let input=handsFree {
                 input.onBarge()
                 if handsFree === input {signalControl("Listening")}
@@ -1473,7 +1441,7 @@ import Observation
         guard generation==token else {heldKey=nil;held=HeldUtterance();return}
         guard held.target==hub?.pinned else {stop();return}
         if preparingVoice || (openingMic != nil && handsFree == nil) {
-            // The recorder can already have a full phrase while speaker
+            // The recorder can already have a full phrase while intent
             // identification is loading. Freeze that queue at key-up.
             if let openingMic {
                 releasedWhileOpening=true
@@ -1888,28 +1856,10 @@ import Observation
     }
     #endif
     func connectVoicePolicy(_ input:VoiceSession,store:SettingsStore) {
-        input.awaitingAnswer = { [weak self] in
-            guard let self,unfinished==nil else {return false}
-            return awaitingVoiceAnswer(at:conversationNow())
-        }
+        input.needsEmptyResult = { [weak self] in self?.unfinished != nil }
         input.onEmptyResult = { [weak self] in
             self?.activity.voiceMiss(.missed)
             self?.reportVoiceMiss("Didn’t catch that")
-        }
-        input.onFocusMiss = { [weak self] reason in
-            guard let self else {return}
-            switch reason {
-            case .otherSpeaker:
-                activity.voiceMiss(.mismatch)
-                reportVoiceMiss("Voice didn’t match")
-            case .multipleSpeakers:
-                activity.voiceMiss(.overlap)
-                reportVoiceMiss("Voice match uncertain. Try again.")
-            case .unclearSpeaker:
-                activity.voiceMiss(.unclear)
-                reportVoiceMiss("Couldn’t hear clearly")
-            default: break
-            }
         }
         input.onMiss = { [weak self] in
             self?.activity.voiceMiss(.address)
@@ -1969,16 +1919,11 @@ import Observation
         if profile == .codex {CodexPlanner.prewarm()}
         else {profile.runtime?.prewarm()}
     }
-    func bindLiveVoice(_ input:VoiceSession,store:SettingsStore,reference:VoiceReference?,
+    func bindLiveVoice(_ input:VoiceSession,store:SettingsStore,
                        checkAccess:@escaping @MainActor (PermissionCoordinator)->Capability? = ComposerSession.missingInputPermission) {
         let profile=store.profile
         let context=hub?.route.context ?? profile
         refreshContext(context)
-        // Work can start between arming the preference row and opening
-        // the mic. Recheck at use time, including a paused typed task.
-        let guest=voiceSharing == .next(profile) && reference?.enrolled == true && speakerHandoffIdle
-        voiceSharing=reference?.enrolled == true ? (guest ? .guest(profile) : .owner(profile)) : .off
-        if guest {clearSpeakerContext()}
         autoAsk=true
         input.explicitlyAddressed = heldKey == generation
         liveInput=(input,store,profile)
@@ -1989,12 +1934,6 @@ import Observation
             guard (hub?.route.context ?? store.profile)==context else {voiceFailure(reason);return}
             inputRecoveryFailed(input,permission:checkAccess(access),reason:reason)
         }
-        input.focusChanged = { [weak self,weak input] title in
-            guard let self,let input,handsFree === input else {return}
-            voiceFocusTitle=title
-            hasTemporaryVoice=input.hasTemporaryVoice
-        }
-        input.configureFocus(reference,guest:guest)
         input.onDisplay = { [weak self,weak input] status,text,hearing in
             guard let self,let input,handsFree === input else { return }
             let option=input.activity.finishOption
@@ -2016,23 +1955,18 @@ import Observation
         }
     }
     func unbindLiveVoice() {
-        // Release a speech hold before guest cleanup forgets its owner.
         handsFree?.stop()
-        if case .guest = voiceSharing {clearSpeakerContext()}
-        if handsFree != nil || preparingVoice {voiceSharing = .off}
         clearVoiceMiss()
         recognitionTitle="On this Mac"
         finishOption=nil
         liveInput=nil
         autoAsk=false
-        voiceFocusTitle="Listening for your first request"
-        hasTemporaryVoice=false
     }
-    @discardableResult private func openHandsFree(_ sample:VoiceSample,store:SettingsStore,prepared:VoiceCaption? = nil,reference:VoiceReference? = nil,buffered:VoicePacketBuffer? = nil,generated:Bool = false,
+    @discardableResult private func openHandsFree(_ sample:VoiceSample,store:SettingsStore,prepared:VoiceCaption? = nil,buffered:VoicePacketBuffer? = nil,generated:Bool = false,
             expected:@escaping (String)->Bool = {_ in true},allowed:@escaping (String)->Bool = {_ in true}) -> VoiceSession {
         let profile = store.profile
         let input = VoiceSession()
-        bindLiveVoice(input,store:store,reference:reference)
+        bindLiveVoice(input,store:store)
         // Report the decoder attached to this session, even if the user
         // subsequently switches the preference for the next session.
         input.onRecognition = { [weak self,weak input] title in
@@ -2228,6 +2162,7 @@ import Observation
         if preparingVoice || mode == .recording || mode == .capturing || mode == .transcribing { stop() }
     }
     func stop() {
+        cancelMicrophoneCheck?()
         // Discard submitted speech before restoring any parked draft.
         if mode == .acting && voiceTask {discardSubmittedDraft()}
         guideHistory.removeAll()
@@ -2368,7 +2303,8 @@ import Observation
         }
     }
 
-    private func instant(_ command:InstantCommand,store:SettingsStore,start:UInt64,repeating:ForegroundTurn?=nil) {
+    private func instant(_ command:InstantCommand,store:SettingsStore,start:UInt64,repeating:ForegroundTurn?=nil,
+                         backgroundTabPID:pid_t?=nil) {
         let id = UUID(), original = draft
         generation = id
         if case .shortcut = command {activity.begin(id,.shortcut)}
@@ -2378,7 +2314,7 @@ import Observation
         statusVisible = true
         answer = "";timing = "";notice = "Working"
         cue(.working)
-        yieldFocus()
+        if backgroundTabPID==nil {yieldFocus()}
         relayout()
         work = Task { [weak self] in
             guard let self, generation == id,!Task.isCancelled else { return }
@@ -2394,7 +2330,16 @@ import Observation
                 else if case .search=command {target=nil}
                 else {target=recipient()}
                 let result:MacActions.Result
-                if let runInstant {result = try await runInstant(command)}
+                if let backgroundTabPID {
+                    guard let hub,hub.owner==store.profile,hub.pinned==nil,repeating==nil,
+                          case .shortcut(.newTab,let host?)=command,host.browser,
+                          store.value("workMode")=="Foreground" else {throw WindowPlanError.revised}
+                    guard !hub.tasks.contains(where:{$0.active && $0.target.pid==backgroundTabPID})
+                    else {throw WindowPlanError.inUse}
+                    if let open=hub.openBackgroundTab {result=try await open(host,backgroundTabPID)}
+                    else {result=try await BackgroundTab.open(host:host,pid:backgroundTabPID)}
+                }
+                else if let runInstant {result = try await runInstant(command)}
                 else if let run,case .open(let name) = command {result = try await run(.app(name))}
                 else {
                     result = try await command.run(allowBrowserActivation:repeating==nil && store.value("workMode")=="Foreground",
@@ -2404,7 +2349,12 @@ import Observation
                 onStep(1,0,Int((DispatchTime.now().uptimeNanoseconds-start)/1_000_000))
                 if case .shortcut = command {MicTrace.shared.event("shortcut_sent",result.problem ? 0 : 1)}
                 MicTrace.shared.event("instant_done",result.problem ? 0 : 1)
-                activity.finish(id,result.problem ? .unverified : .finished)
+                let issue:RecentWork.Issue?
+                if case .shortcut(.newTab,_) = command {
+                    issue = result.problem ? .browser : nil
+                    ShortcutTrace.mark(result.problem ? .failed : .finished)
+                } else {issue=nil}
+                activity.finish(id,result.problem ? .unverified : .finished,issue:issue)
                 onTaskEnd(!result.problem,0,0)
                 timing = "Local · \((DispatchTime.now().uptimeNanoseconds-start)/1_000_000) ms"
                 if let pid = result.chromePID {lastChrome = (pid,.now.advanced(by:.seconds(90)))}
@@ -2429,10 +2379,20 @@ import Observation
                 // Only available before any key was sent. Never replay a
                 // shortcut if the target changed during dispatch.
                 guard generation==id,!Task.isCancelled,draft==original else {return}
-                activity.handoff(id)
-                MicTrace.shared.event("shortcut_needs_screen")
-                startAgent(store,start:start)
-                return
+                if case .shortcut(.newTab,_) = command {
+                    // Even a failed menu lookup is a local targeting issue.
+                    // A screenshot cannot tell us which browser the user meant.
+                    MicTrace.shared.event("local_tab_unresolved")
+                    notice = "Name the browser for the new tab."
+                    signalControl(notice,for:.seconds(3),kind:.status)
+                    activity.finish(id,.unverified,issue:.browser)
+                    onTaskEnd(false,0,0)
+                } else {
+                    activity.handoff(id)
+                    MicTrace.shared.event("shortcut_needs_screen")
+                    startAgent(store,start:start)
+                    return
+                }
             } catch {
                 guard generation == id,!Task.isCancelled else { return }
                 if let failure=error as? DesktopInputFailure.AtLine {MicTrace.shared.inputFailure(failure.reason,kind:.press)}
@@ -2440,7 +2400,8 @@ import Observation
                 onTaskEnd(false,0,0)
                 notice = (error as? LocalizedError)?.errorDescription ?? "Couldn’t complete the shortcut."
                 writeOnDisplay(notice)
-                activity.finish(id,.failed)
+                if case .shortcut(.newTab,_) = command {ShortcutTrace.mark(.failed)}
+                activity.finish(id,.failed,issue:RecentWork.Issue(error))
                 cue(.error("Check action"))
             }
             cancelTimer()
@@ -2515,10 +2476,18 @@ import Observation
             requestTarget(store)
         }
     }
+    static func answersWindowQuestion(_ text:String)->Bool {
+        guard SpeechPhrase.identifiesChoice(text) else {return false}
+        // A location alone can answer a question. A complete shortcut with
+        // its own destination must not inherit the previous window's goal.
+        if let request=NativeShortcut.request(text.trimmingCharacters(in:.whitespacesAndNewlines)),
+           let host=request.app,request.action.supports(host),!request.action.needsObservation {return false}
+        return true
+    }
     private func continueWindow(_ turn:WindowTurn,store:SettingsStore,repeatLast:Bool=false)->Bool {
         let correction=WindowDispatch.correctedTab(draft,previous:turn.goal)
         guard repeatLast || correction != nil || SpokenInstruction(draft).followsWindow ||
-              (pendingQuestion && SpeechPhrase.identifiesChoice(draft)) else {return false}
+              (pendingQuestion && Self.answersWindowQuestion(draft)) else {return false}
         lastSpokenRequest=nil
         lastVoiceInput=nil
         lastRequest = .window(turn)
@@ -2695,6 +2664,16 @@ import Observation
         }
     }
 
+    // Only the two independent, non-destructive launch intents may
+    // discard the voice preface. Do not rewrite a planner or search prompt.
+    static func spokenLaunch(_ raw:String)->String? {
+        guard let candidate=SpokenInstruction(raw).standaloneLaunch else {return nil}
+        switch InstantCommand.parse(candidate) {
+        case .shortcut(.newTab,_),.open:return candidate
+        default:return nil
+        }
+    }
+
     func send(_ preferences: SettingsStore) {
         if pausedRequest != nil {
             if ["resume","continue"].contains(draft.lowercased()) {resumeControl(preferences)}
@@ -2726,7 +2705,10 @@ import Observation
         }
         let prior=lastRequest,priorWindow=windowTurn
         lastRequest=nil
-        var quick=InstantCommand.parse(draft)
+        let rawGoal=draft.trimmingCharacters(in:.whitespacesAndNewlines)
+        let shortcutGoal=voiceTask ? Self.spokenLaunch(rawGoal) ?? rawGoal : rawGoal
+        var quick=InstantCommand.parse(shortcutGoal)
+        if voiceTask,shortcutGoal != rawGoal {MicTrace.shared.event("local_spoken_launch")}
         if quick == .again {
             repeatRequest(prior,store:preferences,start:start)
             return
@@ -2779,6 +2761,23 @@ import Observation
             }
             return
         }
+        // A spoken retry of the same live game must not create a second
+        // window job, consume its owner or unpause a deliberate pause.
+        // Validate both the current route and the currently running goal.
+        if let turn=priorWindow,case .window=prior,let hub,
+           let job=owner(of:turn,in:hub),job.active,job.automatic,
+           let game=WindowDispatch(draft)?.game,
+           WindowDispatch(job.request)?.game==game,
+           SpokenInstruction(job.request).body==SpokenInstruction(draft).body {
+            lastRequest = .window(turn)
+            draft=""
+            notice=""
+            signalControl(job.paused ? "Game paused · say Resume" : "Already playing",kind:.status)
+            MicTrace.shared.event("active_game_retained")
+            resumeConversation(preferences)
+            relayout()
+            return
+        }
         if let turn=priorWindow,continueWindow(turn,store:preferences) {return}
         if let hub,let request=WindowDispatch(draft,automatic:preferences.value("workMode")=="Background") {
             background(.find(request),hub:hub,store:preferences)
@@ -2799,10 +2798,16 @@ import Observation
         // A named inactive browser in Automatic can create a tab via
         // its own menu without activating it or redirecting the user's keys.
         if case .shortcut(.newTab,target:.some)=quick,let hub,
-           preferences.value("workMode")=="Foreground",injectedWorld==nil,runInstant==nil,
-           let request=WindowDispatch(draft,automatic:true),
-           let scope=request.independent(in:hub.runningApps(),front:hub.foregroundPID(),browserTab:true) {
-            background(.find(scope),hub:hub,store:preferences)
+           preferences.value("workMode")=="Foreground",
+           hub.openBackgroundTab != nil || (injectedWorld==nil && runInstant==nil),
+           let quick,let request=WindowDispatch(shortcutGoal,automatic:true),
+           let scope=request.independent(in:hub.runningApps(),front:hub.foregroundPID(),browserTab:true),
+           let pid=scope.expectedProcess {
+            // A standalone browser menu does not need window inventory,
+            // screen recording, a planner profile, or a full page snapshot.
+            pendingQuestion=false
+            unresolvedGoal=nil
+            instant(quick,store:preferences,start:start,backgroundTabPID:pid)
             return
         }
         // A URL launch cannot be restricted to just one existing window.
@@ -3494,12 +3499,10 @@ import Observation
         }
     }
     private func primeVoiceModels() {
-        // Each actor also initializes lazily on first use. No speech is
-        // accepted before the saved reference is loaded and checked.
-        Task(priority:.utility) {try? await VoiceEncoder.shared.prime()}
         Task(priority:.utility) {await SpeechAudience.shared.prepare()}
     }
     func voice(_ preferences: SettingsStore, clip explicitClip:Bool = false) {
+        guard !checkingMicrophone else {showHint("Finish the microphone check first"); return}
         if !explicitClip,recordingHostedRequest {stopVoiceRecording(preferences);return}
         if autoAsk || preparingVoice { stop(); return }
         let clip=explicitClip || usesHostedVoice(preferences)
@@ -3600,10 +3603,7 @@ import Observation
                 let preparingCaption:VoiceCaption? = clip ? nil : VoiceCaption(locale:LiveSpeechLocale.preferred(),hosted:cloud)
                 if !waiting,let preparingCaption {prepareOpeningCaption(preparingCaption)}
                 if !clip {primeVoiceModels()}
-                let focus:Task<VoiceReference?,Error>?=clip ? nil : Task {
-                    try await VoiceReferenceStore.shared.load(profile)
-                }
-                defer {releaseOpeningCaption(preparingCaption);focus?.cancel()}
+                defer {releaseOpeningCaption(preparingCaption)}
                 let uid = UserDefaults.standard.string(forKey:MicrophoneRoute.preference) ?? ""
                 let direct=Self.permitsDirectStart(clip:clip,hosted:liveAPI,spokenReplies:preferences.enabled("spokenStatus"))
                 let recorder = try await VoiceRecorder.open(live:!clip,preferred:uid,allowDirect:direct)
@@ -3643,17 +3643,6 @@ import Observation
                     MicTrace.shared.begin(permissions,requireName:preferences.enabled("addressVoice"))
                     if let preparingCaption {prepareOpeningCaption(preparingCaption)}
                 }
-                let reference:VoiceReference?
-                do {reference=try await focus?.value}
-                catch {
-                    _=recorder.finish(keep:false)
-                    guard generation==id,!Task.isCancelled else {return}
-                    MicTrace.shared.event("speaker_setup_error")
-                    voiceFailure(error is VoiceReferenceStore.Issue ?
-                        "Unlock your login Keychain to use your saved voice." :
-                        "The voice model couldn’t load. Reopen Cloudy and check Voice settings.")
-                    return
-                }
                 guard generation == id,!Task.isCancelled,canRecord(),profile==preferences.profile else {
                     _ = recorder.finish(keep:false)
                     if generation==id {stop()}
@@ -3686,7 +3675,7 @@ import Observation
                 if autoAsk {
                     guard let sample=liveSample else {stop();return}
                     releaseOpeningCaption(preparingCaption,attached:true)
-                    openHandsFree(sample,store:preferences,prepared:preparingCaption,reference:reference,buffered:buffered)
+                    openHandsFree(sample,store:preferences,prepared:preparingCaption,buffered:buffered)
                     // The preceding capture already started reply preparation.
                     // A staged child must not start a second warm-up timer.
                     if !waiting {replyPreparation.prepare(replyRoute(preferences))}

@@ -1,6 +1,19 @@
 import AssistantCore
+import AssistantControl
+import OSLog
 import SwiftUI
 import Observation
+
+/// A single local signpost per routing stage. No arguments, captions, titles,
+/// keystrokes, process IDs or desktop data enter the system log.
+enum ShortcutTrace:String,Sendable {
+    case destination,activation,menu,lease,delivery,readback
+    case tabBaseline,tabChanged,noTabChange,noMenu,finished,failed
+    private static let log=Logger(subsystem:"local.cloudy.control",category:"Tab")
+    static func mark(_ stage:Self) {
+        log.notice("Tab stage \(stage.rawValue,privacy:.public)")
+    }
+}
 
 /// On-demand receipts for the current session. This type accepts only
 /// enumerations and counts. It never receives speech, targets or screen data.
@@ -37,9 +50,6 @@ import Observation
         case failed = "Couldn’t finish"
         case unverified = "Couldn’t verify"
         case missed = "No clear words"
-        case mismatch = "Voice didn’t match"
-        case overlap = "Voice match uncertain"
-        case unclear = "Unclear voice"
         case address = "Not sure it was for me"
         case nameRequired = "“Cloudy” was required for this request"
         case noWindow = "Window unavailable"
@@ -48,14 +58,39 @@ import Observation
         var tip: String? {
             switch self {
             case .missed: "Check the level bars and selected microphone in Voice."
-            case .mismatch: "If you were whispering, try Learn my whisper in Voice settings. For someone else, use guest mode."
-            case .overlap: "The voice match varied during this request. Try again closer to the microphone."
-            case .unclear: "Move closer to the microphone or hold your talk shortcut."
             case .address: "Try a direct request or hold your talk shortcut."
             case .nameRequired: "You can hold your talk shortcut to speak without using the name."
             case .noWindow: "Check the app’s open windows in Agents & MCP."
             case .unverified: "Check the result in the app before repeating the action."
             default: nil
+            }
+        }
+    }
+    // Do not keep arbitrary errors or localized messages. They can contain
+    // recognized words, process names, URLs and selected window contents.
+    enum Issue:Equatable {
+        case agent(AgentFailure)
+        case input(DesktopInputFailure)
+        case workspace(WindowWorkspace.Failure)
+        case planner(WindowPlanError)
+        case browser
+        init?(_ error:Error) {
+            switch error {
+            case let e as AgentFailure:self = .agent(e)
+            case let e as DesktopInputFailure.AtLine:self = .input(e.reason)
+            case let e as DesktopInputFailure:self = .input(e)
+            case let e as WindowWorkspace.Failure:self = .workspace(e)
+            case let e as WindowPlanError:self = .planner(e)
+            default:return nil
+            }
+        }
+        var tip:String? {
+            switch self {
+            case .agent(let e):e.errorDescription
+            case .input(let e):e.errorDescription
+            case .workspace(let e):e.errorDescription
+            case .planner(let e):e.errorDescription
+            case .browser:"Check the browser’s tab bar before trying again. You can also name a browser."
             }
         }
     }
@@ -65,6 +100,7 @@ import Observation
         let start: ContinuousClock.Instant
         let date: Date
         var state: State
+        var issue: Issue?
         var totalMS: Int?
         var firstActionMS: Int?
         var captureMS: Int?
@@ -90,7 +126,7 @@ import Observation
     }
 
     func voiceMiss(_ state: State) {
-        guard [.missed, .mismatch, .overlap, .unclear, .address, .nameRequired].contains(state) else { return }
+        guard [.missed, .address, .nameRequired].contains(state) else { return }
         insert(Entry(id: UUID(), path: .voice, start: now(), date: Date(), state: state))
     }
 
@@ -118,13 +154,14 @@ import Observation
         insert(Entry(id: UUID(), path: .window, start: now(), date: Date(), state: .noWindow))
     }
 
-    func finish(_ id: UUID, _ state: State, steps: Int = 0, calls: Int = 0) {
+    func finish(_ id: UUID, _ state: State, steps: Int = 0, calls: Int = 0, issue: Issue? = nil) {
         guard state != .running,
               let i = entries.firstIndex(where: { $0.id == id && $0.state == .running }) else { return }
         let time = elapsed(entries[i].start)
         entries[i].waiting = false
         entries[i].totalMS = time
         entries[i].state = state
+        entries[i].issue = state.needsAttention ? issue : nil
         entries[i].steps = max(entries[i].steps, steps)
         entries[i].calls = max(0, calls)
     }
@@ -199,7 +236,7 @@ struct RecentWorkView: View {
                                             .font(.caption).monospacedDigit().foregroundStyle(colors.footnote)
                                     }
                                     Text(item.waiting ? RecentWork.State.paused.rawValue : item.state.rawValue).font(.callout.weight(.medium))
-                                    if let hint = item.state.tip {
+                                    if let hint = item.issue?.tip ?? item.state.tip {
                                         Text(hint).font(.callout).foregroundStyle(colors.footnote)
                                     }
                                     let timing = timings(item)

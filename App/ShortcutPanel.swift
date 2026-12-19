@@ -646,18 +646,8 @@ private struct ActivityDetails: View {
             if session.autoAsk || clip {
                 MicrophoneStatus(session: session, motion: preferences.enabled("motionFX"))
                 if session.autoAsk {
-                    HStack(spacing:8) {
-                        Label(session.voiceFocusTitle,systemImage:"person.wave.2")
-                            .font(.callout).foregroundStyle(.secondary)
-                            .accessibilityIdentifier("voiceFocus.mode")
-                        if session.hasTemporaryVoice {
-                            Spacer(minLength:0)
-                            RelearnVoiceControl(session:session,profile:preferences.profile)
-                        }
-                    }
-                    if session.voiceSharing.live(for: preferences.profile) {
-                        GuestVoiceControl(session: session, profile: preferences.profile, live: true)
-                    }
+                    Text("Anyone nearby can give Cloudy a command while the mic is on.")
+                        .font(.callout).foregroundStyle(.secondary)
                     Toggle("Require “Cloudy”",isOn:Binding(
                         get:{preferences.enabled("addressVoice")},
                         set:{value in preferences.set("addressVoice",value ? "1" : "0")}

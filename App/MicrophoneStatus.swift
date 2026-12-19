@@ -38,9 +38,17 @@ final class MicTrace: @unchecked Sendable {
             do {try self.open(); self.append(line)} catch {self.stream = nil}
         }
     }
-    func end() {
+    func beginLocalCheck(requireName:Bool) {
         queue.async {
-            self.append("session_end")
+            do {
+                try self.open()
+                self.append("check_start requireName=\(requireName) source=parakeet")
+            } catch {self.stream=nil}
+        }
+    }
+    func end(check:Bool=false) {
+        queue.async {
+            self.append(check ? "check_end" : "session_end")
             try? self.stream?.close()
             self.stream = nil
         }

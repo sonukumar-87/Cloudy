@@ -51,6 +51,20 @@ struct SpokenInstruction {
         ranges = pieces[i..<end].map { $0.startIndex..<$0.endIndex }
     }
     private var phrase:String {body.joined(separator:" ")}
+
+    /// Use the same spoken preface as the voice policy. Never flatten a
+    /// quotation, an app name with punctuation, or another sentence into
+    /// an action. The normal complete command parser must still agree.
+    var standaloneLaunch:String? {
+        guard raw.count<=140,!raw.contains(where:\.isNewline),
+              !reported,plan == .ordinary || plan == .replace,
+              let first=ranges.first, let last=ranges.last,
+              let head=body.first,["open","launch","start","make","create","new"].contains(head),
+              raw.allSatisfy({$0.isLetter || $0.isNumber || $0==" " || ",.?!".contains($0)}) else {return nil}
+        let middle=String(raw[first.lowerBound..<last.upperBound])
+        guard middle.allSatisfy({$0.isLetter || $0.isNumber || $0==" "}),middle != raw else {return nil}
+        return middle
+    }
     /// Only for a stop/cancel turn. Keep an explicit destination even if
     /// it is unknown, so it can never fall back to the most recent job.
     var cancellationApp:String? {

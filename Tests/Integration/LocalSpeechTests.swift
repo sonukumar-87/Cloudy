@@ -1000,12 +1000,10 @@ import Testing
         },shutdown:{pipe.stop()})
         let caption=VoiceCaption(engine:.parakeet,injected:decoder)
         let session=VoiceSession()
-        let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
         var misses=0,turns=[Int]()
-        session.recognizeVoice={try await encoder.extract($0)}
         session.personalSpeech={_ in false}
         session.onError={reason in Issue.record("Replay failed. \(reason)")}
-        session.onFocusMiss={reason in Issue.record("Speaker check rejected the turn. \(reason)")}
+        session.onFocusMiss={reason in Issue.record("Intent check rejected the turn. \(reason)")}
         session.onEmptyResult={misses+=1}
         session.onWords={turn,_ in turns.append(turn)}
         session.attachDecoder(caption)
@@ -1067,33 +1065,28 @@ import Testing
     }
 
     @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"))
-    func explicitlyAddressedStillChecksTheSpeakerOnBothPaths() async throws {
-        // Public recordings supply speaker evidence only. Caption labels
+    func heldInputAcceptsDifferentRecordedVoicesAndShortCommands() async throws {
+        // Public recordings exercise two different voices. Caption labels
         // exercise reception independently of the recognizer.
-        let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
         let owner=try #require(VoiceExcerpt(try publicSpeech().map{Float($0)/32768}))
         let other=try #require(VoiceExcerpt(try publicSpeech("4970-29095-0034").map{Float($0)/32768}))
-        let known=try await encoder.extract(owner)
-        let different=try await encoder.extract(other)
         let session=VoiceSession()
         defer {session.stop()}
         session.explicitlyAddressed=true
-        session.configureFocus(VoiceReference(center:known.whole,enrolled:true))
-        session.recognizeVoice={try await encoder.extract($0)}
         session.personalSpeech={_ in true}
         var accepted=[Int](),misses=[VoiceFocus.Result]()
         session.onWords={turn,_ in accepted.append(turn)}
         session.onFocusMiss={misses.append($0)}
         let words="Am I free Friday at six?"
-        session.receiveCaption(words,final:true,features:known,personal:true)
-        session.receiveCaption(words,final:true,features:different,personal:true)
+        session.receiveCaption(words,final:true,personal:true)
+        session.receiveCaption(words,final:true,personal:true)
         session.receiveCaption(words,final:true,personal:true)
         session.enqueueCaption(words,final:true,audio:owner)
         session.enqueueCaption(words,final:true,audio:other)
         session.enqueueCaption(words,final:true,audio:nil)
         await session.waitForCaptions()
-        #expect(accepted==[1,4])
-        #expect(misses==[.otherSpeaker,.unclearSpeaker,.otherSpeaker,.unclearSpeaker])
+        #expect(accepted==[1,2,3,4,5,6])
+        #expect(misses.isEmpty)
     }
 
     @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1" &&
@@ -1413,9 +1406,7 @@ import Testing
         let decoder=LocalCaptionStream(directory:Self.root.appendingPathComponent("Build/LocalSpeech"))
         let caption=VoiceCaption(engine:.parakeet,injected:decoder)
         let session=VoiceSession()
-        let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
         var results=[String](),errors=[String](),ready=0
-        session.recognizeVoice={try await encoder.extract($0)}
         session.personalSpeech={_ in false}
         session.onWords={_,text in results.append(text)}
         session.onReady={ready+=1}
@@ -1453,14 +1444,12 @@ import Testing
         let file=try AVAudioFile(forReading:Self.root.appendingPathComponent(".build/voice-control/office/libri-test/1089-134691-0000.flac"))
         let buffer=try #require(AVAudioPCMBuffer(pcmFormat:file.processingFormat,frameCapacity:AVAudioFrameCount(file.length)))
         try file.read(into:buffer)
-        let encoder=VoiceEncoder(url:Self.root.appendingPathComponent("App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"))
         for held in [false,true] {
             let input=VoiceSample(rate:16000)
             let decoder=LocalCaptionStream(directory:Self.root.appendingPathComponent("Build/LocalSpeech"))
             let caption=VoiceCaption(engine:.parakeet,injected:decoder)
             let session=VoiceSession()
             var results=[String](),errors=[String]()
-            session.recognizeVoice={try await encoder.extract($0)}
             session.personalSpeech={_ in false}
             session.onWords={_,text in results.append(text)}
             session.onError={errors.append($0)}

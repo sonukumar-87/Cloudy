@@ -284,27 +284,30 @@ import AssistantControl
         }
     }
     @Test func shortcutFallbackRequiresProofThatNoInputWasSent() async {
-        for safeToRetry in [true,false] {
-            await setup {store,world in
-                var requests=0,keys=0
-                let session=ComposerSession(respond:{_,input,emit in
-                    requests+=1
-                    #expect(input.image != nil && input.text.contains("Open the new tab"))
-                    emit("finish Look at the tab",0)
-                    return nil
-                })
-                session.runInstant={action in
-                    #expect(action == .newTab)
-                    keys+=1
-                    if safeToRetry {throw InstantCommand.Fallback.needsAgent}
-                    throw AgentFailure.stale
+        for (phrase,action) in [("Go back",InstantCommand.back),("Open the new tab",.newTab),
+                                 ("Open a new tab in Chrome",.shortcut(.newTab,target:.chrome))] {
+            for safeToRetry in [true,false] {
+                await setup {store,world in
+                    var requests=0,keys=0
+                    let session=ComposerSession(respond:{_,input,emit in
+                        requests+=1
+                        #expect(input.image != nil && input.text.contains(phrase))
+                        emit("finish Look at the browser",0)
+                        return nil
+                    })
+                    session.runInstant={received in
+                        #expect(received == action)
+                        keys+=1
+                        if safeToRetry {throw InstantCommand.Fallback.needsAgent}
+                        throw AgentFailure.stale
+                    }
+                    let voice=connect(session,store,world)
+                    voice.receiveCaption(phrase,final:true)
+                    await session.waitForTask()
+                    #expect(keys==1)
+                    #expect(requests == (safeToRetry && action == .back ? 1:0) && world.frames==requests)
+                    #expect(!session.agentActive && !session.busy && world.performed.isEmpty)
                 }
-                let voice=connect(session,store,world)
-                voice.receiveCaption("Open the new tab",final:true)
-                await session.waitForTask()
-                #expect(keys==1)
-                #expect(requests == (safeToRetry ? 1:0) && world.frames==requests)
-                #expect(!session.agentActive && !session.busy && world.performed.isEmpty)
             }
         }
     }

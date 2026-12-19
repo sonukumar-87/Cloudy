@@ -300,6 +300,21 @@ import Testing
         #expect(!batch.needsEvidence && s.count==2 && s.actions==["press","press"])
     }
 
+    @Test(arguments:["Open a new tab","Open a new tab in Chrome","In Chrome open a new tab"])
+    func missingNewTabMenuCannotReachVisionOrPlanner(_ request:String) async {
+        let surface=Surface()
+        let job=WindowAgent(target:.init(id:88,pid:91,name:"Google Chrome",bundle:"com.google.Chrome"),
+                            surface:surface,provider:"Test",profileID:AgentProfile.codex.id,
+                            external:false,automatic:true,vision:true,limit:4)
+        job.run(request) { _,_,_ in
+            Issue.record("A missing browser menu cannot be resolved from a web page.")
+            return #"{"finish":"done","message":"Done."}"#
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.calls==0 && surface.presses==0 && surface.writes==0)
+        #expect(job.issue == .workspace(.unsupported))
+    }
+
     @Test(arguments:["done","answer"])
     func plannerCannotDeclareUnverifiedDeliverySuccessful(_ outcome:String) async {
         let s=Surface()

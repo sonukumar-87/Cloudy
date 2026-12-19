@@ -227,7 +227,7 @@ struct PreferencesView: View {
         let models = showOpenAI ? matchingRows(["agent","speed"]) : []
         let advanced = general ? matchingRows(hosted ? ["effort","customEffort","steps","localFast","saveHistory"] : ["steps","localFast","saveHistory"]) : []
         let mic = audio && matches("Voice microphone review access")
-        let ask = audio && matches("Voice Apple speech Automatic NVIDIA Parakeet Whisper Quiet speech GPT Live input output spoken reply replies Realtime System voice OpenAI API key language recognition dictation English India Hands-free voice Ask after a pause auto ask focus match speaker require Cloudy name office background people learn my voice local keychain")
+        let ask = audio && matches("Voice Apple speech Automatic NVIDIA Parakeet GPT Live input output spoken reply replies Realtime System voice OpenAI API key language recognition dictation English India Hands-free voice Ask after a pause auto ask listening nearby voices wake word wake name require Cloudy before requests local keychain")
         let transcription = audio && hosted ? matchingRows(["transcribe"]) : []
         let style = appearance ? matchingRows(["theme","compactTask","motionFX","effectSound"]) : []
         let placement = appearance ? matchingRows(["offset","motion"]) : []
@@ -286,7 +286,6 @@ struct PreferencesView: View {
                         if mic { microphoneRow }
                         if ask {
                             SetupVoiceView(session:session,store:store)
-                            VoiceFocusView(session:session,profile:store.profile)
                             item("addressVoice")
                         }
                         Text(hosted
@@ -445,6 +444,7 @@ private struct SettingControl: View {
         switch row.id {
         case "agent", "effort", "motion", "effectSound", "motionFX": return ""
         case "transcribe": return "Used only for “Dictate into draft”."
+        case "addressVoice": return "Anyone can say the name. You can still say “stop” or “cancel” without it."
         case "speed": return ""
         case "directory": return store.folder.path
         default: return row.hint

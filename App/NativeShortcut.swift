@@ -373,10 +373,24 @@ enum NativeShortcut: Equatable {
         return "hold command\n\(shift)press \(key)\nrelease"
     }
 
-    /// Fail closed before constructing any key events. A web view, AX label or
-    /// window title is never evidence that the foreground app is a browser.
-    @concurrent func target(pid:pid_t,bundleID:String,pointer:CGPoint?=nil) async throws -> FocusLease {
-        guard let host = Host(rawValue:bundleID),supports(host),!needsObservation else {
+    func usesTabMenu(in bundleID:String) -> Bool {
+        guard !bundleID.isEmpty,InstantCommand.allowed(bundleID),!LiveMenu.tabBranches(for:self).isEmpty else {return false}
+        if let host=Host(rawValue:bundleID) {return host.browser}
+        return self == .newTab
+    }
+
+    /// An unknown app can advertise a literal File > New Tab action. It
+    /// never inherits browser keys, navigation commands or tab semantics.
+    func acceptsTarget(pid:pid_t,bundleID:String,directMenu:LiveMenu.Item?) -> Bool {
+        guard pid>0,!needsObservation else {return false}
+        if let host=Host(rawValue:bundleID) {return supports(host)}
+        guard usesTabMenu(in:bundleID),let item=directMenu else {return false}
+        return LiveMenu.isNewTabCommand(item,pid:pid)
+    }
+
+    @concurrent func target(pid:pid_t,bundleID:String,pointer:CGPoint?=nil,
+                            directMenu:LiveMenu.Item?=nil) async throws -> FocusLease {
+        guard acceptsTarget(pid:pid,bundleID:bundleID,directMenu:directMenu) else {
             throw InstantCommand.Fallback.needsAgent
         }
         try Task.checkCancellation()

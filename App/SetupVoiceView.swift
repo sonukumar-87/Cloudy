@@ -119,6 +119,7 @@ struct SpeechKeyUse:Equatable {
                 }
             } label: {label("Listen with","waveform")}
             .disabled(!idle).accessibilityIdentifier("setup.speechInput")
+            ListeningNotice()
             recognitionDetail
             Divider()
             Toggle(isOn:Binding(get:{spoken},set:{save("spokenStatus",$0 ? "1":"0")})) {
@@ -173,8 +174,8 @@ struct SpeechKeyUse:Equatable {
             Button("Cancel",role:.cancel) {}
         } message:{option in
             Text(option=="GPT Live"
-                 ? "While listening, Cloudy sends detected speech, including nearby voices, to OpenAI before speaker filtering. This also applies in Guide and Private. It requires an OpenAI API key and is billed separately from ChatGPT. This choice stays on until you change it."
-                 : option=="OpenAI" ? "Stopping a recording sends it to OpenAI for transcription, including in Guide and Private. This requires an OpenAI API key and is billed separately from ChatGPT."
+                 ? "While listening, Cloudy streams detected speech, including nearby voices, to OpenAI. This also applies in Guide and Private. GPT Live requires an OpenAI API key and is billed separately from ChatGPT. This choice stays on until you change it."
+                 : option=="OpenAI" ? "When you stop recording, Cloudy sends the clip to OpenAI for transcription, even in Guide and Private. The clip may include nearby voices. Transcription requires an OpenAI API key and is billed separately from ChatGPT."
                  : "OpenAI receives up to 100 characters of each brief reply, including in Guide and Private. The voice is AI-generated. This requires an OpenAI API key and is billed separately from ChatGPT.")
         }
         .onChange(of:store.profile) {_,_ in requested=nil}

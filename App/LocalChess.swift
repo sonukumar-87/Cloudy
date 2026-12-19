@@ -11,10 +11,30 @@ actor LocalChess {
     static func supports(_ request:String)->Bool {
         let words=SpokenInstruction(request).body
         guard words.starts(with:["play","chess"]) else {return false}
-        let rest=Array(words.dropFirst(2))
-        let contexts=[["in","the","background"],["while","i","work"],["in","background"],[]]
-        let aims=[["and","win"],["and","win","the","game"],["and","win","the","match"],["until","you","win"],["to","win"],[]]
-        return contexts.contains { c in aims.contains{a in rest==a+c || rest==c+a} }
+
+        // Match the whole request. Each modifier can appear once, in any
+        // order. Never discard a destination, game setup or second action.
+        var rest=words.dropFirst(2)
+        func take(_ alternatives:[String]...) -> Bool {
+            guard let phrase=alternatives.first(where:{rest.starts(with:$0)}) else {return false}
+            rest=rest.dropFirst(phrase.count)
+            return true
+        }
+        var forUser=false, background=false, win=false
+        while !rest.isEmpty {
+            if !forUser, take(["for","me"]) {
+                forUser=true
+            } else if !background, take(["in","the","background"],["in","background"],
+                                       ["while","i","work"],["while","i","keep","working"]) {
+                background=true
+            } else if !win, take(["and","win"],["and","try","to","win"],["until","you","win"],["to","win"]) {
+                win=true
+                _=take(["it"],["the","game"],["the","match"])
+            } else {
+                return false
+            }
+        }
+        return true
     }
     enum Failure:LocalizedError {
         case invalid,engine,unavailable,promotion

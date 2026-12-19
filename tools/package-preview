@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the Apple silicon test release. No network calls or Apple account needed.
 
-Run tools/fetch_speaker_model.py --fetch first. This is an ad hoc, unnotarized
+This is an ad hoc, unnotarized
 preview. It uses in-process shortcuts while open. It deliberately omits the
 login item, which requires an Apple signing team for both peers.
 """
@@ -75,7 +75,7 @@ def materialize_manifest(path):
                             executables=sorted(set(files).intersection(source['PROGRAMS']))))
     (path/'manifest.json').write_text(json.dumps({'components':entries},sort_keys=True,indent=2)+'\n')
 
-def bundle(destination, binary, voice):
+def bundle(destination, binary):
     resources = destination/'Contents/Resources'
     exe = destination/'Contents/MacOS/Cloudy'
     put(binary, exe, True)
@@ -100,16 +100,6 @@ def bundle(destination, binary, voice):
     for item in REQUIRED:
         put(ROOT/item,resources/'Licenses'/item)
     put(TOOLS/'WindowMCP/OpenSkydive-LICENSE',resources/'Licenses/OpenSkydive-LICENSE')
-    fetch=runpy.run_path(str(TOOLS/'fetch_speaker_model.py'))
-    fetch['check'](voice)
-    for item in fetch['OBJECTS']:
-        put(voice/item, resources/'VoiceMatch'/item)
-    fetch['check'](resources/'VoiceMatch')
-    attr=(ROOT/'App/Resources/VoiceMatch/Attribution.txt').read_text()
-    credit=attr.replace('Run python3 -IB tools/fetch_speaker_model.py --fetch to restore the unaltered wespeaker_v2 model before building with voice matching.',
-                        'Cloudy bundles the unaltered wespeaker_v2 model from that conversion.').replace(
-                        'The source checkout contains no model weights.','Only wespeaker_v2.mlmodelc is included.')
-    (resources/'VoiceMatch/Attribution.txt').write_text(credit)
     materialize_manifest(resources/'local-models')
     put(TOOLS/'setup-local-speech',resources/'setup-local-speech',True)
     for name in ['NOTICE.md','requirements.txt','recognize.py','start']:
@@ -150,8 +140,6 @@ def verify(app):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--voice-resources',type=Path,default=ROOT/'App/Resources/VoiceMatch',
-                   help='Folder containing the verified WeSpeaker files (existing local cache accepted)')
     p.add_argument('--manifest-only',action='store_true')
     p.add_argument('--app-only',action='store_true')
     args=p.parse_args()
@@ -162,8 +150,6 @@ def main():
         materialize_manifest(OUT/'local-models')
         return
     cmd(sys.executable,'-IB',TOOLS/'verify_project.py')
-    voice=args.voice_resources.resolve()
-    runpy.run_path(str(TOOLS/'fetch_speaker_model.py'))['check'](voice)
     for n in REQUIRED:
         require((ROOT/n).is_file(),'Build the preview from the Cloudy release checkout with its license files.')
     binary=compiled()
@@ -171,7 +157,7 @@ def main():
         stage=Path(temp)/'Cloudy'
         stage.mkdir()
         app=stage/APP
-        bundle(app,binary,voice)
+        bundle(app,binary)
         if args.app_only:
             target=OUT/APP
             require(not target.exists() and not target.is_symlink(),'Choose a clean app staging directory')

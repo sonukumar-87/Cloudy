@@ -12,7 +12,7 @@ import AssistantPermissions
         session.canRecord={true}
         session.mode = .recording
         let input=VoiceSession()
-        session.bindLiveVoice(input,store:store,reference:nil)
+        session.bindLiveVoice(input,store:store)
         input.onBarge={}
         input.onWords={ [weak session,weak input] turn,text in
             session?.acceptLocalFinal(text,turn:turn,store:store,accepted:input?.acceptedDirective)

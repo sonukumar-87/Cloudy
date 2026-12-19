@@ -106,9 +106,7 @@ import AssistantControl
         let page=base.appendingPathComponent("index.html")
         let profile=base.appendingPathComponent("data",isDirectory:true)
         do {
-            try await VoiceEncoder.shared.prime()
             await SpeechAudience.shared.prepare()
-            print("Local model ready",Bundle.main.url(forResource:"wespeaker_v2",withExtension:"mlmodelc",subdirectory:"VoiceMatch") != nil)
             try FileManager.default.createDirectory(at:base,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             try "<title>Cloudy isolated shortcut check</title><h2>Cloudy shortcut check</h2><button style='padding:20px' onclick='this.textContent=++window.clickCount===1?&quot;Clicked once&quot;:&quot;Duplicate&quot;'>Cloudy local test button</button><script>window.clickCount=0</script>".write(to:page,atomically:true,encoding:.utf8)
             let config=NSWorkspace.OpenConfiguration()
@@ -157,7 +155,7 @@ import AssistantControl
             let composer=ComposerSession(respond:{_,_,_ in throw AgentFailure.invalid})
             composer.canRecord={true}
             let input=VoiceSession()
-            composer.bindLiveVoice(input,store:store,reference:nil)
+            composer.bindLiveVoice(input,store:store)
             defer {composer.stop()}
             input.onWords={ n,text in
                 composer.acceptLocalFinal(text,turn:n,store:store,accepted:input.acceptedDirective)

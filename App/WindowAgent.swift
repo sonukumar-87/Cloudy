@@ -142,6 +142,7 @@ private struct WindowGoal {
     let profileID:UUID?
     let external:Bool
     private(set) var status="Ready"
+    private(set) var issue:RecentWork.Issue?
     private(set) var active=true
     private(set) var steps=0
     private(set) var calls=0
@@ -268,7 +269,11 @@ private struct WindowGoal {
         work=Task { [weak self] in
             guard let self else {return}
             do {try await drive(planner:planner)}
-            catch {finish(false,Self.reason(error))}
+            catch {
+                guard active else {return}
+                issue=RecentWork.Issue(error)
+                finish(false,Self.reason(error))
+            }
         }
     }
     @discardableResult func redirect(_ goal:String)->Bool {
@@ -529,6 +534,12 @@ private struct WindowGoal {
             status="Thinking"
             reportGame("Thinking locally")
             let menu=steps==0 && !parseRetried ? batch.menuPlan(for:goal) : nil
+            // A browser menu command is the entire task. If the app did
+            // not offer that exact menu, no page action can substitute.
+            if WindowDispatch.shortcut(goal)?.plan(for:target.shortcutHost) == .newTab,menu==nil {
+                ShortcutTrace.mark(.noMenu)
+                throw steps==0 ? WindowWorkspace.Failure.unsupported : .uncertain
+            }
             // Only an unbroken chain of confirmed, locally bound presses can
             // advance without a model turn. A changed goal or an unverified
             // delivery must go through the usual recovery path.

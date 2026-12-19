@@ -114,7 +114,6 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
             guard app.object(forInfoDictionaryKey:key) as? String == "preview",
                   let manifest = InstallLocations.current.manifest,
                   !defaults.agent.isEmpty, !defaults.voice.isEmpty, !defaults.transcription.isEmpty,
-                  app.url(forResource:"wespeaker_v2",withExtension:"mlmodelc",subdirectory:"VoiceMatch") != nil,
                   ["CloudMark","MoonMark","CloudReactions","MoonReactions"].allSatisfy({
                       app.url(forResource:$0,withExtension:"png") != nil
                   }), ["cloudy-mcp","setup-local-speech","cloudy-windows.mjs"].allSatisfy({
@@ -134,6 +133,22 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG || CLOUDY_ACOUSTIC_CHECK
+        if Array(CommandLine.arguments.dropFirst()) == ["--test-speaker-to-microphone"] {
+            Task { @MainActor in
+                do {
+                    let report=try await VoiceDiagnostics.acoustic(store:preferences) {_ in}
+                    print(report)
+                    try? await Task.sleep(for:.milliseconds(350))
+                    exit(report.hasPrefix("6 of 6 ") ? 0:1)
+                } catch {
+                    print("Speaker check could not run. Check microphone access and local speech.")
+                    exit(2)
+                }
+            }
+            return
+        }
+        #endif
         #if DEBUG
         if CommandLine.arguments.contains("--preview-agent-controls") {
             Task {exit(await AgentControlsPreview.run())}
@@ -272,7 +287,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         session.microphoneAccess = { [weak self] in self?.microphone() }
         session.welcome = { [weak self] in self?.openTour() }
         session.canRecord = { [weak self] in
-            !NSApp.isHidden && self?.shortcuts.panel.isVisible == true
+            !NSApp.isHidden && self?.shortcuts.panel.isVisible == true && self?.session.checkingMicrophone == false
         }
         session.hide = { [weak self] in
             self?.session.showOptions(false)
@@ -331,6 +346,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         Task { await shortcuts.sync() }
     }
     func applicationDidHide(_ notification: Notification) {
+        session.cancelMicrophoneCheck?()
         session.suspendVoice()
         session.hint(nil)
         session.pointer.show(nil)
@@ -401,6 +417,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
     func windowWillClose(_ notification: Notification) {
         if let window = notification.object as? NSWindow, let key = window.identifier?.rawValue {
             if key == "permissions" { permissionFrame = nil; session.access.returned() }
+            if key == "voicecheck" { session.cancelMicrophoneCheck?() }
             windows.removeValue(forKey: key)
         }
     }
@@ -497,7 +514,7 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         #if CLOUDY_MEASURE
         let size = CGSize(width:640,height:740)
         #else
-        let size = CGSize(width:500,height:490)
+        let size = CGSize(width:520,height:570)
         #endif
         if !shortcuts.panel.isVisible {reveal()}
         present("voicecheck","Voice check",size:size,view:VoiceCheck(profile:preferences.profile,session:session,preferences:preferences))

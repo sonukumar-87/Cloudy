@@ -543,15 +543,15 @@ import AssistantControl
         _=store.set("spokenStatus","0")
         session.canRecord={true}
         session.mode = .recording
-        session.bindLiveVoice(voice,store:store,reference:nil)
+        session.bindLiveVoice(voice,store:store)
         voice.onWords={ [weak session,weak voice] turn,text in
             session?.acceptLocalFinal(text,turn:turn,store:store,accepted:voice?.acceptedDirective)
         }
         voice.personalSpeech={_ in false}
         voice.onBarge={}
     }
-    @Test(arguments:["miss","mismatch","retry","unbind"])
-    func completionDoesNotHideTheNextSpeakerMiss(followUp:String) async throws {
+    @Test(arguments:["miss","retry","unbind"])
+    func completionDoesNotHideTheNextEmptyFinal(followUp:String) async throws {
         try await AgentLoopTests().usingStore {store in
             let world=SimulatedDesktop()
             let session=ComposerSession(respond:{_,_,emit in
@@ -562,27 +562,19 @@ import AssistantControl
             let voice=VoiceSession()
             bind(voice,to:session,store:store)
             defer {session.unbindLiveVoice()}
-            let owner=try #require(VoiceVector([1]+[Float](repeating:0,count:255)))
-            let features=VoiceFeatures(whole:owner,leading:owner,trailing:owner,seconds:2)
-            voice.receiveCaption("Move the pointer to the middle of the screen",final:true,features:features)
+            voice.receiveCaption("Move the pointer to the middle of the screen",final:true)
             await session.waitForTask()
             try #require(world.performed.count==1 && session.mode == .recording)
-            try #require(session.voiceFocusTitle=="Session voice" && session.controlHint=="Moved")
+            try #require(session.controlHint=="Moved")
             session.draft="Parked draft"
-            // No usable speaker evidence on the short second final.
-            voice.receiveCaption("Undo",final:true)
+            voice.onEmptyResult()
             #expect(session.queuedSpeech.isEmpty && session.controlHint=="Moved")
-            if followUp=="mismatch" {
-                let other=try #require(VoiceVector([0,1]+[Float](repeating:0,count:254)))
-                voice.receiveCaption("Cloudy, open Notes",final:true,
-                                     features:VoiceFeatures(whole:other,leading:other,trailing:other,seconds:2))
-                #expect(session.queuedSpeech.isEmpty && session.controlHint=="Moved")
-            } else if followUp=="retry" {
-                voice.receiveCaption("Undo the last change",final:true,features:features)
+            if followUp=="retry" {
+                voice.receiveCaption("Undo the last change",final:true)
                 #expect(session.queuedSpeech==["Undo the last change"])
             } else if followUp=="unbind" {session.unbindLiveVoice()}
             session.expireControlHint()
-            let expected=["miss":"Couldn’t hear clearly","mismatch":"Voice didn’t match"]
+            let expected=["miss":"Didn’t catch that"]
             #expect(session.controlHint==expected[followUp])
             session.expireControlHint()
             #expect(session.controlHint==nil && world.performed.count==1)
@@ -1121,7 +1113,7 @@ import AssistantControl
         let words = SpeechPhrase.join("Open Notes and.", "and write a shopping list.")
         #expect(words == "Open Notes and write a shopping list.")
         #expect(!SpeechPhrase.unfinished(words))
-        #expect(VoiceIntent.check("River",conversational:true,fragment:true) == .task("River"))
+        #expect(VoiceIntent.check("Sonu",conversational:true,fragment:true) == .task("Sonu"))
         #expect(VoiceIntent.check("Stop",conversational:true,fragment:true) == .cancel)
         #expect(!SpeechPhrase.unfinished("Play chess and win"))
     }

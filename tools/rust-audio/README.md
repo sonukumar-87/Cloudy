@@ -1,8 +1,8 @@
 # Optional Rust microphone conversion
 
-The Mac app normally converts input frames in Swift. This developer build links a small Rust library into the same audio callback. Both paths use the same system input, echo cancellation, level display, speaker check and transcription model. Preview 2 ships with the Swift path.
+The Mac app normally converts input frames in Swift. This developer build links a small Rust library into the same audio callback. Both paths use the same system input, echo cancellation, level display and transcription model. Preview 2 ships with the Swift path.
 
-Run the following from the checkout root with Apple command line tools and a native Rust compiler on your PATH. Set RUSTC to an absolute path if you keep the compiler elsewhere. Prepare the [voice matching resources](../../README.md#build-on-your-mac) first.
+Run the following from the checkout root with Apple command line tools and a native Rust compiler on your PATH. Set RUSTC to an absolute path if you keep the compiler elsewhere.
 
 ```sh
 tools/rust-audio/check test

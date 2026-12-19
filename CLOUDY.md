@@ -50,7 +50,7 @@ Tap your open shortcut to show the composer. Hold for at least 200 ms, wait for 
 
 ## Using voice for several tasks
 
-If the level bars move but no task starts, stop listening and wait for the main bar to be idle. Then open **Cloudy → Recent Activity…**. Cloudy hides this menu item during live listening and active desktop work. Voice entries can show **No clear words**, **Voice didn’t match**, **Voice match uncertain** or **Not sure it was for me**. They contain status and counts for this session and omit your words and screenshots.
+If the level bars move but no task starts, stop listening and wait for the main bar to be idle. Then open **Cloudy → Recent Activity…**. Cloudy hides this menu item during live listening and active desktop work. Voice entries can show **No clear words** or **Not sure it was for me**. They contain status and counts for this session and omit your words and screenshots.
 
 1. Tap the mic once and look for the moving level bars. If you pause after “Cloudy, click”, finish the request with a target like “the blue button”. Cloudy now tracks each phrase by where it starts and ends in the microphone stream. A delayed caption for an earlier phrase should leave the next phrase active. Speak normally. Cloudy uses one recognition source per turn. A partial caption can hold an action while you finish speaking. Only a final caption starts a task. A later server transcript cannot cancel or restart that task.
 2. “Open Notes and…” keeps the sentence open. “And win the match” can update a running goal. Say “After this, open Notes” to save the next task quietly. One task controls the desktop at a time. Independent window agents can keep working in other apps.
@@ -67,7 +67,7 @@ Open **Settings → Voice → Listen with** while the mic is off. Voice recognit
 * **Parakeet v3** runs locally and recognizes English and 24 other European languages without a fixed language setting. It does not support Hindi. A 400 ms audio buffer preserves soft words before speech detection.
 * **Faster starts.** After you grant microphone access, showing the bar or hovering over the mic can prepare local speech models. Recording starts only when you ask. With local recognition and spoken replies off, the built-in mic uses direct input unless an echo-cancelled input is already ready. Direct input can pick up more background sound. Spoken replies, GPT Live and external mics still request echo cancellation and may take longer to start. Parakeet can keep one decoder ready for up to a minute. The mic stops at release. Every hold starts a fresh caption stream. The emergency stop (press **Esc** twice with Input Monitoring on), hiding or quitting Cloudy, and changing the recognizer clear the idle worker. Cancelled or failed recordings are never returned to standby.
 * **Apple Speech** uses speech or dictation models installed in macOS. Check the language shown under **Preferred language**. If the requested language is unavailable, Cloudy can fall back to installed English. Choose another installed language or install the one you want in macOS before going offline.
-* **GPT Live · API** streams detected speech, potentially including other people, to OpenAI before speaker filtering. It requires confirmation and a separately billed OpenAI API key. Private mode limits screen sharing only. **Local only** disables hosted speech.
+* **GPT Live · API** streams detected speech, potentially including other people, to OpenAI. It requires confirmation and a separately billed OpenAI API key. Private mode limits screen sharing only. **Local only** disables hosted speech.
 * **Recorded clip · API** switches the mic to individual recordings. It is available when hosted access is enabled and the main bar uses a planner other than Codex. Tapping the mic again or releasing the held shortcut sends the recording to OpenAI for billed transcription and can submit the task. Press Escape to discard the recording.
 
 **Optional local transcription.** You can skip this if you use Apple Speech. To add [Parakeet](tools/local-speech/NOTICE.md) to the DMG copy, install Python 3.12 and `uv` first. Run these commands after moving Cloudy to Applications. The first downloads the runtime and model to `~/Library/Application Support/Cloudy/LocalSpeech`. The second checks the installation. Reopen Cloudy after it passes.
@@ -90,13 +90,11 @@ A complete short command can end after 295 ms of quiet. Dictation, an unfinished
 
 **If the mic seems quiet**, watch the level bars as you speak. If they stay flat, check the input device and the input level in macOS Sound settings. If the bars move and no words appear, stop listening and check **Settings → Voice → Listen with**. For **Automatic** or **Apple Speech**, also check **Preferred language**. The input level alone cannot tell who spoke.
 
-If you see **Voice match uncertain**, Cloudy couldn’t confidently match the whole request to one speaker. This can happen when your tone changes, even if you’re alone. Move closer to the microphone and try again as soon as the bar says **Listening**. You only need to say “Cloudy” if **Require “Cloudy” before requests** is on.
-
-**Voice didn’t match** means the speaker check failed. **Didn’t catch that** means Cloudy got no clear words. If input stalls, Cloudy tries to reconnect to the same microphone.
+**Didn’t catch that** means Cloudy got no clear words. If input stalls, Cloudy tries to reconnect to the same microphone.
 
 If Cloudy shows **Missed part. Repeat the request.**, say the whole request again. You can start with “Cloudy” right away. When Cloudy asks a question, a missed answer leaves the question open for another try. You can switch between typing, holding the shortcut and hands-free voice. Say “Cancel” to clear the pending action.
 
-For a long instruction in a noisy room, hold the shortcut until you finish. A hold tells Cloudy you are speaking to it. If you saved a voice, the speaker check still applies. Select **Guest for one session** to let another person try it without replacing your saved voice.
+For a long instruction in a noisy room, hold the shortcut until you finish. A hold tells Cloudy you are speaking to it.
 
 ### Finish a long request
 
@@ -114,23 +112,13 @@ For either **GPT Live · API** or **GPT Realtime · API**, confirm **Use paid AP
 
 ## In a shared office
 
-For the best separation, stop listening, open **Settings → Voice → Learn my voice** and read the three lines in a quiet spot using your normal microphone. Tap **Start reading** before each line and wait for **Speak now**. Each reading ends in five seconds. A short or inconsistent reading can be repeated. Choose **Save my voice** to keep a single numerical voice reference in this Mac’s Keychain for this profile. The setup never submits a task, saves audio or sends a sample to an online service. **Cancel** discards unfinished setup. **Forget my voice** deletes the saved reference.
+Cloudy can hear anyone nearby while listening. It no longer learns a voice from the first command, compares voices, or loads a saved voice. For shared spaces, use push-to-talk or enable **Require “Cloudy” before requests** in Voice. Anyone can say that name. A local language check tries to ignore reported speech and conversation, and can still make mistakes.
 
-If you often whisper, keep your normal profile and choose **Settings → Voice → Learn my whisper**. Tap **Start reading** for each phrase. Wait for **Whisper now**, then whisper at your usual distance from the mic. Select **Save my whisper** after all three. Cloudy compares a request with your usual voice first. If that fails, it can try your whisper reference on this Mac. **Forget whisper** removes just that reference. **Forget my voice** removes both.
+**Assistant → Voice check** offers two separate tests. **Test voice commands** counts recognized and ignored requests without doing anything on the desktop. **Play 6 requests** plays two system voices through your speakers. The selected mic must hear the requests. Only the expected Calculator or Chess launch can run. Cloudy checks the foreground app after each launch. Use speakers instead of headphones for this test. Echo cancellation may suppress playback.
 
-A moving level bar means the mic is receiving sound. **Voice didn’t match** means Cloudy couldn’t match the speaker. **No clear words** means it had no usable transcript. Changing the transcription model alone cannot fix a speaker mismatch.
+An earlier version may have stored a reference in Keychain. **Remove an old saved voice** lets you delete it for this profile. The update leaves it untouched unless you choose to delete it.
 
-If someone else is using this Mac, choose **Settings → Voice → Guest for one session** after saving your voice. Or open the cloud between tasks and enable **Guest for this session**. The first clear guest instruction sets the temporary reference. Stopping listening restores the saved reference. A speaker change clears the short conversation context.
-
-Without setup, Cloudy uses the first clear, complete instruction long enough to compare as its reference for that microphone session. Someone else can be first. In Preview 3, end and restart listening if the wrong voice was picked.
-
-**Development build.** If the mic level moves but you see **Voice didn’t match**, wait for the current task to finish. Open the cloud or **Settings → Voice** and click **Relearn voice**. Say a clear request in your normal voice. This clears the temporary speaker match and recent conversation while keeping the microphone open. The button is only available for an automatic session voice. Saved voices and guest sessions use their own controls.
-
-After another clear request from the same speaker, Cloudy can use both voice samples to check a change in tone. It keeps only the comparison values in memory for that microphone session. Both ends of the next request and the whole request must match both samples for this to work. Changing devices clears the temporary values. A saved voice remains available.
-
-Voice matching and intent are separate. A local language check can ignore questions or remarks addressed to a colleague. It works best in English. If two people could say the same command, turn on **Require “Cloudy” before requests** and say “Cloudy, open the new tab.” This also helps when you’re giving another person instructions. You can still say “Stop listening” to turn the mic off. The filter can miss short phrases and cannot reliably separate voices speaking over one another. It is unsuitable for authentication.
-
-**No mic signal** means Cloudy is receiving little or no audio. Check mute, then click the cloud and choose **Retry mic**. This reopens the same device without changing the Mac’s default. Pick a different input there if needed. **Assistant → Voice check → Check input level** checks the chosen input locally for five seconds. **Assistant → Show microphone log in Finder** reveals the local event log. The log contains timings, numeric levels, device class and ID, echo status, caption length, task transitions, pause reasons, command kinds, speaker check time and reasons a turn was ignored. It omits audio, the words you say, typed text, pointer coordinates, window titles, voice references and screenshots.
+**No mic signal** means Cloudy is receiving little or no audio. Check mute, then click the cloud and choose **Retry mic**. This reopens the same device without changing the Mac’s default. Pick a different input there if needed. **Assistant → Voice check → Check input level** checks the chosen input locally for five seconds. **Assistant → Show microphone log in Finder** reveals the local event log. The log contains timings, numeric levels, device class and ID, echo status, caption length, task transitions, pause reasons, command kinds, and reasons a turn was ignored. It omits audio, the words you say, typed text, pointer coordinates, window titles, voice references and screenshots.
 
 **Assistant → Dictate into draft** records one clip even if you normally use local recognition. The command is hidden with **Local only** or **ChatGPT plan** selected. Both **Edit** and **Ask** send the recording to OpenAI for billed transcription using your OpenAI API key. **Edit** puts the transcript in the bar for review. **Ask**, when available, submits it as a task. Choose **Discard** to cancel without uploading.
 
@@ -162,7 +150,7 @@ Open **Settings → Agents → Models → Fully local**. Expand **Advanced model
 
 ### If the local model will not start
 
-In **Settings → Agents → Models** choose the built-in Qwen model. Let active work finish and stop listening. If Cloudy offers a repair, use it to verify the installation and restore missing files. It downloads only the model components that need replacing. If the files are intact, check whether another local server is already using the same port. If the message mentions task storage, unlock the login Keychain or turn off **Save task history** for the next request. Voice matching and provider credentials still use the Keychain independently.
+In **Settings → Agents → Models** choose the built-in Qwen model. Let active work finish and stop listening. If Cloudy offers a repair, use it to verify the installation and restore missing files. It downloads only the model components that need replacing. If the files are intact, check whether another local server is already using the same port. If the message mentions task storage, unlock the login Keychain or turn off **Save task history** for the next request. Provider credentials still use the Keychain independently.
 
 ### Other providers
 
@@ -248,7 +236,7 @@ Use **Screen access** in the composer to check permissions. If a picture cannot 
 
 ## Storage and limits
 
-**Save task history** under **Settings → General → Advanced model settings** is on by default. Turn it off before a new foreground request to keep that task’s journal in memory. Notes then last only for the run, and Cloudy leaves any earlier saved history untouched. The switch does not change your planner, speech provider or saved speaker settings.
+**Save task history** under **Settings → General → Advanced model settings** is on by default. Turn it off before a new foreground request to keep that task’s journal in memory. Notes then last only for the run, and Cloudy leaves any earlier saved history untouched. The switch does not change your planner or speech provider.
 
 When history is on, Cloudy stores encrypted task checkpoints, notes and action receipts under the local profile in Application Support. Its independent encryption key and the API credential are separate Keychain entries. The journal does not retain screenshot files or audio. A paused task cannot replay inputs on relaunch. A full task-management interface, migrations and all history filters remain open.
 
@@ -256,10 +244,9 @@ When history is on, Cloudy stores encrypted task checkpoints, notes and action r
 
 Use an Apple silicon Mac with macOS 26 or later, Apple Command Line Tools, Swift 6.2 or later and Python 3.9 or later. Extract the source ZIP and open Terminal in the folder containing `Package.swift` and `tools`.
 
-Fetch the speaker-matching model and its notices, then verify the project. The first command downloads missing or mismatched files from Hugging Face. The signed build checks these files even if you plan to type.
+Verify the project before building.
 
 ```sh
-python3 -IB tools/fetch_speaker_model.py --fetch
 python3 -IB tools/verify_project.py
 ```
 

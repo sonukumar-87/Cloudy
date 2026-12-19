@@ -477,10 +477,13 @@ extension LiveMenu {
         private(set) var complete=true
         private(set) var timedOut=false
         private(set) var bindings=[Binding]()
-        init(pid:pid_t,deadline:ContinuousClock.Instant) {self.pid=pid;self.deadline=deadline}
+        let timeout:Float
+        init(pid:pid_t,deadline:ContinuousClock.Instant,timeout:Float=0.025) {
+            self.pid=pid;self.deadline=deadline;self.timeout=timeout
+        }
         var active:Bool {!Task.isCancelled && ContinuousClock.now<deadline}
         func values(_ node:AXUIElement,_ names:[String])->[Any]? {
-            guard active,AXUIElementSetMessagingTimeout(node,0.025) == .success else {complete=false;return nil}
+            guard active,AXUIElementSetMessagingTimeout(node,timeout) == .success else {complete=false;return nil}
             var result:CFArray?
             let status=AXUIElementCopyMultipleAttributeValues(node,names as CFArray,[],&result)
             if status == .cannotComplete {timedOut=true}
@@ -524,25 +527,34 @@ extension LiveMenu {
         }
         // The explicit menu path is the command. Do not infer a keyboard
         // equivalent from a partial catalog or traverse page/history entries.
-        func tabCommand(_ action:NativeShortcut) -> Item? {
+        func tabCommand(_ action:NativeShortcut) -> TabLookup? {
             let names=LiveMenu.tabBranches(for:action)
-            guard !names.isEmpty else {return nil}
+            guard !names.isEmpty else {return .uncertain}
             let top=roots()
             guard (2...24).contains(top.count) else {return nil}
             var options=[Item]()
+            func incomplete()->TabLookup? {
+                LiveMenu.tabLookup(action,items:options,pid:pid) == .absent ? nil : .uncertain
+            }
             for (i,element) in top.enumerated() where i>=2 {
-                guard let (title,menu)=root(element),names.contains(title.lowercased()) else {continue}
-                let entries=children(menu)
-                guard entries.count<=120 else {return nil}
+                // An unrelated menu (e.g. Game) need not expose children.
+                // Only query the contents of a matching command branch.
+                guard let data=values(element,[kAXTitleAttribute,kAXEnabledAttribute]) else {return incomplete()}
+                if data[1] as? Bool == false || data[0] is NSNull {continue}
+                guard let label=data[0] as? String else {return incomplete()}
+                guard names.contains(label.lowercased()) else {continue}
+                guard let (title,menu)=root(element),title==label,
+                      let entries=values(menu,[kAXChildrenAttribute])?.first as? [AXUIElement],
+                      entries.count<=120 else {return incomplete()}
                 for (j,node) in entries.enumerated() {
-                    guard active else {return nil}
+                    guard active else {return incomplete()}
                     guard let option=row(node,indices:[i,j],path:[title],branches:[]),
                           option.children.isEmpty,option.item.offered else {continue}
                     options.append(option.item)
                 }
             }
-            guard complete,active else {return nil}
-            return LiveMenu.directTab(action,items:options,pid:pid)
+            guard complete,active else {return incomplete()}
+            return LiveMenu.tabLookup(action,items:options,pid:pid)
         }
         func read(goal:String)->[Item] {
             var branches=[(AXUIElement,[Int],[String])]()
@@ -616,20 +628,80 @@ extension LiveMenu {
 
     static func tabBranches(for action:NativeShortcut)->Set<String> {
         switch action {
-        case .newTab:["file"]
+        // Keep the narrow lookup available for the localized New Tab
+        // titles already recognized by the full menu catalog.
+        case .newTab:["file","fichier","datei","archivo"]
         case .nextTab,.previousTab:["tab","window"]
         default:[]
         }
     }
-    static func directTab(_ action:NativeShortcut,items:[Item],pid:pid_t)->Item? {
+    enum TabLookup:Equatable,Sendable {
+        case found(Item), absent, uncertain
+    }
+    static func tabLookup(_ action:NativeShortcut,items:[Item],pid:pid_t)->TabLookup {
         let roots=tabBranches(for:action)
         let direct=items.filter{$0.path.count==2 && roots.contains($0.path[0].lowercased())}
-        guard let i=index(of:action,in:direct,pid:pid),!direct[i].checked else {return nil}
-        return direct[i]
+        let matches=indices(of:action,in:direct,pid:pid)
+        guard let i=matches.first else {return .absent}
+        guard matches.count==1,!direct[i].checked else {return .uncertain}
+        return .found(direct[i])
+    }
+    static func directTab(_ action:NativeShortcut,items:[Item],pid:pid_t)->Item? {
+        guard case .found(let item)=tabLookup(action,items:items,pid:pid) else {return nil}
+        return item
+    }
+    static func isNewTabCommand(_ item:Item,pid:pid_t)->Bool {
+        // A dialog, a partial label or a key equivalent alone is insufficient
+        // evidence that an unlisted foreground app implements New Tab.
+        let title=item.label.lowercased()
+        guard title=="new tab" || menuTitle[title] == .newTab else {return false}
+        return directTab(.newTab,items:[item],pid:pid)==item
+    }
+    // nil is a transport miss. An observed ambiguity is conclusive and
+    // must never become permission to change applications on a second scan.
+    static func resolveTabLookup(_ read:(Bool)->TabLookup?) -> TabLookup {
+        if let result=read(false) {return result}
+        guard !Task.isCancelled else {return .uncertain}
+        return read(true) ?? .uncertain
+    }
+    private static func probeTab(_ action:NativeShortcut,pid:pid_t)->TabLookup {
+        guard pid>0,AXIsProcessTrusted(),!Task.isCancelled else {return .uncertain}
+        return resolveTabLookup { retry in
+            let until=ContinuousClock.now.advanced(by:.milliseconds(retry ? 340:180))
+            return Reader(pid:pid,deadline:until,timeout:retry ? 0.09:0.035).tabCommand(action)
+        }
     }
     @concurrent static func tabCommand(_ action:NativeShortcut,pid:pid_t) async ->Item? {
-        guard pid>0,AXIsProcessTrusted(),!Task.isCancelled else {return nil}
-        return Reader(pid:pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(120))).tabCommand(action)
+        guard case .found(let item)=probeTab(action,pid:pid) else {return nil}
+        return item
+    }
+    /// Focus can move between children when a composer resigns. Always read
+    /// the protected-focus flags again, even for a window-level command.
+    @concurrent static func tabLease(pid:pid_t) async throws -> FocusLease {
+        try Task.checkCancellation()
+        do {return try WindowReader.lease(pid:pid)}
+        catch WindowReader.Failure.stale {
+            try await Task.sleep(for:.milliseconds(30))
+            return try WindowReader.lease(pid:pid)
+        }
+    }
+
+    /// Only confirmed absence can justify leaving the current application.
+    @concurrent static func foregroundNewTab(pid:pid_t) async throws -> TabLookup {
+        ShortcutTrace.mark(.lease)
+        let lease=try await tabLease(pid:pid)
+        ShortcutTrace.mark(.menu)
+        let result=probeTab(.newTab,pid:pid)
+        ShortcutTrace.mark(.lease)
+        let current=try await tabLease(pid:pid)
+        try Task.checkCancellation()
+        // A windowless game can change its focused child as the composer
+        // resigns. Both reads already checked protected input. Only a
+        // confirmed absence permits leaving a windowless recipient.
+        guard current==lease || (current.sameWindow(as:lease) && (lease.window != 0 || result == .absent))
+            else {throw AgentFailure.stale}
+        if result == .absent {ShortcutTrace.mark(.noMenu)}
+        return result
     }
 
     @concurrent static func scan(pid:pid_t,budget:Duration = .milliseconds(85),goal:String="") async -> Catalog {
@@ -640,6 +712,34 @@ extension LiveMenu {
     }
     static func read(pid:pid_t,budget:Duration = .milliseconds(85),goal:String="") async -> [Item] {
         await scan(pid:pid,budget:budget,goal:goal).items
+    }
+
+    /// Process-scoped Automatic New Tab has no WindowServer identifier.
+    /// Bind the exact File menu leaf again under the pinned AX main window.
+    @MainActor static func pressBackgroundNewTab(_ item:Item,pid:pid_t,
+                                                expected:WindowWorkspaceAX.Handle,
+                                                validate:() throws -> Void) throws {
+        guard item.pid==pid,item.backgroundEligible,isNewTabCommand(item,pid:pid) else {
+            throw WindowWorkspace.Failure.unsupported
+        }
+        try submitBehind(expected:expected,recipient:{
+            try validate()
+            return try WindowWorkspaceAX.menuRecipient(pid:pid)
+        },resolve:{
+            let reader=Reader(pid:pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(120)))
+            let target=try reader.resolve(item)
+            var owner:pid_t=0
+            guard AXUIElementGetPid(target,&owner) == .success,owner==pid,
+                  AXUIElementSetMessagingTimeout(target,0.18) == .success else {
+                throw WindowWorkspace.Failure.stale
+            }
+            return target
+        }) { target in
+            ShortcutTrace.mark(.delivery)
+            guard AXUIElementPerformAction(target,kAXPressAction as CFString) == .success else {
+                throw WindowWorkspace.Failure.uncertain
+            }
+        }
     }
 
     @MainActor static func pressBehind(_ item:Item,for window:WindowWorkspace.Choice,
@@ -732,6 +832,26 @@ extension LiveMenu {
 
     /// Re-read the observed path, enabled state, mark, identity and binding.
     /// If a chord may have been sent, never also press the menu as a retry.
+    /// Consume an exact, previously validated menu binding. No page element
+    /// or synthetic shortcut can enter this path. Re-read the AX path and
+    /// keep the last lease check synchronous with the single press.
+    @MainActor static func openTab(_ item:Item,lease:FocusLease,validate:() throws ->Void) throws ->Bool {
+        guard isNewTabCommand(item,pid:lease.pid) else {throw AgentFailure.invalid}
+        try Task.checkCancellation()
+        try validate()
+        let target=try Reader(pid:lease.pid,deadline:ContinuousClock.now.advanced(by:.milliseconds(110))).resolve(item)
+        var owner:pid_t=0
+        guard AXUIElementGetPid(target,&owner) == .success,owner==lease.pid,
+              AXUIElementSetMessagingTimeout(target,0.18) == .success else {throw AgentFailure.stale}
+        try validate()
+        try Task.checkCancellation()
+        ShortcutTrace.mark(.delivery)
+        let status=AXUIElementPerformAction(target,kAXPressAction as CFString)
+        guard status == .success || status == .cannotComplete else {throw AgentFailure.stale}
+        MicTrace.shared.event("menu_press")
+        return status == .success
+    }
+
     @MainActor static func perform(_ item:Item,in catalog:[Item],lease:FocusLease,
                    input:DesktopInput,directMenu:Bool=false,selection:WindowText.Editor?=nil,
                    validate:()throws->Void) async throws -> String {

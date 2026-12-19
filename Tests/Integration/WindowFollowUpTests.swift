@@ -63,7 +63,7 @@ import AssistantShortcutKit
             bindVoice()
         }
         func bindVoice() {
-            session.bindLiveVoice(voice,store:store,reference:nil,checkAccess:{ [weak self] _ in self?.missingPermission })
+            session.bindLiveVoice(voice,store:store,checkAccess:{ [weak self] _ in self?.missingPermission })
             voice.onWords={ [weak self] n,text in
                 guard let self else {return}
                 accepted+=1
@@ -308,29 +308,26 @@ import AssistantShortcutKit
     }
 
     @Test(.timeLimit(.minutes(1)),arguments:["automatic","pinned","completed","retry"])
-    func backgroundBannerPreservesUnverifiedShortTurnFeedback(_ outcome:String) async throws {
+    func backgroundBannerPreservesEmptyFinalFeedback(_ outcome:String) async throws {
         let f=Fixture()
         defer {f.close()}
         if outcome=="pinned" {f.hub.pinned=f.preview}
-        let owner=try #require(VoiceVector([1]+[Float](repeating:0,count:255)))
-        let features=VoiceFeatures(whole:owner,leading:owner,trailing:owner,seconds:2)
-        f.voice.receiveCaption(f.original,final:true,features:features)
+        f.voice.receiveCaption(f.original,final:true)
         await f.session.waitForTask()
         let job=try #require(f.hub.active(for:f.preview))
         let banner=outcome=="pinned" ? "Working in background":"Background · Preview"
-        try #require(f.session.voiceFocusTitle=="Session voice" && f.session.controlHint==banner)
-        // A short final may have text but no usable speaker excerpt.
-        f.voice.receiveCaption("Pause",final:true)
+        try #require(f.session.controlHint==banner)
+        f.voice.onEmptyResult()
         #expect(f.accepted==1 && !job.paused && f.session.controlHint==banner)
         if outcome=="completed" {
             await f.finish(job)
             #expect(f.session.controlHint=="Done")
         } else if outcome=="retry" {
-            f.voice.receiveCaption("Pause",final:true,features:features)
+            f.voice.receiveCaption("Pause",final:true)
             #expect(job.paused && f.accepted==2)
         }
         f.session.expireControlHint()
-        #expect(f.session.controlHint==(outcome=="retry" ? nil:"Couldn’t hear clearly"))
+        #expect(f.session.controlHint==(outcome=="retry" ? nil:"Didn’t catch that"))
         f.session.expireControlHint()
         #expect(f.session.controlHint==nil && f.session.queuedSpeech.isEmpty)
     }
@@ -981,7 +978,7 @@ import AssistantShortcutKit
         do {
             let input=VoiceSession()
             retired=input
-            s.bindLiveVoice(input,store:f.store,reference:nil)
+            s.bindLiveVoice(input,store:f.store)
             s.acceptLocalFinal(reconnect ? "Cloudy open a":"Cloudy",turn:1,store:f.store)
             try #require(!s.liveText.isEmpty)
             s.switchInput("fixture",reconnect:reconnect)

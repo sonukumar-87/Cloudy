@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum LocalSpeechEngine:String {
     case automatic, parakeet, apple
@@ -31,72 +32,164 @@ enum LocalSpeechEngine:String {
 /// Exclusive to one decoder at a time. Mono PCM crosses stdin. Words and
 /// audio stay out of arguments, environment, diagnostics and temp files.
 final class SpeechPipe:@unchecked Sendable {
-    enum Failure:Error {case closed,protocolError}
+    enum Failure:Error {case closed,protocolError,timeout}
+    private enum State {case cold,ready,closed}
     private let queue=DispatchQueue(label:"Cloudy.local-recognition",qos:.userInitiated)
-    private let launcher:URL
-    private let process=Process()
-    private let input=Pipe(),output=Pipe()
+    private let process:Process?
+    private let writer:FileHandle,reader:FileHandle
+    private let timeout:Duration
     private let lock=NSLock()
-    private var ended=false
-    private var launched=false // accessed only on the serial exchange queue
-    var available:Bool {lock.withLock {!ended && process.isRunning}}
-    init(directory:URL=LocalSpeechEngine.directory) {launcher=directory.appendingPathComponent("start")}
-    func stop() {
-        lock.withLock {
-            ended=true
-            if process.isRunning {process.terminate()}
-        }
+    private var state=State.cold
+    private var released=false // Only the exchange queue or deinit touches the handles.
+    var available:Bool {lock.withLock {state == .ready} && process?.isRunning != false}
+
+    init(directory:URL=LocalSpeechEngine.directory) {
+        let worker=Process(),input=Pipe(),output=Pipe()
+        worker.executableURL=directory.appendingPathComponent("start")
+        worker.environment=["PATH":"/usr/bin:/bin"]
+        worker.currentDirectoryURL=directory
+        worker.standardInput=input
+        worker.standardOutput=output
+        worker.standardError=FileHandle.nullDevice
+        process=worker
+        writer=input.fileHandleForWriting
+        reader=output.fileHandleForReading
+        timeout = .seconds(10)
     }
-    private func read(_ size:Int)throws->Data {
-        var result=Data()
-        while result.count<size {
-            guard let more=try output.fileHandleForReading.read(upToCount:size-result.count),!more.isEmpty else {throw Failure.closed}
-            result.append(more)
+    #if SWIFT_PACKAGE
+    // A test peer owns the opposite ends. Exercise the real handshake and
+    // exchange queue without launching a recognizer or storing a fixture.
+    init(writer:FileHandle,reader:FileHandle,timeout:Duration) {
+        process=nil
+        self.writer=writer
+        self.reader=reader
+        self.timeout=timeout
+    }
+    #endif
+
+    func stop() {
+        let first=lock.withLock {
+            guard state != .closed else {return false}
+            state = .closed
+            return true
+        }
+        // Never close a descriptor under a poll/read/write on another thread.
+        if first {queue.async { [self] in releaseHandles() }}
+    }
+    private func releaseHandles() {
+        guard !released else {return}
+        released=true
+        try? writer.close()
+        try? reader.close()
+        // Process normally closes the other ends at launch. Cover a failed
+        // or cancelled launch too. Never wait for child exit to finish I/O.
+        try? (process?.standardInput as? Pipe)?.fileHandleForReading.close()
+        try? (process?.standardOutput as? Pipe)?.fileHandleForWriting.close()
+        if let process,process.isRunning {process.terminate()}
+    }
+    private func configure(_ fd:Int32) throws {
+        let flags=fcntl(fd,F_GETFL,0)
+        guard flags != -1,fcntl(fd,F_SETFL,flags | O_NONBLOCK) != -1 else {throw Failure.closed}
+    }
+    private func check(_ deadline:ContinuousClock.Instant) throws {
+        guard lock.withLock({state != .closed}) else {throw Failure.closed}
+        guard ContinuousClock.now<deadline else {throw Failure.timeout}
+    }
+    // One absolute budget covers every fragment, including backpressure on
+    // stdin. Poll only after EAGAIN and recheck cancellation at least every
+    // 20 ms even when a peer keeps its end open without making progress.
+    private func transfer(_ fd:Int32,event:Int16,count:Int,until deadline:ContinuousClock.Instant,
+                          _ attempt:(Int)->Int) throws {
+        var offset=0
+        var descriptor=pollfd(fd:fd,events:event,revents:0)
+        while offset<count {
+            try check(deadline)
+            let n=attempt(offset)
+            if n>0 {offset+=n;continue}
+            guard n<0 else {throw Failure.closed}
+            if errno==EINTR {continue}
+            guard errno==EAGAIN || errno==EWOULDBLOCK else {throw Failure.closed}
+            let ready=Darwin.poll(&descriptor,1,20)
+            if ready==0 || (ready<0 && errno==EINTR) {continue}
+            guard ready>0,descriptor.revents & event != 0 else {throw Failure.closed}
+        }
+        try check(deadline)
+    }
+    private func read(_ size:Int,until deadline:ContinuousClock.Instant)throws->Data {
+        if size==0 {return Data()}
+        var result=Data(count:size)
+        let fd=reader.fileDescriptor
+        try result.withUnsafeMutableBytes { (bytes:UnsafeMutableRawBufferPointer) in
+            try transfer(fd,event:Int16(POLLIN),count:size,until:deadline) { offset in
+                Darwin.read(fd,bytes.baseAddress!.advanced(by:offset),size-offset)
+            }
         }
         return result
     }
     private func exchange(_ pcm:Data?)throws->String {
-        guard !lock.withLock({ended}) else {throw Failure.closed}
-        if !process.isRunning {
-            guard pcm == nil, !launched, !LocalSpeechEngine.setupPending(in: launcher.deletingLastPathComponent()) else {
-                throw Failure.closed
+        let deadline=ContinuousClock.now.advanced(by:timeout)
+        switch lock.withLock({state}) {
+        case .closed:throw Failure.closed
+        case .cold:
+            guard pcm == nil else {throw Failure.closed}
+            // Leave the worker's ends blocking. Suppress SIGPIPE only on
+            // our private writer if the peer exits during a large frame.
+            guard fcntl(writer.fileDescriptor,F_SETNOSIGPIPE,1) != -1 else {throw Failure.closed}
+            try configure(writer.fileDescriptor)
+            try configure(reader.fileDescriptor)
+            if let process {
+                guard let directory=process.currentDirectoryURL,
+                      !LocalSpeechEngine.setupPending(in:directory) else {throw Failure.closed}
+                try check(deadline)
+                try process.run()
             }
-            process.executableURL=launcher
-            process.environment=["PATH":"/usr/bin:/bin"]
-            process.currentDirectoryURL=launcher.deletingLastPathComponent()
-            process.standardInput=input
-            process.standardOutput=output
-            process.standardError=FileHandle.nullDevice
-            try process.run()
-            launched=true
-            if lock.withLock({ended}) {stop();throw Failure.closed}
-            guard try read(4)==Data("PAR3".utf8) else {throw Failure.protocolError}
+            guard try read(4,until:deadline)==Data("PAR3".utf8) else {throw Failure.protocolError}
+            try lock.withLock {
+                guard state != .closed else {throw Failure.closed}
+                state = .ready
+            }
             return ""
+        case .ready:
+            guard process?.isRunning != false else {throw Failure.closed}
         }
         guard let pcm else {return ""}
         guard !pcm.isEmpty,pcm.count<=512000,pcm.count%2==0 else {throw Failure.protocolError}
         var size=UInt32(pcm.count).littleEndian
         var frame=withUnsafeBytes(of:&size){Data($0)}
         frame.append(pcm)
-        try input.fileHandleForWriting.write(contentsOf:frame)
-        let length=try read(4).withUnsafeBytes{Int(UInt32(littleEndian:$0.loadUnaligned(as:UInt32.self)))}
-        guard length<=16384,let result=String(data:try read(length),encoding:.utf8) else {throw Failure.protocolError}
+        let fd=writer.fileDescriptor
+        try frame.withUnsafeBytes { bytes in
+            try transfer(fd,event:Int16(POLLOUT),count:bytes.count,until:deadline) { offset in
+                Darwin.write(fd,bytes.baseAddress!.advanced(by:offset),bytes.count-offset)
+            }
+        }
+        let length=try read(4,until:deadline).withUnsafeBytes{Int(UInt32(littleEndian:$0.loadUnaligned(as:UInt32.self)))}
+        guard length<=16384,let result=String(data:try read(length,until:deadline),encoding:.utf8) else {throw Failure.protocolError}
         return result.trimmingCharacters(in:.whitespacesAndNewlines)
     }
     func request(_ pcm:Data?=nil) async throws -> String {
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                queue.async { [self] in
-                    let watchdog=DispatchWorkItem { [weak self] in self?.stop() }
-                    DispatchQueue.global().asyncAfter(deadline:.now()+10,execute:watchdog)
-                    defer {watchdog.cancel()}
-                    do {continuation.resume(returning:try exchange(pcm))}
-                    catch {stop();continuation.resume(throwing:error)}
+        let reply:String
+        do {
+            reply=try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    queue.async { [self] in
+                        do {continuation.resume(returning:try exchange(pcm))}
+                        catch {
+                            lock.withLock {state = .closed}
+                            releaseHandles()
+                            continuation.resume(throwing:error)
+                        }
+                    }
                 }
-            }
-        } onCancel: {self.stop()}
+            } onCancel: {self.stop()}
+        } catch {
+            try Task.checkCancellation()
+            throw error
+        }
+        try Task.checkCancellation()
+        return reply
     }
-    deinit {stop()}
+    deinit {releaseHandles()}
 }
 
 /// Reuse only a drained Parakeet process across nearby push-to-talk requests.
@@ -205,8 +298,23 @@ final class SpeechPipe:@unchecked Sendable {
             self.range=range;self.signalEnd=signalEnd
         }
     }
+    // Jobs for one utterance share its assembly, even after its final has
+    // been queued and a newer utterance has begun. Only an open turn can
+    // be withdrawn as noise. Its ID is not a cutoff for earlier finals.
+    private final class Turn {
+        let id:Int,onset:Int
+        var start:Int,lastPreview:Int
+        var preview:Preview?
+        var prefix=""
+        var missingPart=false
+        var withdrawn=false
+        init(id:Int,onset:Int,sample:Int) {
+            self.id=id;self.onset=onset
+            start=onset;lastPreview=sample
+        }
+    }
     private struct Job {
-        let id:Int
+        let turn:Turn
         let range:Range<Int>
         let pcm:Data
         let excerpt:VoiceExcerpt?
@@ -227,13 +335,11 @@ final class SpeechPipe:@unchecked Sendable {
     private var failureTask:Task<Void,Never>?
     private var requests:[Job]=[]
     private var running=false,loaded=false
-    private var start:Int?,onset=0,through=0,lastPreview=0,id=0
+    private var current:Turn?
+    private var through=0,id=0
     private var latestSignalEnd=0
     private(set) var retryRevision=0
     private var retiredID=0
-    private var preview:Preview?
-    private var prefix=""
-    private var missingPart=false
     private let rate=VoiceExcerpt.rate
 
     init(decode:@escaping Decode,shutdown:@escaping ()->Void={},park:(()->Void)?=nil) {
@@ -251,21 +357,19 @@ final class SpeechPipe:@unchecked Sendable {
         process()
     }
     func begin(_ sample:Int) {
-        guard running,start==nil else {return}
+        guard running,current==nil else {return}
         id+=1
         // A soft first syllable can precede the sustained VAD onset by more
         // than 200 ms. Recover it from the existing ring without delaying
         // the final or crossing a previous committed phrase.
-        onset=max(through,sample-rate*2/5)
-        start=onset
-        lastPreview=sample
+        current=Turn(id:id,onset:max(through,sample-rate*2/5),sample:sample)
     }
     func discard(through end:Int) {
-        guard start != nil else {return}
-        start=nil
-        through=end
-        preview=nil
-        requests.removeAll{$0.id==id && $0.kind.provisional}
+        guard let turn=current else {return}
+        turn.withdrawn=true
+        current=nil
+        through=max(through,end)
+        requests.removeAll{$0.turn === turn}
     }
     // Manual Stop also owns sealed jobs and any split already being decoded.
     // Let the worker finish its current exchange so the pipe stays in sync.
@@ -273,10 +377,7 @@ final class SpeechPipe:@unchecked Sendable {
         retiredID=id
         through=max(through,sample)
         requests.removeAll()
-        start=nil
-        preview=nil
-        prefix=""
-        missingPart=false
+        current=nil
     }
     // Include 210 ms past the last voiced frame for soft consonants. The
     // adaptive gate can miss a quieter word, so also inspect every 10 ms
@@ -292,7 +393,7 @@ final class SpeechPipe:@unchecked Sendable {
         return true
     }
     private func matchingPreview(_ range:Range<Int>,signalEnd:Int,audio:CaptionAudio)->Preview? {
-        guard let preview,preview.range.lowerBound==range.lowerBound,
+        guard let preview=current?.preview,preview.range.lowerBound==range.lowerBound,
               preview.signalEnd==signalEnd else {return nil}
         if preview.range==range {return preview}
         // Only verified quiet may follow the padded preview.
@@ -301,10 +402,11 @@ final class SpeechPipe:@unchecked Sendable {
         return preview
     }
     func advance(_ audio:inout CaptionAudio,signalEnd:Int,final:Bool=false) {
-        guard running,let from=start,audio.end>from else {return}
+        guard running,let turn=current,audio.end>turn.start else {return}
+        let from=turn.start
         let end=audio.end
         latestSignalEnd=max(latestSignalEnd,signalEnd)
-        if !final,preview?.signalEnd != signalEnd {preview=nil}
+        if !final,turn.preview?.signalEnd != signalEnd {turn.preview=nil}
         let kind:Kind
         let cut:Int
         if final {
@@ -321,14 +423,14 @@ final class SpeechPipe:@unchecked Sendable {
             // final chunk can lose the last words or contain silence alone.
             kind = .part
             cut=audio.quietest(in:from+rate*7..<from+rate*9)
-        } else if end-lastPreview >= min(rate*2/3, max(rate*2/5,(end-from)/5)),
-                  signalEnd>lastPreview,end-signalEnd<rate/4,requests.isEmpty,preview==nil {
+        } else if end-turn.lastPreview >= min(rate*2/3, max(rate*2/5,(end-from)/5)),
+                  signalEnd>turn.lastPreview,end-signalEnd<rate/4,requests.isEmpty,turn.preview==nil {
             kind = .preview;cut=end
         } else {
             // Use idle time inside the existing pause. A speculative decode
             // must not change the displayed caption or the gate's deadline.
             guard work==nil,signalEnd>from,end-signalEnd>=padding,end-signalEnd<LiveSpeechGate.pauseSamples,
-                  (preview?.range.upperBound ?? from)<signalEnd+padding,
+                  (turn.preview?.range.upperBound ?? from)<signalEnd+padding,
                   quietTail(audio,signalEnd:signalEnd) else {return}
             kind = .early;cut=end
         }
@@ -337,28 +439,28 @@ final class SpeechPipe:@unchecked Sendable {
         let result:Preview?
         if kind.provisional {
             result=Preview(range,signalEnd:signalEnd)
-            preview=result
+            turn.preview=result
         } else {
             result=final ? matchingPreview(range,signalEnd:signalEnd,audio:audio):nil
-            preview=nil
+            turn.preview=nil
         }
-        let evidence=kind == .early ? nil:audio.excerpt(samples:onset..<cut,final:final)
-        if kind != .early {lastPreview=cut}
+        let evidence=kind == .early ? nil:audio.excerpt(samples:turn.onset..<cut,final:final)
+        if kind != .early {turn.lastPreview=cut}
         requests.removeAll{$0.kind.provisional}
         guard requests.count<12 else {fail();return}
-        requests.append(Job(id:id,range:range,pcm:data,excerpt:evidence,kind:kind,preview:result))
-        if final {start=nil;through=cut}
-        else if kind == .part {start=cut}
+        requests.append(Job(turn:turn,range:range,pcm:data,excerpt:evidence,kind:kind,preview:result))
+        if final {current=nil;through=cut}
+        else if kind == .part {turn.start=cut}
         process()
     }
     /// Give a blank committed cut one different acoustic framing. Parakeet
     /// can return words for the preview yet miss either side of a split.
     /// Never substitute that preview, drop a piece or retry provisional text.
     private func retryPCM(_ item:Job) -> Data? {
-        guard !item.kind.provisional,!missingPart,
+        guard !item.kind.provisional,!item.turn.missingPart,
               item.range.count<=rate*16-rate/10-rate/4 else {return nil}
         let pcm=item.pcm
-        if item.kind == .final && prefix.isEmpty && item.range.count<=rate*5/2 {
+        if item.kind == .final && item.turn.prefix.isEmpty && item.range.count<=rate*5/2 {
             guard let clip=item.excerpt,clip.voicedSeconds>=0.24 else {return nil}
         } else {
             // A long utterance's speaker excerpt can include earlier words.
@@ -406,11 +508,12 @@ final class SpeechPipe:@unchecked Sendable {
                 }
                 while running,!Task.isCancelled,!requests.isEmpty {
                     let item=requests.removeFirst()
+                    let turn=item.turn
                     // A packet batch can outrun this serial worker. Skip unusable
                     // previews before they can block a final. A silent guess
                     // is only useful while its cache entry still belongs to us.
                     if item.kind == .preview && isStale(item) {continue}
-                    if item.kind == .early && item.preview !== preview {continue}
+                    if item.kind == .early && item.preview !== turn.preview {continue}
                     let began=DispatchTime.now().uptimeNanoseconds
                     // The serial queue also covers an in-flight preview.
                     // Empty guesses fall back to the full committed PCM.
@@ -418,15 +521,15 @@ final class SpeechPipe:@unchecked Sendable {
                     if let cached=item.preview?.words {words=cached}
                     else {words=try await decode(item.pcm)}
                     guard running,!Task.isCancelled else {return}
-                    guard item.id>retiredID else {continue}
+                    guard !turn.withdrawn,turn.id>retiredID else {continue}
                     if !words.contains(where:{$0.isLetter || $0.isNumber}),let pcm=retryPCM(item) {
                         retryRevision &+= 1
-                        MicTrace.shared.event("parakeet_empty_retry",item.id)
+                        MicTrace.shared.event("parakeet_empty_retry",turn.id)
                         words=try await decode(pcm)
                         guard running,!Task.isCancelled else {return}
-                        guard item.id>retiredID else {continue}
+                        guard !turn.withdrawn,turn.id>retiredID else {continue}
                         if words.contains(where:{$0.isLetter || $0.isNumber}) {
-                            MicTrace.shared.event("parakeet_empty_recovered",item.id)
+                            MicTrace.shared.event("parakeet_empty_recovered",turn.id)
                         }
                     }
                     let elapsed=Int((DispatchTime.now().uptimeNanoseconds-began)/1_000_000)
@@ -434,7 +537,7 @@ final class SpeechPipe:@unchecked Sendable {
                         if words.contains(where:{$0.isLetter || $0.isNumber}) {item.preview?.words=words}
                         if item.kind == .early {continue}
                     }
-                    if item.kind == .preview && (item.id != id || start != item.range.lowerBound) {continue}
+                    if item.kind == .preview && (turn !== current || turn.start != item.range.lowerBound) {continue}
                     let final=item.kind == .final
                     // Losing a middle or last chunk must not turn the
                     // surviving words into a different instruction.
@@ -442,28 +545,26 @@ final class SpeechPipe:@unchecked Sendable {
                     // A missed split must block execution, but a long
                     // stretch of fan noise can cross a split without
                     // producing any words. Keep learning its level.
-                    if item.kind == .preview,!recognized,!prefix.contains(where:{$0.isLetter || $0.isNumber}),
+                    if item.kind == .preview,!recognized,!turn.prefix.contains(where:{$0.isLetter || $0.isNumber}),
                        !isStale(item) {
                         emptyPreview(item.range.upperBound)
                     }
-                    if item.kind == .part && !recognized {missingPart=true}
-                    let line=[prefix,words].filter{!$0.isEmpty}.joined(separator:" ")
-                    if item.kind == .part {prefix=line}
+                    if item.kind == .part && !recognized {turn.missingPart=true}
+                    let line=[turn.prefix,words].filter{!$0.isEmpty}.joined(separator:" ")
+                    if item.kind == .part {turn.prefix=line}
                     if final {
                         MicTrace.shared.event("parakeet_final_ms",elapsed)
-                        prefix=""
-                        if missingPart || !recognized {
-                            missingPart=false
+                        if turn.missingPart || !recognized {
                             empty(item.range.upperBound)
                             continue
                         }
                     }
-                    guard !missingPart,recognized else {continue}
+                    guard !turn.missingPart,recognized else {continue}
                     // Match LiveSpeechGate's one-second limit after the async
                     // decode. A stale prefix still belongs in the final, but
                     // must not update the display or hold a running task.
                     if !final,isStale(item) {continue}
-                    if final || (item.id==id && start != nil) {
+                    if final || turn === current {
                         output(line,final,item.excerpt,item.range.upperBound)
                     }
                 }
@@ -499,7 +600,7 @@ final class SpeechPipe:@unchecked Sendable {
         retired=true
         work?.cancel()
         requests.removeAll()
-        start=nil;prefix="";preview=nil;missingPart=false
+        current=nil
         ready={};failure={};empty={_ in};emptyPreview={_ in};output={_,_,_,_ in}
         if reuse,let park {park()} else {shutdown()}
     }

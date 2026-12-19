@@ -16,7 +16,7 @@ import AssistantControl
         work.pauseWindow(background,paused:true)
         clock.time += .milliseconds(154)
         work.action(foreground,step:1,captureMS:28)
-        work.voiceMiss(.overlap)
+        work.voiceMiss(.missed)
         clock.time += .milliseconds(501)
         work.action(foreground,step:2,captureMS:13)
         work.finish(foreground,.finished,steps:2,calls:1)
@@ -25,7 +25,7 @@ import AssistantControl
         let item=work.entries.first{$0.id==foreground}
         #expect(item?.totalMS == 655 && item?.firstActionMS == 154 && item?.captureMS == 28)
         #expect(item?.steps == 2 && item?.calls == 1 && item?.state == .finished)
-        #expect(work.entries.first?.state == .overlap)
+        #expect(work.entries.first?.state == .missed)
         work.clearFinished()
         #expect(work.entries.map(\.id) == [background])
         #expect(work.entries.first?.waiting == true)
@@ -45,7 +45,7 @@ import AssistantControl
         work.begin(pass,.shortcut)
         work.handoff(pass)
         #expect(work.entries.count == 1)
-        for _ in 0..<200 {work.voiceMiss(.mismatch)}
+        for _ in 0..<200 {work.voiceMiss(.address)}
         #expect(work.entries.count == 60)
         #expect(work.entries.last?.id == id)
         work.finish(id,.question)
@@ -161,10 +161,10 @@ import AssistantControl
             },respond:{ _,_,_ in Issue.record("Unexpected chatbot"); return nil })
             session.canRecord = { true }
             session.mode = .transcribing
-            session.acceptTranscript("Hello, can you hear me? Play Sunrise by Example Studio on YouTube.",ask:true,preferences:store,start:DispatchTime.now().uptimeNanoseconds)
+            session.acceptTranscript("Hello, can you hear me? Play High by Stephen Sanchez on YouTube.",ask:true,preferences:store,start:DispatchTime.now().uptimeNanoseconds)
             #expect(session.voiceTask && session.isCompact(store))
             await session.waitForTask()
-            #expect(requests == [.youtube("Sunrise by Example Studio",play:true)])
+            #expect(requests == [.youtube("High by Stephen Sanchez",play:true)])
             #expect(session.draft.isEmpty)
         }
     }

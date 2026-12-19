@@ -32,17 +32,10 @@ import AssistantPermissions
         #expect(closed == [1,2])
     }
 
-    private func identity(_ index:Int)->VoiceVector {
-        var vector=[Float](repeating:0,count:256)
-        vector[index]=1
-        return VoiceVector(vector)!
-    }
-    private func send(_ text:String,to voice:VoiceSession,speaker:Int=0) async {
-        let person=identity(speaker)
-        let features=VoiceFeatures(whole:person,leading:person,trailing:person,seconds:2)
+    private func send(_ text:String,to voice:VoiceSession) async {
         let personal=await SpeechAudience.shared.soundsPersonal(text)
         let contextual=await SpeechAudience.shared.requestedHelp(text)
-        voice.receiveCaption(text,final:true,features:features,personal:personal,contextual:contextual)
+        voice.receiveCaption(text,final:true,personal:personal,contextual:contextual)
     }
     private func prepare(_ session:ComposerSession,store:SettingsStore,world:SimulatedDesktop)->VoiceSession {
         _=store.set("spokenStatus","0")
@@ -50,7 +43,7 @@ import AssistantPermissions
         session.mode = .recording
         session.injectedWorld=world
         let voice=VoiceSession()
-        session.bindLiveVoice(voice,store:store,reference:VoiceReference(center:identity(0),enrolled:true))
+        session.bindLiveVoice(voice,store:store)
         voice.onWords = { [weak voice,weak session] turn,words in
             session?.acceptLocalFinal(words,turn:turn,store:store,accepted:voice?.acceptedDirective)
         }
@@ -370,21 +363,19 @@ import AssistantPermissions
             session.draft="Parked draft"
             var clock=ContinuousClock.now
             session.conversationNow={clock}
-            let owner=identity(0)
-            let features=VoiceFeatures(whole:owner,leading:owner,trailing:owner,seconds:2)
-            voice.receiveCaption(prefix,final:true,features:features)
+            voice.receiveCaption(prefix,final:true)
             clock=clock.advanced(by:.milliseconds(1300))
-            voice.receiveCaption("Yeah",final:true,features:features)
-            voice.receiveCaption("Right",final:false,features:features)
+            voice.receiveCaption("Yeah",final:true)
+            voice.receiveCaption("Right",final:false)
             #expect(session.queuedSpeech.isEmpty && session.controlHint=="Go on…")
-            voice.receiveCaption("Right",final:true,features:features)
-            voice.receiveCaption("Open a new tab",final:true,features:features)
+            voice.receiveCaption("Right",final:true)
+            voice.receiveCaption("Open a new tab",final:true)
             #expect(session.queuedSpeech==[prefix+" Right","Open a new tab"])
             #expect(session.liveText.isEmpty && session.draft=="Parked draft")
         }
     }
 
-    @Test(arguments:["stale","other speaker","dictation","ambiguous"])
+    @Test(arguments:["stale","missed word","dictation","ambiguous"])
     func bareDirectionCannotAuthorizeAnUnrelatedAction(_ reason:String) async {
         await AgentLoopTests().usingStore {store in
             let session=ComposerSession()
@@ -395,17 +386,17 @@ import AssistantPermissions
             session.conversationNow={clock}
             let prefix=reason=="dictation" ? "Type the button on the" :
                 reason=="ambiguous" ? "Open the" : "Click the button on the"
-            let owner=identity(0),speaker=identity(reason=="other speaker" ? 1:0)
-            voice.receiveCaption(prefix,final:true,features:.init(whole:owner,leading:owner,trailing:owner,seconds:2))
+            voice.receiveCaption(prefix,final:true)
             #expect(session.controlHint=="Go on…")
             clock=clock.advanced(by:reason=="stale" ? .seconds(13):.seconds(2))
-            voice.receiveCaption("Right",final:true,features:.init(whole:speaker,leading:speaker,trailing:speaker,seconds:2))
+            if reason=="missed word" {voice.onEmptyResult()}
+            voice.receiveCaption("Right",final:true)
             #expect(session.queuedSpeech.isEmpty)
-            if reason=="other speaker" {#expect(session.controlHint=="Missed part. Repeat the request.")}
+            if reason=="missed word" {#expect(session.controlHint=="Missed part. Repeat the request.")}
         }
     }
 
-    @Test func shortAnswersOnlyCompleteAPendingQuestionFromTheSameSpeaker() async {
+    @Test func shortAnswersOnlyCompleteAPendingQuestion() async {
         await AgentLoopTests().usingStore {store in
             let world=SimulatedDesktop()
             var clock=ContinuousClock.now
@@ -425,16 +416,11 @@ import AssistantPermissions
             await send(goal,to:voice)
             await session.waitForTask()
             session.clearTray()
-            await send("Right",to:voice,speaker:1)
-            await session.waitForTask()
-            #expect(requests.count==1)
-            #expect(session.controlHint == "Voice didn’t match")
             clock=clock.advanced(by:.seconds(63))
             await send("Right",to:voice)
             await session.waitForTask()
             #expect(requests.count==2)
             #expect(requests.last?.contains(goal)==true && requests.last?.contains("Right")==true)
-            #expect(session.controlHint != "Voice didn’t match")
             await send("Yeah",to:voice)
             await session.waitForTask()
             #expect(requests.count==2)
@@ -444,9 +430,6 @@ import AssistantPermissions
             #expect(requests.count==2)
             await send(goal,to:voice)
             await session.waitForTask()
-            await send(choice,to:voice,speaker:1)
-            await session.waitForTask()
-            #expect(requests.count==3)
             await send(choice,to:voice)
             await session.waitForTask()
             #expect(requests.count==4)
@@ -468,10 +451,8 @@ import AssistantPermissions
             let voice=prepare(session,store:store,world:world)
             defer {session.unbindLiveVoice()}
             session.mode = .acting
-            await send("Open a new tab",to:voice,speaker:1)
-            #expect(session.controlHint == "Voice didn’t match")
             voice.onEmptyResult()
-            #expect(session.controlHint == "Voice didn’t match")
+            #expect(session.controlHint == "Didn’t catch that")
             #expect(session.mode == .acting && session.queuedSpeech.isEmpty && world.frames==0)
             session.mode = .recording
             await send("Can you please make the active window take half of the",to:voice)
@@ -594,7 +575,7 @@ import AssistantPermissions
         let child=try #require(f.session.followUpMic)
         let input=VoiceSession()
         child.unbindLiveVoice()
-        child.bindLiveVoice(input,store:f.store,reference:nil,checkAccess:{_ in revoked ? .microphone:nil})
+        child.bindLiveVoice(input,store:f.store,checkAccess:{_ in revoked ? .microphone:nil})
         try #require(child.mode == .recording && f.session.heldSpeechID==first)
 
         // The shortcut no longer owns a key-up once the decoder has stopped.
@@ -905,8 +886,8 @@ import AssistantPermissions
         first.reject("Didn’t catch that")
         #expect(first.words.isEmpty && first.issue=="Voices overlapped")
         var second=ComposerSession.HeldUtterance()
-        second.reject("Voice didn’t match")
-        #expect(second.issue=="Voice didn’t match" && second.words.isEmpty)
+        second.reject("Didn’t catch that")
+        #expect(second.issue=="Didn’t catch that" && second.words.isEmpty)
     }
 
     @Test func shortcutStaysAvailableDuringActionsAndLeavesAnExistingMicOpen() async {
@@ -1076,7 +1057,7 @@ import AssistantPermissions
             defer {session.unbindLiveVoice()}
             await send("Draft the",to:voice)
             #expect(!session.liveText.isEmpty)
-            await send("invite for",to:voice,speaker:1)
+            voice.onEmptyResult()
             #expect(session.controlHint=="Missed part. Repeat the request.")
             await send("Friday",to:voice)
             await session.waitForTask()
@@ -1100,7 +1081,7 @@ import AssistantPermissions
             for retry in ["Cloudy, open a new tab","Open a new tab","new tab"] {
                 let n=shortcuts.count
                 await send("Open",to:voice)
-                await send("the report in a",to:voice,speaker:1)
+                voice.onEmptyResult()
                 await send("new tab",to:voice)
                 await session.waitForTask()
                 #expect(shortcuts.count==n && world.frames==0)
@@ -1124,7 +1105,7 @@ import AssistantPermissions
                 var now=ContinuousClock.now
                 session.conversationNow={now}
                 await send(prefix,to:voice)
-                await send(prefix.hasSuffix("open") ? "the report in a" : "open the report in a",to:voice,speaker:1)
+                voice.onEmptyResult()
                 now=now.advanced(by:.milliseconds(250))
                 await send("new tab",to:voice)
                 await session.waitForTask()
@@ -1154,9 +1135,6 @@ import AssistantPermissions
                 #expect(calls==0,Comment(rawValue:sentence))
             }
             let request="I am trying to compare these documents, could you make the browser half the screen?"
-            await send(request,to:voice,speaker:1)
-            await session.waitForTask()
-            #expect(calls==0)
             _=store.set("addressVoice","1")
             await send(request,to:voice)
             await session.waitForTask()

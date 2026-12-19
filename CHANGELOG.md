@@ -1,6 +1,21 @@
 # Cloudy releases
 
-## Unreleased · 18 December 2026
+## Unreleased · 19 December 2026
+
+### On the Mac
+
+* Remove saved voice matching and the automatic first-speaker lock. Short commands and changes in tone no longer need a voice match. Anyone nearby can issue commands when the mic is on. Use push-to-talk or the optional wake name in a shared room.
+* Remove the speaker model download and startup work. Old voice references are never loaded. You can delete a legacy reference in **Assistant → Voice check**.
+* Add a separate speaker-to-mic check. Six audible prompts alternate between Calculator and Chess. Only a recognized expected command can open an app, and Cloudy verifies the foreground app each time.
+* Keep each local speech result with its own microphone turn. A stale callback cannot submit the same audio twice. A fresh request can use exactly the same words.
+* Let the mic recover after steady fan noise without shortening pauses in a longer instruction. Keep partial results out of the desktop executor. Time out a stalled speech worker even if it stops reading input halfway through a packet.
+* Use **Assistant → Voice check → Test voice commands** to check the selected mic, level, speech detection and rejection counts for one minute. This local check never runs a task. No recording or transcript is written to the diagnostic log.
+* Keep simple app launches and new tabs on the Mac, including polite spoken requests. Read the browser’s tab strip to confirm a single new tab. If the target is uncertain, ask for the browser without taking a screenshot or pressing twice.
+* Keep an existing Chess game running through an unrelated tab request. Recognize common requests to play and win with an installed local engine.
+* Keep the agent cursor anchored at the click point when pointer size or display scale changes. Follow Reduce Motion during a flight.
+* Update the Parakeet installer to an available upstream revision. The four model file hashes are unchanged.
+
+### Previous development changes · 18 December 2026
 
 The following changes are in development. The Preview 3 download below is unchanged.
 

@@ -129,7 +129,7 @@ In **Settings → Voice**, set **Listen with** to **Automatic**. Cloudy uses [Pa
 
 - **Offline use.** After setup, use built-in Qwen with **Local only**, on-device recognition and System voice. Websites and connected apps can still use the internet.
 - **Screen.** A hosted model can receive your request, an image of the active display and text from the focused window. **Guide** can read the display too. Pick **Private** to share one window. [Screen access][screen]
-- **Voice.** **GPT Live · API** sends speech to OpenAI before speaker filtering, so nearby voices can be included. **GPT Realtime · API** sends brief reply text. [Voice settings][speech]
+- **Voice.** **GPT Live · API** sends speech to OpenAI, so nearby voices can be included. **GPT Realtime · API** sends brief reply text. [Voice settings][speech]
 - **Task history.** Cloudy saves an encrypted journal by default. Turn off **Save task history** before a new foreground task to keep its journal in memory. Earlier entries remain. [Storage and limits][storage]
 
 ## Connect an MCP client
@@ -165,7 +165,7 @@ Based on OpenAI’s [Mac guide][skydive-guide] and [launch article][skydive]. Cl
 | Continuous local run | 90 minutes 11 seconds, 205 rounds without relaunching. Qwen answered 351 of 410 repeats across eight questions correctly. |
 | Harder tasks on test controls | Local Qwen finished 3/11. Codex with Terra finished 10/11. Smart routing finished 10/11 with Terra and 8/11 with Luna. Both hosted models missed the calculator. |
 | Windows | All 12 two-display moves and resizes passed. One background menu check failed at minute 75 and passed on repeat. |
-| Recorded voices | 312/320 clips produced a caption in separate sessions per reader. With speaker focus on, only 21/320 did when readers alternated. A caption can contain mistakes. |
+| Recorded voices (earlier build) | 312/320 clips produced a caption in separate sessions per reader. With speaker focus on, only 21/320 did when readers alternated. The development build removes speaker matching. These figures describe the older filter. |
 | Release checks | 1,244 passed, one skipped. All 22 MCP checks passed. Three speech tests failed during builds and passed when repeated separately. |
 
 These results come from one M4 Pro. Microphone startup ends at first audio. Task times exclude speech. The hosted comparison was shorter than the continuous local run. Fast failures count toward the median.
@@ -203,7 +203,7 @@ Finish running tasks and stop listening. Open **Settings → Agents → Models**
 <details>
 <summary><b>The level bars move. Why didn’t Cloudy act?</b></summary>
 
-Stop listening, wait for the bar to be idle and open **Cloudy → Recent Activity…**. Check your input device and preferred language. Hold the shortcut through the whole request. [Speaker matching][office] can miss your voice or accept someone else’s.
+Stop listening, wait for the bar to be idle and open **Cloudy → Recent Activity…**. Check your input device and preferred language. Hold the shortcut through the whole request. The [development build][office] accepts any speaker. A wake name is optional. In **Assistant → Voice check**, test captions without actions or play six requests to check real launches of Calculator and Chess.
 
 </details>
 
@@ -219,12 +219,11 @@ Say “Hold on” to pause and “Continue” to resume. Say “After this, open
 <details>
 <summary><b>Build Preview 3 from the tagged source</b></summary>
 
-Use Apple silicon, macOS 26 or later, Apple Command Line Tools, Swift 6.2 or later and Python 3.9 or later. Clone the tag or extract the [source ZIP][source]. From the project folder, fetch the speaker model from Hugging Face and verify the project.
+Use Apple silicon, macOS 26 or later, Apple Command Line Tools, Swift 6.2 or later and Python 3.9 or later. Clone the project and verify it before building. The development build no longer requires a separate voice matching model.
 
 ```sh
-git clone --branch v0.1.0-preview.3 https://github.com/sonukumar-87/Cloudy.git
+git clone https://github.com/sonukumar-87/Cloudy.git
 cd Cloudy
-python3 -IB tools/fetch_speaker_model.py --fetch
 python3 -IB tools/verify_project.py
 ```
 

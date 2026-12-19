@@ -36,6 +36,7 @@ import Observation
             return (app.processIdentifier,name)
         }
     }
+    @ObservationIgnored var openBackgroundTab:(@MainActor (NativeShortcut.Host,pid_t) async throws ->MacActions.Result)?
     @ObservationIgnored var findTarget:@MainActor (WindowDispatch) async throws -> WindowWorkspace.Choice = {request in
         try await request.resolve()
     }
@@ -233,7 +234,7 @@ import Observation
             else if task.complete {result = .finished}
             else {result = .failed}
             if !task.complete && task.conclusion != .ask {onWindowStop?(task.id)}
-            activity.finish(task.id,result,steps:task.steps,calls:task.calls)
+            activity.finish(task.id,result,steps:task.steps,calls:task.calls,issue:task.issue)
             if !task.external && !task.automatic && pinned==task.target {onPinnedFinish?(task)}
             if !tasks.contains(where:{$0.external && $0.active}) {bridge?.stop();bridge=nil}
             onChange()

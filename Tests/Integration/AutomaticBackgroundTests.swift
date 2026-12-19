@@ -157,7 +157,7 @@ private final class BackgroundDefaults:UserDefaults {
         session.conversationNow={now.advanced(by:.seconds(elapsed))}
         var actions=[InstantCommand]()
         session.runInstant={action in actions.append(action);return .init("Shortcut sent")}
-        session.bindLiveVoice(voice,store:store,reference:nil)
+        session.bindLiveVoice(voice,store:store)
         voice.onWords={n,text in session.acceptLocalFinal(text,turn:n,store:store,accepted:voice.acceptedDirective)}
         defer {session.stop();hub.shutdown()}
         voice.receiveCaption("Play chess",final:true)
@@ -182,6 +182,46 @@ private final class BackgroundDefaults:UserDefaults {
         for _ in 0..<60 where actions.count<4 {try await Task.sleep(for:.milliseconds(5))}
         #expect(actions == [.newTab,.newTab,.previousTab,.newTab])
         #expect(session.queuedSpeech.isEmpty && !session.agentActive)
+    }
+
+    @Test func askingAgainDoesNotLoseAnActiveGameOrUnpauseIt() async throws {
+        let defaults=try #require(BackgroundDefaults(suiteName:UUID().uuidString))
+        let store=SettingsStore(defaults:defaults)
+        let hold=Hold()
+        let hub=AgentHub(store:store,profiles:AgentProfiles(owner:store.profile,defaults:defaults,credentials:AgentVault())){_ in hold}
+        var lookups=0
+        let choice=WindowWorkspace.Choice(id:9,pid:45,name:"Chess")
+        hub.findTarget={request in lookups+=1;return try request.choose([choice])}
+        let session=ComposerSession(respond:{_,_,_ in Issue.record("Unexpected model request");return nil})
+        let voice=VoiceSession()
+        session.hub=hub
+        session.canRecord={true}
+        session.runInstant={action in
+            #expect(action == .open("Chess"))
+            return .init("Opened")
+        }
+        session.bindLiveVoice(voice,store:store)
+        voice.onWords={ [weak session, weak voice] n,text in
+            session?.acceptLocalFinal(text,turn:n,store:store,accepted:voice?.acceptedDirective)
+        }
+        defer {session.stop();hub.shutdown()}
+        for phrase in ["Open Chess","Play chess."] {
+            voice.receiveCaption(phrase,final:true)
+            await session.waitForTask()
+        }
+        let original=try #require(hub.controlledTask)
+        for phrase in ["Play chess","Please play chess.","Pause","Can you play chess?"] {
+            voice.receiveCaption(phrase,final:true)
+            await session.waitForTask()
+            #expect(hub.controlledTask === original)
+            #expect(hub.tasks.count==1 && lookups==1 && session.mode == .recording)
+        }
+        #expect(original.paused)
+        voice.receiveCaption("Resume",final:true)
+        #expect(!original.paused)
+        voice.receiveCaption("Stop",final:true)
+        #expect(!original.active && hub.running==0)
+        #expect(session.mode == .recording)
     }
 
     @Test func auxiliaryPanelCannotMasqueradeAsTheTargetDocument() {

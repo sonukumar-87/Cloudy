@@ -5,6 +5,8 @@ import AssistantCore
 /// foreground planner. Every command names a control observed in this window.
 @MainActor protocol WindowSurface: AnyObject {
     var usesCompactPictures:Bool {get}
+    /// The exact menu row whose effect was verified during the last press.
+    var verifiedMenu:Int? {get}
     func readWindow() async throws -> WindowSample
     // Nil requests an ordinary read. A failed ownership or privacy check
     // throws and must never be downgraded to a fallback.
@@ -17,6 +19,7 @@ import AssistantCore
 
 extension WindowSurface {
     var usesCompactPictures:Bool {false}
+    var verifiedMenu:Int? {nil}
     func readPressEvidence() async throws -> WindowSample? { nil }
 }
 
@@ -63,6 +66,9 @@ struct WindowReadback: Sendable {
     var controls=[Int:Control]()  // keyed by the currently actionable row
     var complete=false
     var menus=[Int:String]()
+    // A tab command has a structural receipt. A repaint or checkmark can
+    // never substitute for the pinned browser's exact count increase.
+    var newTabMenu:Int?
     var checked=Set<String>()
     var windowBounds:CGRect?
 
@@ -86,6 +92,9 @@ struct WindowReadback: Sendable {
 
     func confirms(_ actions:[WindowOperation], in next:Self, verifiedMenu:Int?=nil,
                   literalField:LocalWindowPlanner.LiteralField?=nil) -> Bool {
+        if let newTabMenu {
+            return complete && actions == [.press(newTabMenu)] && menus[newTabMenu] != nil && verifiedMenu==newTabMenu
+        }
         let presses=actions.filter { if case .press=$0 {return true};return false }
         // One observed change cannot substantiate two deliveries to a row.
         guard !actions.isEmpty, Set(actions.compactMap(\.controlIndex)).count==actions.count else {return false}
@@ -582,7 +591,10 @@ struct WindowActionReceipt:Encodable,Sendable {
     func menuPlan(for request:String)->String? {(surface as? WindowMenuSurface)?.menuPlan(for:request)}
     func rankMenus(for request:String) {(surface as? WindowMenuSurface)?.focusSearch(request)}
     var compactPictures:Bool {surface.usesCompactPictures}
-    var needsFullPicture:Bool {compactPictures || (surface as? WindowMenuSurface)?.usedNativeLookup==true}
+    var needsFullPicture:Bool {
+        let menu=surface as? WindowMenuSurface
+        return menu?.isNewTab != true && (compactPictures || menu?.usedNativeLookup==true)
+    }
     func lookForButton(_ title:String?) {(surface as? WindowMenuSurface)?.lookForButton(title)}
     func startLocalMatch() {(surface as? WindowMenuSurface)?.startLocalMatch()}
     func opponentStillPlaying() async throws -> Bool {
@@ -667,6 +679,9 @@ struct WindowActionReceipt:Encodable,Sendable {
         guard !busy else {throw WindowPlanError.inUse}
         guard let prior=current,prior.id==snapshot,prior.date.duration(to:.now) < .seconds(45) else {throw WindowPlanError.expired}
         try WindowPlan.check(actions)
+        if let row=prior.sample.readback.newTabMenu,actions != [.press(row)] {
+            throw WindowPlanError.unsupported
+        }
         guard completed+actions.count<=allowance else {throw WindowPlanError.limit}
         let move=try prior.sample.boardMove(actions)
         let transfer=WindowSample.Transfer(actions,in:prior.sample)
@@ -702,7 +717,7 @@ struct WindowActionReceipt:Encodable,Sendable {
             if sent.count==mutations.count,case .wait(let target)=actions.last {waitFor=target}
             else {waitFor=nil}
             return Pending(before:prior.sample.readback,actions:sent,transfer:transfer,
-                           verifiedMenu:(surface as? WindowMenuSurface)?.verifiedMenu,waitFor:waitFor,
+                           verifiedMenu:surface.verifiedMenu,waitFor:waitFor,
                            literalField:literalField)
         }
         func mutate(_ action:WindowOperation,_ operation:() async throws -> Void) async throws {
@@ -781,6 +796,13 @@ struct WindowActionReceipt:Encodable,Sendable {
             receipts.append(action.label+" delivered")
             receipt=(receipts+[Self.unverified]).joined(separator:", ")
             try currentRevision()
+        }
+        if prior.sample.readback.newTabMenu != nil {
+            // performMainWindowMenu already read the pinned strip after
+            // delivery. Consume that proof once without offering a new view.
+            let receiptView=WindowSample(image:Data(),text:"",size:prior.sample.size)
+            guard pending?.confirmed(in:receiptView)==true else {throw WindowWorkspace.Failure.uncertain}
+            result=View(sample:receiptView,verificationOnly:true)
         }
         if result==nil {
             // Opt in only after a single deterministic press was accepted.

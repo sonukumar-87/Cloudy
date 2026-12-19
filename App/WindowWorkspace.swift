@@ -260,8 +260,8 @@ import UniformTypeIdentifiers
         func needsPicture(appleChess: Bool) -> Bool {
             switch self {
             case .observation, .windowOnly: true
-            case .buttonLookup, .newTabLookup: appleChess
-            case .pressVerification: false
+            case .buttonLookup: appleChess
+            case .newTabLookup, .pressVerification: false
             }
         }
     }
@@ -333,6 +333,22 @@ import UniformTypeIdentifiers
     }
 
     private func readSnapshot(_ window:Policy.Window,ax:WindowWorkspaceAX,purpose:ReadPurpose,firstScan:Bool) async throws -> Observation {
+        if purpose == .newTabLookup {
+            // A browser menu has no page controls. Check the pinned AX tree
+            // for protected content and dialogs without publishing page rows.
+            guard choice.shortcutHost?.browser == true,!localMatch else {throw Failure.unsupported}
+            ShortcutTrace.mark(.lease)
+            try await ax.prepare(window,firstScan:firstScan,requireMain:true)
+            _ = try validate(window)
+            guard let main=try await Self.discoverMenu(for:purpose,validate:{
+                _ = try self.validate(window)
+            },read:{try await Self.probeMainWindow(window)}) else {throw Failure.stale}
+            observed=window
+            observedMain=main
+            actions=0
+            return Observation(image:Data(),text:"",size:window.bounds.size,
+                               readback:WindowReadback(complete:true,windowBounds:window.bounds))
+        }
         if localMatch {
             // Stockfish needs the square map, never pixels or OCR. Preserve
             // the two independent AX scans and revalidate the window between
@@ -637,22 +653,35 @@ import UniformTypeIdentifiers
             guard actions < 8 else { throw Failure.limit }
             guard let expected = observedMain else { throw Failure.unsupported }
             _ = try validate(window)
-            let tabs:BrowserTabState?
-            if let shortcut,BrowserTabState.relevant(shortcut) {
-                tabs=try await ax.browserTabs(pid:window.pid,for:shortcut)
-                _ = try validate(window)
-            } else {tabs=nil}
             // Revalidate the pinned AX window and its complete subtree without
             // publishing a new observation or changing any numbered controls.
             try await ax.prepare(window, requireMain: true)
-            _ = try validate(window)
-            guard try mainWindow(window) == expected else { throw Failure.stale }
+            func checkRecipient() throws {
+                _ = try validate(window)
+                guard try mainWindow(window) == expected else {throw Failure.stale}
+            }
+            let tabs:BrowserTabState?
+            if shortcut == .newTab {
+                ShortcutTrace.mark(.tabBaseline)
+                tabs=try await BrowserTabState.newTabBaseline(pid:window.pid,read:{
+                    try await ax.browserTabs(pid:window.pid,for:.newTab)
+                },check:checkRecipient)
+            } else if let shortcut,BrowserTabState.relevant(shortcut) {
+                _ = try validate(window)
+                tabs=try await ax.browserTabs(pid:window.pid,for:shortcut)
+                try checkRecipient()
+            } else {
+                tabs=nil
+                try checkRecipient()
+            }
             try Self.preflight()
             guard self.ax != nil else { throw Failure.closed }
+            if shortcut == .newTab {ShortcutTrace.mark(.delivery)}
             try operation(expected.recipient)
             actions += 1
             guard self.ax != nil else { throw Failure.closed }
             do {
+                if shortcut == .newTab {ShortcutTrace.mark(.readback)}
                 try await Self.confirmMenuRecipient(expected, validate: { _ = try self.validate(window) }) {
                     try self.mainWindow(window, confirming: expected)
                 }
@@ -660,12 +689,16 @@ import UniformTypeIdentifiers
                 // reads, with the same recipient before and after the wait.
                 var verified=false
                 if let shortcut,let tabs,tabs.canCheck(shortcut) {
-                    guard try await tabs.verify(shortcut,read:{
+                    guard try await tabs.verify(shortcut,background:true,read:{
                         try await ax.browserTabs(pid:$0,for:shortcut)
                     },check:{
                         _ = try self.validate(window)
                         guard try self.mainWindow(window)==expected else {throw Failure.uncertain}
-                    }) else {throw Failure.uncertain}
+                    }) else {
+                        if shortcut == .newTab {ShortcutTrace.mark(.noTabChange)}
+                        throw Failure.uncertain
+                    }
+                    if shortcut == .newTab {ShortcutTrace.mark(.tabChanged)}
                     verified=true
                 }
                 // Background menus have no visible AX position in the window.
