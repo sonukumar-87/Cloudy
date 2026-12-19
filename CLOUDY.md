@@ -4,7 +4,7 @@ Open Cloudy after following the [install guide](README.md#install-cloudy). The b
 
 ## First launch
 
-**Using the DMG?** The [Apple silicon preview](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.4) runs on macOS 26 or later. Drag Cloudy into Applications, eject the image and open that copy. Apple hasn’t verified this preview. macOS may block it on first launch. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or use the developer build below. Keep Cloudy open for global shortcuts. Only the developer build includes the optional login helper.
+**Using the DMG?** The [Apple silicon preview](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.5) runs on macOS 26 or later. Drag Cloudy into Applications, eject the image and open that copy. Apple hasn’t verified this preview. macOS may block it on first launch. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or use the developer build below. Keep Cloudy open for global shortcuts. Only the developer build includes the optional login helper.
 
 Open **Cloudy → Welcome and practice…**. To preview the interface without a model or microphone, choose **Practice → Try an example**. For real requests, choose **Model** and check the **Main bar** line to see which planner is active. To change it later, finish active jobs, stop listening and open **Settings → Agents → Models**.
 

@@ -20,6 +20,12 @@ def desktop():
 
 
 def main(argv=None):
+    if sys.platform == "linux" and getattr(sys, "frozen", False):
+        from . import wayland
+        argv = sys.argv[1:] if argv is None else list(argv)
+        if argv == [wayland._FROZEN_ARG]:
+            return wayland._worker()
+
     parser = argparse.ArgumentParser(prog="python -m cloudy_portable", description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--doctor", action="store_true", help="Check local components without recording.")

@@ -92,6 +92,8 @@ extension AgentJournal:AgentHistory {}
         // Keep unresolved dispatches through observation retries, clarifications
         // and pause/resume. A fresh task gets its own checkpoint.
         var uncertain=Set<AgentEvidence.Attempt>()
+        // One batch of fingerprints, retained across read-only steps and pauses.
+        var lastDelivered=Set<AgentEvidence.Attempt>()
         var partialGoal=false
         var needsReadback=false
         var acted=false
@@ -460,6 +462,7 @@ extension AgentJournal:AgentHistory {}
             ? "Task started. No input posted."
             : "Resuming the same goal after a pause. Verify prior effects. Continue from the latest screen without restarting."
         var retrying = false, compatibilityRetry = false
+        var emptyPlanEffort:String?
         var operations:[String] = []
         var verifyRevision:Int?
         var tabBefore:BrowserTabState?
@@ -842,7 +845,8 @@ extension AgentJournal:AgentHistory {}
                                                     checkpoint.repeatingTarget==nil && checkpoint.interruptedContext==nil &&
                                                     checkpoint.additions.isEmpty && frame.recent.isEmpty)
                 } else {scopedPrompt=nil}
-                let requestedEffort = retryWithLow ? "low" : retrying ? "high" : effort
+                let requestedEffort = retryWithLow ? "low" : emptyPlanEffort ?? (retrying ? "high" : effort)
+                emptyPlanEffort = nil
                 compatibilityRetry = false
                 try world.validate(frame)
                 status("Thinking")
@@ -1121,7 +1125,9 @@ extension AgentJournal:AgentHistory {}
                 var scrolled=false,heldPageKey=false
                 var final:String?
                 var prefixForCheck=""
+                var hasPlanText=false
                 func record(_ part:String) {
+                    if !hasPlanText {hasPlanText=part.contains { !$0.isWhitespace }}
                     if prefixForCheck.utf8.count<=360 {prefixForCheck+=String(part.prefix(361))}
                 }
                 var iterator = chunks.makeAsyncIterator()
@@ -1450,6 +1456,7 @@ extension AgentJournal:AgentHistory {}
                         if !prepared && !pausedForVoice && version == revision {world.prepareNext()}
                         while version == revision,let part = try await iterator.next() {try check();record(part)}
                     }
+                    if !delivered.isEmpty {checkpoint.lastDelivered=delivered}
                     try await awaitSilence()
                     if version != revision {
                         // Keep the effects of dispatched commands, but do not
@@ -1570,6 +1577,13 @@ extension AgentJournal:AgentHistory {}
                        [.endpoint,.request,.localKey,.localAccess,.access,.limited,.tooLarge].contains(failure) {throw failure}
                     if let failure=error as? WindowPlanError,failure == .localOnly || failure == .missing {throw failure}
                     if error is LocalModelServer.Issue {throw error}
+                    // A silent follow-up gives no evidence about the preceding
+                    // input. Protect that batch even if recovery itself fails.
+                    let emptyPlan = previouslyActed && version == revision && input != nil &&
+                        consumed == 0 && !hasPlanText && ((streamEnded && error is CommandError) ||
+                            (error as? ComposerFailure) == .noOutput ||
+                            (error as? CompatibleEndpoint.Failure) == .noOutput)
+                    if emptyPlan {checkpoint.uncertain.formUnion(checkpoint.lastDelivered)}
                     try world.settle()
                     if compatibilityRetry {
                         feedback = "No input posted. Continue on the fresh screen."
@@ -1583,6 +1597,14 @@ extension AgentJournal:AgentHistory {}
                         throw AgentFailure.invalid
                     }
                     retrying = true
+                    if emptyPlan {
+                        // Reuse the single recovery turn and its fresh observation.
+                        emptyPlanEffort=requestedEffort
+                        let advice="No plan returned after input. Check the fresh screen for its effect. Do not repeat the last batch. Continue with a distinct remaining step or ask for help."
+                        feedback=advice+"\n"+String(feedback.prefix(Self.batchFeedbackLimit-advice.count-1))
+                        trace.append("retry")
+                        continue
+                    }
                     let problem = Self.recoveryAdvice(for:pending,input:cause,error:error)
                     // A streamed chunk can fail before yielding any commands.
                     // Only report known physical lines. Reserve space for the

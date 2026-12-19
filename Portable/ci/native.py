@@ -134,7 +134,11 @@ def _checks(module, case):
 def main(phase=None):
     if os.environ.get("CLOUDY_PORT_SMOKE") != "1" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise RuntimeError("hosted runner and explicit smoke opt-in required")
-    if phase is not None:
+    if phase == "package" and sys.platform == "linux":
+        with _window_manager():
+            subprocess.run([sys.executable, "-IB", str(Path(__file__).with_name("build_desktop.py"))],
+                           check=True)
+    elif phase is not None:
         if sys.platform != "win32" or phase not in _WINDOWS_CHECKS:
             raise RuntimeError("unsupported native check")
         for check in _WINDOWS_CHECKS[phase]:

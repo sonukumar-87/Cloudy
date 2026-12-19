@@ -130,8 +130,18 @@ class Replies:
         command = _system_command()
         if cancel.is_set():
             return
+        # Frozen Linux builds load their own libraries. The system voice
+        # process must resolve its audio libraries against the host instead.
+        env = None
+        if sys.platform.startswith("linux") and getattr(sys, "frozen", False):
+            env = os.environ.copy()
+            original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+            if original:
+                env["LD_LIBRARY_PATH"] = original
+            else:
+                env.pop("LD_LIBRARY_PATH", None)
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, shell=False,
+                              stderr=subprocess.DEVNULL, shell=False, env=env,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
             with self._state:
                 if self._current is cancel:

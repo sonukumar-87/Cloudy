@@ -2014,6 +2014,79 @@ final class PlannerMemoryDefaults: UserDefaults {
         }
     }
 
+    @Test(arguments:["blank","hosted","compatible"])
+    func emptyFollowUpRechecksWithoutReplayingTypedText(_ source:String) async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            var calls=0
+            var prior:TextTrial?
+            let loop=AgentLoop(world:world,store:store,limit:2) {_,trial,emit in
+                calls+=1
+                switch calls {
+                case 1: emit("text Example\n",0)
+                case 2:
+                    prior=trial
+                    if source=="hosted" {throw ComposerFailure.noOutput}
+                    if source=="compatible" {throw CompatibleEndpoint.Failure.noOutput}
+                    emit("  \n",0)
+                case 3:
+                    #expect(trial.image != prior?.image)
+                    #expect(trial.effort == prior?.effort)
+                    #expect(trial.text.contains("Do not repeat the last batch"))
+                    emit("text Example\n",0)
+                default: Issue.record("Unexpected additional dispatch")
+                }
+                return nil
+            }
+            let result=try await loop.run("Insert Example",spoken:false)
+            #expect(result.outcome == .blocked && result.calls==3 && result.steps==2)
+            #expect(world.performed.map(\.kind) == [.text])
+        }
+    }
+
+    @Test(arguments:[true,false])
+    func emptyFollowUpAllowsClarificationButOnlyOneRetry(_ silentAgain:Bool) async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            var calls=0
+            let loop=AgentLoop(world:world,store:store,limit:3) {_,_,emit in
+                calls+=1
+                if calls==1 {emit("text Example\n",0)}
+                else if calls==2 || silentAgain {throw ComposerFailure.noOutput}
+                else {emit("finish [ask] Which field is next?\n",0)}
+                return nil
+            }
+            do {
+                let result=try await loop.run("Insert Example",spoken:false)
+                #expect(!silentAgain && result.outcome == .ask && !result.completed)
+            } catch ComposerFailure.noOutput {
+                #expect(silentAgain)
+            }
+            #expect(calls==3 && world.performed.count==1)
+        }
+    }
+
+    @Test func emptyFollowUpAllowsADistinctStepButStillRequiresEvidence() async throws {
+        try await usingStore {store in
+            let world=SimulatedDesktop()
+            world.unchanged=true
+            var calls=0
+            let loop=AgentLoop(world:world,store:store,limit:3) {_,_,emit in
+                calls+=1
+                switch calls {
+                case 1: emit("text Example\n",0)
+                case 2: throw ComposerFailure.noOutput
+                case 3: emit("press tab\n",0)
+                default: emit("finish [done] Moved to the next field\n",0)
+                }
+                return nil
+            }
+            let result=try await loop.run("Insert Example and move to the next field",spoken:false)
+            #expect(calls==4 && world.performed.map(\.kind) == [.text,.press])
+            #expect(result.outcome == .blocked && !result.completed)
+        }
+    }
+
     @Test func uncertainPressCannotBeReissuedEvenAfterInspectOrByClickingTheSameTarget() async throws {
         try await usingStore {store in
             for repeatLine in ["press #1","move 60,30\nclick"] {

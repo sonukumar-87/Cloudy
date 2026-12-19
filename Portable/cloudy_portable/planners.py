@@ -51,6 +51,10 @@ class PlannerReplyError(RuntimeError):
     """A fixed explanation for the user. Never include provider or task text."""
 
 
+class EmptyPlan(PlannerReplyError):
+    """A completed assistant turn with explicit blank text, never a refusal or transport error."""
+
+
 class _RetryableRejection(PlannerReplyError):
     """The server explicitly rejected the format before returning a plan."""
 
@@ -368,7 +372,9 @@ def _provider_key(provider):
 
 
 def _reply_text(text):
-    if not isinstance(text, str) or not text.strip():
+    if isinstance(text, str) and not text.strip():
+        raise EmptyPlan("The planner returned no text. Try a different model.")
+    if not isinstance(text, str):
         raise PlannerReplyError("The planner returned no text. Try a different model.")
     # Preserve the original JSON for the engine's strict single-action parser.
     return text
@@ -411,6 +417,8 @@ def _openai_text(answer):
                 or not isinstance(item.get("content"), list)
                 or any(c.get("type") != "output_text" for c in item["content"])):
             raise PlannerReplyError("OpenAI didn’t return a single final answer. Check the request.")
+        if not item["content"]:
+            raise PlannerReplyError("The planner returned no text. Try a different model.")
         text = "".join(c["text"] for c in item["content"])
     return _reply_text(text)
 
@@ -419,6 +427,7 @@ class Planner:
     def __init__(self, provider, model):
         self.provider, self.model = provider, model
         self._codex = None
+        self._prepared_ollama = None
         self._reasoning_model = None
         self.retry_count = 0
 
@@ -434,26 +443,33 @@ class Planner:
         return self._codex
 
     def prepare(self, cancel):
-        """Check local prerequisites without requesting a model, image or turn."""
+        """Check prerequisites before capture, without pulling a model or sending a prompt."""
         self.retry_count = 0
+        self._prepared_ollama = None
         _check_cancel(cancel)
         try:
             if self.provider in _KEY_NAMES:
                 _provider_key(self.provider)
             elif self.provider == "codex":
                 self._bridge(cancel).prepare(cancel)
+            elif self.provider == "ollama":
+                model = self.model
+                self._check_ollama(model, cancel)
+                self._prepared_ollama = (model, cancel)
             return
         except _ConfigurationError as exc:
             message = str(exc)
         except Exception:
             # CLI errors can contain paths, account details or raw protocol data.
-            message = _CODEX_UNAVAILABLE
+            message = ("Check that Ollama is running locally and try Find models."
+                       if self.provider == "ollama" else _CODEX_UNAVAILABLE)
         with suppress(Exception):
             self.close()
         _check_cancel(cancel)
         raise PlannerSetupError(message)
 
     def close(self):
+        self._prepared_ollama = None
         bridge, self._codex = self._codex, None
         if bridge is not None:
             bridge.close()
@@ -484,7 +500,17 @@ class Planner:
         body["reasoning"] = {"effort": "low", "exclude": True}
         return _openrouter_text(request())
 
+    @staticmethod
+    def _check_ollama(model, cancel):
+        models = installed_models(cancel)
+        _check_cancel(cancel)
+        if model not in models:
+            raise _ConfigurationError("Choose an installed local Ollama model with Find models.")
+
     def _ollama(self, question, data, cancel):
+        # Only the first exchange of this task can use the pre-capture check.
+        # Later observations and format retries must recheck local eligibility.
+        prepared, self._prepared_ollama = self._prepared_ollama, None
         item = {"role": "user", "content": question}
         if data:
             item["images"] = [data]
@@ -494,9 +520,8 @@ class Planner:
                 "options": {"temperature": 0, "num_predict": 384}}
         for attempt in range(2):
             _check_cancel(cancel)
-            if self.model not in installed_models(cancel):
-                raise PlannerReplyError("Choose an installed local Ollama model with Find models.")
-            _check_cancel(cancel)
+            if attempt or not prepared or prepared[0] != body["model"] or prepared[1] is not cancel:
+                self._check_ollama(body["model"], cancel)
             if attempt:
                 self.retry_count += 1
             try:

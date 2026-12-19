@@ -51,6 +51,7 @@ struct CloudActivity: View {
     var enteringFromBar = false
     var stage: ActivityStage?
     var finishTurn: (() -> Void)?
+    var inputStatus: String?
     @State private var arrived = false
 
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -70,10 +71,26 @@ struct CloudActivity: View {
         return clean.isEmpty ? nil : String(clean.suffix(64))
     }
 
+    // A decoder can still have words from the previous buffer when input
+    // stalls. Only show known readiness labels until the mic is live again.
+    private var inputNotice: String? {
+        guard let inputStatus else { return nil }
+        if inputStatus == "Switching microphone" { return "Switching input" }
+        if inputStatus == "Starting mic" { return "Starting mic" }
+        if inputStatus.hasPrefix("No mic signal") { return "No mic signal" }
+        return nil
+    }
+
+    var displayCaption: String? {
+        guard prompt == nil else { return nil }
+        if let inputNotice { return recording && !issue && !complete ? nil : inputNotice }
+        return caption
+    }
+
     var status: String {
         if let prompt { return prompt.label }
         if complete || issue { return title }
-        return recording ? "Listening" : stage?.rawValue ?? "Working"
+        return recording ? inputNotice ?? "Listening" : stage?.rawValue ?? "Working"
     }
 
     private var stopLabel: String {
@@ -147,7 +164,7 @@ struct CloudActivity: View {
                     .allowsHitTesting(false)
             }
             .shadow(color: .black.opacity(0.23), radius: 3, y: 1)
-            .animation(animate ? .easeInOut(duration: 0.217) : nil, value: caption != nil)
+            .animation(animate ? .easeInOut(duration: 0.217) : nil, value: displayCaption != nil)
             .animation(animate ? .easeInOut(duration: 0.217) : nil, value: prompt != nil)
             .offset(y: arriving ? -14 : 0)
             .scaleEffect(arriving ? 0.77 : 1,anchor:.top)
@@ -191,7 +208,7 @@ struct CloudActivity: View {
                 if microphone {
                     InlineMicMeter(level: level, motion: animate)
                 }
-                if prompt == nil, let caption {
+                if let caption = displayCaption {
                     // Reserve one width per utterance so every word doesn't move Stop.
                     Text(verbatim: caption)
                         .truncationMode(.head)
@@ -208,7 +225,7 @@ struct CloudActivity: View {
             .contentShape(Rectangle())
         }
         .accessibilityLabel(sharing ? status + ". Using screen context" : status)
-        .accessibilityValue(prompt == nil ? (caption ?? "") : "")
+        .accessibilityValue(displayCaption ?? "")
         .accessibilityHint(detailsLabel)
         .accessibilityIdentifier(microphone ? "activity.meter" : "activity.status")
     }

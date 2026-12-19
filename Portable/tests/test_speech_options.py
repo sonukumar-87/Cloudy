@@ -165,6 +165,34 @@ class OptionsTests(unittest.TestCase):
         p.apply_button.invoke()
         self.apply.assert_called_once_with(SpeechChoice())
 
+    def test_standalone_setup_keeps_key_and_library_fixes_separate(self):
+        for platform, repair in (("win32", "Reinstall the Cloudy EXE"),
+                                 ("linux", "Replace the extracted Cloudy bundle")):
+            with self.subTest(platform=platform), patch.object(sys, "frozen", True, create=True), \
+                    patch.object(sys, "platform", platform):
+                self.tk.Label.reset_mock()
+                p = options.VoiceOptions(self.app)
+                p.show()
+                labels = " ".join(c.kwargs.get("text", "") for c in self.tk.Label.call_args_list)
+                self.assertIn("Set up → Listening → Download / verify Parakeet", labels)
+                self.assertNotIn("packages", labels)
+                for live in (True, False):
+                    self.env.return_value = "fixture" if live else ""
+                    self.transport.return_value = live
+                    self.spec.return_value = None if live else object()
+                    p.live.set(live)
+                    p.reply.set("off" if live else options.MODELS[0])
+                    text = p.notice.configure.call_args.kwargs["text"]
+                    self.assertEqual("OPENAI_API_KEY" in text, not live)
+                    self.assertIn(repair, text)
+                    self.assertNotIn("pip", text)
+                    self.assertNotIn("python", text.lower())
+                    p.apply_button.invoke()
+                    self.apply.assert_not_called()
+                self.transport.return_value = True
+                p._refresh()
+                p.notice.configure.assert_called_with(text="Set OPENAI_API_KEY and restart Cloudy.")
+
     def test_malformed_key_blocks_paid_choices_before_any_connection(self):
         p = self.panel
         for live, reply in ((True, "off"), (False, options.MODELS[0])):

@@ -126,6 +126,37 @@ class SetupTests(unittest.TestCase):
         tour._details(None)
         tour.apply_planner.configure.assert_called_with(text=f"Use {name}", state="normal")
 
+    def test_standalone_listening_offers_only_the_in_app_model_download(self):
+        with patch.object(sys, "frozen", True, create=True), patch.object(sys, "platform", "linux"):
+            self.tk.ttk.Entry.reset_mock()
+            tour = self.show()
+            self.page(2)
+            labels = " ".join(c.kwargs.get("text", "") for c in self.tk.Label.call_args_list)
+            self.assertIn("Download / verify Parakeet", labels)
+            self.assertIn("libportaudio2", labels)
+            self.assertNotIn("Python", labels)
+            self.tk.ttk.Entry.assert_not_called()
+            self.fixture.thread.assert_not_called()
+            tour.download.invoke()
+            self.fixture.thread.assert_called_once()
+            tour.receive(tour.token, "verified")
+            message = tour.note.configure.call_args.kwargs["text"]
+            self.assertIn("Parakeet files verified", message)
+            self.assertIn("Voice options", message)
+            self.assertNotIn("packages", message)
+            self.fixture.mic.assert_not_called()
+
+    def test_verified_model_does_not_hide_a_missing_standalone_library(self):
+        self.doctor.return_value["onnx-asr"] = "missing"
+        for platform, repair in (("win32", "Reinstall the Cloudy EXE"),
+                                 ("linux", "Replace the extracted Cloudy bundle")):
+            with self.subTest(platform=platform), patch.object(sys, "frozen", True, create=True), \
+                    patch.object(sys, "platform", platform):
+                health = welcome._speech_check(verified=True)
+                self.assertIn("Model verified", health)
+                self.assertIn(repair, health)
+                self.assertNotIn("onnx-asr", health)
+
     def test_navigation_reentry_and_preview_leave_draft_model_mode_and_audio_alone(self):
         ui = self.ui
         self.fixture.edit_draft("fixture-draft")

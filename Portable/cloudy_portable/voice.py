@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Callable
 
+PARAKEET_SETUP = "Set up → Listening → Download / verify Parakeet"
+
 # The previous Mac revision disappeared upstream. These are still exactly
 # the four files (and SHA-256 pins) from tools/setup-local-speech.
 _REVISION = "676e7dfc730a954fba4463b3c03611ab513fa273"
@@ -46,6 +48,15 @@ _INPUT = threading.Lock()  # A new picker selection can create a new Microphone.
 _ENGINE = threading.Lock()
 _ENGINE_WAITER = threading.Lock()
 _INPUT_RATES = (8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000)
+
+
+def bundled_repair() -> str:
+    """Only standalone builds ship their own speech libraries."""
+    if not getattr(sys, "frozen", False):
+        return ""
+    if sys.platform == "win32":
+        return "Reinstall the Cloudy EXE."
+    return "Replace the extracted Cloudy bundle."
 
 
 def _model_dir() -> Path:
@@ -846,7 +857,8 @@ class Microphone:
                 thread.join(max(0, deadline - time.monotonic()))
 
     def _listen(self, run):
-        problem = "Voice input unavailable. Check NumPy, sounddevice and PortAudio."
+        repair = bundled_repair()
+        problem = "Voice input unavailable. " + (repair or "Check NumPy, sounddevice and PortAudio.")
         try:
             run.emit(self._on_status, "Preparing local speech")
             if run.cancel.is_set():
@@ -855,6 +867,8 @@ class Microphone:
                 run.fail(self._on_status, _EMPTY_HOLD)
                 return
             import numpy as np
+            if repair and sys.platform.startswith("linux"):
+                problem = f"Check PortAudio (libportaudio2). {repair}"
             import sounddevice as sd
 
             # Stop cannot interrupt a native call. Bound restart waiters even
@@ -891,7 +905,7 @@ class Microphone:
                     if not run.ready(self._on_status):
                         return
                 if self._model is None:
-                    problem = "Local speech unavailable. Check onnx-asr and onnxruntime."
+                    problem = "Local speech unavailable. " + (repair or "Check onnx-asr and onnxruntime.")
                     self._model = _load_model(run.cancel)
                     if not run.ready(self._on_status):
                         return
@@ -910,7 +924,8 @@ class Microphone:
                     self._model = None
                 self._engine.release()
         except _ModelUnavailable:
-            run.fail(self._on_status, "Check model files or run python -m cloudy_portable.voice --install-model")
+            run.fail(self._on_status, f"Check the model using {PARAKEET_SETUP}." if repair else
+                     "Check model files or run python -m cloudy_portable.voice --install-model")
         except Exception:
             run.fail(self._on_status, problem)
         finally:

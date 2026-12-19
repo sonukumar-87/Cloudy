@@ -1,6 +1,6 @@
-# Cloudy! · One voice. Four windows.
+# Cloudy! · Speak or type a task.
 
-Open [index.html](index.html) on your Mac. This is an illustrated introduction to Cloudy. Playing it never activates a microphone, controls desktop apps or makes a model request. Both the artwork and the fonts load locally.
+Open [index.html](index.html) in a browser. This illustrated guide covers Preview 5 for Mac, Windows and Linux. Playing it never activates a microphone, controls desktop apps or makes a model request. Both the artwork and the fonts load locally.
 
 ![The three scenes of Cloudy](cover.webp)
 
@@ -8,9 +8,13 @@ The three scenes start automatically in view and repeat on a ten-second cycle. *
 
 **Watch film** in the header jumps to the 50-second player. Choose **Watch Four Moves** to start, or use Tab and Enter. **How it works** stops the comic and jumps to **Cloudy on Mac**. Try the example requests in the Mac app, or open the [full settings screenshot](assets/cloudy-settings.webp) at full size. **Back to comic** returns to the cover. Both links work with the keyboard.
 
-**Download DMG** gets the Mac preview for Apple silicon and macOS 26 or later. The [installation guide](index.html#get-cloudy) includes the checksum, release notes and permission checklist. Open the disk image, drag Cloudy into Applications, eject the image and open Cloudy. Keep Cloudy open for shortcuts to work.
+The cover offers three direct [Preview 5](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.5) downloads. The [installation guide](index.html#get-cloudy) includes a checksum for each file, a tagged source archive, platform limits, first requests and voice setup. The comic and film illustrate the Mac app.
 
-Cloudy is open source. Apple hasn’t verified this preview. macOS may block it on first launch. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or [build and sign Cloudy from source](https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.2#build-on-your-mac). The [user guide](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/CLOUDY.md) covers voice and model choices.
+* **Mac** requires Apple silicon and macOS 26 or later. Open the DMG, drag Cloudy to Applications, eject the image and open the installed copy. Apple hasn’t verified this preview. See [Apple’s guidance](https://support.apple.com/en-us/102445) if macOS blocks it.
+* **Windows 10/11 x64** uses a standalone, unsigned EXE.
+* **Linux x64** targets Ubuntu 24.04 on X11. Extract the entire tar.gz archive and run `./Cloudy/Cloudy`. Wayland has limited controls.
+
+The [Mac guide](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.5/CLOUDY.md) explains Smart routing. The [Windows and Linux guide](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.5/Portable/README.md) covers Native commands, supported editors, planners and voice options.
 
 ## Four Moves
 
@@ -40,12 +44,12 @@ npm install --prefix .build/site-test --ignore-scripts --no-audit --no-fund play
 node Website/test.cjs
 ```
 
-The test opens the local page in a fresh headless Chrome session. It checks 12 viewport sizes, including landscape phones, and saves screenshots in `.build/WebReview`. It checks image loading, link destinations, keyboard navigation, comic playback, pause, replay, Escape, panel taps and reduced motion. External links are checked without visiting them.
+The test opens the local page in a fresh headless Chrome session. It checks 12 viewport sizes and 291 live resizes, including landscape phones, and saves screenshots in `.build/WebReview`. It checks image loading, link destinations, keyboard navigation, comic playback, pause, replay, Escape, panel taps and reduced motion. External links are checked without visiting them.
 
 Run `node Website/film-test.cjs` from the project root to check local playback, captions, seeking, keyboard replay and pause on return. It uses the same Playwright installation as the layout tests.
 
 The [receipt example](index.html#try-cloudy) uses three native radio controls and an illustration. The numbers come from a sample grocery receipt. The example works with a keyboard and with JavaScript disabled. [Common questions](index.html#questions) cover provider choices, privacy, the mouse, stopping and MCP.
 
-Run `node Website/setup-test.cjs` to check that the DMG, checksum, release notes, setup guide, benchmarks and MCP links all point to the same preview without visiting them. It checks the installation steps and FAQ at 18 viewport sizes with the answers closed and open, with and without JavaScript. Set `CLOUDY_TEST_OUTPUT` to choose the screenshot directory for either layout suite.
+Run `node Website/setup-test.cjs` to check that the DMG, EXE, tar.gz, checksums, source, release notes, setup guide, benchmarks and MCP links all point to the same preview without visiting them. It checks the installation steps and FAQ at 18 viewport sizes with the answers closed and open, with and without JavaScript. Set `CLOUDY_TEST_OUTPUT` to choose the screenshot directory for either layout suite.
 
 Run `node Website/example-test.cjs` to check the example at 15 window sizes, with and without JavaScript.

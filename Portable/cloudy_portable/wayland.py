@@ -5,9 +5,12 @@ from __future__ import annotations
 import ctypes as ct
 from contextlib import ExitStack
 import os
+import signal
+import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 
@@ -16,6 +19,11 @@ _MAX_BYTES = 32 * 1024 * 1024
 _MAX_EDGE = 4096
 _WINDOW = 2
 _ACTIVE = 1
+_FROZEN_ARG = "--cloudy-wayland-one-window"
+_WORKER_ENV = "_CLOUDY_WAYLAND_WORKER"
+_TIMEOUT = 90
+_pickers = threading.Condition()
+_pending = []
 _ERRORS = {
     20: "portal-dependencies-unavailable",
     21: "portal-unavailable",
@@ -64,13 +72,21 @@ def _wayland():
     return sys.platform == "linux" and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
 
 
-def _one_window(command, cancel):
+def wait_for_picker(stop):
+    """After cancelling a GUI job, let its worker reap the helper before Tk exits."""
+    with _pickers:
+        _pickers.wait_for(lambda: stop not in _pending, timeout=0.5)
+
+
+def _one_window(command, cancel, **options):
     """Reap our own portal helper promptly when Stop is pressed, even inside the picker."""
     if cancel.is_set():
         raise RuntimeError("portal-cancelled-or-denied")
-    until = min(time.monotonic() + 90, cancel.deadline)
+    until = min(time.monotonic() + _TIMEOUT, cancel.deadline)
+    if time.monotonic() >= until:
+        raise RuntimeError("portal-timeout")
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, shell=False)
+                               stderr=subprocess.DEVNULL, shell=False, **options)
     try:
         while True:
             if cancel.is_set():
@@ -84,6 +100,8 @@ def _one_window(command, cancel):
                 continue
             if cancel.is_set():
                 raise RuntimeError("portal-cancelled-or-denied")
+            if time.monotonic() >= until:
+                raise RuntimeError("portal-timeout")
             return subprocess.CompletedProcess(command, process.returncode, data)
     finally:
         if process.poll() is None:
@@ -95,22 +113,45 @@ def capture_window(cancel=None) -> bytes:
     """Call only on a user's explicit Guide request. Returns one PNG or raises RuntimeError."""
     if not _wayland():
         raise RuntimeError("wayland-required")
-    if getattr(sys, "frozen", False) or not sys.executable or not os.path.isfile(__file__):
+    if not sys.executable:
         raise RuntimeError("portal-helper-unavailable")
     # A separate process owns the GLib event loop, bus connection and plugin
     # state. A timeout also ends the bus client's lifetime and its portal grant.
-    command = [sys.executable, "-ISB", os.path.abspath(__file__), "--one-window"]
+    options = {}
+    if getattr(sys, "frozen", False):
+        # A PyInstaller executable has no interpreter CLI or loose module file.
+        # Re-enter this bundle with its loader environment intact, once.
+        if not getattr(sys, "_MEIPASS", None) or not os.path.isabs(sys.executable):
+            raise RuntimeError("portal-helper-unavailable")
+        command = [sys.executable, _FROZEN_ARG]
+        options["env"] = {**os.environ, _WORKER_ENV: "1"}
+    else:
+        if not os.path.isfile(__file__):
+            raise RuntimeError("portal-helper-unavailable")
+        command = [sys.executable, "-ISB", os.path.abspath(__file__), "--one-window"]
     try:
         if cancel is not None:
-            result = _one_window(command, cancel)
+            # Register before the first cancellation check, including time in
+            # Popen. Only the owning worker ever reads or reaps this process.
+            stop = getattr(cancel, "event", cancel)
+            with _pickers:
+                _pending.append(stop)
+            try:
+                result = _one_window(command, cancel, **options)
+            finally:
+                with _pickers:
+                    _pending.remove(stop)
+                    _pickers.notify_all()
         else:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, timeout=90, check=False, shell=False)
+                                    stderr=subprocess.DEVNULL, timeout=_TIMEOUT, check=False, shell=False, **options)
     except subprocess.TimeoutExpired:
         raise RuntimeError("portal-timeout") from None
     except OSError:
         raise RuntimeError("portal-helper-unavailable") from None
     if result.returncode:
+        if -result.returncode == getattr(signal, "SIGALRM", None):
+            raise RuntimeError("portal-timeout")
         raise RuntimeError(_ERRORS.get(result.returncode, "portal-capture-failed"))
     if not _valid_png(result.stdout):
         raise RuntimeError("portal-frame-unavailable")
@@ -340,15 +381,32 @@ def _capture():
 def _worker():
     if not _wayland():
         return 21
+    if getattr(sys, "frozen", False):
+        # The private entry point only writes to the parent's capture pipe.
+        if not getattr(sys, "_MEIPASS", None) or os.environ.pop(_WORKER_ENV, None) != "1":
+            return 21
+        try:
+            if not stat.S_ISFIFO(os.fstat(1).st_mode):
+                return 21
+        except OSError:
+            return 21
     # Isolate binary output from any native diagnostics. The parent has
     # redirected stderr to /dev/null. No image files or persisted tokens.
-    with os.fdopen(os.dup(1), "wb") as output:
-        os.dup2(2, 1)
-        try:
-            output.write(_capture())
-        except _Failure as exc:
-            return exc.args[0]
-        return 0
+    # This process alone owns the alarm. The kernel can terminate even a
+    # blocked native picker or pipe write after the parent has disappeared.
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+    signal.alarm(_TIMEOUT)
+    try:
+        with os.fdopen(os.dup(1), "wb") as output:
+            os.dup2(2, 1)
+            try:
+                output.write(_capture())
+            except _Failure as exc:
+                return exc.args[0]
+            return 0
+    finally:
+        signal.alarm(0)
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--one-window"]:

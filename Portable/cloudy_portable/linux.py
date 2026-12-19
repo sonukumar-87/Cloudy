@@ -161,6 +161,30 @@ class _Launcher:
             raise _Unavailable("app-unavailable")
         return entry
 
+    @contextmanager
+    def _launch_context(self):
+        # PyInstaller prepends its libraries to LD_LIBRARY_PATH. Restore the
+        # host search path for the launched desktop app only, never process-wide.
+        if not (getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None)):
+            yield None
+            return
+        create = _bind(self.gio, "g_app_launch_context_new", _P)
+        unset = _bind(self.gio, "g_app_launch_context_unsetenv", None, _P, ct.c_char_p)
+        context = create()
+        if not context:
+            raise _Unavailable("launch-failed")
+        try:
+            original = os.environ.get("LD_LIBRARY_PATH_ORIG")
+            if original:
+                setenv = _bind(self.gio, "g_app_launch_context_setenv", None, _P, ct.c_char_p, ct.c_char_p)
+                setenv(context, b"LD_LIBRARY_PATH", os.fsencode(original))
+            else:
+                unset(context, b"LD_LIBRARY_PATH")
+            unset(context, b"LD_LIBRARY_PATH_ORIG")
+            yield context
+        finally:
+            self.unref(context)
+
     def open_web(self, url, browser):
         supports = _bind(self.gio, "g_app_info_supports_uris", _I, _P)
         launch = _bind(self.gio, "g_app_info_launch_uris", _I, _P, ct.POINTER(_Uri), _P, _P)
@@ -169,16 +193,18 @@ class _Launcher:
             if not supports(entry):
                 raise _Unavailable("browser-uri-unsupported")
             uri = _Uri(url.encode("ascii"), None, None)
-            if not launch(entry, ct.pointer(uri), None, None):
-                raise _Unavailable("launch-failed")
+            with self._launch_context() as context:
+                if not launch(entry, ct.pointer(uri), context, None):
+                    raise _Unavailable("launch-failed")
         finally:
             self.unref(entry)
 
     def launch(self, app):
         entry = self._entry(app)
         try:
-            if not self.start(entry, None, None, None):
-                raise _Unavailable("launch-failed")
+            with self._launch_context() as context:
+                if not self.start(entry, None, context, None):
+                    raise _Unavailable("launch-failed")
         finally:
             self.unref(entry)
 

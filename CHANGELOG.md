@@ -1,5 +1,25 @@
 # Cloudy releases
 
+## [0.1.0 Preview 5](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.5) · 20 December 2026
+
+Cloudy now has downloadable previews for **Mac, Windows and Linux**. Try typing **Open calculator** first. For a walkthrough on Windows or Linux, pick **Guide only** to preview a step, then **Act** to run it.
+
+### What runs locally?
+
+* **Mac** · With Qwen installed, choose **Settings → Agents → Models → Smart routing**. Cloudy can finish simple work locally and use Codex or your selected vision API for harder steps. Choose **Local only** to keep planning on device.
+* **Windows and Linux** · Built-in commands run locally. Choose Native, local Ollama, Codex, OpenAI or OpenRouter. Image sharing starts off. The automatic Qwen and hosted planner pairing is Mac only.
+* Local planning uses no hosted tokens. Hosted planning or speech can send data to the provider and use a subscription allowance or incur API charges. Savings depend on the task.
+
+### Fixes in this build
+
+* **All three desktops** · If the planner returns a blank step after an action, Cloudy can recheck the screen once. It keeps track of the previous input so a retry doesn't type it twice.
+* **Mac** · Recovery keeps the selected effort and the results of earlier actions. The voice indicator distinguishes startup, input changes and signal loss, hiding old captions when audio stalls.
+* **Windows** · A missing optional install folder no longer blocks a valid browser launch. Stop can interrupt typing while another operation is busy. Cloudy checks that a window responds before sending keystrokes or clicks.
+* **Linux** · Launching another app or asking for a spoken reply uses the system libraries again. The packaged Wayland Guide can request a single window on compatible systems. Use X11 for typing, clicks and supported background edits.
+* **Setup** · Windows and Linux include the desktop and speech libraries. For local voice, choose **Set up → Listening → Download / verify Parakeet**. The model is a separate download of about 670 MB. Hold F8 with Cloudy in front, or choose Listen.
+* **Desktop setup fixes** · Check that the Ollama model is installed before requesting a screenshot. The Wayland picker now closes on cancellation and times out independently. Standalone speech setup points to the in-app installer. Windows explains how to open the Ollama link manually if the default browser is unsupported.
+* **Distribution** · New Windows and Ubuntu build checks launch the packaged setup and voice options, require working desktop controls, run a Guide preview, verify the files and generate per-download SHA-256 checksums. The website and setup guide now show the differences between platforms.
+
 ## [0.1.0 Preview 4](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.4) · 20 December 2026
 
 **Save hosted calls with Smart routing.** In **Settings → Agents → Models**, pair built-in Qwen with your ChatGPT plan through Codex or a compatible hosted vision model. Simple actions can finish on your Mac. That can reduce subscription usage or API tokens. Harder steps and verification can still send screen context to the selected planner. For offline planning, choose **Local only**.

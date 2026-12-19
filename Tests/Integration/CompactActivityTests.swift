@@ -94,6 +94,26 @@ import AssistantCore
             #expect(abs(measured.width-width)<=3 && measured.height==62)
         }
     }
+    @Test func unavailableInputReplacesListeningAndStaleWordsUntilRecovery() {
+        var pill=sample(listening:true,caption:"Previous words")
+        for (state,label) in [("Starting mic","Starting mic"),("Switching microphone","Switching input"),
+                              ("No mic signal","No mic signal"),("No mic signal (device)","No mic signal")] {
+            pill.inputStatus=state
+            #expect(pill.status == label && pill.displayCaption == nil)
+        }
+        pill.inputStatus="Hearing you"
+        pill.caption="Fresh words"
+        #expect(pill.status == "Listening" && pill.displayCaption == "Fresh words")
+
+        var working=sample(listening:false,caption:"Previous words")
+        working.handsFree=true
+        working.stage = .writing
+        working.inputStatus="No mic signal"
+        #expect(working.status == "Writing" && working.displayCaption == "No mic signal")
+        working.prompt = .confirmation("Confirm",cancel:{})
+        #expect(working.status == "Confirm" && working.displayCaption == nil)
+    }
+
     @Test func statusAndFootprintStayStableWhileSpeaking() throws {
         let listening = sample(listening: true)
         let working = sample(listening: false)

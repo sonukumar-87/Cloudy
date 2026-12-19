@@ -113,6 +113,61 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(x.calls, [])
                     x.send.assert_not_called()
 
+    def test_frozen_gio_restores_host_library_path_only_for_launched_apps(self):
+        for session, original in (("x11", "/host/lib:/more"), ("wayland", None)):
+            gio = Mock()
+            gio.g_desktop_app_info_new.return_value = 11
+            gio.g_app_info_get_default_for_uri_scheme.return_value = 12
+            gio.g_app_launch_context_new.side_effect = [21, 22]
+            env = dict(XDG_SESSION_TYPE=session, DISPLAY=":99", LD_LIBRARY_PATH="/bundle")
+            if original:
+                env["LD_LIBRARY_PATH_ORIG"] = original
+            with self.subTest(session=session), patch.object(sys, "platform", "linux"), \
+                    patch.object(sys, "frozen", True, create=True), \
+                    patch.object(sys, "_MEIPASS", "/bundle", create=True), \
+                    patch.dict(os.environ, env, clear=True), patch.object(linux, "_library", return_value=gio), \
+                    patch.object(linux, "_X11", return_value=FakeX()) as connect:
+                def launched(*args):
+                    self.assertEqual(dict(os.environ), env)
+                    return 1
+
+                gio.g_app_info_launch.side_effect = gio.g_app_info_launch_uris.side_effect = launched
+                desktop = linux.Desktop()
+                desktop.launch("editor")
+                desktop.open_web("https://example.org", browser="browser")
+                self.assertEqual(dict(os.environ), env)
+                gio.g_app_info_launch.assert_called_once_with(11, None, 21, None)
+                gio.g_app_info_launch_uris.assert_called_once()
+                entry, uri, context, error = gio.g_app_info_launch_uris.call_args.args
+                self.assertEqual((entry, uri.contents.data, context, error), (12, b"https://example.org", 22, None))
+                if original:
+                    self.assertEqual(gio.g_app_launch_context_setenv.call_args_list,
+                                     [call(i, b"LD_LIBRARY_PATH", original.encode()) for i in (21, 22)])
+                else:
+                    gio.g_app_launch_context_setenv.assert_not_called()
+                    connect.assert_not_called()
+                names = [b"LD_LIBRARY_PATH_ORIG"] if original else [b"LD_LIBRARY_PATH", b"LD_LIBRARY_PATH_ORIG"]
+                self.assertEqual(gio.g_app_launch_context_unsetenv.call_args_list,
+                                 [call(i, name) for i in (21, 22) for name in names])
+                self.assertEqual(gio.g_object_unref.call_args_list, [call(i) for i in (21, 11, 22, 12)])
+
+    def test_frozen_gio_context_failure_never_retries_with_bundle_libraries(self):
+        gio = Mock()
+        gio.g_desktop_app_info_new.return_value = 11
+        gio.g_app_launch_context_new.side_effect = [None, 21]
+        gio.g_app_info_launch.return_value = 0
+        with patch.object(sys, "frozen", True, create=True), \
+                patch.object(sys, "_MEIPASS", "/bundle", create=True), \
+                patch.object(linux, "_library", return_value=gio), patch.dict(os.environ, {}, clear=True):
+            launcher = linux._Launcher()
+            with self.assertRaisesRegex(RuntimeError, "^launch-failed$"):
+                launcher.launch("editor")
+            gio.g_app_info_launch.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "^launch-failed$"):
+                launcher.launch("editor")
+            gio.g_app_info_launch.assert_called_once_with(11, None, 21, None)
+            self.assertEqual(gio.g_object_unref.call_args_list, [call(11), call(21), call(11)])
+
     def test_user_search_reaches_gio_once_with_encoded_terms_and_no_input(self):
         with patch.object(sys, "path", [str(_path.parents[1]), *sys.path]):
             from cloudy_portable.engine import Engine

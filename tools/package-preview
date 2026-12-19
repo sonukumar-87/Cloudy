@@ -14,7 +14,7 @@ CFG = ROOT/'Configuration'
 OUT = ROOT/'.build'/'Distribution'
 APP = 'Cloudy.app'
 VERSION = '0.1.0'
-REVISION = 4
+REVISION = 5
 STEM = 'Cloudy-{}-preview.{}-arm64'.format(VERSION, REVISION)
 TARGET = 'local.desktopassistant.app'
 REQUIRED = ['LICENSE','LICENSE-MIT','LICENSE-APACHE','THIRD_PARTY.md']
@@ -30,9 +30,11 @@ def cmd(*args):
 def compiled():
     scratch = OUT/'Swift'
     toolchain = Path('/Library/Developer/CommandLineTools')
-    require((toolchain/'usr/bin/swift').is_file(), 'Install Apple Command Line Tools to build this preview.')
+    if not (toolchain/'usr/bin/swift').is_file():
+        toolchain = Path(subprocess.check_output(['/usr/bin/xcode-select', '--print-path'], text=True).strip())
     os.environ['DEVELOPER_DIR'] = str(toolchain)
-    os.environ['SDKROOT'] = str(toolchain/'SDKs/MacOSX.sdk')
+    os.environ['SDKROOT'] = subprocess.check_output(
+        ['/usr/bin/xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
     # Do not ship the source checkout path or resolve resources through the build directory.
     cmd(TOOLS/'swift-local','build','--scratch-path',scratch,'--jobs','4','-c','release',
         '--product','DesktopAssistant','-Xswiftc','-DCLOUDY_STANDALONE',

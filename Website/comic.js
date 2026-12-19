@@ -117,9 +117,8 @@
     if (selected === index) stop();
     else show(index, false);
   }));
-  // Stop panel announcements when the reader moves to the Mac instructions.
-  document.querySelector('.details-link').addEventListener('click', manualStop);
-  document.querySelector('.primary').addEventListener('click', manualStop);
+  // Stop panel announcements for every download and guide link.
+  document.querySelectorAll('.intro a').forEach(link => link.addEventListener('click', manualStop));
   document.querySelector('#four-moves video')?.addEventListener('play', manualStop);
   motion.addEventListener('click', () => setPaused(!paused));
   document.addEventListener('keydown', event => { if (event.key === 'Escape') manualStop(); });

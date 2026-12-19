@@ -205,6 +205,30 @@ class EnvelopeTests(unittest.TestCase):
 
 
 class DependencyTests(unittest.TestCase):
+    def test_standalone_library_failure_and_model_repair_have_different_next_steps(self):
+        setup = "Set up → Listening → Download / verify Parakeet"
+        for platform, repair in (("win32", "Reinstall the Cloudy EXE"),
+                                 ("linux", "Replace the extracted Cloudy bundle")):
+            for missing in ("numpy", "sounddevice", "onnxruntime", "model"):
+                packages = {name: Mock() for name in ("sounddevice", "numpy", "onnx_asr", "onnxruntime")}
+                if missing != "model":
+                    packages[missing] = None
+                status = Mock()
+                mic = voice.Microphone(Mock(), status, Mock())
+                with self.subTest(platform=platform, missing=missing), patch.dict(sys.modules, packages), \
+                        patch.object(sys, "frozen", True, create=True), patch.object(sys, "platform", platform), \
+                        patch.object(voice, "_model_dir", side_effect=FileNotFoundError("hidden")):
+                    mic.start()
+                    mic._run.worker.join(1)
+                    self.assertFalse(mic.is_running)
+                    message = status.call_args.args[0]
+                    self.assertIn(setup if missing == "model" else repair, message)
+                    self.assertNotIn(repair if missing == "model" else setup, message)
+                    self.assertEqual("PortAudio" in message, platform == "linux" and missing == "sounddevice")
+                    for detail in ("pip", "python", "--install-model", "hidden"):
+                        self.assertNotIn(detail, message.lower())
+                    packages["onnx_asr"].load_model.assert_not_called()
+
     def test_disabled_modules_never_start_capture_or_suggest_model_install(self):
         packages = ("sounddevice", "numpy", "onnx_asr", "onnxruntime")
         for missing in packages:
