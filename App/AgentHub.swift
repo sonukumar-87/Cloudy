@@ -6,6 +6,7 @@ import Observation
 /// Each background window is bound to its own independently chosen planner.
 /// MCP clients use the same window operations, never the app's model keys.
 @MainActor @Observable final class AgentHub {
+    let codexAccess = CodexAvailability()
     let profiles:AgentProfiles
     let store:SettingsStore
     let owner:UUID
@@ -54,6 +55,7 @@ import Observation
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Cloudy")
         self.directory=directory ?? root.appendingPathComponent("AgentSessions")
         watchMotion=UserDefaults.standard.bool(forKey:"Cloudy.motionContext."+store.profile.uuidString)
+        self.profiles.speechSettings = store
         let applicationKey=NSWorkspace.applicationUserInfoKey
         exitObserver=NSWorkspace.shared.notificationCenter.addObserver(
             forName:NSWorkspace.didTerminateApplicationNotification,object:nil,queue:.main
