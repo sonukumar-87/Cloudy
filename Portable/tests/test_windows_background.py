@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 try:
-    from cloudy_portable import engine
+    from cloudy_portable import engine, gui
     from cloudy_portable import windows_background as bg
 finally:
     sys.path.pop(0)
@@ -155,6 +155,21 @@ class Background(unittest.TestCase):
         bg.append(replacement, "later")
         self.assertEqual(self.writes, ["later"])
 
+    def test_stop_during_final_caption_check_prevents_dispatch(self):
+        token = self.pick()
+        self.messages.clear()
+
+        def cancel(*args):
+            if self.messages.count(bg._EM_GETSEL) == 2:
+                bg.cancel_pending(token)
+            return self.title(*args)
+
+        self.editor.title.side_effect = cancel
+        with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
+            bg.append(token, "cancelled")
+        self.assertNotIn(bg._EM_REPLACESEL, self.messages)
+        self.assertFalse(self.writes)
+
     def test_refresh_revocation_after_dispatch_does_not_restore_a_token(self):
         token = self.pick()
 
@@ -212,7 +227,7 @@ class Background(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bg.append(bad, "test")
         for text in ("", None, "a\n", "\t", "\0", "\ud800", "x" * 4097, "🙂" * 2049):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "^background-invalid$"):
                 bg.append(token, text)
         self.assertEqual(self.messages, [])
         bg.append(token, "🙂" * 2048)
@@ -272,10 +287,58 @@ class Background(unittest.TestCase):
             return self.send(*args)
 
         self.editor.send.side_effect = switch
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
             bg.append(token, "never")
         self.assertFalse(self.writes)
         self.assertEqual(bg.targets(), [])
+
+    def _reject_late_change(self, change, message=bg._EM_GETSEL):
+        token = self.pick()
+        self.messages.clear()
+
+        def during_probe(*args):
+            if args[1] == message and self.messages.count(message) == 1:
+                change()
+            return self.send(*args)
+
+        with patch.object(self.editor, "send", side_effect=during_probe):
+            with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
+                bg.append(token, "never")
+        self.assertGreaterEqual(self.messages.count(message), 2)
+        self.assertNotIn(bg._EM_REPLACESEL, self.messages)
+        self.assertFalse(self.writes)
+        with self.assertRaises(ValueError):
+            bg.process_key(token)
+
+    def test_equal_length_document_switch_during_final_length_query(self):
+        def switch():
+            self.caption = "Another - Notepad"
+            self.contents = "new-file"
+
+        self.assertEqual(units(self.contents), units("new-file"))
+        self._reject_late_change(switch, bg._WM_GETTEXTLENGTH)
+        self.assertEqual(self.contents, "new-file")
+        bg.append(self.pick(), " approved")
+        self.assertEqual(self.contents, "new-file approved")
+
+    def test_window_becomes_ineligible_during_final_caret_query(self):
+        for obj, name, changed in (
+            (self.api, "visible", lambda hwnd: hwnd != self.window),
+            (self.api, "enabled", lambda hwnd: hwnd != self.window),
+            (self.api, "minimized", lambda hwnd: True),
+            (self.editor, "monitor", lambda *_: 0),
+            (self.editor, "affinity", lambda hwnd, out: setattr(out._obj, "value", 17) or 1),
+            (self.api, "_owner", lambda hwnd: (22, 45 if hwnd == self.window else 44)),
+            (self.editor, "_process", lambda pid: 56),
+        ):
+            with self.subTest(check=name), patch.object(obj, name, wraps=getattr(obj, name)) as query:
+                self._reject_late_change(lambda: setattr(query, "side_effect", changed))
+
+    def test_edit_becomes_read_only_during_final_caret_query(self):
+        def lock():
+            self.editor.style.side_effect = lambda hwnd, index: 0x50000804 if hwnd == self.edit else 0
+
+        self._reject_late_change(lock)
 
     def test_stale_or_ambiguous_identity_requires_reselection(self):
         for changed in ("created", "title", "length", "control", "capacity", "selection", "disabled"):
@@ -295,12 +358,12 @@ class Background(unittest.TestCase):
                     self.selection = 1 | (8 << 16)
                 else:
                     self.api.enabled.return_value = False
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
                     bg.append(token, "never")
                 self.classes[12] = "msctls_statusbar32"
                 self.limit, self.selection = 32767, None
                 self.api.enabled.return_value = True
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
                     bg.append(token, "still invalid")
         self.assertEqual(self.writes, [])
 
@@ -333,7 +396,7 @@ class Background(unittest.TestCase):
             raise OSError("session cleanup failed")
 
         self.api.operation.side_effect = failing_operation
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "^background-unverified$"):
             bg.append(token, "once")
         self.api.operation.side_effect = nullcontext
         with self.assertRaises(RuntimeError):
@@ -348,16 +411,62 @@ class Background(unittest.TestCase):
             return 0 if args[1] == 0xC2 else ok
 
         self.editor.send.side_effect = timeout
-        for _ in range(2):
-            with self.assertRaises(RuntimeError):
-                bg.append(token, "once")
+        with self.assertRaisesRegex(RuntimeError, "^background-unverified$"):
+            bg.append(token, "once")
+        with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
+            bg.append(token, "once")
         self.assertEqual(self.writes, ["once"])
         self.editor.send.side_effect = self.send
         token = self.pick()
         self.editor.send.side_effect = lambda *args: 1 if args[1] == 0xC2 else self.send(*args)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "^background-unverified$"):
             bg.append(token, "missing")
         self.assertEqual(self.contents, "existingonce")
+
+    def test_gui_worker_distinguishes_closed_target_from_loss_after_dispatch(self):
+        def run(token):
+            job = gui._Job("Type once", False, "native", "", False, False, target=token, process=44)
+            events = Mock()
+            with patch.object(gui.sys, "platform", "win32"):
+                gui._execute(None, job, events)
+            events.put.assert_called_once()
+            kind, completed, result = events.put.call_args.args[0]
+            self.assertEqual((kind, completed), ("done", job))
+            return result.outcome, result.actions
+
+        token = self.pick()
+        with patch.object(self.api, "visible", return_value=False):
+            self.assertEqual(run(token), ("changed", 0))
+        self.assertNotIn(bg._EM_REPLACESEL, self.messages)
+
+        def close_after_write(*args):
+            result = self.send(*args)
+            if args[1] == bg._EM_REPLACESEL:
+                self.api.visible.return_value = False
+            return result
+
+        token = self.pick()
+        self.editor.send.side_effect = close_after_write
+        self.assertEqual(run(token), ("unverified", 0))
+        self.assertEqual(self.writes, ["once"])
+        with self.assertRaises(ValueError):
+            bg.process_key(token)
+
+    def test_native_error_message_cannot_claim_no_dispatch(self):
+        token = self.pick()
+
+        def fail_after_write(*args):
+            result = self.send(*args)
+            if args[1] == bg._EM_REPLACESEL:
+                raise RuntimeError("background-changed")
+            return result
+
+        self.editor.send.side_effect = fail_after_write
+        with self.assertRaisesRegex(RuntimeError, "^background-unverified$"):
+            bg.append(token, "once")
+        self.assertEqual(self.writes, ["once"])
+        with self.assertRaises(ValueError):
+            bg.process_key(token)
 
 
 class ParallelBackground(unittest.TestCase):
@@ -379,8 +488,11 @@ class ParallelBackground(unittest.TestCase):
             def windows(self):
                 return list(pids)
 
+            def _caption(self, hwnd):
+                return f"Document {hwnd}"
+
             def inspect(self, hwnd, extra=0):
-                title = f"Document {hwnd}"
+                title = self._caption(hwnd)
                 length = units(writes.get(hwnd, ""))
                 return bg._Pin(hwnd, hwnd + 10, pids[hwnd], 21, 22, hash(title), length), title
 
@@ -432,7 +544,7 @@ class ParallelBackground(unittest.TestCase):
         with bg.win._LOCK, self.paused(4) as jobs:
             self.assertEqual(len(set(self.workers.values())), 4)
             self.assertEqual([token for token, _ in bg.targets()], self.tokens)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "^background-busy$"):
                 bg.append(self.tokens[4], "fifth")
             self.assertFalse(self.ready[105].is_set())
         for job in jobs:
@@ -445,7 +557,7 @@ class ParallelBackground(unittest.TestCase):
         with self.paused(1) as jobs:
             for token in (self.tokens[0], self.tokens[5]):
                 self.assertEqual(bg.process_key(token), 101)
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, "^background-busy$"):
                     bg.append(token, "overlap")
         jobs[0].result()
         self.assertEqual(self.writes, {1: "1"})
@@ -792,7 +904,8 @@ class NativeBackground(unittest.TestCase):
                         bg.cancel_pending(original)
                     return length
 
-                with patch.object(OwnEditor, "_end", cancel_at_end), self.assertRaises(RuntimeError):
+                with patch.object(OwnEditor, "_end", cancel_at_end), \
+                        self.assertRaisesRegex(RuntimeError, "^background-changed$"):
                     bg.append(original, "cancelled")
                 self.assertEqual(probes, 2)
                 with self.assertRaises(ValueError):
@@ -808,7 +921,7 @@ class NativeBackground(unittest.TestCase):
                 check()
                 pipe.send("select")
                 self.assertEqual(receive(3), "select")
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
                     bg.append(token, "must not replace")
                 check()
                 self.assertNotIn(token, bg._issued)
