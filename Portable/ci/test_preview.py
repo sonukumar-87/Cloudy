@@ -139,6 +139,23 @@ class NativeGateTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unexpected native smoke skip"):
                 native["_run"]("test_native_desktop_sequence.py", "GuiLifecycleSmoke")
 
+    def test_windows_job_names_each_required_check_and_keeps_the_same_gates(self):
+        env = {"CLOUDY_PORT_SMOKE": "1", "RUNNER_ENVIRONMENT": "github-hosted"}
+        for name, case in (("editor", "NativeSmoke"), ("controls", "GuiLifecycleSmoke"),
+                           ("background", "NativeBackground")):
+            with patch.dict(os.environ, {}, clear=True), patch.object(sys, "platform", "win32"), \
+                    patch.dict(native["main"].__globals__, _run=Mock()):
+                run = native["main"].__globals__["_run"]
+                with self.assertRaisesRegex(RuntimeError, "explicit smoke"):
+                    native["main"](name)
+                run.assert_not_called()
+                os.environ.update(env)
+                native["main"](name)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[1], case)
+                with self.assertRaisesRegex(RuntimeError, "unsupported native check"):
+                    native["main"]("unknown")
+
     def test_needs_hosted_runner_and_opt_in(self):
         for env in ({}, {"CLOUDY_PORT_SMOKE": "1"}, {"RUNNER_ENVIRONMENT": "github-hosted"},
                     {"RUNNER_ENVIRONMENT": "self-hosted", "CLOUDY_PORT_SMOKE": "1"}):

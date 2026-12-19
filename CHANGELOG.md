@@ -35,6 +35,9 @@
 
 ### Windows and Linux source preview
 
+* On Windows, give focus back to the last app before dispatch. Wait for the actual minimize event, handle Stop while the panel is moving and restore only Cloudy’s own window.
+* Run window and speech checks, real desktop commands and tray handoff separately in CI. Each required phase must run and pass.
+
 * Pin up to six typed drafts for this session with Alt+P. Open Saved with Alt+S, review a draft and choose the mode before submitting. Reusing a draft never replays recorded clicks.
 * Exercise repeated voice commands, cancellation and recovery through the GUI and engine using a test microphone and desktop. Mark failed native tests with a source location in GitHub checks.
 

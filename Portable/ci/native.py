@@ -99,10 +99,21 @@ def _checks(module, case):
         _run("test_windows_background.py", "NativeBackground")
 
 
-def main():
+_WINDOWS_CHECKS = {
+    "editor": ("test_windows.py", "NativeSmoke"),
+    "controls": ("test_native_desktop_sequence.py", "GuiLifecycleSmoke"),
+    "background": ("test_windows_background.py", "NativeBackground"),
+}
+
+
+def main(phase=None):
     if os.environ.get("CLOUDY_PORT_SMOKE") != "1" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise RuntimeError("hosted runner and explicit smoke opt-in required")
-    if sys.platform == "linux":
+    if phase is not None:
+        if sys.platform != "win32" or phase not in _WINDOWS_CHECKS:
+            raise RuntimeError("unsupported native check")
+        _run(*_WINDOWS_CHECKS[phase])
+    elif sys.platform == "linux":
         with _window_manager():
             _checks("test_linux.py", "LinuxSmoke")
     elif sys.platform == "win32":
@@ -112,4 +123,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 2:
+        raise SystemExit("Use a single hosted desktop phase.")
+    main(sys.argv[1] if len(sys.argv) == 2 else None)

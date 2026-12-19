@@ -70,7 +70,19 @@ jobs:
         timeout-minutes: 2
         env:
           CLOUDY_PORT_SMOKE: '1'
-        run: python -IB ci/native.py
+        run: python -IB ci/native.py editor
+      - name: Windows controls, guide, stop and restart
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        env:
+          CLOUDY_PORT_SMOKE: '1'
+        run: python -IB ci/native.py controls
+      - name: Windows background edit with another foreground window
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        env:
+          CLOUDY_PORT_SMOKE: '1'
+        run: python -IB ci/native.py background
 
   preview:
     name: Keep the source preview for seven days

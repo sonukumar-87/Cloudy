@@ -24,13 +24,15 @@ _BG, _CARD, _INK, _MUTED = "#f2f5fa", "#ffffff", "#182540", "#52647e"
 _BLUE, _TINT, _EDGE, _GREEN = "#2855cf", "#eaf0ff", "#d9e0ed", "#087862"
 _OUTCOMES = {"guide": "Guide", "sent": "Sent", "answer": "Answer", "ask": "Your turn",
              "changed": "Target changed", "failed": "Check setup", "limit": "Limit reached",
-             "stopped": "Stopped"}
+             "stopped": "Stopped", "timeout": "Timed out"}
 _CATEGORIES = {"window": "Window layout", "web": "Open in browser", "launch": "App launch",
                "key": "Shortcut", "type": "Typing",
                "draw": "Drawing", "scroll": "Scrolling"}
 # Match both "mic" and "microphone", including progress text after the name.
 _MIC_STARTING = ("Preparing local speech", "Starting mic", "Reconnecting mic")
 _SAVED_LIMIT = 6
+_MINIMIZE_TIMEOUT = 1.6
+_MINIMIZE_POLL_MS = 40
 
 
 def _web_hint(action, guide):
@@ -67,6 +69,8 @@ class _Job:
     target: object = field(default=None, repr=False)
     started: float = field(default_factory=time.monotonic)
     in_window: bool = False
+    minimize_deadline: float | None = None
+    dispatched: bool = False
 
     def needs_minimize(self, launch_only):
         # Local instructions and the Wayland chooser don't need foreground context.
@@ -110,22 +114,53 @@ def _capture(surface):
             raise engine.Changed("Could not restore capture coordinates.")
 
 
+class _WindowsWindow:
+    """Only the Tk thread may act on its own, still-current wrapper window."""
+
+    def __init__(self, root):
+        import ctypes as C
+        user = self.user = C.WinDLL("user32", winmode=0x800)
+        user.GetAncestor.argtypes, user.GetAncestor.restype = (C.c_void_p, C.c_uint32), C.c_void_p
+        user.GetWindowThreadProcessId.argtypes = (C.c_void_p, C.c_void_p)
+        user.GetWindowThreadProcessId.restype = C.c_uint32
+        user.PostMessageW.argtypes = (C.c_void_p, C.c_uint32, C.c_size_t, C.c_ssize_t)
+        user.PostMessageW.restype = C.c_int
+        user.IsIconic.argtypes, user.IsIconic.restype = (C.c_void_p,), C.c_int
+        user.GetForegroundWindow.argtypes, user.GetForegroundWindow.restype = (), C.c_void_p
+        user.ShowWindowAsync.argtypes, user.ShowWindowAsync.restype = (C.c_void_p, C.c_int), C.c_int
+        self.hwnd = self._wrapper(root)
+
+    def _wrapper(self, root):
+        hwnd = self.user.GetAncestor(root.winfo_id(), 2)  # GA_ROOT
+        if not hwnd or self.user.GetWindowThreadProcessId(hwnd, None) != threading.get_native_id():
+            raise RuntimeError("Cloudy window unavailable")
+        return hwnd
+
+    def minimize(self):
+        # Let Tk return from the button/key callback before Windows delivers
+        # FocusOut and Unmap. WM_SYSCOMMAND / SC_MINIMIZE yields foreground.
+        if not self.user.PostMessageW(self.hwnd, 0x0112, 0xF020, 0):
+            raise RuntimeError("Cloudy could not minimize")
+
+    def ready(self, root):
+        return (self._wrapper(root) == self.hwnd and self.user.IsIconic(self.hwnd)
+                and self.user.GetForegroundWindow() != self.hwnd)
+
+    def restore(self, root):
+        if self._wrapper(root) == self.hwnd and self.user.IsIconic(self.hwnd):
+            # Tk deiconify can activate the window on Windows. SW_SHOWNOACTIVATE
+            # leaves the user's chosen app in front.
+            if not self.user.ShowWindowAsync(self.hwnd, 4):
+                raise RuntimeError("Cloudy could not restore")
+
+
 def _minimize(root):
     if sys.platform != "win32":
         root.iconify()
-        return
-    # Tk 8.6 uses SW_SHOWMINNOACTIVE for iconify on Windows. SW_MINIMIZE lets
-    # Windows activate the next window. Only touch our own Tk wrapper HWND.
-    import ctypes as C
-    user = C.WinDLL("user32", winmode=0x800)
-    user.GetAncestor.argtypes, user.GetAncestor.restype = (C.c_void_p, C.c_uint32), C.c_void_p
-    user.GetWindowThreadProcessId.argtypes = (C.c_void_p, C.c_void_p)
-    user.GetWindowThreadProcessId.restype = C.c_uint32
-    user.ShowWindow.argtypes, user.ShowWindow.restype = (C.c_void_p, C.c_int), C.c_int
-    hwnd = user.GetAncestor(root.winfo_id(), 2)
-    if not hwnd or user.GetWindowThreadProcessId(hwnd, None) != threading.get_native_id():
-        raise RuntimeError("Cloudy window unavailable")
-    user.ShowWindow(hwnd, 6)
+        return None
+    window = _WindowsWindow(root)
+    window.minimize()
+    return window
 
 
 def _editor_api():
@@ -241,6 +276,8 @@ class _Preview:
         self.device_scan = None
         self.mute_token = None
         self.restore = self.closed = self.stopping_mic = False
+        self._windows_window = None
+        self._start_timer = self._restore_timer = None
         self.inputs = [None]
         self.models = {}
         self.model_scan = None
@@ -475,7 +512,7 @@ class _Preview:
         root.update_idletasks()
         root.minsize(max(root.winfo_reqwidth(), 520), root.winfo_reqheight())
         self.entry.focus_set()
-        root.after(35, self._poll)
+        self._poll_timer = root.after(35, self._poll)
 
     def _message(self, status, text):
         self.state.set(status)
@@ -1077,8 +1114,7 @@ class _Preview:
         if self.current:
             return
         if not self.pending:
-            if self.restore:
-                self.root.after_idle(self._restore)
+            self._schedule_restore()
             return
         job = self.current = self.pending.popleft()
         self._settings()
@@ -1093,36 +1129,73 @@ class _Preview:
         if job.images:
             self._clear()
         delay = 0
-        if job.needs_minimize(self.launch_only) and self.root.state() in ("normal", "zoomed"):
+        if job.needs_minimize(self.launch_only):
             try:
-                _minimize(self.root)
+                if self.root.state() in ("normal", "zoomed"):
+                    self._windows_window = _minimize(self.root)
+                    self.restore = True
+                    job.minimize_deadline = time.monotonic() + _MINIMIZE_TIMEOUT
+                    delay = 240  # Give the window manager a turn to transfer focus.
             except (RuntimeError, OSError, self.tk.TclError):
-                self.root.after_idle(lambda: self._event("done", job, "Cloudy could not minimize."))
+                self._start_timer = self.root.after_idle(
+                    lambda: self._event("done", job, "Cloudy could not minimize."))
                 return
-            self.restore = True
-            delay = 240  # Let the window manager return focus before the first observation.
-        self.root.after(delay, lambda: self._start(job))
+        self._start_timer = self.root.after(delay, lambda: self._start(job))
 
     def _start(self, job):
-        if job is not self.current or self.closed:
+        if self.closed or job is not self.current or job.dispatched:
             return
+        self._start_timer = None
         if job.cancel.is_set():
             self._event("done", job, None)
             return
-        if job.needs_minimize(self.launch_only) and self.restore and self.root.state() not in ("iconic", "withdrawn"):
-            self._event("done", job, "Cloudy is still visible. Select the target app and try again.")
-            return
+        if job.needs_minimize(self.launch_only):
+            # A posted command and Tk's window state can settle on different turns.
+            # Only poll an outstanding request. Never minimize a second time.
+            try:
+                hidden = self.root.state() in ("iconic", "withdrawn")
+                ready = hidden and (self._windows_window is None or self._windows_window.ready(self.root))
+            except (RuntimeError, OSError, self.tk.TclError):
+                self._event("done", job, "Could not check the Cloudy window.")
+                return
+            if self.closed or job is not self.current:
+                return
+            if job.cancel.is_set():
+                self._event("done", job, None)
+                return
+            expired = job.minimize_deadline is not None and time.monotonic() >= job.minimize_deadline
+            if not ready and job.minimize_deadline is not None and not expired:
+                self._start_timer = self.root.after(_MINIMIZE_POLL_MS, lambda: self._start(job))
+                return
+            if not ready or expired:
+                self._event("done", job, "Could not confirm the window switch. Select the target app and try again.")
+                return
+        job.dispatched = True
         try:
             threading.Thread(target=_execute, args=(self.desktop, job, self.events), daemon=True).start()
         except RuntimeError:
             self._event("done", job, "Could not start the task worker.")
 
+    def _schedule_restore(self):
+        if self.restore and not self.closed and self._restore_timer is None:
+            self._restore_timer = self.root.after_idle(self._restore)
+
     def _restore(self):
+        self._restore_timer = None
         if not self.restore or self.closed or self.current or self.pending:
             return
         self.restore = False
-        if self.root.state() == "iconic":
-            self.root.deiconify()
+        window, self._windows_window = self._windows_window, None
+        try:
+            state = self.root.state()
+            if window is not None and state != "withdrawn":
+                # Stop may arrive before Tk has observed the native minimize.
+                # The wrapper checks IsIconic and ownership again before restoring.
+                window.restore(self.root)
+            elif state == "iconic":
+                self.root.deiconify()
+        except (RuntimeError, OSError, self.tk.TclError):
+            pass  # Never force activation or retry against a replaced window.
 
     def _stop(self, event=None):
         self.tray_epoch.update(session=object(), foreground=object(), guide=object(), background=object())
@@ -1135,17 +1208,37 @@ class _Preview:
         self._clear()
         self.images.set(False)
         self._mic_off()
-        if self.current:
+        if self.current and not self.current.dispatched and self.current.minimize_deadline is not None:
+            # A queued window check has no worker that could acknowledge Stop.
+            self._cancel_timer(self._start_timer)
+            self._event("done", self.current, None)
+        elif self.current:
             self._message("Stopping", "Queue cleared. Waiting for the current step to finish.")
         else:
             self._message("Stopped", "Queue cleared.")
-            self.root.after_idle(self._restore)
+            self._schedule_restore()
         return "break"
+
+    def _cancel_timer(self, timer):
+        if timer is not None:
+            try:
+                self.root.after_cancel(timer)
+            except self.tk.TclError:
+                pass  # The host can destroy Tk before mainloop returns.
+
+    def _end_timers(self):
+        self.closed = True
+        if self.current:
+            self.current.cancel.set()
+        self.pending.clear()
+        for timer in (self._start_timer, self._restore_timer, self._poll_timer):
+            self._cancel_timer(timer)
+        self._start_timer = self._restore_timer = self._poll_timer = None
 
     def _close(self):
         if self.closed:
             return
-        self.closed = True
+        self._end_timers()
         self._forget_saved()
         self._stop_tray()
         self._stop()
@@ -1153,6 +1246,9 @@ class _Preview:
         self.root.destroy()
 
     def _poll(self):
+        if self.closed:
+            return
+        self._poll_timer = None
         # Keep Tk responsive even when speech events arrive faster than rendering.
         for _ in range(64):
             try:
@@ -1165,7 +1261,7 @@ class _Preview:
                 # Leave a turn for a terminal reason posted just after closure.
                 token = self.voice_token
                 self.root.after_idle(lambda: self._retire_mic(token))
-            self.root.after(35, self._poll)
+            self._poll_timer = self.root.after(35, self._poll)
 
     def _retire_mic(self, token):
         if (not self.closed and token is self.voice_token and self.mic is not None
@@ -1254,7 +1350,7 @@ class _Preview:
             self._update_tray()
             self.device.configure(state="readonly")
             self.scan.configure(state="normal")
-            self.root.after_idle(self._restore)
+            self._schedule_restore()
         elif kind == "devices":
             if self.mic or self.stopping_mic or owner is not self.device_scan:
                 return
@@ -1279,6 +1375,7 @@ class _Preview:
                 self._settings()
         elif owner is self.current and owner is not None:
             if kind == "done":
+                self._start_timer = None
                 self.current = None
                 same_editor = (owner.target is not None and self.background_mode
                                and owner.target is self._selected_editor())
@@ -1398,5 +1495,6 @@ def run(desktop):
         root.mainloop()
     finally:
         if not preview.closed:
+            preview._end_timers()
             preview._forget_saved()
             preview._stop_tray()

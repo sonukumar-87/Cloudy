@@ -159,17 +159,65 @@ class WindowsCoordinates(unittest.TestCase):
 
     def test_minimize_only_the_owning_tk_thread(self):
         user, root = Mock(), Mock()
-        user.GetAncestor.return_value = ctypes.c_void_p(0x100000001).value
+        hwnd = ctypes.c_void_p(0x100000001).value
+        user.GetAncestor.side_effect = [None, hwnd, hwnd]
         owner = threading.get_native_id()
         user.GetWindowThreadProcessId.side_effect = [owner + 1, owner]
         with patch.object(gui.sys, "platform", "win32"), \
              patch.object(ctypes, "WinDLL", create=True, return_value=user):
             with self.assertRaises(RuntimeError):
                 gui._minimize(root)
-            user.ShowWindow.assert_not_called()
+            with self.assertRaises(RuntimeError):
+                gui._minimize(root)
+            user.PostMessageW.assert_not_called()
             gui._minimize(root)
-            user.ShowWindow.assert_called_once_with(user.GetAncestor.return_value, 6)
+            user.GetAncestor.assert_called_with(root.winfo_id.return_value, 2)
+            user.GetWindowThreadProcessId.assert_called_with(hwnd, None)
+            user.PostMessageW.assert_called_once_with(hwnd, 0x0112, 0xF020, 0)
+            self.assertEqual(user.PostMessageW.argtypes,
+                             (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_ssize_t))
+        user.ShowWindow.assert_not_called()
         root.iconify.assert_not_called()
+
+    def test_failed_post_does_not_fall_back_to_synchronous_minimize(self):
+        user, root = Mock(), Mock()
+        user.GetWindowThreadProcessId.return_value = threading.get_native_id()
+        user.PostMessageW.return_value = 0
+        with patch.object(gui.sys, "platform", "win32"), \
+             patch.object(ctypes, "WinDLL", create=True, return_value=user):
+            with self.assertRaises(RuntimeError):
+                gui._minimize(root)
+        user.ShowWindow.assert_not_called()
+        user.ShowWindowAsync.assert_not_called()
+        root.iconify.assert_not_called()
+
+    def test_win32_waits_for_foreground_handoff_and_restores_without_activation(self):
+        user, root = Mock(), Mock()
+        user.GetAncestor.return_value = 17
+        user.GetWindowThreadProcessId.return_value = threading.get_native_id()
+        with patch.object(gui.sys, "platform", "win32"), \
+             patch.object(ctypes, "WinDLL", create=True, return_value=user):
+            window = gui._minimize(root)
+            user.IsIconic.return_value = 0
+            self.assertFalse(window.ready(root))
+            window.restore(root)
+            user.ShowWindowAsync.assert_not_called()
+            user.IsIconic.return_value = 1
+            user.GetForegroundWindow.return_value = 17
+            self.assertFalse(window.ready(root))
+            user.GetForegroundWindow.return_value = 23
+            self.assertTrue(window.ready(root))
+            window.restore(root)
+            user.GetAncestor.return_value = 18
+            self.assertFalse(window.ready(root))
+            window.restore(root)
+            user.GetAncestor.return_value = 17
+            user.GetWindowThreadProcessId.return_value += 1
+            with self.assertRaises(RuntimeError):
+                window.restore(root)
+        user.ShowWindowAsync.assert_called_once_with(17, 4)
+        user.SetForegroundWindow.assert_not_called()
+        root.deiconify.assert_not_called()
 
 
 class Variable:
@@ -586,6 +634,14 @@ class Preview(unittest.TestCase):
             "Voice  ·  Act  ·  2 local steps  ·  Stopped",
         ])
 
+    def test_timeout_label_in_result_and_recent_excludes_request_and_reply(self):
+        ui = self.ui
+        ui._submit("type fixture-content", False)
+        ui._event("done", ui.current, gui.engine.Result("timeout", 0, 0, 0, "fixture-reply"))
+        ui._message.assert_called_with("Timed out", "fixture-reply")
+        self.assertIn("Typing  ·  Timed out  ·  ", ui.recent[0])
+        self.assertNotIn("fixture-", str(ui.recent))
+
     def test_quick_navigation_and_clear_do_not_replay_or_interrupt(self):
         ui = self.ui
         ui._submit("new tab", True)
@@ -808,6 +864,156 @@ class Preview(unittest.TestCase):
         self.root.after_idle.call_args.args[0]()
         self.root.deiconify.assert_called_once()
         self.root.focus_force.assert_not_called()
+
+    def test_minimize_waits_for_tk_and_windows_then_dispatches_only_once(self):
+        window = Mock()
+        window.ready.side_effect = [False, True]
+        self.minimize.side_effect = None
+        self.minimize.return_value = window
+        self.root.state.return_value = "zoomed"
+        self.ui._submit("save", False)
+        self.root.after.call_args.args[1]()
+        window.ready.assert_not_called()
+        self.root.state.return_value = "iconic"
+        self.root.after.call_args.args[1]()
+        self.thread.assert_not_called()
+        delay, check = self.root.after.call_args.args
+        self.assertGreater(delay, 0)
+        check()
+        check()
+        self.minimize.assert_called_once_with(self.root)
+        self.thread.return_value.start.assert_called_once()
+        self.finish(self.ui.current)
+        self.root.after_idle.call_args.args[0]()
+        window.restore.assert_called_once_with(self.root)
+        self.root.deiconify.assert_not_called()
+        self.root.lift.assert_not_called()
+        self.root.focus_force.assert_not_called()
+
+    def test_tk_minimize_deadline_rejects_late_readiness_without_dispatch(self):
+        self.minimize.side_effect = lambda root: None
+        with patch.object(gui.time, "monotonic", return_value=10.0) as clock:
+            self.ui._submit("save", False)
+            self.root.after.call_args.args[1]()
+            retry = self.root.after.call_args.args[1]
+            clock.return_value += gui._MINIMIZE_TIMEOUT + 1
+            self.root.state.return_value = "iconic"
+            retry()
+        self.assertIsNone(self.ui.current)
+        self.assertEqual(self.ui._message.call_args.args[0], "Check setup")
+        self.assertEqual(self.root.after.call_count, 2)
+        self.minimize.assert_called_once_with(self.root)
+        self.thread.assert_not_called()
+        self.root.after_idle.call_args.args[0]()
+        self.root.deiconify.assert_called_once()
+
+    def test_still_visible_stops_polling_and_does_not_restore(self):
+        self.minimize.side_effect = lambda root: None
+        self.ui._submit("save", False)
+        with patch.object(gui.time, "monotonic", return_value=self.ui.current.minimize_deadline):
+            self.root.after.call_args.args[1]()
+        self.assertIsNone(self.ui.current)
+        self.root.after.assert_called_once()
+        self.root.after_idle.call_args.args[0]()
+        self.root.deiconify.assert_not_called()
+        self.thread.assert_not_called()
+
+    def test_stop_during_window_poll_ignores_late_check_and_preserves_next_job(self):
+        ui = self.ui
+        self.minimize.side_effect = lambda root: None
+        self.root.after.side_effect = ["start", "retry", "next"]
+        ui._submit("save", False)
+        first = ui.current
+        self.root.after.call_args.args[1]()
+        stale = self.root.after.call_args.args[1]
+        ui._submit("type discard", False)
+        ui._stop()
+        self.root.after_cancel.assert_called_with("retry")
+        self.assertTrue(first.cancel.is_set())
+        self.assertIsNone(ui.current)
+        self.assertFalse(ui.pending)
+        self.assertEqual(ui._message.call_args.args[0], "Stopped")
+        self.root.state.return_value = "iconic"
+        ui._submit("new tab", False)
+        next_job = ui.current
+        self.root.state.reset_mock()
+        stale()
+        self.root.after_idle.call_args.args[0]()
+        self.root.state.assert_not_called()
+        self.root.deiconify.assert_not_called()
+        self.thread.assert_not_called()
+        self.assertIs(ui.current, next_job)
+        self.root.after.call_args.args[1]()
+        self.thread.return_value.start.assert_called_once()
+        self.assertIs(self.thread.call_args.kwargs["args"][1], next_job)
+
+    def test_stop_before_tk_observes_native_minimize_restores_without_activation(self):
+        user = Mock()
+        user.GetAncestor.return_value = 41
+        user.GetWindowThreadProcessId.return_value = threading.get_native_id()
+        user.IsIconic.return_value = 1
+        with patch.object(ctypes, "WinDLL", create=True, return_value=user):
+            self.minimize.side_effect = gui._WindowsWindow
+            self.ui._submit("save", False)
+            stale = self.root.after.call_args.args[1]
+            self.ui._stop()
+            self.assertEqual(self.root.state.return_value, "normal")
+            self.root.after_idle.call_args.args[0]()
+            stale()
+        user.ShowWindowAsync.assert_called_once_with(41, 4)
+        self.root.deiconify.assert_not_called()
+        self.thread.assert_not_called()
+
+    def test_stop_during_readiness_check_cannot_restart_poll_or_start_worker(self):
+        self.ui._submit("save", False)
+        window = self.ui._windows_window = Mock()
+        window.ready.side_effect = lambda root: self.ui._stop()
+        self.root.after.call_args.args[1]()
+        self.assertIsNone(self.ui.current)
+        self.assertEqual(self.ui._message.call_args.args[0], "Stopped")
+        self.root.after.assert_called_once()
+        self.thread.assert_not_called()
+
+    def test_exit_cancels_window_poll_and_discards_late_callbacks(self):
+        ui = self.ui
+        self.minimize.side_effect = lambda root: None
+        self.root.after.side_effect = ["start", "retry"]
+        ui._submit("save", False)
+        job = ui.current
+        self.root.after.call_args.args[1]()
+        stale = self.root.after.call_args.args[1]
+        ui._close()
+        self.root.after_cancel.assert_any_call("retry")
+        self.assertTrue(job.cancel.is_set())
+        self.root.reset_mock()
+        stale()
+        ui._poll()
+        self.finish(job)
+        self.assertFalse(self.root.mock_calls)
+        self.thread.assert_not_called()
+
+    def test_mainloop_exit_ignores_pending_restore_even_if_tk_already_destroyed(self):
+        ui = self.ui
+        ui._submit("save", False)
+        self.finish(ui.current)
+        restore = self.root.after_idle.call_args.args[0]
+        self.root.after_cancel.side_effect = self.tk.TclError()
+        with patch.dict(sys.modules, {"tkinter": self.tk}), patch.object(gui, "_Preview", return_value=ui):
+            gui.run(ui.desktop)
+        self.root.reset_mock()
+        restore()
+        self.assertFalse(self.root.mock_calls)
+
+    def test_visible_again_before_dispatch_never_reminimizes_or_steals_focus(self):
+        self.root.state.return_value = "iconic"
+        self.ui._submit("save", False)
+        self.root.state.return_value = "normal"
+        self.root.after.call_args.args[1]()
+        self.assertIsNone(self.ui.current)
+        self.minimize.assert_not_called()
+        self.thread.assert_not_called()
+        self.root.after_idle.assert_not_called()
+        self.root.deiconify.assert_not_called()
 
     def test_stop_clears_backlog_and_drops_stale_updates(self):
         self.ui._submit("open notes", False)

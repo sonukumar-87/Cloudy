@@ -261,7 +261,110 @@ class Platform(unittest.TestCase):
 _SMOKE = sys.platform == "win32" and os.environ.get("CLOUDY_PORT_SMOKE") == "1"
 
 
-def _own_editor(pipe):
+@contextmanager
+def _owned_foreground(api, user):
+    """Keep a separate, non-editable window on the test thread until editor teardown."""
+    win = bg.win
+    p, d, i, s = win._P, win._D, win._I, win._S
+    create = win._bind(user, "CreateWindowExW", p, d, s, s, d, i, i, i, i, p, p, p, p)
+    destroy = win._bind(user, "DestroyWindow", i, p)
+    activate = win._bind(user, "SetForegroundWindow", i, p)
+    focus = win._bind(user, "SetFocus", p, p)
+    peek = win._bind(user, "PeekMessageW", i, p, p, d, d, d)
+    dispatch = win._bind(user, "DispatchMessageW", C.c_ssize_t, p)
+    msg = (C.c_size_t * 16)()
+    owner = api.thread(), os.getpid()
+
+    def pump():
+        for _ in range(32):
+            if not peek(msg, hwnd, 0, 0, 1):
+                break
+            dispatch(msg)
+
+    def check():
+        pump()
+        # The negative append expects RuntimeError. A failed focus query must
+        # never satisfy that assertion, even inside the adapter's inspection.
+        try:
+            if (api.foreground() != hwnd or api._owner(hwnd) != owner or not api.visible(hwnd)
+                    or api.minimized(hwnd) or api._focus(hwnd, owner[1]) != hwnd):
+                raise AssertionError("disposable foreground or keyboard focus changed")
+        except (RuntimeError, OSError) as exc:
+            raise AssertionError("cannot verify disposable foreground") from exc
+
+    with api.pixels():
+        hwnd = create(0, "STATIC", "Cloudy foreground test", 0x10CF0000,
+                      80, 260, 340, 100, None, None, None, None)
+        if not hwnd:
+            raise RuntimeError("cannot create disposable foreground")
+        try:
+            if api._owner(hwnd) != owner or api.root(hwnd, 2) != hwnd:
+                raise AssertionError("unexpected foreground window owner")
+            # One setup attempt on our own HWND. Never reacquire lost focus.
+            if api.foreground() != hwnd:
+                activate(hwnd)
+            deadline = time.monotonic() + 2
+            while api.foreground() != hwnd:
+                if time.monotonic() >= deadline:
+                    raise AssertionError("disposable window did not receive foreground")
+                pump()
+                time.sleep(0.01)
+            focus(hwnd)
+            check()
+            yield hwnd, check
+            check()
+        finally:
+            if not destroy(hwnd):
+                raise RuntimeError("cannot destroy disposable foreground")
+
+
+class ForegroundFixture(unittest.TestCase):
+    """Exercise setup, focus loss and cleanup without loading Win32."""
+
+    def setUp(self):
+        self.api, self.user = api, user = Mock(), Mock()
+        api.pixels.side_effect = nullcontext
+        api.thread.return_value = 42
+        api._owner.return_value = (42, os.getpid())
+        api.foreground.return_value = None
+        api.root.return_value = api._focus.return_value = user.CreateWindowExW.return_value = 101
+        api.visible.return_value = user.DestroyWindow.return_value = True
+        api.minimized.return_value = user.PeekMessageW.return_value = False
+        user.SetForegroundWindow.side_effect = lambda hwnd: setattr(api.foreground, "return_value", hwnd)
+
+    def test_null_foreground_then_loss_never_reactivates(self):
+        with self.assertRaisesRegex(AssertionError, "focus changed"):
+            with _owned_foreground(self.api, self.user) as (hwnd, check):
+                self.assertEqual(hwnd, 101)
+                check()
+                self.api.foreground.return_value = 202
+                check()
+                self.fail("accepted another foreground")
+        self.user.SetForegroundWindow.assert_called_once_with(101)
+        self.user.SetFocus.assert_called_once_with(101)
+        self.user.DestroyWindow.assert_called_once_with(101)
+
+    def test_keyboard_focus_loss_or_query_error_fails_with_same_foreground(self):
+        self.api.foreground.return_value = 101
+        for changed in (None, 102, RuntimeError("busy")):
+            self.api._focus.side_effect = [101, changed]
+            with self.subTest(changed=changed), self.assertRaises(AssertionError):
+                with _owned_foreground(self.api, self.user):
+                    pass  # Final check must still run after the editor exits.
+        self.user.SetForegroundWindow.assert_not_called()
+        self.assertEqual(self.user.DestroyWindow.call_count, 3)
+
+    def test_activation_denied_fails_before_editor_start_and_cleans_up(self):
+        self.user.SetForegroundWindow.side_effect = None
+        with patch.object(time, "monotonic", side_effect=[0, 3]), self.assertRaisesRegex(
+                AssertionError, "did not receive foreground"):
+            with _owned_foreground(self.api, self.user):
+                self.fail("started without a foreground")
+        self.user.SetFocus.assert_not_called()
+        self.user.DestroyWindow.assert_called_once_with(101)
+
+
+def _own_editor(pipe, foreground):
     """The spawned process alone creates, reads and destroys the fixture."""
     if not _SMOKE:
         raise RuntimeError("native editor disabled")
@@ -278,14 +381,16 @@ def _own_editor(pipe):
     dispatch = win._bind(u, "DispatchMessageW", C.c_ssize_t, p)
     msg = (C.c_size_t * 16)()
     with pipe, api.pixels():
-        # WS_EX_NOACTIVATE. Only this window is ever exposed to the picker.
-        root = create(0x08000000, "STATIC", "Cloudy background test", 0x10CF0000,
+        # WS_EX_NOACTIVATE. Show explicitly without activation once EDIT exists.
+        root = create(0x08000000, "STATIC", "Cloudy background test", 0x00CF0000,
                       80, 80, 420, 160, None, None, None, None)
         if not root:
             raise RuntimeError("cannot create fixture window")
         try:
             edit = create(0, "EDIT", "", 0x50800004, 10, 10, 350, 72, root, None, None, None)
-            if not edit or api.foreground() == root:
+            # SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE
+            if (not edit or not api.position_window(root, None, 0, 0, 0, 0, 0x57)
+                    or not api.visible(root) or api.foreground() != foreground):
                 raise RuntimeError("inactive editor unavailable")
             pipe.send((root, edit, api.thread()))
             deadline = time.monotonic() + 15
@@ -295,6 +400,8 @@ def _own_editor(pipe):
                 while not pipe.poll():
                     if time.monotonic() >= deadline:
                         raise RuntimeError("fixture timed out")
+                    if api.foreground() != foreground:
+                        raise AssertionError("foreground changed during background edit")
                     if peek(msg, None, 0, 0, 1):
                         dispatch(msg)
                     else:
@@ -303,7 +410,7 @@ def _own_editor(pipe):
                     raise RuntimeError("unexpected fixture step")
                 buf = C.create_unicode_buffer(64)
                 if (get_text(edit, buf, len(buf)) != 8 or buf.value != "Cloudy Ω"
-                        or api.foreground() == root):
+                        or api.foreground() != foreground):
                     raise RuntimeError("fixture text or focus changed")
                 if stage == "select":
                     send(edit, 0x00B1, 0, 2)  # EM_SETSEL in our disposable EDIT only
@@ -323,21 +430,27 @@ class NativeBackground(unittest.TestCase):
             api.session()
         except bg.win._NoConsole:
             self.skipTest("requires an interactive Windows console")
-        # The preceding Tk smoke just closed its window. Windows can briefly
-        # report a null foreground during that transition.
-        deadline = time.monotonic() + 2
-        while not api.foreground():
-            if time.monotonic() >= deadline:
-                self.fail("no separate foreground window")
-            time.sleep(0.02)
+        with _owned_foreground(api, bg.win._dll("user32")) as (foreground, check):
+            self._exercise(api, foreground, check)
+
+    def _exercise(self, api, foreground, check):
         context = multiprocessing.get_context("spawn")
         pipe, other = context.Pipe()
-        process = context.Process(target=_own_editor, args=(other,))
+        process = context.Process(target=_own_editor, args=(other, foreground))
+
+        def receive(timeout):
+            deadline = time.monotonic() + timeout
+            while not pipe.poll(0.02):
+                check()
+                self.assertLess(time.monotonic(), deadline, "fixture response timed out")
+            check()
+            return pipe.recv()
+
         process.start()
         other.close()
         try:
-            self.assertTrue(pipe.poll(10), "fixture did not start")
-            root, edit, thread = pipe.recv()
+            root, edit, thread = receive(10)
+            self.assertNotIn(foreground, (root, edit))
             self.assertNotEqual(process.pid, os.getpid())
             self.assertEqual(api._owner(root), (thread, process.pid))
             self.assertEqual(api._owner(edit), (thread, process.pid))
@@ -349,6 +462,7 @@ class NativeBackground(unittest.TestCase):
                 def _notepad(self, hwnd):
                     # Only replace the app allowlist. Check the actual child
                     # process, thread and handles on every inspection.
+                    check()
                     bg._check(hwnd == root and process.is_alive()
                               and self.api._owner(hwnd) == (thread, process.pid)
                               and self.api.child(hwnd, None, "EDIT", None) == edit)
@@ -356,18 +470,19 @@ class NativeBackground(unittest.TestCase):
 
             with patch.object(bg, "_Editor", OwnEditor), patch.object(bg, "_issued", {}):
                 [(token, _)] = bg.targets()
+                check()
                 bg.append(token, "Cloudy")
+                check()
                 bg.append(token, " Ω")
-                self.assertNotEqual(api.foreground(), root)
+                check()
                 pipe.send("select")
-                self.assertTrue(pipe.poll(3))
-                self.assertEqual(pipe.recv(), "select")
+                self.assertEqual(receive(3), "select")
                 with self.assertRaises(RuntimeError):
                     bg.append(token, "must not replace")
+                check()
                 self.assertNotIn(token, bg._issued)
                 pipe.send("finish")
-                self.assertTrue(pipe.poll(3))
-                self.assertEqual(pipe.recv(), "finish")
+                self.assertEqual(receive(3), "finish")
             process.join(3)
             self.assertEqual(process.exitcode, 0)
         finally:

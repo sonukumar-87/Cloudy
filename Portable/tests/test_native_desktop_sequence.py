@@ -168,7 +168,8 @@ class GuiLifecycleSmoke(unittest.TestCase):
             self.assertEqual(editor.actions, [])
             selectors["Background"].invoke()
             yield "editor picker", lambda: len([w for w in widgets if w.winfo_class() == "TCombobox"
-                                                 and "Practice window" in str(w.cget("values"))]) == 1
+                                                 and "Practice window" in str(w.cget("values"))
+                                                 and w.winfo_viewable()]) == 1
             picker, = [w for w in widgets if w.winfo_class() == "TCombobox"
                        and "Practice window" in str(w.cget("values"))]
             self.assertTrue(picker.winfo_viewable())
