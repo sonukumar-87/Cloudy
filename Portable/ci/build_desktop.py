@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import runpy
 import struct
 import subprocess
 import sys
@@ -15,6 +16,8 @@ import tempfile
 
 
 CI = Path(__file__).resolve().parent
+# Isolated Python (-I) omits the script directory from sys.path.
+require_desktop = runpy.run_path(str(CI / "desktop_entry.py"))["require_desktop"]
 PORTABLE = CI.parent
 ROOT = PORTABLE.parent
 DIST = CI / "dist"
@@ -115,8 +118,9 @@ def smoke(system, executable, proof):
         subprocess.run([str(executable), *args], cwd=proof.parent, env=env,
                        stdin=subprocess.DEVNULL, check=True, timeout=120)
     report = json.loads(proof.read_text(encoding="utf-8"))
-    if (report.get("platform") != system or not report.get("doctor", {}).get("desktop")
-            or not all(report.get(k) is True for k in ("ok", "frozen", "setup", "voice"))
+    require_desktop(system, report.get("doctor", {}).get("desktop"))
+    if (report.get("platform") != system
+            or not all(report.get(k) is True for k in ("ok", "frozen", "setup", "guide", "voice_dependencies"))
             or not all(report.get("versions", {}).get(name) for name in METADATA)):
         raise RuntimeError("Incomplete frozen setup proof")
 

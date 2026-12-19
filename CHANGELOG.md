@@ -17,7 +17,8 @@ Cloudy now has downloadable previews for **Mac, Windows and Linux**. Try typing 
 * **Windows** · A missing optional install folder no longer blocks a valid browser launch. Stop can interrupt typing while another operation is busy. Cloudy checks that a window responds before sending keystrokes or clicks.
 * **Linux** · Launching another app or asking for a spoken reply uses the system libraries again. The packaged Wayland Guide can request a single window on compatible systems. Use X11 for typing, clicks and supported background edits.
 * **Setup** · Windows and Linux include the desktop and speech libraries. For local voice, choose **Set up → Listening → Download / verify Parakeet**. The model is a separate download of about 670 MB. Hold F8 with Cloudy in front, or choose Listen.
-* **Distribution** · New Windows and Ubuntu build checks launch the packaged setup and voice options, verify the files and generate per-download SHA-256 checksums. The website and setup guide now show the differences between platforms.
+* **Desktop setup fixes** · Check that the Ollama model is installed before requesting a screenshot. The Wayland picker now closes on cancellation and times out independently. Standalone speech setup points to the in-app installer. Windows explains how to open the Ollama link manually if the default browser is unsupported.
+* **Distribution** · New Windows and Ubuntu build checks launch the packaged setup and voice options, require working desktop controls, run a Guide preview, verify the files and generate per-download SHA-256 checksums. The website and setup guide now show the differences between platforms.
 
 ## [0.1.0 Preview 4](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.4) · 20 December 2026
 
