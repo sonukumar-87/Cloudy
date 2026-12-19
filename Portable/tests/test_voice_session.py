@@ -428,6 +428,56 @@ class VoiceSessionTests(unittest.TestCase):
         planner.next.assert_called_once_with("Explain the draft", "editor", (), None, budget)
         planner.close.assert_called_once()
 
+    def test_blocked_read_after_three_turns_retires_listening_and_keeps_input_exclusive(self):
+        entered, release = Event(), Event()
+        self.addCleanup(release.set)
+        now = time.monotonic()
+        turn = [.02] * 20 + [.0001] * 30
+        self.model.recognize.side_effect = ["type A", "type B", "type C", "type fresh"]
+
+        def blocked_read(size):
+            entered.set()
+            release.wait(6)
+            return test_voice.InputTests.Block(size, (.02,)), False
+
+        with patch.object(gui.voice, "time", SimpleNamespace(monotonic=lambda: now)), \
+                patch.object(gui.voice, "_STOP_SECONDS", .01):
+            old = self.start()
+            run, driver = old._run, self.driver
+            for count in range(1, 4):
+                now += gui.voice._INPUT_TIMEOUT / 2
+                driver.feed(turn)
+                self.finish_tasks(count)
+            self.assertTrue(self.ui.listening)
+            self.assertEqual(self.editor.text, "ABC")
+            driver.read = blocked_read
+            driver.windows.append(.02)
+            self.assertTrue(entered.wait(1))
+            with run._state:
+                now += gui.voice._INPUT_TIMEOUT + 1
+                run._state.notify_all()
+            self.pump(lambda: self.ui.mic is None and not self.ui.stopping_mic)
+            self.assertFalse(old.is_running or self.ui.listening)
+            self.assertIn("Microphone", self.ui.voice_state.get())
+            self.assertIn("timed out", self.ui.voice_state.get())
+            self.assertTrue(run.capture.is_alive())
+            driver.close.assert_not_called()
+
+        with patch.object(gui.voice, "_RESTART_SECONDS", .02):
+            self.start()
+            self.pump(lambda: self.ui.mic is None and not self.ui.stopping_mic)
+        self.assertIn("still closing", self.ui.voice_state.get())
+        self.sd.InputStream.assert_called_once()
+        release.set()
+        run.capture.join(1)
+        driver.close.assert_called_once()
+        self.assertEqual(self.ui.events.finals, 3)
+        self.start()
+        self.driver.feed(turn)
+        self.finish_tasks(4)
+        self.assertTrue(self.ui.listening)
+        self.assertEqual(self.editor.text, "ABCfresh")
+
     def test_continuous_timeout_clears_listening_blocks_f8_then_restarts_cleanly(self):
         entered, release = Event(), Event()
         self.addCleanup(release.set)

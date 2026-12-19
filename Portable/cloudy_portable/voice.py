@@ -39,6 +39,7 @@ _DECODE_SECONDS = 15.0
 _DECODE_TIMEOUT = "Local recognition timed out. Voice input stopped. Try again."
 _BUSY = "Previous speech session is still stopping. Try again."
 _INPUT_TIMEOUT = 2.0
+_INPUT_STALLED = "Microphone timed out. Voice input stopped. Check the device and try again."
 _HOLD_SECONDS = 120
 _RELEASE_SECONDS = 30
 _RELEASE_TIMEOUT = "Push-to-talk timed out. Hold again to retry."
@@ -621,6 +622,7 @@ class _Run:
         # One deadline for each queued or running piece, in decoder order.
         # A long multipart turn can pause between pieces with no deadline.
         self._deadlines = deque()
+        self._input_deadline = None
         self.timed_out = False
         self.jobs = Queue(maxsize=12)
         self._turn = 0
@@ -655,41 +657,65 @@ class _Run:
         with self._state:
             if self.cancel.is_set():
                 return
+            # Only continuous local speech uses this watchdog. Capture
+            # arms the input deadline once it owns the device lock.
+            self._input_deadline = math.inf
             if loading:
                 self._deadlines.append(time.monotonic() + _LOAD_SECONDS)
         threading.Thread(target=self._watch, args=(status,), daemon=True).start()
+
+    def expect_input(self):
+        # A returning poll can report zero frames. The read loop handles
+        # that case separately, including its one same-device retry.
+        if self._input_deadline is None:
+            return
+        with self._state:
+            now = time.monotonic()
+            if now >= self._input_deadline:
+                raise _InputIssue(_INPUT_STALLED)
+            if self._input_deadline == math.inf:
+                self._state.notify()
+            self._input_deadline = now + _INPUT_TIMEOUT
+
+    def _deadline(self):
+        decode = self._deadlines[0] if self._deadlines else math.inf
+        if self._input_deadline is not None and self._input_deadline < decode:
+            return self._input_deadline, _INPUT_STALLED
+        return decode, _DECODE_TIMEOUT
 
     def _watch(self, status):
         # One sleeping watchdog for the entire continuous session. Never
         # detach inference into a new worker that could outlive its owner.
         with self._state:
             while not self.cancel.is_set():
-                if not self._deadlines:
+                deadline, reason = self._deadline()
+                if deadline == math.inf:
                     self._state.wait()
                     continue
-                remaining = self._deadlines[0] - time.monotonic()
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self.timed_out = True
                     break
                 self._state.wait(remaining)
             else:
                 return
-        self.fail(status, _DECODE_TIMEOUT)
+        self.fail(status, reason)
 
-    def expired(self):
+    def timeout_reason(self):
         # Native code may return before a delayed watchdog can run.
         with self._state:
-            if self._deadlines and time.monotonic() >= self._deadlines[0]:
+            deadline, reason = self._deadline()
+            if time.monotonic() >= deadline:
                 self.timed_out = True
-            return self.timed_out
+            return reason if self.timed_out else None
 
     def ready(self, status, *, check_release=False):
         if check_release and self.hold and (
                 self.hold.deadline is None or time.monotonic() >= self.hold.deadline):
             self.fail(status, _RELEASE_TIMEOUT, timed_out=True)
             return False
-        if self.expired():
-            self.fail(status, _DECODE_TIMEOUT)
+        if reason := self.timeout_reason():
+            self.fail(status, reason)
             return False
         return not self.cancel.is_set()
 
@@ -745,11 +771,12 @@ class _Run:
 
     def deliver(self, callback, words, status):
         with self.events:
-            if not self.expired():
+            reason = self.timeout_reason()
+            if not reason:
                 if not self.cancel.is_set():
                     callback(words)
                 return
-        self.fail(status, _DECODE_TIMEOUT)
+        self.fail(status, reason)
 
     def deliver_hold(self, callback, words, status):
         # A late timer cannot turn an already delivered final into a failure.
@@ -949,6 +976,7 @@ class Microphone:
             try:
                 if run.cancel.is_set():
                     return
+                run.expect_input()
                 # Stop also sets released. Key-up during lookup must not
                 # start a late stream or a fallback format.
                 try:
@@ -1027,7 +1055,10 @@ class Microphone:
                     return frames
                 available = remaining
             else:
+                run.expect_input()
                 available = stream.read_available
+                if run.cancel.is_set():
+                    return
                 if hold and hold.released.is_set():
                     continue
             if not stream.active or available < 0:
