@@ -157,6 +157,7 @@ struct CompatibleEndpointTests {
           {"id":"vendor/text","architecture":{"input_modalities":["text"],"output_modalities":["text"]}},
           {"id":"vendor/vision","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}},
           {"id":"vendor/art","architecture":{"input_modalities":["text","image"],"output_modalities":["image"]}},
+          {"id":"vendor/image-only","architecture":{"input_modalities":["image"],"output_modalities":["text"]}},
           {"id":"vendor/unknown"},{"id":"bad id","architecture":{"input_modalities":["image"],"output_modalities":["text"]}}
         ]}
         """#

@@ -127,6 +127,45 @@ struct AgentProfileTests {
         #expect(await credentials.calls == 0)
     }
 
+    @Test func firstMainRouteAfterAnotherPickerChangesUsesTheNewSelection() async throws {
+        let settings = SettingsStore(defaults: defaults)
+        let picker = bundled(settings)
+        try #require(picker.choose(nil, localOnly: false))
+        picker.setSmartRouting(true)
+        let main = bundled(settings)
+        try #require(main.selected == nil && !main.localOnly)
+
+        try #require(picker.choose(.codex, localOnly: false))
+        let cli = AgentRoute(store: settings, profiles: main)
+        #expect(cli.custom == .codex && !cli.local)
+        #expect(main.smartHelper(owner: settings.profile, primary: cli.custom) == .onDevice)
+        try cli.checkDispatch()
+
+        // Allowing hosted providers does not make Codex a fallback for Qwen.
+        try #require(picker.choose(.onDevice, localOnly: false))
+        let local = AgentRoute(store: settings, profiles: main)
+        #expect(local.custom == .onDevice && local.local)
+        #expect(main.smartHelper(owner: settings.profile, primary: local.custom) == nil)
+        try local.checkDispatch()
+        #expect(await credentials.calls == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func anotherPickerEnablingLocalOnlyBlocksACapturedHostedRoute(useCodex: Bool) async throws {
+        let settings = SettingsStore(defaults: defaults)
+        let picker = bundled(settings)
+        let primary: AgentProfile? = useCodex ? .codex : nil
+        try #require(picker.choose(primary, localOnly: false))
+        let main = bundled(settings)
+        let route = AgentRoute(store: settings, profiles: main, custom: primary)
+        try route.checkDispatch()
+
+        try #require(picker.setLocalOnly(true))
+        #expect(throws: WindowPlanError.localOnly) { try route.checkDispatch() }
+        #expect(route.custom == primary && main.selected == .onDevice)
+        #expect(await credentials.calls == 0)
+    }
+
     @Test func smartRoutingFollowsTheChosenHostedPrimaryAndLeavesSpeechAlone() async throws {
         let settings = SettingsStore(defaults: defaults)
         let id = settings.profile
