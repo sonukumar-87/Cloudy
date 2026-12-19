@@ -86,6 +86,20 @@ class ReplyTests(unittest.TestCase):
         worker.join(3)
         self.assertFalse(worker.is_alive(), "Reply worker did not finish")
 
+    def test_linux_download_uses_host_voice_libraries_without_changing_cloudy(self):
+        for original in (None, "/host/lib"):
+            values = {"LD_LIBRARY_PATH": "/bundle/lib"}
+            if original:
+                values["LD_LIBRARY_PATH_ORIG"] = original
+            with self.subTest(original=original), patch.object(replies.sys, "platform", "linux"), \
+                    patch.object(replies.sys, "frozen", True, create=True), \
+                    patch.dict(replies.os.environ, values, clear=True):
+                self.join(self.play("Done", "system", ""))
+                env = self.spawn.call_args.kwargs["env"]
+                self.assertEqual(env.get("LD_LIBRARY_PATH"), original)
+                self.assertNotIn("LD_LIBRARY_PATH_ORIG", env)
+                self.assertEqual(replies.os.environ["LD_LIBRARY_PATH"], "/bundle/lib")
+
     def test_system_text_is_only_utf8_stdin_and_never_imports_hosted_backends(self):
         text = '--help "quotes" $name <xml> & café 完了'
         with patch.dict(sys.modules, {"cloudy_portable.openai_speech": None, "sounddevice": None}):

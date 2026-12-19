@@ -382,6 +382,15 @@ class EngineProviderTests(OfflineCase):
                 self.http.assert_called_once_with("127.0.0.1", 11434, timeout=1)
                 tags.request.assert_called_once_with("GET", "/api/tags", None, {"Content-Type": "application/json"})
 
+    def test_only_explicit_blank_content_can_request_a_fresh_look(self):
+        with self.assertRaises(planners.EmptyPlan):
+            planners._chat_text({"content": "  "})
+        for data in [{}, {"content": None}, {"content": "", "refusal": "blocked"},
+                     {"content": "", "tool_calls": [{}]}]:
+            with self.assertRaises(planners.PlannerReplyError) as caught:
+                planners._chat_text(data)
+            self.assertNotIsInstance(caught.exception, planners.EmptyPlan)
+
     def test_empty_reply_stops_after_one_frame_without_a_second_step(self):
         desktop = Mock()
         desktop.active.return_value = "chrome"

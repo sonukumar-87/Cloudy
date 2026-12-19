@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .scroll_feedback import verify_scroll
-from .planners import PlannerReplyError, PlannerSetupError
+from .planners import EmptyPlan, PlannerReplyError, PlannerSetupError
 from .commands import APPS, BROWSERS, LAYOUTS, TAB_KEYS, Action, decode_action, local_plan, request_shape
 
 
@@ -147,6 +147,7 @@ class Engine:
     def run(self, goal: str, stop: threading.Event | None = None) -> Result:
         cancel = RequestBudget(stop or threading.Event(), time.monotonic() + self.seconds)
         steps = calls = captures = 0
+        looked_again = False
         tab_change = False
         typing_started = False
         history = []
@@ -438,7 +439,19 @@ class Engine:
                             check()
                             if not verify_scroll(frame, image, amount):
                                 raise Changed("Couldn’t verify the scroll. Check the page or scroll area.")
-                reply = propose(app, image)
+                try:
+                    reply = propose(app, image)
+                except EmptyPlan:
+                    # A page may still be settling after an action. Reobserve
+                    # once per task. Never replay a command or treat silence as done.
+                    if not surface or previous is None or looked_again or self.guide:
+                        raise
+                    check()
+                    surface.validate(self.desktop)
+                    looked_again = True
+                    self.status("Checking the window again")
+                    check(self.settle)
+                    continue
                 if surface:
                     surface.validate(self.desktop)
                 action = decode_action(reply, bool(image))

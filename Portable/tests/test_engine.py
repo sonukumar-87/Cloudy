@@ -256,6 +256,38 @@ class DispatchTests(unittest.TestCase):
                 self.assertNotIn("Finished", result.text)
                 self.assertTrue(result.typing_started)
 
+    def test_blank_plan_mid_task_reobserves_once_without_repeating_input(self):
+        self.grab.side_effect = [b"before", b"loading", b"ready"]
+        self.planner.next.side_effect = [CLICK, engine.EmptyPlan("Blank"), DONE]
+        result = self.dispatch(visual=True)
+        self.check_result(result, "answer", actions=1, calls=3, captures=3)
+        self.assertEqual(self.desktop.click.call_count, 1)
+        before, after = self.planner.next.call_args_list[1:]
+        self.assertEqual(before.args[:3], after.args[:3])
+        self.assertEqual(after.args[3], b"ready")
+
+    def test_no_retry_for_first_blank_text_only_or_provider_error(self):
+        for visual, replies in [(True, [engine.EmptyPlan("Blank")]),
+                                (False, [reply("scroll", "-1"), engine.EmptyPlan("Blank")]),
+                                (True, [CLICK, engine.PlannerReplyError("Refusal")]),
+                                (True, [CLICK, engine.EmptyPlan("Blank"), engine.EmptyPlan("Blank")])]:
+            with self.subTest(visual=visual, replies=replies):
+                self.planner.next.side_effect = replies
+                result = self.dispatch(visual=visual)
+                self.check_result(result, "failed", int(len(replies) > 1), len(replies),
+                                  len(replies) if visual else 0)
+
+    def test_blank_plan_cannot_continue_in_a_different_window(self):
+        def switch(*args):
+            if self.planner.next.call_count == 1:
+                return CLICK
+            self.desktop.identity.return_value = (11, 88)
+            raise engine.EmptyPlan("Blank")
+        self.planner.next.side_effect = switch
+        result = self.dispatch(visual=True)
+        self.check_result(result, "changed", actions=1, calls=2, captures=2)
+        self.desktop.click.assert_called_once()
+
     def test_planner_cannot_verify_text_only_scroll_from_an_ack(self):
         self.planner.next.side_effect = [reply("scroll", "-1"), DONE]
         result = self.dispatch()

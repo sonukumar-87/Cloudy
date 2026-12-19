@@ -51,6 +51,10 @@ class PlannerReplyError(RuntimeError):
     """A fixed explanation for the user. Never include provider or task text."""
 
 
+class EmptyPlan(PlannerReplyError):
+    """A completed assistant turn with explicit blank text, never a refusal or transport error."""
+
+
 class _RetryableRejection(PlannerReplyError):
     """The server explicitly rejected the format before returning a plan."""
 
@@ -368,7 +372,9 @@ def _provider_key(provider):
 
 
 def _reply_text(text):
-    if not isinstance(text, str) or not text.strip():
+    if isinstance(text, str) and not text.strip():
+        raise EmptyPlan("The planner returned no text. Try a different model.")
+    if not isinstance(text, str):
         raise PlannerReplyError("The planner returned no text. Try a different model.")
     # Preserve the original JSON for the engine's strict single-action parser.
     return text
@@ -411,6 +417,8 @@ def _openai_text(answer):
                 or not isinstance(item.get("content"), list)
                 or any(c.get("type") != "output_text" for c in item["content"])):
             raise PlannerReplyError("OpenAI didn’t return a single final answer. Check the request.")
+        if not item["content"]:
+            raise PlannerReplyError("The planner returned no text. Try a different model.")
         text = "".join(c["text"] for c in item["content"])
     return _reply_text(text)
 
