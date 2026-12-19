@@ -4,6 +4,11 @@
 
 ### On the Mac
 
+* Hear a quieter fourth command after three short pauses, even if speech began as soon as the mic opened. Use stable quiet samples from the end of a pause without cutting off the preceding words.
+* Release a provisional “Stop” when the sound is too short to become a real request. Ignore delayed captions from that sound while preserving earlier valid speech.
+* Keep Apple Speech from joining a discarded word or a missing middle clause to the next command. Ask for a repeat only when the missing part belongs to an unfinished request.
+* Identify OpenRouter in Quick Controls even if a profile has a custom name or uses the standard HTTPS port explicitly.
+
 * Check the vertical scrollbar at the pointer after local scrolling. Report unchanged or unavailable feedback instead of treating a posted event as proof. No replay or screenshot is needed.
 * Recheck the chosen window just before clicking. Stop on an offscreen target or a different window of the same app.
 * If a background window moved before the first action, read its controls again once. Only recover when the app can prove the original action was never delivered.

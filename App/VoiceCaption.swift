@@ -2,18 +2,37 @@ import Foundation
 import Speech
 import AVFAudio
 import CoreMedia
+import AssistantCore
 
-/// Only a final or a manual Stop advances this boundary.
+/// Keep committed words, manual stops and short noise intervals on one clock.
 struct CaptionBoundary {
     private var through:CMTime?
     private var manualCut:CMTime?
+    private var discarded=[Range<Int>]()
     private(set) var retainedStart:Int?
 
     mutating func retireSpeech(through sample:Int) {
         let cut=CMTime(value:Int64(sample),timescale:16000)
         manualCut=cut
         through=cut
+        discarded.removeAll()
         retainedStart=nil
+    }
+
+    // A rejected onset can follow a valid pause whose final has yet to
+    // arrive. Keep holes in the timeline instead of moving the final cursor.
+    mutating func discardNoise(_ samples:Range<Int>) {
+        if let last=discarded.last,last.upperBound==samples.lowerBound {
+            discarded[discarded.count-1]=last.lowerBound..<samples.upperBound
+            return
+        }
+        discarded.append(samples)
+        // Bound timing history like the pending pause list. Once a gap ages
+        // out, never accept an even older replay as a new command.
+        if discarded.count>32 {
+            let end=CMTime(value:Int64(discarded.removeFirst().upperBound),timescale:16000)
+            through=max(through ?? end,end)
+        }
     }
 
     // A decoder range may include padding beyond the pause that owns it.
@@ -27,20 +46,25 @@ struct CaptionBoundary {
         retainedStart=nil
         let valid = range.start.isNumeric && range.duration.isNumeric && range.duration > .zero
         var start = text.startIndex
-        // The same analyzer can replay a cumulative result after Stop. Only
-        // a timed suffix can cross that boundary. Reject ambiguous callbacks
-        // before they can advance the cursor past a shorter fresh final.
-        if let manualCut {
-            guard valid,range.end>manualCut else {return nil}
-            if range.start<manualCut {
+        // A cumulative result can include stopped or discarded words. Only
+        // timed runs can establish a fresh suffix. A result entirely before
+        // the discarded interval can still resolve its own pause.
+        var excludedThrough=manualCut
+        if valid,!discarded.isEmpty,let span=CaptionAudio.sampleRange(range),
+           let gap=discarded.last(where:{$0.overlaps(span)}) {
+            excludedThrough=CMTime(value:Int64(gap.upperBound),timescale:16000)
+        }
+        if let excludedThrough {
+            guard valid,range.end>excludedThrough else {return nil}
+            if range.start<excludedThrough {
                 for run in text.runs {
                     guard let time=run.audioTimeRange,time.start.isNumeric,
                           time.duration.isNumeric,time.duration > .zero else {
                         if text[run.range].characters.contains(where:{$0.isLetter || $0.isNumber}) {return nil}
                         continue
                     }
-                    if time.end<=manualCut {continue}
-                    guard time.start>=manualCut,time.end<=range.end else {return nil}
+                    if time.end<=excludedThrough {continue}
+                    guard time.start>=excludedThrough,time.end<=range.end else {return nil}
                     start=run.range.lowerBound
                     retainedStart=CaptionAudio.sampleRange(time)?.lowerBound
                     break
@@ -313,7 +337,7 @@ struct DictationTurn {
     struct Delivery {
         // A single result can retire an earlier turn and then miss its own
         // cut. Preserve both outcomes in acoustic order, before any preview.
-        enum Event { case final(Segment), missing(Int) }
+        enum Event { case final(Segment), missing(Int), skippedPreview(Int) }
         var events=[Event]()
         var preview:Segment?
         var committed:[Segment] {
@@ -333,6 +357,11 @@ struct DictationTurn {
         let voice:Int
         let end:Int
         var preview:Segment?
+
+        func hasUnfinishedPreview(after through:Int)->Bool {
+            guard let onset,onset>=through,onset<voice,let preview else {return false}
+            return preview.samples.overlaps(onset..<voice)
+        }
     }
     private var cuts=[Cut]()
     private var openPreview:Segment?
@@ -341,6 +370,13 @@ struct DictationTurn {
     private var waitingSince:ContinuousClock.Instant?
 
     init(through sample:Int = 0) {through=sample}
+
+    mutating func discardNoise(_ samples:Range<Int>) {
+        // Apple may already have committed a prefix inside a short onset.
+        // Never join that prefix to another turn or recover it on a timer.
+        if let pending,pending.samples.overlaps(samples) {_=take()}
+        if let openPreview,openPreview.samples.overlaps(samples) {self.openPreview=nil}
+    }
 
     private subscript(previewAt start:Int) -> Segment? {
         get {
@@ -429,7 +465,7 @@ struct DictationTurn {
             guard let start,start>=through,start<last,let draft else {return false}
             return draft.samples.overlaps(start..<last)
         }
-        if let missed=cuts.first(where:{$0.end<=end && unresolved($0.preview,from:$0.onset,to:$0.voice)}) {
+        if let missed=cuts.first(where:{$0.end<=end && $0.hasUnfinishedPreview(after:through)}) {
             result.events.append(.missing(missed.end))
         } else if unresolved(openPreview,from:openStart,to:end) {
             result.events.append(.missing(end))
@@ -457,7 +493,14 @@ struct DictationTurn {
         if let cut=cuts.last(where:{$0.end<=start}) {
             result=retire(through:cut.end)
         }
-        if final {cuts.removeAll{$0.end<=start}}
+        if final {
+            // Only a later committed range proves Apple skipped a whole
+            // voiced pause. A newer preview can still precede its final.
+            if let missed=cuts.first(where:{$0.end<=start && $0.hasUnfinishedPreview(after:through)}) {
+                result.events.append(.skippedPreview(missed.end))
+            }
+            cuts.removeAll{$0.end<=start}
+        }
         let origin=pending?.samples.lowerBound ?? start
         let owner=cuts.first(where:{$0.end>origin})
         if let cut=owner,end>cut.end {
@@ -551,6 +594,9 @@ struct DictationTurn {
     private var nextSample:Int64 {Int64(audio.end)}
     private var boundary = CaptionBoundary()
     private var turn=DictationTurn()
+    // Retain only whether the previous Apple final needed a continuation.
+    private var appleCompletion:SpeechPhrase.Completion?
+    private var skippedHeldPhrase=false
     var inSpeech:(String,Int)->Bool = {_,_ in false}
     var emptyPreview:(Int)->Void = {_ in}
     let locale:Locale
@@ -587,9 +633,13 @@ struct DictationTurn {
         cloud?.begin(sample)
     }
     func discardNoise(through end:Int) {
+        let onset=audio.speech.onset
         audio.speech.close(signalEnd:0,through:end)
-        local?.discard(through:end)
-        cloud?.discard(through:end)
+        if let local {local.discard(through:end);return}
+        if let cloud {cloud.discard(through:end);return}
+        guard let onset,onset<end else {return}
+        turn.discardNoise(onset..<end)
+        boundary.discardNoise(onset..<end)
     }
     // Unlike a noise decision, Stop retires every uncommitted fragment.
     // Keep the decoder and its absolute sample clock running.
@@ -600,6 +650,8 @@ struct DictationTurn {
         if let cloud {cloud.retireSpeech(through:sample);return}
         deferredPause=nil
         turn=DictationTurn(through:sample)
+        appleCompletion=nil
+        skippedHeldPhrase=false
         boundary.retireSpeech(through:sample)
     }
     private func receiveRecognized(_ text:String,_ final:Bool,_ excerpt:VoiceExcerpt?,_ end:Int) {
@@ -784,7 +836,7 @@ struct DictationTurn {
         let span=CaptionAudio.sampleRange(range).flatMap { $0.upperBound <= audio.end ? $0 : nil }
         guard let words=boundary.portion(text,range:span == nil ? .invalid : range,final:final) else {return}
         guard let span else {
-            update(words,final,nil,nil)
+            appleWords(words,final:final,excerpt:nil,end:nil)
             return
         }
         let start=boundary.retainedStart.flatMap{span.contains($0) ? $0:nil} ?? span.lowerBound
@@ -798,7 +850,16 @@ struct DictationTurn {
             guard state != .stopped,!Task.isCancelled else {return}
             switch event {
             case .final(let segment):publish(segment,final:true)
-            case .missing(let end):(appleMissing ?? empty)(end)
+            case .missing(let end):
+                appleCompletion=nil
+                (appleMissing ?? empty)(end)
+            case .skippedPreview(let end):
+                // Independent hands-free commands survive a lost preview.
+                // An open clause cannot consume a suffix across that gap.
+                guard let previous=appleCompletion else {continue}
+                appleCompletion=nil
+                skippedHeldPhrase=true
+                if previous == .needsMore {(appleMissing ?? empty)(end)}
             }
         }
         if let preview=result.preview,state != .stopped,!Task.isCancelled {
@@ -807,7 +868,11 @@ struct DictationTurn {
     }
     private func publish(_ segment:DictationTurn.Segment,final:Bool) {
         let excerpt=audio.excerpt(samples:segment.samples,final:final)
-        update(segment.words,final,excerpt,segment.samples.upperBound)
+        appleWords(segment.words,final:final,excerpt:excerpt,end:segment.samples.upperBound)
+    }
+    private func appleWords(_ words:String,final:Bool,excerpt:VoiceExcerpt?,end:Int?) {
+        if final {appleCompletion=SpeechPhrase.completion(words,plan:SpokenInstruction(words).plan)}
+        update(words,final,excerpt,end)
     }
     func feed(_ bytes:Data,rate:UInt32) -> Range<Int> {
         let first=audio.end
@@ -863,14 +928,18 @@ struct DictationTurn {
         try await analyzer.finalizeAndFinishThroughEndOfInput()
         await worker?.value
         guard state == .ready,!Task.isCancelled else {throw CancellationError()}
-        retireApple(through:end,openStart:openStart)
+        guard retireApple(through:end,openStart:openStart) else {throw ComposerFailure.noSpeech}
     }
     func finishHeldWorker() {
         guard state == .ready else {return}
         local?.finishHeld()
     }
-    func retireApple(through end:Int,openStart:Int?=nil) {
+    // All words in one physical hold form one instruction, even if the
+    // first segment could stand alone in hands-free mode. A gap already
+    // behind the final cursor cannot be reported as a new empty caption.
+    @discardableResult func retireApple(through end:Int,openStart:Int?=nil) -> Bool {
         publishApple(turn.finishHeld(through:end,openStart:openStart ?? audio.speech.onset))
+        return !skippedHeldPhrase
     }
     // Key-up drains buffered pauses on the same sample clock as live input.
     // Apple needs the cuts for attribution, but finishes its analyzer once.
@@ -910,6 +979,9 @@ struct DictationTurn {
         local?.stop()
         cloud?.stop()
         turn=DictationTurn()
+        appleCompletion=nil
+        skippedHeldPhrase=false
+        boundary=CaptionBoundary()
         inSpeech={_,_ in false}
         emptyPreview={_ in}
         appleMissing=nil

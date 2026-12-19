@@ -794,7 +794,11 @@ struct SpeechLevels {
             floor += (rms-floor)*(1-pow(retain,ticks))
             // Count stable quiet toward a lower room level during the pause.
             // Wait for its last window so a brief dip cannot change this turn.
-            if activity.idle || (activity.confirmed && verifiedRoom>0) {
+            // The first command may start at mic-on. With rapid commands
+            // there may be no idle buffer after any of the 295 ms pauses.
+            // Count stable samples during the pause, but never change the
+            // current turn’s threshold before the actual closing window.
+            if activity.idle || activity.confirmed {
                 trackQuiet(rms,samples:samples,canRebase:activity.idle || samples==activity.untilPause)
             }
         }
@@ -848,6 +852,12 @@ struct SpeechLevels {
         let id:Int, start:Int, end:Int, ambient:Bool
     }
     private var pauses=[Pause]()
+    // A short, rejected sound may already have produced a preview. Reject
+    // late replies for those exact samples while older real turns drain.
+    private var discardedPauses=[Range<Int>]()
+    private func discarded(_ end:Int) -> Bool {
+        end > 0 && discardedPauses.contains { $0.contains(end-1) }
+    }
     private var previewTurn:Int?
     func hasNewerPreview(than turn:Int)->Bool { (previewTurn ?? 0)>turn }
     var onEmptyResult:()->Void = {}
@@ -905,6 +915,7 @@ struct SpeechLevels {
     }
     private func invalidateResults() {
         inputGeneration=UUID()
+        discardedPauses.removeAll(keepingCapacity:true)
         previewJob?.cancel()
         previewJob=nil
         finalJob?.cancel()
@@ -1226,7 +1237,24 @@ struct SpeechLevels {
     }
     private func endSpeech(_ turn:Int,through end:Int,flush:Bool,ambient:Bool=false,finalize:()->Void) {
         VoiceTimeline.mark(.speechEnd,turn)
-        guard flush else {caption?.discardNoise(through:end);return}
+        guard flush else {
+            if let start=activity.latestStart, start<end {
+                discardedPauses.append(start..<end)
+                if discardedPauses.count>32 {discardedPauses.removeFirst()}
+            }
+            if previewTurn == turn {
+                revision+=1
+                previewJob?.cancel()
+                previewJob=nil
+                previewTurn=nil
+                preview=""
+                hearing=false
+                if heldTurn==turn {setHeldTurn(nil)}
+                onDisplay("Listening","",false)
+            } else if heldTurn==turn {setHeldTurn(nil)}
+            caption?.discardNoise(through:end)
+            return
+        }
         if let onset=activity.latestStart {
             // Local results end at the cut, hosted ones at the last voiced sample.
             pauses.append(Pause(id:turn,start:onset,end:end,ambient:ambient))
@@ -1270,6 +1298,7 @@ struct SpeechLevels {
         setHeldTurn(nil)
     }
     private func emptyCaption(endingAt end:Int,appleMissing:Bool=false) {
+        guard !discarded(end) else {return}
         if let retiredThrough,end<=retiredThrough {return}
         if let resolvedCut,end<=resolvedCut.end {
             // Only an explicit missing segment may follow words at this cut.
@@ -1365,6 +1394,7 @@ struct SpeechLevels {
     private func claimCaption(through end:Int?,final:Bool)->Bool {
         guard !done else {return false}
         guard let end else {return true}
+        guard !discarded(end) else {return false}
         if let retiredThrough,end<=retiredThrough {return false}
         if let handledSpeech,handledSpeech.input==inputGeneration,end<=handledSpeech.end {return false}
         if let resolvedCut,resolvedCut.missed,end<=resolvedCut.end {return false}
