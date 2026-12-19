@@ -64,6 +64,7 @@ class _State(NamedTuple):
     mic_status: str = ""
     image_provider: str = ""
     recent: tuple[RecentTask, ...] = ()
+    live: bool = False
 
     @property
     def mic_action(self):
@@ -77,11 +78,15 @@ class _State(NamedTuple):
             return "Muting…"
         if self.mic_status == "finishing":
             return "Cancel voice request"
-        return "Mute" if self.mic_action == "mute" else "Listen"
+        if self.mic_action == "mute":
+            return "Mute"
+        return "Listen · GPT Live (paid)" if self.live else "Listen"
 
     @property
     def status(self):
         parts = ["Working" if self.busy else "Ready"]
+        if self.live:
+            parts.append("GPT Live · OpenAI")
         if self.listening:
             parts.append("Listening")
         elif self.mic_status:
@@ -236,13 +241,14 @@ class QuickTray:
         return False
 
     def update(self, listening: bool, guide: bool, busy: bool, recent: tuple[RecentTask | str, ...],
-               *, background: bool = False, mic_status: str = "", image_provider: str = "") -> None:
+               *, background: bool = False, mic_status: str = "", image_provider: str = "",
+               live: bool = False) -> None:
         # Legacy strings contribute only to the count. Never parse or keep them.
         rows = tuple(task for task in recent[:3] if type(task) is RecentTask)
         state = _State(bool(listening), bool(guide), bool(busy), len(recent), bool(background),
                        mic_status if not listening and type(mic_status) is str and mic_status in _INPUT_STATUS else "",
                        image_provider if type(image_provider) is str and image_provider in IMAGE_RECIPIENTS else "",
-                       rows)
+                       rows, live is True)
         if state == self._state:
             return
         self._state = state

@@ -81,6 +81,14 @@ class SetupTests(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         self.ui, self.tk = fixture.ui, fixture.tk
+        self.tk.Toplevel.return_value.winfo_pixels.side_effect = lambda p: round(int(p[:-1]) * 96 / 72)
+        # Let the controller's actual catalog results populate the fake picker.
+        def configure_model_box(**options):
+            if "values" in options:
+                self.ui.model_box.cget.return_value = options["values"]
+
+        self.ui.model_box.cget.return_value = ()
+        self.ui.model_box.configure.side_effect = configure_model_box
         self.tk.Label.side_effect = lambda *a, **kw: MagicMock()
 
         def button(*args, **options):
@@ -202,7 +210,8 @@ class SetupTests(unittest.TestCase):
                     ui.model.set("saved-" + name)
                     self.fixture.toggle_images(True)
         ui.providers.focus_set.assert_called_once()
-        self.assertEqual(ui.model_box.focus_set.call_count, 4)
+        self.assertEqual(ui.model_box.focus_set.call_count, 3)
+        ui.scan_models.focus_set.assert_called_once()
         self.assertEqual((ui.draft.get(), ui.saved), ("fixture draft", ["fixture pin"]))
         self.assertEqual(ui.models["ollama", False], "saved-Ollama")
         self.assertFalse(ui.current or ui.pending or ui.recent)
@@ -279,6 +288,111 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(self.ui.guide.get())
         self.assertFalse(self.ui.images.get())
         self.catalog.assert_not_called()
+
+    def test_ollama_first_use_and_empty_refresh_lead_to_find_then_to_populated_picker(self):
+        ui = self.ui
+        self.fixture.edit_draft("keep this draft")
+        tour = self.show()
+        self.page(1)
+        self.preview("Ollama")
+        steps = tour.detail.configure.call_args.kwargs["text"]
+        self.assertIn("PowerShell", steps)
+        self.assertIn("terminal", steps)
+        self.assertIn("ollama pull", steps)
+        self.assertLess(steps.index("Use Ollama"), steps.index("Find models"))
+        self.assertIn("127.0.0.1:11434", tour.planner_note.configure.call_args.kwargs["text"])
+        tour.window.withdraw.reset_mock()
+        tour.apply_planner.invoke()
+        self.assertEqual((ui.provider, ui.model.get()), ("ollama", ""))
+        tour.window.withdraw.assert_called_once()
+        ui.scan_models.focus_set.assert_called_once()
+        ui.model_box.focus_set.assert_not_called()
+        self.fixture.background.assert_not_called()
+
+        for names in ((), ("practice:2b",)):
+            ui._models()  # Explicit Find models, with the worker held by the fixture.
+            events, kind, token, fetch = self.fixture.background.call_args.args
+            self.assertIs(fetch, self.fetch)
+            events.put((kind, token, list(names)))
+            ui._poll()
+            self.assertEqual(ui.model_box.cget("values"), names)
+            self.show().apply_planner.invoke()
+            self.assertEqual(ui.model.get(), "")
+        self.assertEqual(ui.scan_models.focus_set.call_count, 2)
+        ui.model_box.focus_set.assert_called_once()
+        ui.model.set("manual:local")
+        ui.model_box.configure(values=())
+        self.show().apply_planner.invoke()
+        self.assertEqual(ui.model.get(), "manual:local")
+        self.assertEqual(ui.model_box.focus_set.call_count, 2)
+        self.assertEqual(self.fixture.background.call_count, 2)
+        self.assertEqual(ui.draft.get(), "keep this draft")
+        for operation in (self.fetch, self.install, self.planner, self.fixture.thread):
+            operation.assert_not_called()
+        self.assertFalse(ui.desktop.mock_calls)
+
+    def test_ollama_docs_require_a_click_and_share_the_browser_cancel_guard(self):
+        self.ui.desktop = Mock(spec_set=("open_web",))
+        tour = self.show()
+        self.assertIsNone(tour.ollama_docs)
+        self.preview("Ollama")
+        self.fixture.background.assert_not_called()
+        tour.ollama_docs.invoke()
+        tour.ollama_download.invoke()
+        self.fixture.background.assert_called_once()
+        events, kind, token, worker = self.fixture.background.call_args.args
+        tour.hide()
+        events.put((kind, token, worker()))
+        self.ui._poll()
+        self.ui.desktop.open_web.assert_not_called()
+        self.show().ollama_docs.invoke()
+        events, kind, token, worker = self.fixture.background.call_args.args
+        self.preview("Native")
+        self.assertIsNone(tour.ollama_docs)
+        events.put((kind, token, worker()))
+        self.ui._poll()
+        self.ui.desktop.open_web.assert_called_once_with("https://docs.ollama.com/", browser="browser")
+        self.assertEqual(self.ui.provider, "native")
+        self.assertIsNone(tour.link_token)
+        self.fetch.assert_not_called()
+        self.install.assert_not_called()
+
+    def test_ollama_wayland_returns_from_guide_to_the_discovery_step(self):
+        ui = self.ui
+        ui.launch_only = True
+        ui._settings()
+        tour = self.show()
+        self.preview("Ollama")
+        tour.apply_planner.invoke()
+        ui.guide_choice.focus_set.assert_called_once()
+        self.assertEqual(ui.provider, "native")
+        ui._select_mode(True)
+        self.show()
+        self.assertIn("Find models", tour.planner_note.configure.call_args.kwargs["text"])
+        tour.apply_planner.invoke()
+        ui.scan_models.focus_set.assert_called_once()
+        self.assertTrue(ui.guide.get())
+        self.assertEqual(ui.provider, "ollama")
+        self.fixture.background.assert_not_called()
+
+    def test_ollama_layout_keeps_the_same_detail_slot_and_caps_large_dpi(self):
+        for dpi in (96, 120, 144, 192):
+            with self.subTest(dpi=dpi):
+                self.ui.setup = None
+                win = self.tk.Toplevel.return_value
+                win.winfo_pixels.side_effect = lambda p: round(int(p[:-1]) * dpi / 72)
+                self.tk.Label.reset_mock()
+                self.tk.Button.reset_mock()
+                tour = self.show()
+                self.preview("Ollama")
+                win.maxsize.assert_called_with(600, 640)
+                details, = [c.kwargs for c in self.tk.Label.call_args_list if c.kwargs.get("height") == 5]
+                self.assertEqual(details["wraplength"], min(516, round(348 * dpi / 72)))
+                self.assertEqual(details["font"][1], 10 if dpi == 96 else -15)
+                steps = tour.detail.configure.call_args.kwargs["text"]
+                self.assertLessEqual(len(steps.splitlines()), details["height"])
+                self.assertTrue(any(c.kwargs.get("text") == "Ollama docs" and c.kwargs["takefocus"]
+                                    for c in self.tk.Button.call_args_list))
 
     def test_ollama_link_is_separate_explicit_and_fixed_to_one_download_page(self):
         ui = self.ui

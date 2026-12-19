@@ -94,6 +94,7 @@ def _run(module, case, folder="tests"):
 _CONTROLS = (
     ("test_native_desktop_sequence.py", "GuiLifecycleSmoke"),
     ("first_run.py", "FirstRunSmoke", "ci"),
+    ("voice_options.py", "VoiceOptionsSmoke", "ci"),
 )
 _WINDOWS_CHECKS = {
     "editor": (("test_windows.py", "NativeSmoke"),),

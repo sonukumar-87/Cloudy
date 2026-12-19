@@ -13,6 +13,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import engine, voice
+from .openai_speech import MODELS, VOICES
+from .replies import Replies
+from .speech_options import SpeechChoice, VoiceOptions
 from .commands import SHAPES, local_plan, request_shape
 from .planners import _valid_model, installed_models, openrouter_catalog, planner_for
 from .tray import (IMAGE_RECIPIENTS as _RECIPIENTS, TASK_CATEGORIES as _CATEGORIES,
@@ -29,6 +32,13 @@ _SAVED_LIMIT = 6
 _VOICE_SETUP_PENDING = "Finish or cancel the Parakeet download in Set up first."
 _MINIMIZE_TIMEOUT = 1.6
 _MINIMIZE_POLL_MS = 40
+# No model text, user words or window titles in a spoken status.
+_SPOKEN_STATUS = {
+    "guide": "The next step is on screen.", "sent": "Sent.", "answer": "Your answer is ready.",
+    "ask": "I need your input.", "changed": "The target changed.", "failed": "I couldn’t finish that.",
+    "limit": "I reached the step limit.", "timeout": "Time ran out.", "unverified": "Please check the result.",
+    "drawing_error": "I couldn’t draw that.", "finished": "Done.",
+}
 
 
 def _web_hint(action, guide):
@@ -50,6 +60,7 @@ class _VoiceToken:
     hold: str | int | None = None
     handle: object = field(default=None, repr=False)
     released: bool = False
+    preview_turn: object = field(default_factory=object, repr=False)
 
 
 @dataclass(eq=False)
@@ -250,7 +261,10 @@ class _Preview:
         from tkinter import font, ttk
 
         self.root, self.desktop, self.tk = root, desktop, tk
-        self.setup = None
+        self.setup = self.voice_options = None
+        self.speech_choice = SpeechChoice()
+        self.spoken_replies = Replies()
+        self.reply_epoch = None
         self.events, self.pending = queue.SimpleQueue(), deque()
         events = self.events
         self.tray_epoch = {"session": object(), "mic": object()}
@@ -338,6 +352,8 @@ class _Preview:
         button(header, "Stop  Esc", self._stop, "#ffe8eb", "#a12239").pack(side="right")
         self.setup_button = button(header, "Set up", self._open_setup)
         self.setup_button.pack(side="right", padx=(0, 8))
+        self.voice_settings = button(header, "Voice options", self._open_voice_options)
+        self.voice_settings.pack(side="right", padx=(0, 8))
         label(header, "", self.small, _MUTED, textvariable=self.queue_size).pack(side="right", padx=10)
 
         task = section(1)
@@ -530,6 +546,53 @@ class _Preview:
             self.setup = Welcome(self)
         self.setup.show()
 
+    def _open_voice_options(self):
+        if self.closed:
+            return
+        if self.voice_options is None:
+            self.voice_options = VoiceOptions(self)
+        self.voice_options.show()
+
+    def _apply_speech_choice(self, choice):
+        if (self.closed or self.mic or self.stopping_mic or self.current or self.pending
+                or self.setup is not None and self.setup.installing):
+            return False
+        if (not isinstance(choice, SpeechChoice) or type(choice.live) is not bool
+                or choice.reply not in ("off", "system", *MODELS) or choice.voice not in VOICES):
+            return False
+        self._choose_voice(choice)
+        return True
+
+    def _choose_voice(self, choice):
+        self._stop_reply()
+        self.speech_choice = choice
+        # An old tray Listen click must never start a new paid route.
+        self.tray_epoch.update(mic=object(), mute=object())
+        self.voice_state.set(self._mic_idle())
+        self._mic_title()
+        self._settings()
+        if self.setup is not None:
+            self.setup.refresh_voice()
+
+    def _mic_idle(self):
+        if self.speech_choice.live:
+            return "GPT Live · OpenAI API · Microphone off"
+        return "Local speech · Microphone off"
+
+    def _stop_reply(self):
+        self.reply_epoch = None
+        self.spoken_replies.stop()
+
+    def _speak_status(self, outcome):
+        choice = self.speech_choice
+        if (choice.reply == "off" or outcome not in _SPOKEN_STATUS or self.pending
+                or self.closed or self.mic is not None or self.stopping_mic):
+            return
+        epoch = self.reply_epoch = object()
+        events = self.events
+        self.spoken_replies.play(_SPOKEN_STATUS[outcome], choice.reply, choice.voice,
+                                 lambda message: events.put(("reply", epoch, message)))
+
     def _message(self, status, text):
         self.state.set(status)
         self.output.configure(state="normal")
@@ -686,9 +749,15 @@ class _Preview:
         self.editors = []
         self.editor_box.set("")
         self.editor_box.configure(values=())
-        self.target_scan = object()
+        self.target_scan = threading.Event()
         self._settings()
-        _background(self.events, "editors", self.target_scan, lambda: _editor_api().targets())
+        token = self.target_scan
+        _background(self.events, "editors", token, lambda: [] if token.is_set() else _editor_api().targets())
+
+    def _cancel_editor_scan(self):
+        if self.target_scan is not None:
+            self.target_scan.set()
+            self.target_scan = None
 
     def _selected_editor(self):
         index = self.editor_box.current()
@@ -718,7 +787,7 @@ class _Preview:
                 self._scan_editors()
             else:
                 self.editors = []
-                self.target_scan = None
+                self._cancel_editor_scan()
                 self.editor_box.set("")
                 self.editor_box.configure(values=())
                 self.editor_row.grid_remove()
@@ -817,11 +886,15 @@ class _Preview:
         else:
             status = "Listening · " + ("Background" if self.background_mode else
                                        "Guide only" if self.guide.get() else "Act")
+        if self.speech_choice.live:
+            status += " · GPT Live (OpenAI)"
         self.root.title("Cloudy · " + status)
 
     def _update_tray(self):
         if not self.closed and self.tray_active:
             flags = {}
+            if self.speech_choice.live:
+                flags["live"] = True
             if self.stopping_mic:
                 flags["mic_status"] = "muting"
             elif self.voice_token and self.voice_token.released:
@@ -882,7 +955,14 @@ class _Preview:
             self._close()
 
     def _provider(self, event=None):
+        previous = self.provider
         self.provider = _PROVIDERS[self.provider_name.get()]
+        if previous != self.provider:
+            choice = self.speech_choice
+            if choice.live or choice.reply in MODELS:
+                # Switching planners never carries over an earlier API consent.
+                self._choose_voice(SpeechChoice(reply="system" if choice.reply == "system" else "off"))
+                self.voice_state.set("Planner changed · API speech off. Choose Voice options to enable it again.")
         self._image_publisher = ""
         self._changed_publisher = False
         self.images.set(False)
@@ -990,6 +1070,13 @@ class _Preview:
         if sharing and not self.images.get():
             details = f"Current task · Images for {_RECIPIENTS[self.current.provider]}.\nNew requests · {details}"
         self.image_box.configure(text=caption)
+        if self.speech_choice.live or self.speech_choice.reply in MODELS:
+            sent = []
+            if self.speech_choice.live:
+                sent.append("mic audio")
+            if self.speech_choice.reply in MODELS:
+                sent.append("spoken status text")
+            details += "\nPaid speech · " + " and ".join(sent) + " to OpenAI."
         self.notice.set(details)
         self.help.configure(fg="#934619" if self.images.get() or sharing else _MUTED)
 
@@ -1111,11 +1198,18 @@ class _Preview:
             return
         self._start_mic()
 
+    def _finishing_edit(self):
+        return self.one_shot and (self.current and self.current.target is not None
+                                  or any(job.target is not None for job in self.pending))
+
     def _start_mic(self, *, hold=None):
         if self.closed or self.mic is not None or self.stopping_mic:
             return
         if self.setup is not None and self.setup.installing:
             self.voice_state.set(_VOICE_SETUP_PENDING)
+            return
+        if self.background_mode and self._finishing_edit():
+            self._message("Finishing edit", "Wait for the change and choose the document again.")
             return
         if self.background_mode and self._selected_editor() is None:
             self._message("Pick an editor", "Choose a document before starting voice.")
@@ -1133,7 +1227,8 @@ class _Preview:
         self.tray_epoch.update(mic=object(), mute=object())
         token = self.voice_token = _VoiceToken(self.guide.get(), hold=hold, waiting_for_signal=hold is not None)
         events = self.events
-        self.voice_state.set("Preparing local speech")
+        self._stop_reply()
+        self.voice_state.set("Starting GPT Live · OpenAI API" if self.speech_choice.live else "Preparing local speech")
         self.listen.configure(text="Cancel  Alt+M" if hold is not None else "Mute  Alt+M", fg=_GREEN)
         if hold is not None:
             self.hold_button.configure(text="Release to send", fg=_GREEN)
@@ -1142,21 +1237,35 @@ class _Preview:
         self.device.configure(state="disabled")
         self.scan.configure(state="disabled")
 
-        def for_turn():
+        live = self.speech_choice.live
+
+        def for_turn(*, onset=True):
             kind = "guide_speech" if token.guide else "speech"
+            if live and onset:
+                # Retire queued previews as well as the currently painted one.
+                # Earlier finals retain their mode and still run in order.
+                token.preview_turn = object()
+                events.put(("partial", token, (token.preview_turn, "")))
+            turn = token.preview_turn
 
             def finish(text):
                 if token.hold is None or token.released:
-                    events.put((kind, token, text))
+                    events.put((kind, token, (turn, text) if live else text))
             return finish
 
         try:
-            self.mic = voice.Microphone(
-                on_text=lambda text: for_turn()(text),
+            source = voice.Microphone
+            options = {}
+            if self.speech_choice.live:
+                from .live_input import Microphone
+                source = Microphone
+                options["on_partial"] = lambda text: events.put(("partial", token, (token.preview_turn, text)))
+            self.mic = source(
+                on_text=lambda text: for_turn(onset=False)(text),
                 text_callback_for_turn=for_turn,
                 on_status=lambda status: events.put(("voice", token, status)),
                 on_level=lambda level: events.put(("level", token, level)),
-                device=self.inputs[index],
+                device=self.inputs[index], **options,
             )
             if hold is None:
                 self.mic.start()
@@ -1166,7 +1275,8 @@ class _Preview:
                     self._mic_off("Voice input is busy. Hold again to retry.")
                     return
         except Exception:
-            self._mic_off("Voice input unavailable. Check the local speech setup.")
+            self._mic_off("GPT Live unavailable. Check Voice options." if self.speech_choice.live else
+                          "Voice input unavailable. Check the local speech setup.")
             return
         self._mic_title()
         self._settings()
@@ -1190,7 +1300,7 @@ class _Preview:
             self.device.configure(state="readonly")
             self.scan.configure(state="normal")
         self.voice_state.set(reason or ("Muting microphone…" if self.stopping_mic else
-                                       "Local speech · Microphone off"))
+                                       self._mic_idle()))
         self._mic_title()
         self._settings()
 
@@ -1215,8 +1325,7 @@ class _Preview:
         if plan and plan[0].kind == "stop":
             return plan, None
         if self.background_mode:
-            if self.one_shot and (self.current and self.current.target is not None
-                                  or any(job.target is not None for job in self.pending)):
+            if self._finishing_edit():
                 return plan, ("Finishing edit", "Wait for the change and choose the document again.")
             if self._selected_editor() is None:
                 return plan, ("Pick an editor", "Choose a document before appending text.")
@@ -1242,6 +1351,7 @@ class _Preview:
         return plan, None
 
     def _submit(self, text, spoken, *, guide_only=False, in_window=False):
+        self._stop_reply()
         text = text.lstrip()
         guide = guide_only or self.guide.get()
         plan, problem = self._assess(text, guide)
@@ -1255,6 +1365,8 @@ class _Preview:
         self.catalog_note = ""
         if self.background_mode:
             job = _Job(text, spoken, "native", "", False, False, target=self._selected_editor())
+            if self.one_shot and self.mic is not None:
+                self._mic_off()
         else:
             job = _Job(text, spoken, self.provider, self.model.get().strip(),
                        not plan and self.images.get(), guide, in_window=in_window)
@@ -1355,7 +1467,8 @@ class _Preview:
         if self.setup is not None:
             self.setup.cancel()
         self.tray_epoch.update(session=object(), foreground=object(), guide=object(), background=object())
-        self.target_scan = None
+        self._cancel_editor_scan()
+        self._stop_reply()
         if self.current:
             self.current.cancel.set()
         self.pending.clear()
@@ -1383,6 +1496,8 @@ class _Preview:
 
     def _end_timers(self):
         self.closed = True
+        self._cancel_editor_scan()
+        self._stop_reply()
         if self.setup is not None:
             self.setup.cancel()
         if self.current:
@@ -1428,11 +1543,16 @@ class _Preview:
     def _event(self, kind, owner, value):
         if self.closed:
             return
-        if kind == "setup":
+        if kind == "reply":
+            if owner is self.reply_epoch and owner is not None:
+                self.reply_epoch = None
+                if not self.mic and not self.stopping_mic and value != "Spoken reply finished.":
+                    self.voice_state.set(value)
+        elif kind == "setup":
             if self.setup is not None:
                 self.setup.receive(owner, value)
                 if not self.setup.installing and self.voice_state.get() == _VOICE_SETUP_PENDING:
-                    self.voice_state.set("Local speech · Microphone off")
+                    self.voice_state.set(self._mic_idle())
         elif kind == "tray":
             if self.tray_active and (owner is self.tray_epoch.get(value, self.tray_epoch["session"])
                                      or value in ("quit", "stop")):
@@ -1445,9 +1565,20 @@ class _Preview:
             names = tuple(f"{i+1}. {label}" for i, (_, label) in enumerate(self.editors))
             self.editor_box.configure(values=names)
             self._settings()
+        elif kind == "partial":
+            # Preview only. Never submit a partial or retain it in Recent.
+            if (owner is self.voice_token and self.mic and self.mic.is_running
+                    and self.speech_choice.live and self.listening and not owner.released):
+                turn, preview = value
+                if turn is owner.preview_turn:
+                    line = " ".join(preview.split())[-70:]
+                    self.voice_state.set("GPT Live · " + (line or "Listening"))
         elif kind in ("speech", "guide_speech", "voice", "level"):
             if owner is not self.voice_token or self.mic is None:
                 return
+            turn = owner.preview_turn
+            if kind in ("speech", "guide_speech") and isinstance(value, tuple):
+                turn, value = value
             if owner.hold is not None:
                 # Capture closes before recognition completes. Only a matching
                 # release may commit a final, once, even if the worker has exited.
@@ -1479,6 +1610,9 @@ class _Preview:
                 return
             if kind in ("speech", "guide_speech"):
                 # A final already in the mailbox must never upgrade from Guide to Act.
+                if self.speech_choice.live and self.listening and turn is owner.preview_turn:
+                    owner.preview_turn = object()
+                    self.voice_state.set("Listening · GPT Live · OpenAI API")
                 self._submit(value, True, guide_only=kind == "guide_speech")
             elif kind == "level":
                 if not owner.waiting_for_signal:
@@ -1486,7 +1620,8 @@ class _Preview:
             else:
                 if value.endswith("Still listening.") and not self.listening:
                     return
-                self.voice_state.set(value)
+                self.voice_state.set("Listening · GPT Live · OpenAI API" if (
+                    self.speech_choice.live and value == "Listening") else value)
                 if value == "Listening" or starting or no_signal:
                     # Retire generic Listen clicks on startup or a new reconnect.
                     # Recovery from a waiting state keeps the same Mute action.
@@ -1510,7 +1645,7 @@ class _Preview:
             self.listen.configure(text="Listen  Alt+M", state="normal")
             self.hold_button.configure(state="normal")
             if self.voice_state.get() == "Muting microphone…":
-                self.voice_state.set("Local speech · Microphone off")
+                self.voice_state.set(self._mic_idle())
             self._mic_title()
             self._update_tray()
             self.device.configure(state="readonly")
@@ -1526,7 +1661,10 @@ class _Preview:
             self.device.configure(values=names)
             self.device.current(0)
             self.scan.configure(state="normal")
-            self.voice_state.set("Choose an input, then Listen." if choices else "No extra inputs found.")
+            if self.setup is not None and self.setup.installing:
+                self.voice_state.set(_VOICE_SETUP_PENDING)
+            else:
+                self.voice_state.set("Choose an input, then Listen." if choices else "No extra inputs found.")
         elif kind == "models":
             if owner is self.model_scan and owner is not None:
                 self.model_scan = None
@@ -1579,6 +1717,8 @@ class _Preview:
                     if owner.provider in _RECIPIENTS:
                         status += f" · {_RECIPIENTS[owner.provider]}"
                 self._message(status, text)
+                if not owner.cancel.is_set():
+                    self._speak_status(outcome)
                 self._next()
             elif not owner.cancel.is_set():
                 if kind == "status":

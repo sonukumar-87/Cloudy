@@ -1,16 +1,18 @@
 # Cloudy portable preview for Windows and Linux
 
-Cloudy takes typed or spoken requests. Each window starts in **Act** with **Native** selected, the microphone off and image sharing off. Choose **Guide only** to preview a request before letting Cloudy act.
+Cloudy takes typed or spoken requests. Each session starts in **Act** with the **Native** planner, **Parakeet v3** local input selected, and the mic, spoken replies and image sharing off. Choose **Guide only** to preview a request before letting Cloudy act.
 
-The Tk window recognizes a fixed set of English commands. Drawings appear on Cloudy’s own temporary panel. Voice input delivers a completed phrase without live captions.
+The Tk window recognizes a fixed set of English commands. Drawings appear on Cloudy’s own temporary panel. [Voice input and spoken replies](#voice-input-and-spoken-replies) are optional. GPT Live can show a partial transcript while you speak. Only final text can submit a request.
 
 ## Set up Python 3.12
 
-Open a terminal in the source tree’s `Portable` folder or the extracted ZIP’s `Cloudy-Portable` folder. If `python -m cloudy_portable --help` lists only a launcher, use the current source tree for the full CLI.
+Open a terminal in the source tree’s `Portable` folder or the extracted ZIP’s `Cloudy-Portable` folder. You should see `cloudy_portable` and `requirements-optional.txt` there. Run the commands below from that folder.
 
 Use Python with Tk for the window. Basic typed commands need no third-party Python packages. Create a [virtual environment](https://docs.python.org/3.12/library/venv.html) once. In later terminals, repeat only the activation command.
 
 **Windows PowerShell** (Python launcher)
+
+Use Python 3.12 with Tcl/Tk on an unlocked interactive desktop. Allow desktop apps to use the microphone if you want voice input. System replies use Windows PowerShell and an installed Windows speech voice.
 
 ```powershell
 py -3.12 -m venv .venv
@@ -26,15 +28,17 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 ```
 
-Your distribution may package the matching Python venv and Tk modules separately.
+Use a graphical X11 or Wayland session. Your distribution may package the matching Python venv and Tk modules separately. Microphone input and GPT reply playback may need the PortAudio runtime (often `libportaudio2`). System replies need `espeak-ng` on PATH. See [Linux desktop requirements](docs/linux.md) for session limits.
 
 ## First launch
 
-Run `python -m cloudy_portable`. The five-page welcome guide starts once and stays available under **Set up**. Finish or skip the tour to remember that you’ve seen it. To skip only this launch, use `--no-welcome`. Each session still starts with Native, microphone off and images off.
+Run `python -m cloudy_portable` to open the window. For microphone input or GPT playback, install the [optional packages](requirements-optional.txt) in the same environment with `python -m pip install -r requirements-optional.txt` before launching, or restart Cloudy after installing them.
 
-1. Under **Planner**, choose **Native** to start with built-in commands. For a local model, choose **Ollama**, open the download page if needed and install a model in Ollama. Select **Use Ollama** and **Find models**. Codex, OpenAI and OpenRouter are separate choices.
-2. Under **Listening**, follow the package instructions if you want speech. Choose **Download / verify Parakeet** to check the files and fetch only missing or damaged ones. You can cancel and retry. Choose **Choose input** to pick a microphone.
-3. Preview a command under **Try it**. This sample never opens another app. For your own commands, start with **Guide only**. Press **Esc** in Cloudy to stop work.
+**Set up** opens on first launch and stays available in the main window. **Done** or **Skip** saves only a completion flag for your user account. Closing the tour midway leaves it available on the next launch. Use `python -m cloudy_portable --no-welcome` to bypass it once.
+
+1. Keep **Native** for built-in commands. Browsing **Planner** in the guide leaves your selection unchanged until you press the matching **Use** button. For example, start Ollama with an installed model, select **Use Ollama**, then **Find models**. On Wayland, select **Guide only** first to unlock planner settings.
+2. For recommended local speech, open **Listening** and choose **Download / verify Parakeet**. It checks the files and fetches missing or damaged ones. You can cancel and retry. **Choose input** returns to the main window’s microphone controls. **Voice options** lets you choose input and replies independently.
+3. Preview a sample under **Try it**. It leaves your draft alone and never opens another app. For your own requests, start with **Guide only**. Press **Esc** in the main window to stop work.
 
 ## Try it without controlling an app
 
@@ -45,7 +49,7 @@ python -m cloudy_portable --plan "Open Chrome then open a new tab"
 python -m cloudy_portable --run "Open calculator" --guide
 ```
 
-`--doctor` checks desktop capabilities, speech components and whether it can find the Codex executable. It does not record audio or test an app. `--plan` prints the local route and actions without contacting a planner. A `native` route means Cloudy recognized the words. The current desktop may still reject the action.
+`--doctor` checks desktop capabilities, local speech package and model presence, and whether it can find the Codex executable. It does not record audio, verify model hashes or test API access. `--plan` prints the local route and actions without contacting a planner. A `native` route means Cloudy recognized the words. The current desktop may still reject the action.
 
 ## Quick controls
 
@@ -59,7 +63,7 @@ The **Try** buttons fill the request box. As you edit, the hint shows the recogn
 | **Guide only** · **Alt+G** | Cloudy previews recognized commands without performing them. For other requests, the selected planner can receive the request, app context and any enabled images to suggest a next step. |
 | **Background** · **Alt+B** | Append text to one selected, supported document without switching apps. Only a single **Type …** request is accepted for editing. No planner or screenshots are used. |
 
-Mode changes apply to new requests. Queued tasks keep the mode, planner and image choice they had when accepted. Changing mode or planner turns off image sharing for new requests. Mute before entering or leaving Background.
+Mode changes apply to new requests. Queued tasks keep the mode, planner and image choice they had when accepted. Changing mode or planner turns off image sharing for new requests. Switching to a different planner also turns off paid speech. Changing mode alone leaves voice choices in place. Mute before entering or leaving Background.
 
 ### Keyboard and tray menu
 
@@ -71,7 +75,7 @@ These shortcuts work inside Cloudy. Use the optional tray menu when the window i
 | **F6** / **Shift+F6** | Move forward or back between the request, available planner or editor settings and the current result. Locked settings are skipped. |
 | **Enter** in the request box | Submit using the current mode. |
 | **Alt+M** | Start or mute continuous listening. During a hold, cancel the voice request. |
-| **Hold F8** | Speak one request with continuous listening off. Release to send. |
+| **Hold F8** | Speak one request with continuous listening off. Release to submit. GPT Live can stream audio before release. |
 | **Alt+R** | Open **Recent tasks**. |
 | **Alt+P** / **Alt+S** | Pin the typed draft or open **Saved**. |
 | **Esc** | Stop work, clear the queue, cancel a hold and mute the mic. A step already in progress may finish. |
@@ -116,7 +120,7 @@ On Windows or X11, put the target window in front, then open Cloudy. Start with 
 
 **Left half** tiles a window. **Left monitor** moves it to the nearest screen that shares part of its vertical span. Directional moves never wrap. If two monitors are equally good candidates, Cloudy leaves the window in place.
 
-These commands run locally, even with a visual planner selected. If the app changes, the layout is unsupported or the desktop cannot confirm the new position, Cloudy stops. Check the position before retrying. Wayland supports a preview in Guide only.
+Window placement uses the desktop directly and skips the planner and screenshots. Your voice choices still apply. If the app changes, the layout is unsupported or the desktop cannot confirm the new position, Cloudy stops. Check the position before retrying. Wayland supports a preview in Guide only.
 
 ## Open a website or search the web
 
@@ -134,30 +138,33 @@ To request a launch from the terminal, use `python -m cloudy_portable --run "Ope
 | [Linux X11](docs/linux.md) | Requires a local X11 session and an EWMH window manager. Some apps ignore synthetic events. Keep the pointer over the target when scrolling. |
 | [Linux Wayland](docs/linux.md#wayland) | Act can launch one app, open a website or search through a browser via GIO without a focused window. The GUI also supports drawings. No foreground shortcuts, typing, clicks, scrolling or Background edits. Use Guide for planners. Visual Guide can request one window through the ScreenCast portal where supported. |
 
-## Optional local voice
+## Voice input and spoken replies
 
-We recommend NVIDIA Parakeet v3 for local recognition. Use **Set up → Listening** for the model download or use the commands below. The installer never opens the microphone.
+**Parakeet v3 is the recommended input.** After installing the optional packages, use **Set up → Listening → Download / verify Parakeet**. The first download from Hugging Face is about 670 MB. The installer leaves the mic off. See the [voice guide](docs/voice.md) for the command-line installer, offline provisioning and troubleshooting.
 
-In the same environment, install the [optional packages](requirements-optional.txt) and download the speech model. The first two commands download packages and model files on a fresh setup.
+Choose your planner first. Mute the mic and let work finish, then open **Voice options** in the main window or under **Set up → Listening**. Choose input and replies separately for this session.
 
-```sh
-python -m pip install -r requirements-optional.txt
-python -m cloudy_portable.voice --install-model
-python -m cloudy_portable.voice
-```
+| Setting | Choices |
+| --- | --- |
+| Speech input | **Parakeet v3** recognizes speech on your CPU. **GPT Live** streams detected microphone audio to OpenAI, even with Native or Guide only. |
+| Spoken replies | **Off** is the default. **System** uses an installed voice. **gpt-realtime-2.1-mini** and **gpt-realtime-2.1** send brief status text to OpenAI for speech synthesis. Only GPT replies use the **GPT voice** picker. |
 
-The installer downloads and verifies the pinned Parakeet v3 files from Hugging Face. The last command checks presence only. Linux may also need PortAudio. See [voice setup](docs/voice.md) for model locations and offline provisioning.
+Use **Apply** for local choices. For either [paid speech option](docs/voice.md#optional-paid-speech), set `OPENAI_API_KEY` before starting Cloudy and check that `websocket-client>=1.9,<2` is installed. Review the disclosure and select **Apply paid API** to opt in. OpenAI bills API usage separately from ChatGPT. Applying settings leaves the mic off. A different planner or a new session clears paid speech choices.
 
-Allow microphone access. Choose **Guide only** for a first try. Select your planner before listening, then use **Find inputs** or keep the default. In Background, choose a document first. **Anyone nearby can be heard while the mic is on.** Cloudy recognizes speech locally on the CPU. The resulting words follow the same routing rules as typed requests.
+**Spoken replies are one-way status updates.** Cloudy maps a task outcome to a [fixed phrase](docs/voice.md#what-can-cloudy-say-back) such as “Sent.” or “Your answer is ready.” The reply service receives no request text, app contents or model answer. Playback cannot submit commands. Cloudy skips replies while the mic is open or closing and while another task is queued. Check **Current task** and the target app for the actual result.
 
-- **One request.** With continuous listening off, keep Cloudy in front and hold **F8** or **Hold to talk**. You can also focus the button with **Tab** and hold **Space**. Speak, then release once. The mic closes and Cloudy submits the recognized phrase automatically. Losing window focus, releasing the mouse outside the button or pressing **Esc** cancels the hold.
-- **Continuous listening.** Choose **Listen** or press **Alt+M**. Each recognized phrase can enter the task queue, even while another app has focus. **Mute** ends listening. To cancel queued work too, use **Stop**, press **Esc** in Cloudy or say **stop** while listening.
+### Speak a request
 
-**Listening** appears after Cloudy receives a non-silent audio signal. If **No microphone signal** persists, check mute and the selected input. During reconnection, wait for **Listening** to return. If a hold times out, try a shorter request. Cloudy discards the unfinished turn.
+Keep **Default input** or choose **Find inputs** and select a mic. In Background, pick a document first. **Anyone nearby can be heard while the mic is on.** Check the selected input service before speaking. The tray labels the paid input **Listen · GPT Live (paid)**.
+
+- For one request, turn continuous listening off. With Cloudy in front, hold **F8** or **Hold to talk**. You can also tab to the button and hold **Space**. Speak, then release once to submit the final phrase. Losing focus, releasing the mouse outside the button or pressing **Esc** cancels the hold. **GPT Live can send audio before release.** Cancelling cannot recall audio already sent.
+- For continuous listening, choose **Listen** or press **Alt+M**. Each completed phrase can enter the task queue, even while another app has focus. **Mute** ends listening. To cancel queued work too, use **Stop**, press **Esc** in the main window or say “stop” while listening.
+
+**Listening** appears after Cloudy receives a non-silent audio signal. If **No microphone signal** persists, check mute and the selected input. Keep GPT Live turns under 45 seconds of transmitted audio. A preview can change before the final transcript arrives.
 
 ## Planners and privacy
 
-Recognized commands skip the planner and screen capture. Direct web commands still use the browser. **Native** stops on unmatched requests. Other planners can receive the entire unmatched request, including transcribed speech, along with the platform, app identifier when available and recent step descriptions. **Guide only** prevents desktop actions but can still send this context.
+Recognized commands skip the planner and screen capture. Direct web commands still use the browser. **Native** stops on unmatched requests. Other planners can receive the entire unmatched request, including transcribed speech, along with the platform, app identifier when available and recent step descriptions. **Guide only** prevents desktop actions but can still send this context. Speech is independent of planning. An explicitly enabled GPT reply can send a status even for a typed, built-in command.
 
 - **Ollama** uses the local service at `127.0.0.1:11434`. Choose an installed model with **Find models**.
 - **Codex** requires the native CLI on PATH and a ChatGPT sign-in. The model field can stay blank.
@@ -166,7 +173,7 @@ Recognized commands skip the planner and screen capture. Direct web commands sti
 
 Codex, OpenAI and OpenRouter can send request data off the device. In the CLI, `--provider` accepts `native`, `ollama`, `codex`, `openai` or `openrouter`. Use it and the optional `--model`, `--guide` and `--visual` flags only with `--run`. The window has separate controls.
 
-Cloudy’s speech module does not save recordings or transcript logs. Shell history can retain typed CLI requests.
+Cloudy’s speech modules do not save recordings or transcript logs. GPT Live previews may be visible on screen. Local transcription keeps audio on the device, but the resulting words follow the same routing rules as typed requests. Shell history can retain typed CLI requests.
 
 ### Use OpenRouter
 

@@ -19,6 +19,9 @@ PREFIX = "Cloudy-Portable/"
 _ICON = "cloudy_portable/CloudMark.png"
 _REQUIRED = ("cloudy_portable/__init__.py", "cloudy_portable/__main__.py",
              "cloudy_portable/gui.py", "cloudy_portable/welcome.py", "tests/test_welcome.py",
+             "cloudy_portable/speech_options.py", "cloudy_portable/live_input.py",
+             "cloudy_portable/openai_speech.py", "cloudy_portable/replies.py", "cloudy_portable/voice.py",
+             "requirements-optional.txt", "docs/voice.md",
              "cloudy_portable/linux.py", "cloudy_portable/windows.py",
              "cloudy_portable/wayland.py", "tests/test_wayland.py",
              "tests/test_linux.py", "tests/test_windows.py", "docs/linux.md", "docs/windows.md", _ICON)

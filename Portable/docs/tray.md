@@ -11,7 +11,7 @@ Open the cloud icon on the Windows taskbar or the Linux indicator panel. Check t
 
 | Control | Action |
 | --- | --- |
-| Listen / Mute | Start or stop continuous local recognition with the selected input. [Set up voice first](../README.md). |
+| Listen / Mute | Start or stop the selected recognizer. Parakeet runs locally. **Listen · GPT Live (paid)** streams detected speech to OpenAI after a separate opt-in in [Voice options](voice.md#voice-options). |
 | Act (foreground) | Select Act directly, including from Guide or Background. This does not run a task. |
 | Guide only | Show the next step without acting. Turn off to return to Act. |
 | Background | Pick a supported editor for a local text append. Mute first when changing editor mode. |

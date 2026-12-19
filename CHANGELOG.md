@@ -56,6 +56,12 @@
 
 ### Windows and Linux source preview
 
+* Choose speech input independently of the planner. Parakeet v3 runs locally. GPT Live needs a separate OpenAI API key and explicit consent each session. Partial captions stay out of command submission and Recent.
+* Turn on a system voice or select a GPT Realtime 2.1 or 2.1 mini voice. Speech uses short status phrases and stays quiet while the microphone is active. Stop, a new request or a mic start interrupts playback.
+* Preserve a second request during a slow first transcription. A blank result no longer ends continuous listening. A fresh turn clears the previous preview.
+* Reopen setup with the actual planner after Skip, cancel pending setup work with Escape and drop stale editor searches. A one-shot Linux edit now ends capture immediately.
+* Check the setup and speech windows on hosted Windows and X11 desktops, including small window sizes and keyboard navigation. Audio devices and paid services are simulated in these checks.
+
 * Meet Cloudy in a five-step welcome guide. Choose a planner, open the Ollama download page, review data sharing, choose a microphone and try a command without changing another app. Use Set up to revisit any step.
 * Download or verify local Parakeet from the guide, track checked files and cancel or retry without starting the microphone. Python speech dependencies still require a separate installation.
 * Show the three latest action categories and outcomes in the tray. Ignore delayed mode changes after an explicit keyboard choice.

@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 try:
-    from cloudy_portable import gui, tray
+    from cloudy_portable import gui, live_input, tray
 finally:
     sys.path.pop(0)
 
@@ -948,6 +948,159 @@ class Preview(unittest.TestCase):
         ui._submit("Explain this", False)
         self.minimize.assert_called_once_with(self.root)
         self.assertTrue(ui.current.guide)
+
+    def test_choosing_live_requires_idle_and_retires_the_old_listen_button(self):
+        ui = self.ui
+        live = self.guard(live_input, "Microphone")
+        self.assertEqual(ui.speech_choice, gui.SpeechChoice())
+        old = ui.tray_epoch["mic"]
+        paid = gui.SpeechChoice(True, gui.MODELS[0], "cedar")
+        self.assertTrue(ui._apply_speech_choice(paid))
+        self.assertIn("OpenAI", ui.notice.get())
+        self.assertIn("paid", tray._State(live=True).mic_label)
+        self.assertNotEqual("Listen", tray._State(live=True).mic_label)
+        self.assertTrue(ui.tray.update.call_args.kwargs["live"])
+        ui._event("tray", old, "mic")
+        self.assertIsNone(ui.mic)
+        self.mic.assert_not_called()
+        live.assert_not_called()
+        ui._toggle_mic()
+        live.assert_called_once()
+        self.assertFalse(ui._apply_speech_choice(gui.SpeechChoice()))
+        self.assertEqual(ui.speech_choice, paid)
+        ui._toggle_mic()
+        self.assertFalse(ui._apply_speech_choice(gui.SpeechChoice()))
+        ui._event("muted", ui.mute_token, None)
+        self.assertIn("GPT Live", ui.voice_state.get())
+        ui._submit("open notes", True)
+        self.assertFalse(ui._apply_speech_choice(gui.SpeechChoice()))
+        ui._stop()
+        self.finish(ui.current)
+        self.assertTrue(ui._apply_speech_choice(gui.SpeechChoice()))
+        self.assertNotIn("GPT Live", ui.voice_state.get())
+        self.assertNotIn("live", ui.tray.update.call_args.kwargs)
+
+    def test_live_partials_have_no_actions_or_history_and_expire_with_capture(self):
+        ui = self.ui
+        live = self.guard(live_input, "Microphone")
+        self.assertTrue(ui._apply_speech_choice(gui.SpeechChoice(live=True)))
+        ui._toggle_mic()
+        callbacks = live.call_args.kwargs
+        ui._event("voice", ui.voice_token, "Listening")
+        callbacks["on_partial"]("open notes")
+        ui._event(*ui.events.get_nowait())
+        self.assertIn("open notes", ui.voice_state.get())
+        self.assertFalse(ui.current or ui.pending or ui.recent)
+        callbacks["on_text"]("new tab")
+        ui._event(*ui.events.get_nowait())
+        self.assertNotIn("open notes", ui.voice_state.get())
+        self.assertEqual(ui.current.text, "new tab")
+        self.finish(ui.current)
+        ui._toggle_mic()
+        ui._event("muted", ui.mute_token, None)
+        ui._toggle_mic()
+        ui._event("voice", ui.voice_token, "Listening")
+        callbacks["on_partial"]("old session")
+        callbacks["on_text"]("open notes")
+        ui._event(*ui.events.get_nowait())
+        ui._event(*ui.events.get_nowait())
+        self.assertFalse(ui.current or ui.pending)
+        self.assertNotIn("old session", ui.voice_state.get())
+        self.assertNotIn("old session", str(ui.recent))
+
+    def test_live_turn_identity_retires_queued_previews_but_keeps_both_finals(self):
+        ui = self.ui
+        live = self.guard(live_input, "Microphone")
+        self.assertTrue(ui._apply_speech_choice(gui.SpeechChoice(live=True)))
+        ui._toggle_mic()
+        hooks = live.call_args.kwargs
+        ui._event("voice", ui.voice_token, "Listening")
+        start = hooks["text_callback_for_turn"]
+        preview = hooks["on_partial"]
+        first = start()
+        preview("first fragment")
+        ui._poll()
+        self.assertIn("first fragment", ui.voice_state.get())
+        preview("stale fragment")
+        second = start()
+        ui._poll()
+        self.assertNotIn("fragment", ui.voice_state.get())
+        preview("different words")
+        first("open notes")
+        ui._poll()
+        self.assertEqual(ui.current.text, "open notes")
+        self.assertIn("different words", ui.voice_state.get())
+        second("new tab")
+        ui._poll()
+        self.assertEqual(ui.pending[0].text, "new tab")
+        self.assertNotIn("different words", ui.voice_state.get())
+
+    def test_single_edit_stops_and_blocks_paid_mic_before_another_capture(self):
+        ui = self.ui
+        live = self.guard(live_input, "Microphone")
+        self.assertTrue(ui._apply_speech_choice(gui.SpeechChoice(live=True)))
+        ui.one_shot = True
+        ui._select_mode(False, True)
+        ui._event("editors", ui.target_scan, [(object(), "Practice")])
+        ui.editor_box.current.return_value = 0
+        ui._toggle_mic()
+        live.assert_called_once()
+        live.call_args.kwargs["on_text"]("type hello")
+        ui._poll()
+        self.assertIsNotNone(ui.current)
+        self.assertIsNone(ui.mic)
+        ui._event("muted", ui.mute_token, None)
+        ui._start_mic(hold="f8")
+        ui._toggle_mic()
+        live.assert_called_once()
+        self.assertEqual(ui._message.call_args.args[0], "Finishing edit")
+
+    def test_changing_planner_resets_only_hosted_speech(self):
+        ui = self.ui
+        self.assertTrue(ui._apply_speech_choice(gui.SpeechChoice(True, gui.MODELS[0])))
+        for planner in ("Ollama", "Native", "OpenRouter", "Codex"):
+            self.assertTrue(ui._apply_speech_choice(gui.SpeechChoice(True, gui.MODELS[0])))
+            ui.provider_name.set(planner)
+            ui._provider()
+            self.assertEqual(ui.speech_choice, gui.SpeechChoice())
+            self.assertNotIn("Paid speech", ui.notice.get())
+        self.assertTrue(ui._apply_speech_choice(gui.SpeechChoice(live=True, reply="system")))
+        ui.provider_name.set("Native")
+        ui._provider()
+        self.assertEqual(ui.speech_choice, gui.SpeechChoice(reply="system"))
+        self.assertFalse(ui._apply_speech_choice(gui.SpeechChoice(reply="unknown")))
+        self.assertFalse(ui._apply_speech_choice(gui.SpeechChoice(voice="unknown")))
+        self.assertEqual(ui.speech_choice.reply, "system")
+
+    def test_spoken_status_does_not_read_app_text_or_user_content_to_a_provider(self):
+        ui = self.ui
+        replies = ui.spoken_replies = Mock()
+        self.assertTrue(ui._apply_speech_choice(gui.SpeechChoice(reply=gui.MODELS[0], voice="cedar")))
+        ui._submit("open notes", True)
+        ui._submit("open notes", True)
+        self.finish(ui.current)
+        replies.play.assert_not_called()
+        ui._event("done", ui.current, gui.engine.Result("answer", 1, 0, 0, "not for upload"))
+        replies.play.assert_called_once()
+        line, route, voice, callback = replies.play.call_args.args
+        self.assertEqual((line, route, voice), ("Your answer is ready.", gui.MODELS[0], "cedar"))
+        replies.stop.reset_mock()
+        ui._toggle_mic()
+        replies.stop.assert_called_once()
+        ui._event("voice", ui.voice_token, "Listening")
+        callback("old audio error")
+        ui._event(*ui.events.get_nowait())
+        self.assertEqual(ui.voice_state.get(), "Listening")
+        ui._submit("open notes", True)
+        self.finish(ui.current)
+        replies.play.assert_called_once()
+        ui._toggle_mic()
+        ui._event("muted", ui.mute_token, None)
+        ui._submit("open notes", True)
+        job = ui.current
+        ui._stop()
+        self.finish(job)
+        replies.play.assert_called_once()
 
     def test_mic_shortcut_status_and_buffered_speech_cannot_escalate(self):
         ui = self.ui

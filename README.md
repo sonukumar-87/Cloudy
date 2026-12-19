@@ -35,7 +35,16 @@
   <a href="https://cloudy-for-mac.netlify.app/#four-moves"><img src="Website/assets/cloudy-guide.webp" width="850" alt="Choose a model, say “Play chess while I work,” then keep editing a poster while Cloudy plays in Apple Chess."></a>
 </p>
 
-**Trying Cloudy on Windows or Linux?** In the preview branch, **Set up** opens the first-run guide. Try a sample, choose a planner and download Parakeet for local voice. The [portable source preview](Portable/README.md) has a Python window, optional local voice and tray controls. Switch between Act, Guide and a limited Background mode for text editors. Hold **F8** in the window for one voice command after local speech setup. On Windows or X11, **Move Chrome to the left monitor** changes screens. **Put Chrome on the left half** tiles the window. Both work without screenshots or a model. **Open Chrome and search NASA satellite photos** goes directly to the browser. Google receives the search. OpenRouter joins Ollama, Codex and OpenAI in the planner menu. Start with a local command. Set up a planner only if you need one. The Mac installer and benchmarks below cover macOS only.
+### Try the Windows and Linux preview
+
+Open the [source preview](Portable/README.md) and choose **Set up**. It works with a keyboard before you install a model. The Mac installer and the timings below only cover macOS.
+
+| Start here | What to try |
+| --- | --- |
+| **Native** | Say or type “Open Chrome and search NASA satellite photos.” Google receives the query. This path uses no planner or screenshots. |
+| **Choose a planner** | Connect Ollama, Codex, OpenAI or OpenRouter. The guide links to Ollama and explains how to install and select a model. |
+| **Voice options** | Download Parakeet v3 under **Set up → Listening**. Hold **F8** in Cloudy for one turn. [GPT Live and GPT voices](Portable/docs/voice.md#voice-options) are separate paid options, off by default. |
+| **Work mode** | Switch between Act, Guide and Background for supported text editors. On Windows or X11, “Move Chrome to the left monitor” changes displays. “Put Chrome on the left half” tiles the window. Wayland has [more limited controls](Portable/docs/linux.md). |
 
 ## In the Mac development build
 

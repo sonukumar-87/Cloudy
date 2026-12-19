@@ -39,7 +39,7 @@ checkout line endings can differ across machines.
 Each job runs both offline suites and verifies the archive. Smoke opt-in is
 limited to hosted desktop steps. The runner helper checks
 [`RUNNER_ENVIRONMENT`](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)
-and runs an input probe followed by two Cloudy window tests.
+and runs an input probe followed by three Cloudy window tests.
 
 - Ubuntu provisions Xvfb, Openbox, X11 utilities and the XKB bridge on the
   temporary VM. A private display with TCP disabled contains the disposable
@@ -68,6 +68,13 @@ pages and checks that closing partway preserves the page. It previews a
 sample without changing the draft, finishes setup, and checks that the next
 launch skips the tour. The fixture replaces the desktop, tray, planner,
 capture and speech services. It lives in `ci/` and stays out of the ZIP.
+
+`VoiceOptionsSmoke` opens the speech picker in the main window and from
+the setup guide. It checks keyboard navigation, scrolling, disclosure of
+paid choices, missing prerequisites, Apply, Cancel and Escape at compact
+window sizes. Its key, microphone, playback, download and network boundaries
+are simulated. A passing desktop check does not verify a physical device
+or a live OpenAI session.
 
 Pull requests and pushes only validate. After both matrix jobs succeed, a
 manual workflow run makes a fresh source ZIP available as a seven-day

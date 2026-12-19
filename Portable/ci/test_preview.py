@@ -161,6 +161,7 @@ class NativeGateTests(unittest.TestCase):
         env = {"CLOUDY_PORT_SMOKE": "1", "RUNNER_ENVIRONMENT": "github-hosted"}
         gui = ("test_native_desktop_sequence.py", "GuiLifecycleSmoke")
         setup = ("first_run.py", "FirstRunSmoke", "ci")
+        speech = ("voice_options.py", "VoiceOptionsSmoke", "ci")
 
         @contextmanager
         def manager():
@@ -174,8 +175,8 @@ class NativeGateTests(unittest.TestCase):
             events.append(check)
 
         for platform, expected in (
-            ("linux", ["start", ("test_linux.py", "LinuxSmoke"), gui, setup, "end"]),
-            ("win32", [("test_windows.py", "NativeSmoke"), gui, setup, ("test_windows_background.py", "NativeBackground")]),
+            ("linux", ["start", ("test_linux.py", "LinuxSmoke"), gui, setup, speech, "end"]),
+            ("win32", [("test_windows.py", "NativeSmoke"), gui, setup, speech, ("test_windows_background.py", "NativeBackground")]),
         ):
             events = []
             with self.subTest(platform=platform), patch.dict(os.environ, env, clear=True), \
@@ -202,7 +203,7 @@ class NativeGateTests(unittest.TestCase):
 
     def test_windows_job_names_each_required_check_and_keeps_the_same_gates(self):
         env = {"CLOUDY_PORT_SMOKE": "1", "RUNNER_ENVIRONMENT": "github-hosted"}
-        for name, cases in (("editor", ["NativeSmoke"]), ("controls", ["GuiLifecycleSmoke", "FirstRunSmoke"]),
+        for name, cases in (("editor", ["NativeSmoke"]), ("controls", ["GuiLifecycleSmoke", "FirstRunSmoke", "VoiceOptionsSmoke"]),
                             ("background", ["NativeBackground"])):
             with patch.dict(os.environ, {}, clear=True), patch.object(sys, "platform", "win32"), \
                     patch.dict(native["main"].__globals__, _run=Mock()):
