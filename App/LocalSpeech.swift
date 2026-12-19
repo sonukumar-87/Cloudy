@@ -302,20 +302,21 @@ final class SpeechPipe:@unchecked Sendable {
     // been queued and a newer utterance has begun. Only an open turn can
     // be withdrawn as noise. Its ID is not a cutoff for earlier finals.
     private final class Turn {
-        let id:Int,onset:Int
+        let id:Int,onset:Int,signalStart:Int
         var start:Int,lastPreview:Int
         var preview:Preview?
         var prefix=""
         var missingPart=false
         var withdrawn=false
         init(id:Int,onset:Int,sample:Int) {
-            self.id=id;self.onset=onset
+            self.id=id;self.onset=onset;signalStart=sample
             start=onset;lastPreview=sample
         }
     }
     private struct Job {
         let turn:Turn
         let range:Range<Int>
+        let signalEnd:Int
         let pcm:Data
         let excerpt:VoiceExcerpt?
         let kind:Kind
@@ -383,12 +384,13 @@ final class SpeechPipe:@unchecked Sendable {
     // adaptive gate can miss a quieter word, so also inspect every 10 ms
     // of the trailing room tone, including any incomplete last window.
     private var padding:Int {rate*210/1000}
+    private static let quietRMS=0.0025 // -52 dBFS
     private func quietTail(_ audio:CaptionAudio,signalEnd:Int)->Bool {
         // Leave the first 100 ms for the voice to decay.
         guard let tail=audio.pcm(signalEnd+rate/10..<audio.end) else {return false}
         let step=rate/100*2
         for i in stride(from:0,to:tail.count,by:step) {
-            if VoiceSession.rms(tail[i..<min(i+step,tail.count)])>0.0025 {return false} // -52 dBFS
+            if VoiceSession.rms(tail[i..<min(i+step,tail.count)])>Self.quietRMS {return false}
         }
         return true
     }
@@ -448,11 +450,42 @@ final class SpeechPipe:@unchecked Sendable {
         if kind != .early {turn.lastPreview=cut}
         requests.removeAll{$0.kind.provisional}
         guard requests.count<12 else {fail();return}
-        requests.append(Job(turn:turn,range:range,pcm:data,excerpt:evidence,kind:kind,preview:result))
+        requests.append(Job(turn:turn,range:range,signalEnd:signalEnd,pcm:data,excerpt:evidence,kind:kind,preview:result))
         if final {current=nil;through=cut}
         else if kind == .part {turn.start=cut}
         process()
     }
+    /// A brief word can fill the detector's 120 ms minimum without producing
+    /// a speaker excerpt. Count only its own 10 ms windows. The surrounding
+    /// room can raise the noise floor but can never supply a voiced window.
+    static func supportsShortRetry(in range:Range<Int>,onset:Int,signalEnd:Int,
+                                   rms:(Range<Int>)->Double)->Bool {
+        let hop=VoiceExcerpt.rate/100
+        guard range.contains(onset),signalEnd<=range.upperBound,signalEnd-onset>=12*hop else {return false}
+        // Leave 100 ms for consonants and decay. A key release may have
+        // no trailing room, in which case use the distant pre-roll if present.
+        let tail=signalEnd+10*hop
+        let hasTail=range.upperBound-tail>=5*hop
+        let first=hasTail ? tail:range.lowerBound
+        let last=hasTail ? range.upperBound:onset-10*hop
+        let room=stride(from:first,through:last-hop,by:hop).map{rms($0..<($0+hop))}.sorted()
+        let levels=stride(from:onset,through:signalEnd-hop,by:hop).map{rms($0..<($0+hop))}
+        // A hold can start and end inside the word. With no room sample,
+        // require contrast for faint levels rather than boosting flat hiss.
+        let noise=room.count>=5 ? room[room.count/2] : min(quietRMS,levels.sorted()[levels.count/10])
+        let floor=max(0.001,noise*1.5)
+
+        // Require 100 ms of support within 160 ms. Allow syllable gaps
+        // without pooling isolated ticks across the entire recording.
+        var supported=0
+        for i in levels.indices {
+            if levels[i]>=floor {supported+=1}
+            if i>=16,levels[i-16]>=floor {supported-=1}
+            if supported>=10 {return true}
+        }
+        return false
+    }
+
     /// Give a blank committed cut one different acoustic framing. Parakeet
     /// can return words for the preview yet miss either side of a split.
     /// Never substitute that preview, drop a piece or retry provisional text.
@@ -460,8 +493,13 @@ final class SpeechPipe:@unchecked Sendable {
         guard !item.kind.provisional,!item.turn.missingPart,
               item.range.count<=rate*16-rate/10-rate/4 else {return nil}
         let pcm=item.pcm
-        if item.kind == .final && item.turn.prefix.isEmpty && item.range.count<=rate*5/2 {
-            guard let clip=item.excerpt,clip.voicedSeconds>=0.24 else {return nil}
+        if item.kind == .final && item.range.lowerBound==item.turn.onset && item.range.count<=rate*5/2 {
+            let supported=Self.supportsShortRetry(in:item.range,onset:item.turn.signalStart,
+                                                  signalEnd:item.signalEnd) { window in
+                let start=pcm.startIndex+(window.lowerBound-item.range.lowerBound)*2
+                return VoiceSession.rms(pcm[start..<(start+window.count*2)])
+            }
+            guard supported else {return nil}
         } else {
             // A long utterance's speaker excerpt can include earlier words.
             // Check for voice in this piece itself before retrying silence.

@@ -91,6 +91,34 @@ import AssistantScreenText
         return profileResult(result,pid:pid)
     }
 
+    // Launch Services acknowledges the process before the foreground
+    // changes. Wait for that exact app without reissuing the launch.
+    static func openForeground(_ url:URL,id:String,name:String) async throws -> Result {
+        try Task.checkCancellation()
+        let config=NSWorkspace.OpenConfiguration()
+        config.activates=true
+        config.createsNewApplicationInstance=false
+        let app=try await NSWorkspace.shared.openApplication(at:url,configuration:config)
+        let pid=app.processIdentifier
+        let verified=try await awaitActivation(target:pid) {
+            guard !app.isTerminated,app.bundleIdentifier==id,
+                  app.bundleURL?.standardizedFileURL==url.standardizedFileURL else {throw AgentFailure.stale}
+            return NSWorkspace.shared.frontmostApplication?.processIdentifier
+        }
+        guard verified else {return Result(name+" is running, but didn’t come to the front.",problem:true)}
+        return Result("Opened "+name,chromePID:id == chromeID ? pid:nil)
+    }
+
+    static func awaitActivation(target:pid_t,front:() throws -> pid_t?,
+                                sleep:(Int) async throws -> Void = {try await Task.sleep(for:.milliseconds($0))}) async throws -> Bool {
+        for delay in [0,12,24,48,80,120,200,250,300] {
+            if delay>0 {try await sleep(delay)}
+            try Task.checkCancellation()
+            if try front()==target {return true}
+        }
+        return false
+    }
+
     static func run(_ request:LocalRequest,source:String,settings:SettingsStore,recentChrome:pid_t? = nil,allowProviderLookup:Bool=true) async throws -> Result {
         let workspace = NSWorkspace.shared
         let url: URL
@@ -103,10 +131,8 @@ import AssistantScreenText
             let explicitSite = source.range(of:#"(?i)\b(?:website|homepage|in chrome|on chrome|in google chrome|in safari|on safari|browser)\b"#,options:.regularExpression) != nil
             if (!explicitSite || name == "Photo Booth"), let application = InstalledApp.resolve(name) {
                 try Task.checkCancellation()
-                let app = try await workspace.openApplication(at:application,configuration:.init())
-                guard !app.isTerminated else { return Result("The app closed before it could open.",problem:true) }
-                return Result("Opened " + (app.localizedName ?? name),
-                              chromePID:app.bundleIdentifier == chromeID ? app.processIdentifier : nil)
+                guard let id=Bundle(url:application)?.bundleIdentifier else {throw AgentFailure.inactive}
+                return try await openForeground(application,id:id,name:name)
             }
             guard LocalRequest.permitsWebLookup(name,request:source) else {
                 return Result("I couldn’t find \(name) in Applications.",problem:true)

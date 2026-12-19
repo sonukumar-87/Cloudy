@@ -70,7 +70,11 @@ public struct WindowText:Sendable {
         public let bounds:CGRect?
         let localID:UInt?
         public let editor:Editor?
-        public init(path:String,role:String,label:String,state:String,bounds:CGRect?,localID:UInt? = nil,editor:Editor? = nil) {
+        /// Global points of a single selected range, never the entire editor.
+        public let selectionBounds:CGRect?
+        public init(path:String,role:String,label:String,state:String,bounds:CGRect?,localID:UInt? = nil,editor:Editor? = nil,
+                    selectionBounds:CGRect? = nil) {
+            self.selectionBounds = selectionBounds
             self.localID = localID
             self.editor = editor
             self.path = path; self.role = role; self.label = label; self.state = state; self.bounds = bounds
@@ -326,6 +330,22 @@ public enum WindowReader {
         guard AXValueGetType(range) == .cfRange,AXValueGetValue(range,.cfRange,&span) else {return nil}
         return WindowText.Editor(value:text,selection:NSRange(location:span.location,length:span.length))
     }
+    private static func selectionBounds(_ editor:WindowText.Editor,on node:AXUIElement) -> CGRect? {
+        let range=editor.selection
+        guard (1...256).contains(range.length),let selected=Range(range,in:editor.value),
+              !editor.value[selected].contains(where:\.isNewline),!Task.isCancelled else {return nil}
+        var span=CFRange(location:range.location,length:range.length)
+        var result:CFTypeRef?
+        var box=CGRect.zero
+        guard let parameter=AXValueCreate(.cfRange,&span),
+              AXUIElementCopyParameterizedAttributeValue(node,kAXBoundsForRangeParameterizedAttribute as CFString,
+                                                         parameter,&result) == .success,
+              let result,CFGetTypeID(result)==AXValueGetTypeID(),
+              AXValueGetValue(result as! AXValue,.cgRect,&box),!box.isEmpty,
+              !box.isInfinite,box.minX.isFinite,box.minY.isFinite,
+              box.maxX.isFinite,box.maxY.isFinite else {return nil}
+        return box
+    }
     private static func selectionStyles(_ editor:WindowText.Editor,on node:AXUIElement,role:String) -> WindowText.Styles? {
         WindowText.Styles.proof(for:editor,role:role) { selection in
             var span = CFRange(location:selection.location,length:selection.length)
@@ -416,7 +436,8 @@ public enum WindowReader {
                 }
             }
             if !details.isEmpty || !states.isEmpty || !["AXGroup","AXStaticText","AXUnknown","AXLayoutArea"].contains(role) {
-                rows.append(.init(path:path,role:role,label:details.joined(separator:" · "),state:states.joined(separator:","),bounds:frame(info[4],info[5]),localID:CFHash(node),editor:editor))
+                rows.append(.init(path:path,role:role,label:details.joined(separator:" · "),state:states.joined(separator:","),bounds:frame(info[4],info[5]),localID:CFHash(node),editor:editor,
+                                  selectionBounds:editor.flatMap{ selectionBounds($0,on:node) }))
             }
             guard depth < 16, work.count < 400, role != "AXStaticText" else { continue }
             var count:CFIndex = 0

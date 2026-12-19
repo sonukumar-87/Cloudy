@@ -416,11 +416,14 @@ struct LiveSpeechGate {
     mutating func recordSubmission(through end:Int) {submitted=max(submitted,end)}
     // Use the decoder's 16 kHz clock. Keep the first signal sample even
     // while waiting for the 60 ms onset threshold.
-    mutating func hear(_ signal:Bool,samples:Range<Int>)->Edge? {
+    mutating func hear(_ signal:Bool,samples:Range<Int>,confirmedPrefix:Int=0)->Edge? {
         guard !samples.isEmpty else {return nil}
         recordSubmission(through:samples.upperBound)
         if signal {
             if idle {latestStart=samples.lowerBound}
+            // A short syllable can contain a dip. Count the leading frames
+            // held back by the tick filter only if the attack continued.
+            if confirmed {active+=min(quiet,confirmedPrefix)}
             active += samples.count
             quiet=0
             signalEnd=samples.upperBound
@@ -575,7 +578,11 @@ private struct RoomReturn {
         elapsed=0
         frames.sort()
         let last=frames.count-1
-        let band=Band(median:frames[last/2],upper:frames[last*8/10],crest:frames[last*9/10])
+        // A single 10 ms tick per 100 ms block is above the 90th
+        // percentile. Once idle, use each block's peak for the envelope.
+        // The median across blocks below still ignores a one-off impact.
+        let crest=confirmed ? frames[last*9/10]:frames[last]
+        let band=Band(median:frames[last/2],upper:frames[last*8/10],crest:crest)
         frames.removeAll(keepingCapacity:true)
         reference=confirmed ? max(reference,band.median) : verified
         bands.append(band)
@@ -587,8 +594,10 @@ private struct RoomReturn {
         let tail=bands.suffix(count)
         let centers=tail.map{$0.median}.sorted()
         let median=centers[count/2]
+        // A softer background can settle sooner between requests.
+        let drop=confirmed ? 0.45:0.76
         guard median>=SteadyRoomTone.releaseFloor,median<0.018,
-              median<=reference*(count==3 ? 0.316:0.45),
+              median<=reference*(count==3 ? 0.316:drop),
               centers[count-1]<=centers[0]*1.5,
               tail.allSatisfy({$0.upper<=median*1.8}) else {return nil}
         // Paired ticks affect p90 but needn't invalidate the central band.
@@ -672,6 +681,8 @@ struct SpeechLevels {
     private var leadingLimit:Double?
     private var quietLow=0.0,quietHigh=0.0
     private var quietCount=0
+    private var pendingAttack=0
+    private(set) var confirmedPrefix=0
 
     /// Classify first. A possible word must freeze all idle adaptation.
     /// Rebase after consecutive quiet windows, including a fall to near
@@ -750,6 +761,7 @@ struct SpeechLevels {
         // from loud speech require a third frame for moderate excursions.
         // Strong attacks still pass immediately, as do new idle onsets.
         let brief=previousRMS<cutoff || (foreground>baseline*4 && penultimateRMS<cutoff)
+        let ordinaryAttack=rms>=cutoff
         if activity.confirmed,roomPeak>0,brief,
            samples<activity.untilPause || samples<VoiceExcerpt.rate/100 {
             // An isolated -30 dB peak is common in a -43 dB room.
@@ -758,6 +770,10 @@ struct SpeechLevels {
         penultimateRMS=previousRMS
         previousRMS=rms
         let signal=rms>=cutoff
+        confirmedPrefix=signal && activity.confirmed ? pendingAttack:0
+        if activity.confirmed && ordinaryAttack && !signal {
+            pendingAttack=min(pendingAttack+samples,VoiceExcerpt.rate/50)
+        } else {pendingAttack=0}
         if signal || !empty {calibratedQuiet=false}
         let ticks=Double(samples)/Double(VoiceExcerpt.rate/50)
         if signal {
@@ -799,7 +815,6 @@ struct SpeechLevels {
     // Report one decision per rejected final, even if two UI hints apply.
     // Keep words out of the diagnostic callback.
     var onDeclined:(VoiceFocus.Result,VoiceIntent.Rejection?)->Void = {_,_ in}
-    private let continuity = SpeechContinuity()
     private(set) var activity=LiveSpeechGate()
     func requestFinish(_ id:UUID) {
         guard !done,!explicitlyAddressed,permitted() else {return}
@@ -824,7 +839,7 @@ struct SpeechLevels {
     }
     private var lastThreshold=0
     private struct Pause {
-        let id:Int, start:Int, end:Int, background:Bool, ambient:Bool
+        let id:Int, start:Int, end:Int, ambient:Bool
     }
     private var pauses=[Pause]()
     private var previewTurn:Int?
@@ -834,7 +849,6 @@ struct SpeechLevels {
     /// calibrated room noise should not prompt the user to repeat it.
     var needsEmptyResult:()->Bool = {true}
     var onCalibratedRoom:()->Void = {}
-    private var signalBackground=false
     var reception:((String,Bool)->Reception)?
     var holdChanged:(Bool)->Void = {_ in}
     private var heldTurn:Int?
@@ -881,7 +895,6 @@ struct SpeechLevels {
         }
         pauses.removeAll()
         window.removeAll(keepingCapacity:true)
-        continuity.finish(accepted:false)
         clearPreview(through:Int.max)
     }
     private func invalidateResults() {
@@ -986,7 +999,6 @@ struct SpeechLevels {
         retiredThrough=nil
         resolvedCut=nil
         invalidateResults()
-        continuity.reset()
         activity=LiveSpeechGate(after:max(sequence,activity.nextID))
         inputResampler=VoiceResampler()
         window=Data()
@@ -995,7 +1007,6 @@ struct SpeechLevels {
         lastThreshold=0
         pauses.removeAll()
         previewTurn=nil
-        signalBackground=false
         setHeldTurn(nil)
         pump?.cancel()
         pump = nil
@@ -1061,10 +1072,12 @@ struct SpeechLevels {
         }
         decoder.emptyPreview = { [weak self,weak decoder] end in
             guard let self,let decoder,!done,caption === decoder else {return}
+            if checkingInput {MicTrace.shared.event("check_blank_preview",max(0,activity.submitted-end))}
             activity.emptyPreview(endingAt:end)
         }
         decoder.inSpeech = { [weak self,weak decoder] text,end in
             guard let self,let decoder,!done,caption === decoder else {return false}
+            if checkingInput {MicTrace.shared.event("check_word_preview",max(0,activity.submitted-end))}
             activity.noteCaption(text,endingAt:end,held:explicitlyAddressed)
             return activity.confirmed && activity.ownsLatest(endingAt:end)
         }
@@ -1179,23 +1192,19 @@ struct SpeechLevels {
         let rms=Self.rms(window)
         if checkingInput && checkLevels.count<100 {checkLevels.append(rms)}
         let (signal,cutoff)=levels.observe(rms,samples:samples.count,activity:activity)
-        continuity.feed(window,rate:VoiceExcerpt.rate,signal:signal)
-        // The acoustic hint expires after one second of silence. Keep the
-        // last voiced evidence through the longer dictation pause.
-        if signal {signalBackground=continuity.likelyBackground}
         window.removeAll(keepingCapacity:true)
         let threshold=Int(20*log10(cutoff))
         if abs(lastThreshold-threshold)>=4 {
             lastThreshold=threshold
             MicTrace.shared.event("local_gate_dbfs",threshold)
         }
-        observeSpeech(signal,samples:samples,finalize:finalize)
+        observeSpeech(signal,samples:samples,confirmedPrefix:levels.confirmedPrefix,finalize:finalize)
         return rms
     }
-    func observeSpeech(_ signal:Bool,samples:Range<Int>,finalize:()->Void) {
+    func observeSpeech(_ signal:Bool,samples:Range<Int>,confirmedPrefix:Int=0,finalize:()->Void) {
         let ambient = levels.calibratedQuiet && activity.repeatedEmpty && !explicitlyAddressed &&
             hosted==nil && caption?.engine == .parakeet && !signal
-        switch activity.hear(signal,samples:samples) {
+        switch activity.hear(signal,samples:samples,confirmedPrefix:confirmedPrefix) {
         case .began(let turn):
             caption?.beganSpeech(at:activity.latestStart ?? samples.lowerBound)
             MicTrace.shared.event("local_speech")
@@ -1211,7 +1220,7 @@ struct SpeechLevels {
         guard flush else {caption?.discardNoise(through:end);return}
         if let onset=activity.latestStart {
             // Local results end at the cut, hosted ones at the last voiced sample.
-            pauses.append(Pause(id:turn,start:onset,end:end,background:signalBackground,ambient:ambient))
+            pauses.append(Pause(id:turn,start:onset,end:end,ambient:ambient))
         }
         MicTrace.shared.event("local_pause")
         let source=inputGeneration
@@ -1273,7 +1282,6 @@ struct SpeechLevels {
             previewJob=nil
             if activity.ownsLatest(endingAt:end) {
                 _=activity.final(endingAt:end)
-                continuity.finish(accepted:false)
             }
         }
         // The preceding words may still be in intent classification. A
@@ -1293,12 +1301,11 @@ struct SpeechLevels {
     }
     /// A decoder may return nothing for several consecutive cuts. Resolve
     /// each result by sample position, before awaiting the intent checks.
-    private func beginCaption(_ words:String,final:Bool,endingAt end:Int?) -> (turn:Int,background:Bool?) {
+    private func beginCaption(_ words:String,final:Bool,endingAt end:Int?) -> Int {
         let pause=end.flatMap { sample in pauses.last {sample>$0.start && sample<=$0.end} }
         let latest=activity.ownsLatest(endingAt:end)
         let acousticID=pause?.id ?? (latest ? activity.speaking : nil)
         let turn=max(sequence+1,acousticID ?? 0)
-        let background=pause?.background ?? (latest ? continuity.likelyBackground : nil)
         // A final for an earlier cut cannot cancel a newer preview job.
         if !final || (previewTurn ?? 0)<=turn {
             revision+=1
@@ -1313,7 +1320,7 @@ struct SpeechLevels {
             sequence=turn
             beginFinal(words,endingAt:end)
         }
-        return (turn,background)
+        return turn
     }
     // Empty results have no transcript sequence number. Track the actual
     // tail so an earlier final cannot unlink a queued miss or its successors.
@@ -1352,7 +1359,7 @@ struct SpeechLevels {
     }
     func enqueueCaption(_ words:String,final:Bool,audio:VoiceExcerpt?,endingAt end:Int? = nil) {
         guard claimCaption(through:end,final:final) else {return}
-        let (turn,background)=beginCaption(words,final:final,endingAt:end)
+        let turn=beginCaption(words,final:final,endingAt:end)
         let stamp=revision,source=inputGeneration
         let addressed=explicitlyAddressed
         scheduleCaption(final:final) { [weak self] in
@@ -1365,8 +1372,7 @@ struct SpeechLevels {
             guard !done,source==inputGeneration,!Task.isCancelled,final || revision==stamp else {return}
             let result=VoiceFocus.assess(words,personal:personal)
             if final && result == .conversation {MicTrace.shared.event("side_conversation",turn)}
-            deliver(words,final:final,turn:turn,result:result,contextual:evidence,
-                    endingAt:end,backgroundHint:background ?? false)
+            deliver(words,final:final,turn:turn,result:result,contextual:evidence)
         }
     }
     func waitForCaptions() async {
@@ -1402,10 +1408,9 @@ struct SpeechLevels {
     func receiveCaption(_ words:String,final:Bool,personal:Bool = false,contextual:Bool=false,
                         endingAt end:Int? = nil) {
         guard claimCaption(through:end,final:final) else {return}
-        let (turn,background)=beginCaption(words,final:final,endingAt:end)
+        let turn=beginCaption(words,final:final,endingAt:end)
         let result=VoiceFocus.assess(words,personal:personal && !explicitlyAddressed)
-        deliver(words,final:final,turn:turn,result:result,contextual:contextual,
-                endingAt:end,backgroundHint:background)
+        deliver(words,final:final,turn:turn,result:result,contextual:contextual)
     }
     // With names optional, a corrected address may be classified as
     // indirect. Require an explicit address and the same request.
@@ -1417,16 +1422,14 @@ struct SpeechLevels {
         return !prefix.addressed && prefix.body.count==1 &&
             SpeechPhrase.terms(String(words[words.index(after:comma)...]))==prior.body
     }
-    private func deliver(_ words:String,final:Bool,turn:Int,result:VoiceFocus.Result,contextual:Bool=false,
-                         endingAt end:Int? = nil,backgroundHint:Bool? = nil) {
+    private func deliver(_ words:String,final:Bool,turn:Int,result:VoiceFocus.Result,contextual:Bool=false) {
         guard !done else {return}
         requestInContext=final && result == .pass && contextual
         defer {requestInContext=false;acceptedDirective=nil}
         if (previewTurn ?? 0)<=turn {lastWords = .now}
-        let background=backgroundHint ?? continuity.likelyBackground
         let policy:Reception
         if result == .pass {
-            policy=reception?(words,background) ?? Reception(accept:true,hold:true)
+            policy=reception?(words,false) ?? Reception(accept:true,hold:true)
         }
         else {policy=Reception(accept:false,hold:false)}
         // A short turn can reach its final before any preview passes the
@@ -1455,9 +1458,6 @@ struct SpeechLevels {
             onDisplay(hearing ? "Hearing you" : "Listening",preview,hearing)
             return
         }
-        if activity.latestStart == nil || activity.ownsLatest(endingAt:end) {
-            continuity.finish(accepted:policy.accept && !background)
-        }
         if policy.accept {
             MicTrace.shared.event("local_dispatch",turn)
             if requestInContext {MicTrace.shared.event("request_in_context",turn)}
@@ -1470,14 +1470,13 @@ struct SpeechLevels {
             // user to address us. It never authorizes a task.
             let ambiguous=result == .conversation && contextual && !SpokenInstruction(words).reported
             if policy.rejection == .indirect || ambiguous {onMiss()}
-            if policy.rejection == .name,!background {
+            if policy.rejection == .name {
                 let instruction=SpokenInstruction(words)
                 if !instruction.reported && (instruction.direct || contextual) {onNameRequired()}
             }
             // The owner of a held recording also needs to invalidate a
             // rejected middle phrase. Pass only the reason, never its text.
             if result != .pass {onFocusMiss(result)}
-            if background {MicTrace.shared.event("background_voice",turn)}
             VoiceTimeline.mark(.rejected,turn)
         }
         clearPreview(through:turn)

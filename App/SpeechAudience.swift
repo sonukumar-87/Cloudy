@@ -209,7 +209,7 @@ actor SpeechAudience {
     /// address and session controls take precedence over sentence similarity.
     func soundsPersonal(_ words:String) -> Bool {
         let command=SpokenInstruction(words)
-        guard !command.addressed else {return false}
+        guard !command.addressed,!command.microphoneCheck else {return false}
         if command.reported {return true}
         switch command.plan {
         case .cancel,.clear,.end,.pace,.resume,.pause:return false

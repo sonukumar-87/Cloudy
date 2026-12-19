@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import AssistantCore
 import AssistantControl
@@ -170,6 +171,7 @@ extension AgentJournal:AgentHistory {}
     private let profile:UUID
     private let transport:ComposerSession.Responder
     private let settings:String
+    private let explanationMarks:Bool
     private let status:(String) -> Void
     var event:(String)->Void = {_ in}
     #if CLOUDY_MEASURE
@@ -193,6 +195,9 @@ extension AgentJournal:AgentHistory {}
         self.limit = limit; self.maxCalls = maxCalls
         self.status = status; self.transport = transport
         self.route=route
+        // The draw preference normally gates freehand ink. Also honor an
+        // opt-out for these implicit overlays, without changing explicit tools.
+        explanationMarks = store.value("workMode")=="Foreground" && store.enabled("draw") && route?.vision != false
         // Snapshot the user’s API choice once. A live settings edit cannot
         // change the current task or a separate provider’s reasoning policy.
         chosenEffort = route == nil ? store.reasoning : route?.reasoning
@@ -319,7 +324,7 @@ extension AgentJournal:AgentHistory {}
     hotkey NAME
     sleep MILLISECONDS
     wait MONOTONIC_SECONDS
-    For explanations mark the relevant area and answer briefly. Underline with a line just below the target. The overlay is absent from screenshots. A rendering receipt permits finish [done] Drawn on its own line. Use #RRGGBB and prefer polyline radial CX,CY N OUTER INNER COLOR width 6 for N tips. INNER equals OUTER for regular polygons, about 40 percent for stars.
+    Answer questions without app input. Only add overlays for drawing requests or when the current turn specifies a grounded explanation overlay. The overlay is absent from screenshots. A rendering receipt permits finish [done] Drawn on its own line. Use #RRGGBB and prefer polyline radial CX,CY N OUTER INNER COLOR width 6 for N tips. INNER equals OUTER for regular polygons, about 40 percent for stars.
     polyline X,Y X,Y X,Y ... COLOR width N id NAME
     line X1,Y1,X2,Y2 COLOR width N
     rect X1,Y1,X2,Y2 COLOR
@@ -331,6 +336,58 @@ extension AgentJournal:AgentHistory {}
     clearAnnotations
     Close outlines by repeating the first vertex. Freehand lines use pen move X,Y then pen down then pen move X,Y then pen up on separate lines. Task notes only via files write notes.md TEXT, files read notes.md, files list or history windows. Never store private data or use system paths.
     """
+    /// An explanation authorizes no desktop input. Check the complete parsed
+    /// response, including any suffix, before the first overlay is delivered.
+    /// Unsafe decoration can be discarded without losing a useful answer.
+    @MainActor static func explanationBatch(_ commands:[DesktopCommand],frame:AgentFrame,
+                                            marks:Bool) -> [DesktopCommand] {
+        guard let finish=commands.last,finish.kind == .finish else {return []}
+        let claim=AgentConclusion(finish.text)
+        guard [.answer,.ask,.blocked].contains(claim.kind),!claim.message.isEmpty else {return []}
+        guard commands.dropLast().allSatisfy({[.line,.polyline,.label].contains($0.kind)}) else {return []}
+        guard marks,claim.kind == .answer,(2...3).contains(commands.count),
+              commands.count==2 || commands[1].kind == .label,
+              let shape=commands.first,let window=frame.ax.lease.bounds else {return [finish]}
+        let points=shape.points
+        let underline=shape.kind == .line && points.count==2 && points[0].x != points[1].x && points[0].y==points[1].y
+        let arrow=shape.kind == .polyline && points.count==5 && points[1]==points[3] &&
+            points[0] != points[1] && points[2] != points[4]
+        guard underline || arrow,shape.options.keys.allSatisfy({["width","color"].contains($0)}),
+              let width=Double(shape.options["width"] ?? "2"),(1...3).contains(width),
+              let stroke=try? AgentInkMark.shape(shape,in:frame.space.size) else {return [finish]}
+        let visible=window.intersection(frame.space.bounds)
+        guard !visible.isEmpty else {return [finish]}
+        let start=frame.space.picture(visible.origin)
+        let end=frame.space.picture(CGPoint(x:visible.maxX,y:visible.maxY))
+        let region=CGRect(x:start.x,y:start.y,width:end.x-start.x,height:end.y-start.y)
+        // Avoid covering known text or controls even when the model says
+        // the space is clear. An enclosing document is not itself a label.
+        func clear(_ box:CGRect) -> Bool {
+            guard region.contains(box) else {return false}
+            let a=frame.space.global(box.origin)
+            let b=frame.space.global(CGPoint(x:box.maxX,y:box.maxY))
+            let global=CGRect(x:a.x,y:a.y,width:b.x-a.x,height:b.y-a.y)
+            return !frame.ax.nodes.contains { node in
+                ["AXStaticText","AXButton","AXLink","AXTextField","AXCheckBox"].contains(node.role)
+                    && node.bounds?.intersects(global)==true
+            }
+        }
+        guard clear(stroke.bounds) else {return [finish]}
+        guard commands.count==3 else {return commands}
+        let label=commands[1]
+        // Use the renderer's actual padded, edge-adjusted box. The model may
+        // provide a valid anchor but leave insufficient room for the label.
+        guard label.kind == .label,label.options.keys.allSatisfy({["size","color"].contains($0)}),
+              let size=Double(label.options["size"] ?? "17"),(11...18).contains(size),
+              label.text.count<=40,(1...4).contains(label.text.split(whereSeparator:\.isWhitespace).count),
+              label.text.allSatisfy({$0.isLetter || $0.isNumber || " -'’".contains($0)}),
+              LogRedactor.clean(label.text)==label.text,
+              let badge=try? AgentInkMark.label(label,in:frame.space.size,background:.windowBackgroundColor),
+              clear(badge.bounds),!badge.bounds.intersects(stroke.bounds)
+        else {return [shape,finish]}
+        return commands
+    }
+
     private static func quoted(_ data:Substring) -> String {
         let escaped = String(reflecting:LogRedactor.clean(String(data)))
         return escaped.split(whereSeparator:\.isNewline).joined(separator:"\\n")
@@ -408,7 +465,9 @@ extension AgentJournal:AgentHistory {}
         var tabBefore:BrowserTabState?
         var pendingEdit:(target:LocalTextEdit,literal:String)?
         var pendingStyle:SelectionFormat?
-        let explicitPlacement=NativeShortcut.words(request).flatMap(AgentEvidence.explicitPlacement)
+        let requestWords=NativeShortcut.words(request)
+        let explicitPlacement=requestWords.flatMap(AgentEvidence.explicitPlacement)
+        let explanationRequest=requestWords.map(LocalDesktopPrompt.groundedExplanation) == true
         let namedRequest = (preferLocal || preferBindings) && unresolved==nil &&
             checkpoint.repeatingTarget==nil && checkpoint.interruptedContext==nil &&
             checkpoint.additions.isEmpty ? AgentEvidence.transfer(request):nil
@@ -642,9 +701,10 @@ extension AgentJournal:AgentHistory {}
                     return Result(answer:answer,steps:steps,calls:calls,drew:drew,operations:operations,verification:verification)
                 }
                 if observingRevision != revision {frame.recent=[]}
+                let explaining=explanationRequest && version==0 && checkpoint.additions.isEmpty
                 let canUseMenu=intent==nil || (intent?.app==nil && intent?.action.needsObservation==false && host==nil)
                 let localCandidate:Int? = {
-                    if explicitPlacement != nil {return nil}
+                    if explaining || explicitPlacement != nil {return nil}
                     guard frame.menuComplete,preferLocal || preferBindings,!isRetry,revision==version,checkpoint.interruptedContext==nil,
                           checkpoint.additions.isEmpty else {return nil}
                     let pid=frame.ax.lease.pid
@@ -709,7 +769,7 @@ extension AgentJournal:AgentHistory {}
                 // Share eligibility between local routes so a rejected repeat
                 // or recovery cannot enter through the optional helper.
                 let proposalWords:[String]? = {
-                    guard route != nil || explicitPlacement != nil,exactMenu==nil,steps==1,calls==0,!isRetry,
+                    guard !explaining,route != nil || explicitPlacement != nil,exactMenu==nil,steps==1,calls==0,!isRetry,
                           version==0,unresolved==nil,!checkpoint.hasProgress,
                           checkpoint.repeatingTarget==nil,checkpoint.interruptedContext==nil,
                           checkpoint.additions.isEmpty,checkpoint.evidence==nil,!checkpoint.acted,
@@ -748,12 +808,21 @@ extension AgentJournal:AgentHistory {}
                 let retryWithLow = compatibilityRetry
                 // Native menu selection cannot address AX rows. All element
                 // commands are still checked against this step's exact rendering.
-                let needsContext = exactMenu == nil && layoutPlan == nil
+                let needsContext = !explaining && exactMenu == nil && layoutPlan == nil
                 let snapshot = needsContext ? frame.text : ""
                 let memory = needsContext ? try history?.context() ?? "" : ""
                 let ink = followUp && needsContext ? world.inkGeometry(in:frame.space)?.prompt : nil
-                let qwenPrompt:LocalDesktopPrompt?
-                if needsContext,route?.custom?.managedQwen == true {
+                let allowMarks = explaining && explanationMarks && !frame.image.isEmpty && !drew && !checkpoint.acted &&
+                    unresolved==nil && checkpoint.repeatingTarget==nil && checkpoint.uncertain.isEmpty &&
+                    checkpoint.interruptedContext==nil && !checkpoint.needsReadback && !checkpoint.partialGoal &&
+                    frame.ax.lease.window != 0 && frame.ax.lease.bounds?.intersects(space.bounds)==true &&
+                    AgentPolicy.decision([],frame:frame) == .ordinary &&
+                    world.inkGeometry(in:space)?.canvas != true
+                let scopedPrompt:LocalDesktopPrompt?
+                if explaining {
+                    scopedPrompt=LocalDesktopPrompt(explaining:goal,frame:frame,marks:allowMarks,
+                                                      managed:route?.custom?.managedQwen == true)
+                } else if needsContext,route?.custom?.managedQwen == true {
                     let context="""
                     App \(String(reflecting:frame.app)). Image \(Int(space.size.width))×\(Int(space.size.height)). \(frame.motionNote)
                     \(frame.layoutDescription) \(keyboard ?? "") \(verification ?? "")
@@ -765,20 +834,20 @@ extension AgentJournal:AgentHistory {}
                     Current controls
                     \(snapshot)
                     """
-                    qwenPrompt=LocalDesktopPrompt(goal:goal,frame:frame,context:context,
+                    scopedPrompt=LocalDesktopPrompt(goal:goal,frame:frame,context:context,
                                                   first:steps==1 && !isRetry && !checkpoint.hasProgress && version==0,
                                                   snapshot:snapshot,deliveredMenu:deliveredMenu,priorScale:priorScale,
                                                   changed:finding == .changed,
                                                   canEdit:calls==0 && version==observingRevision && unresolved==nil &&
                                                     checkpoint.repeatingTarget==nil && checkpoint.interruptedContext==nil &&
                                                     checkpoint.additions.isEmpty && frame.recent.isEmpty)
-                } else {qwenPrompt=nil}
+                } else {scopedPrompt=nil}
                 let requestedEffort = retryWithLow ? "low" : retrying ? "high" : effort
                 compatibilityRetry = false
                 try world.validate(frame)
                 status("Thinking")
                 let proposal:String?
-                var activeEdit=qwenPrompt?.edit
+                var activeEdit=scopedPrompt?.edit
                 var inferredMenu:Int?
                 var verificationGoal=goal
                 // Resolve the current AX rows once for either a direct press or a letter choice.
@@ -788,7 +857,7 @@ extension AgentJournal:AgentHistory {}
                           !checkpoint.acted,!checkpoint.needsReadback,!checkpoint.partialGoal,
                           frame.recent.isEmpty
                     else {return nil}
-                    if let qwenPrompt {return qwenPrompt}
+                    if let scopedPrompt {return scopedPrompt}
                     guard route?.custom == .codex || route?.smartHelper != nil,steps==1,!isRetry,version==0,
                           !checkpoint.hasProgress,!checkpoint.drew else {return nil}
                     if route?.smartHelper != nil,checkpoint.repeatingTarget==nil,checkpoint.evidence==nil,!followUp,
@@ -834,7 +903,7 @@ extension AgentJournal:AgentHistory {}
                    checkpoint.evidence==nil,AgentPolicy.decision([],frame:frame) == .ordinary,
                    AgentPolicy.sensitive.isDisjoint(with:SpokenInstruction(goal).body) {
                     localPrompt=choice
-                } else {localPrompt=qwenPrompt}
+                } else {localPrompt=scopedPrompt}
                 // Native shortcuts win. Try the helper at most once on a fresh
                 // goal, never on a recovery, a continuation or a motion query.
                 if let layoutPlan {
@@ -989,11 +1058,11 @@ extension AgentJournal:AgentHistory {}
                 if directMenu != nil || proposal != nil || localPrompt?.kind == .missing {
                     input = nil
                 } else {
-                    let labelsOnly=localPrompt?.labelsOnly == true
+                    let labelsOnly=localPrompt?.labelsOnly == true || (explaining && route?.vision == false)
                     input = TextTrial(model:model,text:localPrompt?.input ?? desktopPrompt(),speed:speed,
                                       effort:requestedEffort,image:labelsOnly ? nil:frame.image,
                                       agentInstructions:localPrompt?.instructions ?? Self.instructions,
-                                      earlierImages:labelsOnly ? []:frame.recent.map(\.jpeg))
+                                      earlierImages:labelsOnly || explaining ? []:frame.recent.map(\.jpeg))
                 }
                 let (chunks,pipe) = AsyncThrowingStream<String,Error>.makeStream()
                 let producer = Task { @MainActor in
@@ -1033,7 +1102,9 @@ extension AgentJournal:AgentHistory {}
                 var parser = CommandStream(repairFormatting:true,menuPaths:frame.offeredMenus.map(\.route))
                 var chord=LiveMenu.Chord()
                 var pendingGesture = [DesktopCommand]()
-                var deferredEdit = false
+                // Ordinary commands still stream. For a question even the
+                // first line might be a forbidden click preceding a mark.
+                var deferredEdit = explaining
                 var results:[String] = [], sent:[String] = []
                 var observation = AgentEvidence.Observation(frame)
                 var position = frame.pointer
@@ -1068,7 +1139,11 @@ extension AgentJournal:AgentHistory {}
                                 first = false
                                 MicTrace.shared.event("first_chunk_ms",Int((DispatchTime.now().uptimeNanoseconds-stepStart)/1_000_000))
                             }
-                            try parser.append(fragment)
+                            do {try parser.append(fragment)}
+                            catch where explaining {
+                                final="[ask] Which visible item should I explain?"
+                                break
+                            }
                             // CommandStream still sees every byte, including
                             // partial CRLFs and patches. Only LF can add work.
                             guard !deferredEdit,fragment.utf8.contains(10) else {continue}
@@ -1098,11 +1173,21 @@ extension AgentJournal:AgentHistory {}
                             commands = ready
                         } else {
                             streamEnded = true
-                            let all = try parser.finish(size:space.size,pointer:frame.pointer)
-                            commands = Array(all.dropFirst(consumed))
+                            let all:[DesktopCommand]
+                            do {all = try parser.finish(size:space.size,pointer:frame.pointer)}
+                            catch where explaining {
+                                final="[ask] Which visible item should I explain?"
+                                break
+                            }
+                            if explaining {
+                                commands=Self.explanationBatch(all,frame:frame,marks:allowMarks)
+                                if commands.isEmpty {final="[ask] Which visible item should I explain?"}
+                            } else {
+                                commands = Array(all.dropFirst(consumed))
+                            }
                         }
                         for requested in commands {
-                            let alternative=(preferBindings || preferLocal) && !changed &&
+                            let alternative = !explaining && (preferBindings || preferLocal) && !changed &&
                                 sent.allSatisfy({$0=="move"}) ?
                                 LiveMenu.keyboardAlternative(requested,in:frame,pointer:position,goal:goal) : nil
                             let command=alternative ?? requested
@@ -1113,6 +1198,7 @@ extension AgentJournal:AgentHistory {}
                                 inspecting = true
                                 break
                             }
+                            if explaining && command.drawing {try world.validate(frame)}
                             consumed += 1
                             guard consumed <= 80 else {throw AgentFailure.invalid}
                             if [.stop,.hangup].contains(command.kind) { throw AgentFailure.paused }

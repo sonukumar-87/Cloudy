@@ -545,6 +545,7 @@ import Testing
         decoder.advance(&audio,signalEnd:audio.end,final:true)
         try await decoder.drain()
         #expect(calls.withLock{$0}==4)
+        #expect(decoder.retryRevision==1)
         #expect(misses==[audio.end] && output.isEmpty)
     }
 
@@ -585,6 +586,81 @@ import Testing
         for i in stride(from:0,to:calls.count,by:2) {
             #expect(calls[i+1]==calls[i]+11200)
         }
+    }
+
+    // Scalar detector readings only. Use an absolute offset and 400 ms of
+    // pre-roll so a preceding turn cannot count as evidence for this one.
+    private func shortRetry(_ levels:[Double],before:Double?=0.0004,after:Double?=0.0004)->Bool {
+        let hop=VoiceExcerpt.rate/100
+        let start=3*VoiceExcerpt.rate, onset=start+(before == nil ? 0:40*hop)
+        let end=onset+levels.count*hop
+        let cut=end+(after == nil ? 0:LiveSpeechGate.pauseSamples)
+        return LocalCaptionStream.supportsShortRetry(in:start..<cut,onset:onset,signalEnd:end) { span in
+            if span.lowerBound<onset {return before ?? 0}
+            if span.lowerBound>=end {return after ?? 0}
+            return levels[(span.lowerBound-onset)/hop]
+        }
+    }
+
+    @Test func briefWordsCanRetryWithoutSpeakerEvidence() {
+        let quietWord=[0.002,0.004,0.003,0.002,0.005,0.004,0.0003,0.0004,0.003,0.002,0.004,0.006]
+        #expect(shortRetry(quietWord))
+        #expect(shortRetry(quietWord,after:nil))
+        #expect(shortRetry(quietWord,before:nil,after:nil))
+        #expect(shortRetry(Array(repeating:0.018,count:21),after:0.007))
+        #expect(!shortRetry(Array(quietWord.dropLast())))
+    }
+
+    @Test func briefRetryCannotUsePaddingRoomToneOrIsolatedPeaks() {
+        #expect(!shortRetry(Array(repeating:0.0,count:20),before:0.09,after:0.08))
+        #expect(!shortRetry(Array(repeating:0.0,count:20),before:0.09))
+        #expect(!shortRetry(Array(repeating:0.0005,count:24)))
+        #expect(!shortRetry(Array(repeating:0.0013,count:20),before:nil,after:nil))
+        #expect(!shortRetry(Array(repeating:0.008,count:18),after:0.007))
+        #expect(!shortRetry(Array(repeating:0.008,count:18),before:0.007,after:nil))
+        #expect(!shortRetry((0..<90).map{$0.isMultiple(of:5) ? 0.12:0.0003}))
+        #expect(!shortRetry(Array(repeating:0.08,count:4)+Array(repeating:0.0,count:20)))
+    }
+
+    @Test(.enabled(if:ProcessInfo.processInfo.environment["CLOUDY_PUBLIC_VOICE_FIXTURE"]=="1"),
+          arguments:[false,true])
+    func briefFourthFinalRetriesOnceAtItsOwnCut(recover:Bool) async throws {
+        // The same public recording used for the clipped-word alignment tests.
+        // At 220 ms this interval is too short to yield a speaker excerpt.
+        let source=try publicSpeech("4970-29095-0034")
+        let word=Array(source.dropFirst(64000).prefix(3520))
+        try #require(word.count==3520)
+        let sizes=Mutex([Int]())
+        let stream=LocalCaptionStream(decode:{pcm in
+            guard let pcm else {return ""}
+            let call=sizes.withLock{$0.append(pcm.count);return $0.count}
+            if call==4 {return "…"}
+            if call==5 {return recover ? "Stop":""}
+            return "Open Notes"
+        })
+        defer {stream.stop()}
+        var audio=CaptionAudio(),finals=[Int](),misses=[Int]()
+        stream.output={words,final,excerpt,end in
+            #expect(final && excerpt==nil)
+            #expect(words == (end==4*word.count ? "Stop":"Open Notes"))
+            finals.append(end)
+        }
+        stream.empty={misses.append($0)}
+        stream.prepare()
+        try await stream.drain()
+        for _ in 1...5 {
+            audio.speech.begin(audio.end)
+            stream.begin(audio.end)
+            audio.append(word)
+            audio.speech.close(signalEnd:audio.end,through:audio.end)
+            stream.advance(&audio,signalEnd:audio.end,final:true)
+        }
+        try await stream.drain()
+        let bytes=word.count*2
+        #expect(sizes.withLock{$0} == [bytes,bytes,bytes,bytes,bytes+11200,bytes])
+        #expect(stream.retryRevision==1)
+        #expect(finals == (recover ? [1,2,3,4,5]:[1,2,3,5]).map{$0*word.count})
+        #expect(misses == (recover ? []:[4*word.count]))
     }
 
     @Test func silentSplitNeverGainsASecondChanceFromPreviousWords() async throws {

@@ -297,11 +297,11 @@ private struct WindowGoal {
     func setPaused(_ value:Bool) {
         guard active,!external,paused != value else {return}
         paused=value
-        pauseChanged(value)
         revision+=1
         cancelPlanning()
         executing?.cancel()
         status=value ? "Paused" : "Checking this window"
+        pauseChanged(value)
     }
     func setSpeechHold(_ value:Bool) {
         guard active,!external else {return}
@@ -362,6 +362,41 @@ private struct WindowGoal {
         }
     }
 
+    // A batch can be cancelled during either AX call or its verification.
+    // The receipt bounds what could have happened. Only the board proves it.
+    @MainActor private struct ChessDelivery {
+        let before:WindowSample
+        let transfer:WindowSample.Transfer
+        let step:Int
+        let presses=WindowActionReceipt.Progress()
+
+        func visible(in sample:WindowSample)->Bool {
+            if let turn=before.chessTurn, sample.chessTurn?.player != turn.player {return false}
+            return transfer.visible(in:sample)
+        }
+    }
+
+    // Never complete a split pair with a press on a newly observed row. AX
+    // exposes the pieces but doesn't say whether the source is still selected.
+    private func recoverChess(_ move:ChessDelivery,destinationPossible:Bool,version:Int) async throws -> WindowBatch.View? {
+        status="Checking the move"
+        let until=ContinuousClock.now.advanced(by:.seconds(2))
+        while active,!paused,version==revision {
+            let view=try await batch.observe()
+            guard active,version==revision else {return nil}
+            guard destinationPossible else {
+                conclusion = .ask
+                finish(false,"Chess may still have \(move.transfer.from) selected. Check the board and clear any selection before restarting.")
+                return nil
+            }
+            if !batch.needsEvidence,move.visible(in:view.sample) {return view}
+            guard .now < until else {throw WindowPlanError.noChange}
+            try await Task.sleep(for:.milliseconds(180))
+            try await waitForCaption()
+        }
+        return nil
+    }
+
     private func drive(planner:@escaping Planner) async throws {
         var priorVersion=revision
         var state:WindowBatch.View
@@ -395,6 +430,15 @@ private struct WindowGoal {
         var handoff:(press:LocalWindowPlanner.BoundPress,ordinal:Int,step:Int)?
         var feedback=""
         var waitingFrom:WindowSample?
+        var pendingMove:(move:ChessDelivery,destinationPossible:Bool)?
+        func recordMove(_ move:ChessDelivery) {
+            pendingMove=nil
+            steps=max(steps,move.step)
+            verifiedMoves+=1
+            lastMove=move.transfer.from+" → "+move.transfer.to
+            if move.before.chessTurn != nil {waitingFrom=move.before}
+            reportGame("Verified")
+        }
         var staleRefreshes=0
         while active,steps<limit {
             try await waitForCaption()
@@ -407,6 +451,18 @@ private struct WindowGoal {
                 // press. Resuming must never offer that press to a planner
                 // again. An explicit redirect starts a separate goal.
                 if pendingFinalPress {throw WindowWorkspace.Failure.uncertain}
+                let version=revision
+                let recovered:WindowBatch.View?
+                if let pending=pendingMove {
+                    // Resolve the old pair before a redirect can clear the batch
+                    // receipt. A second pause invalidates the read, not the pair.
+                    recovered=try await recoverChess(pending.move,destinationPossible:pending.destinationPossible,version:version)
+                    guard active else {return}
+                    guard recovered != nil,version==revision else {continue}
+                    recordMove(pending.move)
+                    progress.append(batch.receipt)
+                    progress=Array(progress.suffix(5))
+                } else {recovered=nil}
                 let newGoal=redirected
                 if newGoal {
                     try batch.beginNewGoal()
@@ -414,15 +470,23 @@ private struct WindowGoal {
                     handoff=nil
                     redirected=false
                 }
-                priorVersion=revision
-                waitingFrom=nil
+                priorVersion=version
                 staleRefreshes=0
-                batch.lookForButton(handoff?.press.nextTitle ?? remainingTitle ?? (steps==0 ? initialTitles?.first:nil))
-                state=try await batch.observe()
+                if let recovered {state=recovered}
+                else {
+                    batch.lookForButton(handoff?.press.nextTitle ?? remainingTitle ?? (steps==0 ? initialTitles?.first:nil))
+                    state=try await batch.observe()
+                }
                 if newGoal {intent=goalForWindow(state)}
                 feedback="User updated or resumed the task. Inspect the new state before continuing. Do not replay prior actions. "+batch.receipt
                 parseRetried=false
                 continue
+            }
+            // A planner wait or a later observation can also prove a move
+            // that wasn't visible on the original post-delivery read.
+            if let pending=pendingMove,!batch.needsEvidence,pending.destinationPossible,
+               pending.move.visible(in:state.sample) {
+                recordMove(pending.move)
             }
             if let pending=handoff,let title=pending.press.nextTitle {
                 let atStart=revision
@@ -471,6 +535,9 @@ private struct WindowGoal {
                 conclusion = .ask
                 finish(false,"The previous page still shows “"+title+"”. Has the new page loaded?")
                 return
+            }
+            if let prior=waitingFrom?.chessTurn,state.sample.chessTurn?.player != prior.player {
+                throw WindowWorkspace.Failure.uncertain
             }
             if let turn=state.sample.chessTurn,let result=turn.result,localGame != nil || verifiedMoves>0 {
                 if verifiedMoves==0 {
@@ -594,13 +661,14 @@ private struct WindowGoal {
             guard atStart==revision else {continue}
             let plan:WindowPlan
             let move:Bool
+            let transfer:WindowSample.Transfer?
             do {
                 let question=steps==0 && !batch.needsEvidence && solver==nil ? bindingGoal:nil
                 plan=try WindowPlan.generated(response,rows:dataRows,question:question)
                 move=try state.sample.boardMove(plan.actions)
+                transfer=move ? WindowSample.Transfer(plan.actions,in:state.sample):nil
                 if move,let turn=state.sample.chessTurn {
-                    guard let intent=WindowSample.Transfer(plan.actions,in:state.sample),
-                          intent.piece.hasPrefix(turn.player+" ") else {throw WindowPlanError.invalid}
+                    guard let transfer,transfer.piece.hasPrefix(turn.player+" ") else {throw WindowPlanError.invalid}
                 }
             }
             catch {
@@ -689,6 +757,18 @@ private struct WindowGoal {
             // Keep a trailing wait with its mutation, even at slow pace.
             let split=pace == .slower && !move && needed.filter({$0.controlIndex != nil}).count>1
             let actions=split ? Array(needed.prefix(1)) : needed
+            let chess=transfer.map {
+                ChessDelivery(before:state.sample,transfer:$0,step:steps+1)
+            }
+            func rememberInterruption(_ error:Error? = nil) {
+                guard let chess else {return}
+                let sent=chess.presses
+                // Stale is a rejected preflight. A cancellation inside a press
+                // may instead have crossed into the target before it returned.
+                let uncertain=sent.uncertain && (error as? WindowWorkspace.Failure) != .stale
+                guard sent.acknowledged>0 || uncertain else {return}
+                pendingMove=(chess,sent.acknowledged==2 || (sent.attempted==2 && uncertain))
+            }
             if sequence==nil,let bound,!bound.isLast {
                 handoff=(bound,batch.verifiedPressCount+1,steps+1)
             }
@@ -699,11 +779,15 @@ private struct WindowGoal {
                         return try await self.deliver(sequence,snapshot:snapshot,version:atStart)
                     }
                     if let title=bound?.nextTitle {self.batch.lookForButton(title)}
-                    return try await self.batch.apply(actions,snapshot:snapshot,directPress:directPress,earlyRead:bound != nil,
-                                               literalField:literalWrite,
-                                               beforeAction:{try await self.waitForCaption()},valid:{
-                        self.active && !self.paused && self.revision==atStart
-                    })
+                    @MainActor func apply() async throws -> WindowBatch.View {
+                        try await self.batch.apply(actions,snapshot:snapshot,directPress:directPress,earlyRead:bound != nil,
+                                                   literalField:literalWrite,
+                                                   beforeAction:{try await self.waitForCaption()},valid:{
+                            self.active && !self.paused && self.revision==atStart
+                        })
+                    }
+                    guard let chess else {return try await apply()}
+                    return try await WindowActionReceipt.$current.withValue(chess.presses) {try await apply()}
                 }
                 executing=delivery
                 defer {executing=nil}
@@ -723,11 +807,17 @@ private struct WindowGoal {
                     pendingFinalPress=false
                     handoff=nil
                 }
-                if active,atStart != revision {continue}
+                if active,atStart != revision {
+                    rememberInterruption(error)
+                    continue
+                }
                 throw error
             }
             try batch.check()
-            guard atStart==revision else {continue}
+            guard atStart==revision else {
+                rememberInterruption()
+                continue
+            }
             if let sequence {
                 // Only the closed keypad trace can prove this composite
                 // effect. Never release the generic latch for further work.
@@ -738,13 +828,10 @@ private struct WindowGoal {
             }
             steps+=1
             staleRefreshes=0
-            if move,!batch.needsEvidence,let played=WindowSample.Transfer(plan.actions,in:state.sample) {
-                verifiedMoves+=1
-                lastMove=played.from+" → "+played.to
-                reportGame("Verified")
-                if state.sample.chessTurn != nil {waitingFrom=state.sample}
-            } else if move,batch.needsEvidence,localGame != nil {
-                throw WindowPlanError.noChange
+            if let chess {
+                if !batch.needsEvidence {recordMove(chess)}
+                else if localGame != nil {throw WindowPlanError.noChange}
+                else {pendingMove=(chess,true)}
             }
             state=next
             // A terminal press has no subsequent plan to request a wait.

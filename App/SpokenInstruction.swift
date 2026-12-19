@@ -144,7 +144,7 @@ struct SpokenInstruction {
     private static let imperatives:Set<String> = [
         "open","launch","start","wait","close","quit","exit","stop","cancel","go","switch","new","next","previous",
         "back","scroll","move","click","press","focus","search","find","show","check","read","add","create","make",
-        "draw","label","write","type","dictate","transcribe","compose","draft","put","copy","paste","cut","save","undo","redo","again","do","run","continue",
+        "draw","sketch","illustrate","label","write","type","dictate","transcribe","compose","draft","put","copy","paste","cut","save","undo","redo","again","do","run","continue",
         "resume","play","pause","explain","tell","help","compare","summarize","summarise","review","edit","translate","describe","set",
         "turn","take","look","use","bring","select","highlight","clear","erase","send","delete","remove","change",
         "fill","drag","give","repeat","navigate","list","expand","minimize","minimise","maximize","maximise","resize",
@@ -333,9 +333,23 @@ struct SpokenInstruction {
         case .later,.pace,.resume:return false
         }
     }
+    /// A whole, spoken check-in. Never lift a question out of a quoted
+    /// passage, dictation or a second instruction after the greeting.
+    var microphoneCheck:Bool {
+        guard raw.utf8.count<=100,!raw.contains(where:\.isNewline),
+              !reported,!correction,!immediate,SpeechPhrase.quotedRanges(raw).isEmpty else {return false}
+        var tokens=SpeechPhrase.terms(raw)
+        guard tokens.count<=10 else {return false}
+        while let first=tokens.first,["hi","hello","hey","cloudy","ok","okay","please","uh","um"].contains(first) {
+            tokens.removeFirst()
+        }
+        if tokens.last=="now" {tokens.removeLast()}
+        return [["can","you","hear","me"],["are","you","able","to","hear","me"],
+                ["can","you","hear","me","clearly"],["are","you","listening"]].contains(tokens)
+    }
     var direct: Bool {
         guard let head = body.first else {return false}
-        if addressed {return true}
+        if addressed || microphoneCheck {return true}
         // Speech reported to someone else is not a command addressed to us.
         guard !reported else {return false}
         switch plan {

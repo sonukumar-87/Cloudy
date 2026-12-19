@@ -346,9 +346,7 @@ enum InstantCommand:Equatable {
                 guard target.terminate() else {throw AgentFailure.inactive}
                 return .init("Asked "+name+" to quit")
             }
-            let result = try await NSWorkspace.shared.openApplication(at:app,configuration:.init())
-            guard result.bundleIdentifier == id,!result.isTerminated else {throw AgentFailure.inactive}
-            return .init("Opened "+name,chromePID:id == "com.google.Chrome" ? result.processIdentifier : nil)
+            return try await MacActions.openForeground(app,id:id,name:name)
         case .again:throw AgentFailure.blocked
         default:break
         }

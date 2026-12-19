@@ -472,6 +472,9 @@ extension VoiceDiagnostics {
         let trace=MicTrace.shared
         trace.beginLocalCheck(requireName:nameRequired)
         trace.event("acoustic_start")
+        let panel=AcousticMeter()
+        defer {panel.close()}
+        input.meter={ [weak panel] value in panel?.read(value) }
         let decoder=VoiceCaption(locale:LiveSpeechLocale.preferred(),engine:.parakeet)
         defer {
             armed=nil
@@ -490,11 +493,13 @@ extension VoiceDiagnostics {
             if SpokenInstruction(text).plan == .end {failed=true;return}
             guard let armed,heard==nil else {return}
             finals+=1
-            let words=SpokenInstruction(text).body.joined(separator:" ")
-            guard words == "open "+armed.lowercased(),
-                  let parsed=InstantCommand.parse(words),parsed == .open(armed) else {
+            let words=ComposerSession.spokenLaunch(text) ?? text
+            guard let parsed=InstantCommand.parse(words),parsed == .open(armed) else {
                 trace.event("acoustic_other")
                 return
+            }
+            if SpokenInstruction(text).body != ["open",armed.lowercased()] {
+                trace.event("acoustic_resolved_variant")
             }
             heard=parsed
         }
@@ -502,6 +507,7 @@ extension VoiceDiagnostics {
         defer {_=recorder.finish(keep:false)}
         guard let sample=recorder.liveSample else {throw VoiceFlowIssue.input}
         _=sample.beginListening()
+        panel.device(recorder.inputTitle)
         input.checkingInput=true
         input.start(sample:sample,prepared:decoder) {
             store.profile==profile && AVCaptureDevice.authorizationStatus(for:.audio) == .authorized
@@ -509,6 +515,7 @@ extension VoiceDiagnostics {
         let limit=ContinuousClock.now.advanced(by:.seconds(30))
         func tick() async throws {
             try await Task.sleep(for:.milliseconds(40))
+            if panel.stopped {throw CancellationError()}
             guard store.profile==profile,!failed else {throw VoiceFlowIssue.input}
         }
         while !ready {
@@ -517,8 +524,20 @@ extension VoiceDiagnostics {
         }
         let india=AVSpeechSynthesisVoice(language:"en-IN")
         let us=AVSpeechSynthesisVoice(language:"en-US")
-        try await Task.sleep(for:.milliseconds(600))
         for round in 0..<6 {
+            // Give the previous cut time to retire. A live room can be
+            // active even before the first prompt. Never speak over it.
+            let silenceLimit=ContinuousClock.now.advanced(by:.seconds(12))
+            var settled=0
+            repeat {
+                try await tick()
+                settled = input.activity.idle ? settled+1 : 0
+                guard ContinuousClock.now<silenceLimit else {
+                    trace.event("acoustic_busy",round+1)
+                    return "Still hearing sound between prompts. Verified \(verified) launches."
+                }
+            } while settled<8
+            await input.waitForCaptions()
             let target=round.isMultiple(of:2) ? "Calculator":"Chess"
             let id=round.isMultiple(of:2) ? "com.apple.calculator":"com.apple.Chess"
             guard let url=InstalledApp.resolve(target),
@@ -527,6 +546,7 @@ extension VoiceDiagnostics {
                 return "This check needs the built-in Calculator and Chess apps."
             }
             try Task.checkCancellation()
+            panel.show("Request \(round+1) of 6   ·   Open "+target)
             update("Playing request \(round+1) of 6 · \(verified) verified")
             let spoken=AVSpeechUtterance(string:(nameRequired ? "Cloudy, ":"")+"Open "+target)
             spoken.voice=round<3 ? (india ?? us) : (us ?? india)
@@ -555,7 +575,7 @@ extension VoiceDiagnostics {
                     trace.event("acoustic_verified",round+1)
                 }
             } else {trace.event("acoustic_timeout",round+1)}
-            try await Task.sleep(for:.milliseconds(450))
+            try await Task.sleep(for:.milliseconds(120))
         }
         return "\(verified) of 6 launches verified · \(finals) accepted captions. This checks the mic and local app commands. Headphones and echo cancellation can block playback."
     }

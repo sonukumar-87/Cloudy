@@ -273,7 +273,10 @@ import Observation
     var activity:RecentWork {hub?.activity ?? personalActivity}
     private var generation = UUID() {
         didSet {
-            if oldValue != generation {activity.finish(oldValue,.stopped)}
+            if oldValue != generation {
+                windowLookup=nil
+                activity.finish(oldValue,.stopped)
+            }
         }
     }
     @ObservationIgnored private var work: Task<Void,Never>?
@@ -554,9 +557,16 @@ import Observation
     private var nextToClarify:Int?
     private var redirectOrigin:(turn:Int, words:Set<String>, time:ContinuousClock.Instant)?
     private var preparingCheckpoint:AgentLoop.Checkpoint?
-    private var findingWindow:UUID?
-    private var windowPace:TaskPace?
-    private var windowPaused=false
+    private struct WindowLookup {
+        let id:UUID
+        let game:String?
+        var stops=Set<String>()
+        var pace:TaskPace?
+        var paused=false
+    }
+    @ObservationIgnored private var windowLookup:WindowLookup?
+    private var findingWindow:UUID? {windowLookup?.id}
+    @ObservationIgnored private var openingApp:UUID?
     @ObservationIgnored private var escapeDelay:Task<Void,Never>?
     private var speechHoldOwner:UUID?
     @ObservationIgnored private weak var heldWindow:WindowAgent?
@@ -793,25 +803,45 @@ import Observation
     }
     private var hasOngoingTask:Bool {agentActive || mode == .acting || pausedRequest != nil || handoff != nil || hub?.controlledTask != nil}
 
+    private static func cancellationNames(_ target:WindowWorkspace.Choice)->Set<String> {
+        let app=target.name.components(separatedBy:" · ").first ?? ""
+        return Set([SpeechPhrase.terms(app).joined(separator:" ")]+(target.shortcutHost?.names ?? []))
+    }
+
     private func cancelSpokenTask(_ instruction:SpokenInstruction,store:SettingsStore) {
         guard let name=instruction.cancellationApp else {cancelCurrent(store,clear:false);return}
         // Match the whole application name, never a document title or
         // the contents of a job. A pin cannot grant control of a sibling.
-        let matches=hub?.tasks.filter { job in
-            guard job.active,!name.isEmpty else {return false}
-            let app=job.target.name.components(separatedBy:" · ").first ?? ""
-            return SpeechPhrase.terms(app).joined(separator:" ")==name ||
-                job.target.shortcutHost?.names.contains(name)==true
-        } ?? []
-        guard let hub,hub.owner==store.profile,matches.count==1,let job=matches.first,
+        let issue="Name one active app or stop its task in Settings → Agents."
+        guard !name.isEmpty,let hub,hub.owner==store.profile else {reportWindowIssue(issue);return}
+        let matches=hub.tasks.filter {$0.active && Self.cancellationNames($0.target).contains(name)}
+        if let lookup=windowLookup,lookup.id==generation,mode == .acting,hub.pinned==nil,!hub.restrictedMode {
+            // Installed games already have an exact destination. Revoke the
+            // lookup now, even if the resolver ignores cancellation.
+            if let game=lookup.game,SpeechPhrase.terms(game).joined(separator:" ")==name {
+                guard matches.isEmpty else {reportWindowIssue(issue);return}
+                cancelCurrent(store,clear:false)
+                return
+            }
+            if lookup.game==nil,matches.isEmpty {
+                // Only the resolved app can identify an ordinary window.
+                // Keep the stop on this lookup until that identity is known.
+                windowLookup?.stops.insert(name)
+                signalControl("Checking window")
+                return
+            }
+        }
+        guard matches.count==1,let job=matches.first,
               !job.external,hub.permits(job.target),
               (hub.pinned==nil ? job.automatic : hub.pinnedTask === job) else {
-            reportWindowIssue("Name one active app or stop its task in Settings → Agents.")
+            MicTrace.shared.event("cancel_app_unresolved",matches.count)
+            reportWindowIssue(issue)
             return
         }
         // Its completion callback revokes only work deferred to this job.
         let hint=windowHint("Stopped",for:job)
         job.stop()
+        MicTrace.shared.event("cancel_app_confirmed")
         signalControl(hint)
     }
 
@@ -822,10 +852,17 @@ import Observation
             if pausedDrawing==generation {pausedDrawing=nil;notice="Drawing";signalControl("Resuming")}
             return
         }
-        if findingWindow==generation {windowPaused=false;signalControl("Resuming");return}
+        if findingWindow==generation {windowLookup?.paused=false;signalControl("Resuming");return}
         if pausedRequest != nil {resumeControl(store);return}
-        if agentActive || mode == .acting || handoff != nil {return}
-        if let job=hub?.controlledTask {
+        if agentActive || handoff != nil {return}
+        // Opening an app owns the foreground, but has no pause state.
+        // Resume the same window Pause can reach without interrupting the launch.
+        let controlled=hub?.controlledTask
+        if mode == .acting {
+            guard openingApp==generation,let hub,hub.owner==store.profile,
+                  let controlled,controlled.paused,hub.permits(controlled.target) else {return}
+        }
+        if let job=controlled {
             if job.paused {job.setPaused(false);signalControl("Resuming")}
             else {signalControl("Already running")}
             return
@@ -853,6 +890,25 @@ import Observation
     private func ingest(_ words:String,turn:Int,store:SettingsStore) {
         guard canRecord() else {return}
         let incoming = SpokenInstruction(words)
+        if unfinished==nil,incoming.microphoneCheck {
+            // Verify a real accepted voice turn without taking a picture,
+            // replacing a running goal or using a desktop model.
+            lastVoiceTime=conversationNow()
+            let reply="Yes, I can hear you."
+            writeOnDisplay(reply)
+            if store.enabled("spokenStatus") {
+                // VoiceSession releases the live preview as the final
+                // callback returns. Respect a new utterance or profile.
+                let epoch=generation,profile=store.profile
+                Task { @MainActor [weak self] in
+                    guard let self,epoch==generation,profile==store.profile,autoAsk,canRecord() else {return}
+                    speakVoiceReply(reply,store:store)
+                }
+            }
+            MicTrace.shared.event("mic_acknowledged",turn)
+            relayout()
+            return
+        }
         if startsNewPhrase(incoming, at:conversationNow()) { clearPhrase() }
         // Never swallow an interruption into an unrelated dangling clause.
         // A deliberate scheduling preface may itself span a breath.
@@ -908,7 +964,7 @@ import Observation
                 signalControl("Paused")
                 return
             }
-            if findingWindow==generation {windowPaused=true;signalControl("Paused");return}
+            if findingWindow==generation {windowLookup?.paused=true;signalControl("Paused");return}
             if !agentActive,pausedRequest==nil,let job=hub?.controlledTask {job.setPaused(true);signalControl("Paused");return}
             if agentActive {pauseControl(reason:"Paused",source:.voice)}
             return
@@ -917,7 +973,7 @@ import Observation
             return
         case .pace(let pace):
             guard hasOngoingTask else {signalControl("Listening");return}
-            if findingWindow==generation {windowPace=pace}
+            if findingWindow==generation {windowLookup?.pace=pace}
             else if !agentActive,pausedRequest==nil,let job=hub?.controlledTask {job.setPace(pace)}
             else if let loop = activeLoop {loop.setPace(pace)}
             else if pausedRequest != nil {
@@ -1026,7 +1082,7 @@ import Observation
     /// before work starts keep their order. Explicit deferrals, corrections,
     /// fragments and pace controls are resolved separately in ingest.
     private func shouldSwitchNow(_ instruction:SpokenInstruction,contextual:Bool=false) -> Bool {
-        guard instruction.plan == .ordinary, !instruction.body.isEmpty, instruction.direct || contextual,
+        guard instruction.plan == .ordinary, !instruction.microphoneCheck, !instruction.body.isEmpty, instruction.direct || contextual,
               pausedRequest != nil ||
               (agentActive && activeLoop?.checkpoint.hasProgress == true) else {return false}
         if let unfinished,case .later = SpokenInstruction(unfinished).plan {return false}
@@ -1614,7 +1670,9 @@ import Observation
             cancelCurrent(store,clear:phrase == "stop everything")
             return
         }
-        switch SpokenInstruction(text).plan {
+        let instruction=SpokenInstruction(text)
+        switch instruction.plan {
+        case .cancel where instruction.cancellationApp != nil:cancelSpokenTask(instruction,store:store)
         case .resume:resumeSpokenTask(store)
         case .later:ingest(text,turn:turn,store:store)
         default:enqueue(SpokenTurn(text:text,number:turn),store:store)
@@ -1855,6 +1913,19 @@ import Observation
         return openHandsFree(sample,store:store,generated:true,expected:expected,allowed:allowed)
     }
     #endif
+    #if DEBUG || CLOUDY_ACOUSTIC_CHECK
+    var liveCheckInkVisible:Bool {displayInk.visible}
+    /// Real device, real recognizer and normal hands-free dispatch. An isolated
+    /// verifier can veto unrelated sounds but never supply a caption.
+    func checkLiveTasks(_ sample:VoiceSample,store:SettingsStore,decoder:VoiceCaption,
+                        allowed:@escaping (String)->Bool) -> VoiceSession {
+        autoAsk=true
+        mode = .recording
+        voiceTask=true
+        sessionStatus="Listening"
+        return openHandsFree(sample,store:store,prepared:decoder,allowed:allowed)
+    }
+    #endif
     func connectVoicePolicy(_ input:VoiceSession,store:SettingsStore) {
         input.needsEmptyResult = { [weak self] in self?.unfinished != nil }
         input.onEmptyResult = { [weak self] in
@@ -1878,7 +1949,7 @@ import Observation
             let contextual=input?.requestInContext == true
             let directive = self.directive(text,store:store,background:background,requestInContext:contextual) {reason=$0}
             let instruction = SpokenInstruction(text)
-            let updatingWindow=self.hub?.pinnedTask != nil && instruction.plan == .ordinary && instruction.direct
+            let updatingWindow=self.hub?.pinnedTask != nil && instruction.plan == .ordinary && instruction.direct && !instruction.microphoneCheck
             return .init(accept:directive != .ignore,hold:updatingWindow || instruction.holdDuringSpeech || self.shouldSwitchNow(instruction,contextual:contextual),
                          rejection:reason,directive:directive)
         }
@@ -2241,6 +2312,7 @@ import Observation
     private func perform(_ request:LocalRequest, preferences:SettingsStore, start:UInt64, chromePID:pid_t?) {
         let id = UUID()
         generation = id
+        if case .app=request {openingApp=id}
         activity.begin(id,.local)
         let original = draft
         expanded = false
@@ -2307,6 +2379,7 @@ import Observation
                          backgroundTabPID:pid_t?=nil) {
         let id = UUID(), original = draft
         generation = id
+        if case .open=command {openingApp=id}
         if case .shortcut = command {activity.begin(id,.shortcut)}
         else {activity.begin(id,.local)}
         timeTask(id,store)
@@ -2540,9 +2613,9 @@ import Observation
         lastSpokenRequest=nil
         lastVoiceInput=nil
         generation=token
-        findingWindow=token
-        windowPace=nil
-        windowPaused=false
+        var game:String?
+        if case .find(let request)=destination {game=request.game?.deletingPathExtension().lastPathComponent}
+        windowLookup=WindowLookup(id:token,game:game)
         mode = .acting
         notice="Finding window"
         answer="";timing=""
@@ -2553,8 +2626,7 @@ import Observation
                 defer {
                     if findingWindow==token {
                         upcoming.removeAll {$0.afterWindow==token}
-                        findingWindow=nil
-                        windowPace=nil
+                        windowLookup=nil
                     }
                 }
                 _ = try hub.checkedRoute(using:profile)
@@ -2567,9 +2639,13 @@ import Observation
                     target=prior.target
                 }
                 try Task.checkCancellation()
-                guard generation==token else {return}
+                guard generation==token,let lookup=windowLookup,lookup.id==token else {return}
                 guard self.hub===hub,hub.owner==store.profile,hub.profiles.selectedID==profile,
                       hub.pinned==nil,hub.route.context==context,store.value("workMode")==workMode else {throw WindowPlanError.revised}
+                if !lookup.stops.isDisjoint(with:Self.cancellationNames(target)) {
+                    cancelCurrent(store,clear:false)
+                    return
+                }
                 let old=replacing.flatMap {owner(of:$0,in:hub)}
                 if replacing != nil {
                     guard let old,old.active==replacingLive,!old.pendingFinalPress || !old.active else {throw WindowPlanError.expired}
@@ -2577,15 +2653,19 @@ import Observation
                 let job=try hub.submitAutomatic(goal,to:target)
                 old?.stop()
                 lastRequest = .window(WindowTurn(id:job.id,context:context,mode:workMode,goal:goal))
-                if windowPaused {job.setPaused(true)}
-                if let windowPace {job.setPace(windowPace)}
+                if lookup.paused {job.setPaused(true)}
+                if let pace=lookup.pace {job.setPace(pace)}
                 for i in upcoming.indices where upcoming[i].isDeferred &&
                     (upcoming[i].afterWindow==token || upcoming[i].afterWindow==nil) {
                     upcoming[i].afterWindow=job.id
                 }
-                signalControl("Background · "+(target.name.components(separatedBy:" · ").first ?? "Window"),kind:.status)
                 savedProgress=nil
                 draft="";notice=""
+                if lookup.stops.isEmpty {
+                    signalControl("Background · "+(target.name.components(separatedBy:" · ").first ?? "Window"),kind:.status)
+                } else {
+                    reportWindowIssue("No matching app was stopped. Check Settings → Agents.")
+                }
                 Task { [weak self,weak hub] in
                     await job.waitUntilDone()
                     guard let self,let hub,self.hub===hub else {return}
@@ -3091,7 +3171,7 @@ import Observation
                 mode = .draft; notice = ""
                 if result.drew && agentInk.visible {
                     onScreen = true
-                    if result.answer.count > 36 || result.answer.hasSuffix("?") {
+                    if result.outcome == .answer || result.answer.count > 36 || result.answer.hasSuffix("?") {
                         writeOnDisplay(result.answer)
                     }
                 } else if spoken && handsFree != nil && !result.operations.isEmpty &&

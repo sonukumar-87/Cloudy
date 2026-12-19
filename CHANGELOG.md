@@ -4,6 +4,12 @@
 
 ### On the Mac
 
+* Ask “Can you hear me?” during a live voice session. Cloudy writes a short reply on screen and can speak it if you enabled spoken replies. This check needs no screenshot or planner.
+* Select a line or an error in a foreground window and ask “Can you explain this?” With drawing on, Cloudy can underline or point at the target while the answer appears. The built-in Qwen model gets a short reading prompt. Cloudy places its underline using the selection bounds when the app provides them.
+* Reveal answers in place, with stable line breaks, page controls and a movable text panel. Reduce Motion shows the whole answer immediately.
+* Keep an ongoing Chess task available for pause, resume and cancellation by name when another app opens. Check an interrupted move against the board before making another move.
+* Remove the last cross-turn comparison of pitch and volume. Improve detection of short words and quieter speech after louder commands. Show the active device and live level during the audible microphone check. Continuous speech in the room can still delay a command.
+
 * Remove saved voice matching and the automatic first-speaker lock. Short commands and changes in tone no longer need a voice match. Anyone nearby can issue commands when the mic is on. Use push-to-talk or the optional wake name in a shared room.
 * Remove the speaker model download and startup work. Old voice references are never loaded. You can delete a legacy reference in **Assistant → Voice check**.
 * Add a separate speaker-to-mic check. Six audible prompts alternate between Calculator and Chess. Only a recognized expected command can open an app, and Cloudy verifies the foreground app each time.

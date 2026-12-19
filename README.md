@@ -37,6 +37,12 @@
 
 **Trying Cloudy on Windows or Linux?** The [portable source preview](Portable/README.md) has a Python desktop window, optional local voice and a guide mode. Start with a local command. Set up a planner only if you need one. The Mac installer and benchmarks below cover macOS only.
 
+## In the Mac development build
+
+**Try it on a line of code.** Select a formula or an error, or point to a single line. Use Foreground mode with drawing on and ask “Can you explain this line?” Cloudy can mark it on screen while the answer appears. If an app hides the selection or there isn’t room for a mark, you may get text alone. The selected planner can receive the current screen and window text. Choose Local only to keep that step on this Mac.
+
+**Check the microphone mid-task.** Say “Can you hear me?” while listening. Cloudy writes back on screen without calling the planner. To stop just one game, say “Cancel Chess.”
+
 ## New in Preview 3
 
 **Start talking sooner.** With on-device recognition and spoken replies off, Cloudy received audio in **1.50 s** on the first try and **0.57 s** and **0.36 s** on two restarts. These were three starts on one Mac. Direct input can pick up more room noise.

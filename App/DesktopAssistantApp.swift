@@ -134,13 +134,23 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG || CLOUDY_ACOUSTIC_CHECK
-        if Array(CommandLine.arguments.dropFirst()) == ["--test-speaker-to-microphone"] {
+        let checks=Array(CommandLine.arguments.dropFirst())
+        let inkOnly=checks == ["--test-spoken-ink"]
+        if inkOnly || checks == ["--test-chess-interruptions"] || checks == ["--test-speaker-to-microphone"] {
             Task { @MainActor in
                 do {
-                    let report=try await VoiceDiagnostics.acoustic(store:preferences) {_ in}
+                    let report:String
+                    if inkOnly || checks == ["--test-chess-interruptions"] {
+                        let test=InterruptionCheck()
+                        defer {withExtendedLifetime(test) {}}
+                        report=try await test.run(preferences,inkOnly:inkOnly)
+                    } else {
+                        report=try await VoiceDiagnostics.acoustic(store:preferences) {_ in}
+                    }
                     print(report)
                     try? await Task.sleep(for:.milliseconds(350))
-                    exit(report.hasPrefix("6 of 6 ") ? 0:1)
+                    let goal=inkOnly ? 2:checks == ["--test-chess-interruptions"] ? 8:6
+                    exit(report.hasPrefix("\(goal) of \(goal) ") ? 0:1)
                 } catch {
                     print("Speaker check could not run. Check microphone access and local speech.")
                     exit(2)
