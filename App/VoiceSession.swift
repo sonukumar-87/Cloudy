@@ -416,7 +416,7 @@ struct LiveSpeechGate {
     mutating func recordSubmission(through end:Int) {submitted=max(submitted,end)}
     // Use the decoder's 16 kHz clock. Keep the first signal sample even
     // while waiting for the 60 ms onset threshold.
-    mutating func hear(_ signal:Bool,samples:Range<Int>,confirmedPrefix:Int=0)->Edge? {
+    mutating func hear(_ signal:Bool,samples:Range<Int>,confirmedPrefix:Int=0,after finalID:Int=0)->Edge? {
         guard !samples.isEmpty else {return nil}
         recordSubmission(through:samples.upperBound)
         if signal {
@@ -435,7 +435,9 @@ struct LiveSpeechGate {
                 pause = .breath
             }
             if speaking==nil && active>=Self.onsetSamples {
-                nextID+=1
+                // Apple can deliver an untimed final without an onset.
+                // Keep the next pause, preview and missing result on one ID.
+                nextID=max(nextID,finalID)+1
                 speaking=nextID
                 return .began(nextID)
             }
@@ -690,7 +692,11 @@ struct SpeechLevels {
     /// as the room got quieter and hide the next, softer request.
     private mutating func trackQuiet(_ rms:Double,samples:Int,canRebase:Bool) {
         let value=max(rms,0.0004)
-        if quietCount==0 || max(quietHigh,value)>min(quietLow,value)*1.3 {
+        // Below the release floor a tiny fluctuation can be a large ratio.
+        // Count the whole run only when even its peak is far below the
+        // learned room. Otherwise keep the usual stability requirement.
+        let silentRun=max(quietHigh,value)<min(SteadyRoomTone.releaseFloor,verifiedRoom*0.24)
+        if quietCount==0 || (!silentRun && max(quietHigh,value)>min(quietLow,value)*1.3) {
             quietLow=value;quietHigh=value;quietCount=0
         }
         quietLow=min(quietLow,value);quietHigh=max(quietHigh,value)
@@ -1207,7 +1213,7 @@ struct SpeechLevels {
     func observeSpeech(_ signal:Bool,samples:Range<Int>,confirmedPrefix:Int=0,finalize:()->Void) {
         let ambient = levels.calibratedQuiet && activity.repeatedEmpty && !explicitlyAddressed &&
             hosted==nil && caption?.engine == .parakeet && !signal
-        switch activity.hear(signal,samples:samples,confirmedPrefix:confirmedPrefix) {
+        switch activity.hear(signal,samples:samples,confirmedPrefix:confirmedPrefix,after:sequence) {
         case .began(let turn):
             caption?.beganSpeech(at:activity.latestStart ?? samples.lowerBound)
             MicTrace.shared.event("local_speech")
@@ -1239,7 +1245,7 @@ struct SpeechLevels {
     /// the noisy room's pause detector. Release only its own hold, never a
     /// newer preview or a turn whose final is already being checked.
     func abandonStalePreview(quiet:Bool,at now:ContinuousClock.Instant = .now) {
-        guard hearing || holding || !preview.isEmpty else {return}
+        guard hearing || holding || previewJob != nil || !preview.isEmpty else {return}
         if let withdrawnAt {
             guard !hearing,previewJob==nil,finalJob==nil,
                   withdrawnAt.duration(to:now) > .seconds(2) else {return}
@@ -1314,7 +1320,12 @@ struct SpeechLevels {
             revision+=1
             previewJob?.cancel()
             previewJob=nil
-            if !final {previewTurn=turn}
+            if !final {
+                previewTurn=turn
+                // The first preview can still be waiting on an earlier
+                // final or audience check when its quiet grace expires.
+                lastWords = .now
+            }
         }
         if final {
             if let cut=pause?.end ?? end,cut>(resolvedCut?.end ?? 0) {
@@ -1485,7 +1496,13 @@ struct SpeechLevels {
         clearPreview(through:turn)
     }
     private func clearPreview(through turn:Int) {
-        guard !done,(previewTurn ?? 0)<=turn else {return}
+        guard !done else {return}
+        if hasNewerPreview(than:turn) {
+            // A newer ordinary caption owns the display, but may never
+            // have asked to keep the interrupted action on hold.
+            if let heldTurn,heldTurn<=turn {setHeldTurn(nil)}
+            return
+        }
         previewTurn=nil
         preview=""
         hearing=false

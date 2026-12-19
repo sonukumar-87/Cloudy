@@ -51,6 +51,53 @@ import Testing
         }
     }
 
+    @Test func appleUntimedFinalCannotStrandTheNextMissingTurn() throws {
+        let voice=VoiceSession()
+        defer {voice.stop()}
+        let caption=VoiceCaption(locale:Locale(identifier:"en_US"),engine:.apple)
+        let bound=voice.bindDecoder(caption)
+        try #require(bound)
+        let missing=try #require(caption.appleMissing)
+        var holds=[Bool](),turns=[Int](),misses=0
+        voice.holdChanged={holds.append($0)}
+        voice.onWords={turn,_ in turns.append(turn)}
+        voice.onEmptyResult={misses+=1}
+        // An Apple final with no usable range counts as a transcript
+        // even when the local gate has never seen an onset.
+        voice.receiveCaption("Open Notes",final:true)
+        voice.observeSpeech(true,samples:0..<3200) {}
+        voice.receiveCaption("Cloudy, stop",final:false,endingAt:3200)
+        let cut=3200+LiveSpeechGate.pauseSamples
+        voice.observeSpeech(false,samples:3200..<cut) {}
+        missing(cut)
+        missing(cut)
+        #expect(holds==[true,false] && misses==1 && !voice.hasNewerPreview(than:0))
+        voice.observeSpeech(true,samples:cut..<(cut+3200)) {}
+        voice.receiveCaption("Open Notes",final:true,endingAt:cut+3200)
+        #expect(turns==[1,3] && voice.activity.idle)
+    }
+
+    @Test(arguments:[false,true])
+    func olderFinalReleasesOnlyItsOwnInterruption(newerHolds:Bool) {
+        let voice=VoiceSession()
+        defer {voice.stop()}
+        var holds=[Bool](),visible=""
+        voice.onDisplay={_,text,_ in visible=text}
+        voice.holdChanged={holds.append($0)}
+        voice.reception={text,_ in .init(accept:true,hold:text=="Stop" || newerHolds)}
+        voice.observeSpeech(true,samples:0..<3200) {}
+        voice.receiveCaption("Stop",final:false,endingAt:3200)
+        let cut=3200+LiveSpeechGate.pauseSamples
+        voice.observeSpeech(false,samples:3200..<cut) {}
+        voice.observeSpeech(true,samples:cut..<(cut+3200)) {}
+        voice.receiveCaption("Open Notes",final:false,endingAt:cut+3200)
+        voice.receiveCaption("Stop",final:true,endingAt:3200)
+        #expect(visible=="Open Notes" && voice.activity.confirmed)
+        #expect(holds == (newerHolds ? [true] : [true,false]))
+        voice.receiveCaption("Open Notes",final:true,endingAt:cut+3200)
+        #expect(visible.isEmpty && holds==[true,false])
+    }
+
     @Test(arguments:[false,true],[false,true])
     func appleFirstFinalSurvivesTheNextPreview(firstPreview:Bool,repeated:Bool) {
         let next=repeated ? "Open Notes":"Open Calendar"

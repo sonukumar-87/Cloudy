@@ -685,6 +685,9 @@ import Observation
     // immediately. Never run an isolated suffix inside that short boundary.
     @ObservationIgnored private var brokenClause:(lead:String?,intro:[String],until:ContinuousClock.Instant)?
     private static let continueHint="Go on…"
+    private func expirePhrase(at clock:ContinuousClock.Instant) {
+        if let lastFragment,lastFragment.duration(to:clock) > Self.followUpPeriod {clearPhrase()}
+    }
     private func clearPhrase() {
         unfinished = nil
         continuingFailedDraft=false
@@ -745,7 +748,7 @@ import Observation
                 }
             }
         }
-        if let lastFragment,lastFragment.duration(to:clock) > Self.followUpPeriod {clearPhrase()}
+        expirePhrase(at:clock)
         let continuing = unfinished != nil && !startsNewPhrase(SpokenInstruction(text), at:clock,checkingIntent:true)
         let fresh=lastFragment.map{$0.duration(to:clock) <= .seconds(12)} ?? false
         let awaitingAnswer=awaitingVoiceAnswer(at:clock)
@@ -1356,6 +1359,9 @@ import Observation
     private func missedFollowUp(_ mic:ComposerSession,store:SettingsStore) {
         guard currentMic===mic || nextMic===mic else {return}
         let declined=nextMic===mic
+        // Only the current capture can have lost a continuation. An
+        // unopened queued press must leave its predecessor alone.
+        if !declined,unfinished != nil {clearPhrase()}
         let message=mic.notice.isEmpty ? "Hold again to speak" : mic.notice
         releaseFollowUp(mic)
         advanceHold()
@@ -1376,6 +1382,9 @@ import Observation
         if currentMic===mic {currentMic=nil}
     }
     private func finishHeldWords(_ words:String,store:SettingsStore) {
+        // Key-down supplies the address, so these words bypass directive().
+        // Keep the same continuation deadline as hands-free speech.
+        expirePhrase(at:conversationNow())
         heldTurn+=1
         acceptLocalFinal(words,turn:heldTurn,store:store,accepted:.task(words))
         if unfinished != nil,!autoAsk,!busy {
@@ -1578,6 +1587,7 @@ import Observation
             // Capture is already detached. Stopping the entire conversation
             // here used to erase a pending question on a recoverable miss.
             mode = .draft
+            if unfinished != nil,result.issue != nil || result.words.isEmpty {clearPhrase()}
             if let issue=result.issue {
                 notice=issue+". Hold again and repeat the request."
                 cue(.error("Repeat request"))
@@ -1598,6 +1608,7 @@ import Observation
         // The public key token can already belong to the next press. Retire
         // only this input, including on a timeout with a late decoder result.
         discardOwnHold()
+        if unfinished != nil {clearPhrase()}
         notice=message
         if let returnToTask {returnToTask(nil);return}
         relayout()

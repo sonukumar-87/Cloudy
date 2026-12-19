@@ -613,6 +613,77 @@ import AssistantControl
         }
     }
 
+    @Test func expiredFirstPreviewCannotInterruptButItsFinalStillCan() async {
+        let voice=VoiceSession()
+        defer {voice.stop()}
+        var events=[String]()
+        voice.onBarge={events.append("interrupt")}
+        voice.onPreview={events.append("preview")}
+        voice.holdChanged={events.append($0 ? "held":"released")}
+        voice.onWords={_,text in events.append(text)}
+        voice.personalSpeech={ [weak voice] _ in
+            await voice?.recoverPreview(at:.now.advanced(by:.seconds(3)))
+            return false
+        }
+        voice.enqueueCaption("Cloudy, stop",final:false,audio:nil)
+        await voice.waitForCaptions()
+        #expect(events.isEmpty && !voice.hasNewerPreview(than:0))
+        voice.receiveCaption("Cloudy, stop",final:true)
+        #expect(events==["interrupt","Cloudy, stop"])
+    }
+
+    @Test(arguments:["continue","expired","empty","rejected","failed","overlap"])
+    func heldFragmentOnlySurvivesAnUnbrokenContinuation(_ scenario:String) async throws {
+        let store=SettingsStore(defaults:PlannerMemoryDefaults())
+        for key in ["spokenStatus","effectSound","localFast"] {_=store.set(key,"0")}
+        let session=ComposerSession()
+        defer {session.stop()}
+        session.canRecord={true}
+        session.injectedWorld=SimulatedDesktop()
+        var clock=ContinuousClock.now
+        session.conversationNow={clock}
+        var releases=0
+        session.heldInput = .init(begin:{_ in},freeze:{_ in},finish:{_ in
+            releases+=1
+            var result=ComposerSession.HeldUtterance()
+            if releases==1 {result.append("Draft the")}
+            else if releases==2 && scenario=="empty" {return result}
+            else if releases==2 && scenario=="rejected" {result.reject("Missed part")}
+            else if releases==2 && (scenario=="failed" || scenario=="overlap") {throw CancellationError()}
+            else {result.append("rest of the")}
+            return result
+        })
+        func release() throws {
+            let token=session.beginHeldSpeech(store)
+            try #require(token != nil)
+            session.endHeldSpeech(store)
+        }
+        try release()
+        if scenario=="overlap" {
+            // The next key is already up before the first fragment arrives.
+            try release()
+            let child=try #require(session.followUpMic)
+            await session.waitForTask()
+            await child.waitForTask()
+            #expect(session.followUpMic==nil)
+        } else {
+            await session.waitForTask()
+            try #require(session.liveText=="Draft the …")
+            if scenario=="continue" || scenario=="expired" {
+                let seconds=scenario=="continue" ? 180 : 181
+                clock=clock.advanced(by:.seconds(seconds))
+            } else {
+                try release()
+                await session.waitForTask()
+            }
+        }
+        try release()
+        await session.waitForTask()
+        let expected=scenario=="continue" ? "Draft the rest of the …" : "rest of the …"
+        #expect(session.liveText==expected)
+        #expect(session.acceptingHold && session.queuedSpeech.isEmpty)
+    }
+
     @Test func keyReleaseDrainsFinalAddedByDeliveryBeforeFinishing() async throws {
         let fixture=PacketFixture(),voice=fixture.voice
         let caption=attachDecoder(to:voice)
@@ -746,6 +817,33 @@ import AssistantControl
             await Task.yield()
         }
     }
+    @Test func fluctuatingNearSilenceRearmsRepeatedSoftCommands() {
+        var levels=SpeechLevels(),gate=LiveSpeechGate(),cursor=0
+        var edges=[LiveSpeechGate.Edge]()
+        func tick(_ rms:Double) {
+            let count=gate.windowSamples
+            let reading=levels.observe(rms,samples:count,activity:gate)
+            if let edge=gate.hear(reading.signal,samples:cursor..<(cursor+count)) {
+                edges.append(edge)
+            }
+            cursor+=count
+        }
+        // Learn a steady room, then alternate two sub-floor readings.
+        // Their ratio defeats the normal stable-room test even though
+        // both are below a quarter of the previous background.
+        for _ in 0..<20 {tick(0.003)}
+        for _ in 0..<30 {tick(0.0001);tick(0.0006)}
+        #expect(edges.isEmpty)
+        for turn in 1...4 {
+            for _ in 0..<20 {tick(0.0035)}
+            let end=cursor
+            for _ in 0..<15 {tick(0.0001);tick(0.0006)}
+            #expect(edges == [.began(turn),.quiet(turn,finalize:true)])
+            #expect(cursor-end==LiveSpeechGate.pauseSamples && gate.idle)
+            edges.removeAll()
+        }
+    }
+
     @Test func packetShortCommandRearmsAfterRaisedNoiseAndThenQuietSpeech() {
         let fixture=PacketFixture()
         // The fast cut ends on a 5 ms half-window. Align the next onset
