@@ -451,6 +451,11 @@ private struct WindowGoal {
         }
         var intent=goalForWindow(state)
         var parseRetried=false
+        // Keep only stable control identities from the last delivered batch.
+        // A wait changes neither the recipient nor the replay guard.
+        typealias DeliveredTarget = (id:Int,buttonHash:Int?)
+        var lastTargets=[DeliveredTarget]()
+        var recoveryTargets:[DeliveredTarget]?
         // A missing destination can reappear after a wait, scroll, or pause
         // in the fallback planner. Keep the original veto through those reads.
         var previousPress:LocalWindowPlanner.BoundPress?
@@ -498,6 +503,8 @@ private struct WindowGoal {
                 let newGoal=redirected
                 if newGoal {
                     try batch.beginNewGoal()
+                    lastTargets.removeAll()
+                    recoveryTargets=nil
                     movedAction=nil
                     previousPress=nil
                     handoff=nil
@@ -686,9 +693,22 @@ private struct WindowGoal {
                         if let solver {return try await solver.plan(turnBoard,pace:pace)}
                         return try await planner(input,Self.instructions,picture)
                     }
+                    if response.allSatisfy(\.isWhitespace) {throw ComposerFailure.noOutput}
                 } catch {
                     if active,atStart != revision {continue}
-                    throw error
+                    // Only a clean blank after real input gets one fresh look.
+                    // Share the parse retry and retain the batch's evidence.
+                    guard active,solver==nil,profileID != AgentProfile.codex.id,
+                          !parseRetried,recoveryTargets==nil,!lastTargets.isEmpty,
+                          (error as? ComposerFailure) == .noOutput ||
+                          (error as? CompatibleEndpoint.Failure) == .noOutput else {throw error}
+                    try await waitForCaption()
+                    guard active,atStart==revision else {continue}
+                    recoveryTargets=lastTargets
+                    parseRetried=true
+                    state=try await batch.observe()
+                    feedback="Empty reply. Check the fresh view. Do not repeat the last input. "+batch.receipt
+                    continue
                 }
             }
             try await waitForCaption()
@@ -753,6 +773,19 @@ private struct WindowGoal {
             // independent work and trailing waits, but never count the skipped
             // write as a delivery or use it to clear pending evidence.
             let needed=batch.needsEvidence ? plan.actions:plan.actions.filter { !evidence.alreadySet($0) }
+            if let recoveryTargets {
+                for row in needed.compactMap(\.controlIndex) {
+                    guard let live=evidence.controls[row] else {throw WindowWorkspace.Failure.stale}
+                    // A button hidden during a repaint can return under a new row.
+                    if recoveryTargets.contains(where: {
+                        $0.id==live.id || ($0.buttonHash != nil && $0.buttonHash==live.buttonHash)
+                    }) {
+                        conclusion = .blocked
+                        finish(false,"I stopped before repeating an action on the same control.")
+                        return
+                    }
+                }
+            }
             if needed.isEmpty {
                 guard let edit=intent.edit,edit.satisfied(in:evidence),
                       plan.actions.count==1,case .set(let row,_)=plan.actions[0],
@@ -896,6 +929,11 @@ private struct WindowGoal {
             }
             steps+=1
             staleRefreshes=0
+            let rows=actions.compactMap(\.controlIndex)
+            if recoveryTargets==nil,!rows.isEmpty {
+                let controls=rows.compactMap {evidence.controls[$0]}
+                lastTargets=chess==nil && controls.count==rows.count ? controls.map {($0.id,$0.buttonHash)}:[]
+            }
             if let chess {
                 if !batch.needsEvidence {recordMove(chess)}
                 else if localGame != nil {throw WindowPlanError.noChange}

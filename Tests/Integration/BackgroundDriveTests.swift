@@ -34,6 +34,8 @@ import Testing
         var watched=0
         var pictures=0
         var count=0
+        var incrementRow=1
+        var incrementHash:Int?
         var value=""
         var ignore=false
         var nativeFirst=false
@@ -62,7 +64,7 @@ import Testing
             if !native {pictures+=1}
             onFrame?()
             var evidence=WindowReadback(controls:[
-                1:.init(id:1,role:"AXButton",label:"Increment",group:1),
+                incrementRow:.init(id:incrementRow,role:"AXButton",label:"Increment",group:1,buttonHash:incrementHash),
                 2:.init(id:2,role:"AXStaticText",label:"Score \(count)",group:1),
                 3:.init(id:3,role:"AXTextField",label:"Name",value:value,group:1)
             ],complete:firstReadComplete || watched>1)
@@ -70,11 +72,11 @@ import Testing
                 evidence.controls[4] = .init(id:4,role:"AXStaticText",label:"Clock second \(clock)",group:1)
             }
             return .init(image:native ? Data() : Data([0xff,0xd8,UInt8(count%256),0xff,0xd9]),
-                         text:prependRows+"[#1] AXButton \"Increment\" (press)\n[#2] AXStaticText \"Score \(count)\" (read)\n[#3] AXTextField \"Name\" value=\"\(value)\" (set)"+appendRows+(addOCR && !native && watched>1 ? "\nOCR \"Newly read\" (read)":""),
+                         text:prependRows+"[#\(incrementRow)] AXButton \"Increment\" (press)\n[#2] AXStaticText \"Score \(count)\" (read)\n[#3] AXTextField \"Name\" value=\"\(value)\" (set)"+appendRows+(addOCR && !native && watched>1 ? "\nOCR \"Newly read\" (read)":""),
                          size:.init(width:400,height:200),readback:evidence)
         }
         func press(_ index:Int) async throws {
-            guard index==1 else {throw WindowPlanError.unsupported}
+            guard index==incrementRow else {throw WindowPlanError.unsupported}
             actions.append("press")
             if !ignore {count+=1}
             onPress?()
@@ -1722,6 +1724,90 @@ import Testing
         }
         #expect(WindowDispatch.scopedGoal("In Scratch, Set Name to \"Made in Scratch\"",for:folder)
                 == "Set Name to \"Made in Scratch\"")
+    }
+
+    @Test(arguments:["hosted","compatible","blank"])
+    func blankAfterActionReadsThePinnedWindowOnceWithoutReplaying(_ source:String) async {
+        let surface=Surface(),agent=job(surface)
+        var reads=0
+        agent.run("Increase the score by one") { text,_,image in
+            switch agent.calls {
+            case 1:return increase
+            case 2:
+                reads=surface.watched
+                surface.addOCR=true
+                if source=="hosted" {throw ComposerFailure.noOutput}
+                if source=="compatible" {throw CompatibleEndpoint.Failure.noOutput}
+                return " \n"
+            default:
+                #expect(surface.watched==reads+1 && text.contains("Newly read"))
+                #expect(text.contains("Do not repeat") && text.contains("Score 1"))
+                #expect(!image.isEmpty)
+                return finish
+            }
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==3 && agent.steps==2)
+        #expect(surface.actions==["press"] && surface.count==1)
+    }
+
+    @Test(arguments:["repeat","renumbered","silent","unverified","distinct","laterBlank"])
+    func blankRecoveryCannotRepeatOrInventProgress(_ reply:String) async {
+        let surface=Surface(),agent=job(surface,vision:false)
+        surface.ignore=reply=="unverified"
+        if reply=="renumbered" {surface.incrementHash=71}
+        agent.run("Increment and set Name to Pat") { _,_,image in
+            #expect(image.isEmpty)
+            if agent.calls==1 {return increase}
+            if agent.calls==2 {
+                if reply=="renumbered" {surface.incrementRow=5}
+                throw CompatibleEndpoint.Failure.noOutput
+            }
+            if reply=="silent" {throw CompatibleEndpoint.Failure.noOutput}
+            if reply=="repeat" {return increase}
+            if reply=="renumbered" {return #"{"actions":[{"type":"press","index":5}]}"#}
+            if reply=="distinct" || reply=="laterBlank",agent.calls==3 {
+                return #"{"actions":[{"type":"set","index":3,"value":"Pat"}]}"#
+            }
+            if reply=="laterBlank" {throw ComposerFailure.noOutput}
+            return finish
+        }
+        await agent.waitUntilDone()
+        if reply=="distinct" || reply=="laterBlank" {
+            #expect(agent.complete == (reply=="distinct"))
+            #expect(agent.calls==4 && surface.actions==["press","set"])
+        } else {
+            #expect(!agent.complete && agent.calls==3 && surface.actions==["press"])
+        }
+    }
+
+    @Test func stopDuringBlankRecoveryCannotDispatchAnotherPlan() async {
+        let surface=Surface(),agent=job(surface)
+        agent.run("Increment") { _,_,_ in
+            if agent.calls==1 {return increase}
+            surface.onFrame={ [weak agent] in agent?.stop() }
+            throw ComposerFailure.noOutput
+        }
+        await agent.waitUntilDone()
+        #expect(agent.status=="Stopped" && !agent.complete && agent.calls==2)
+        #expect(surface.actions==["press"] && surface.closed)
+    }
+
+    @Test(arguments:["first","codex","refused","wait"])
+    func blankRecoveryRequiresAnEligiblePriorAction(_ scenario:String) async {
+        let surface=Surface()
+        let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",
+                              profileID:scenario=="codex" ? AgentProfile.codex.id:nil,external:false)
+        agent.run("Increase the score by one") { _,_,_ in
+            if agent.calls==1,scenario != "first" {
+                return scenario=="wait" ? #"{"actions":[{"type":"wait","text":"Score 0"}]}"# : increase
+            }
+            if scenario=="refused" {throw ComposerFailure.refused}
+            throw ComposerFailure.noOutput
+        }
+        await agent.waitUntilDone()
+        #expect(!agent.complete && agent.calls==(scenario=="first" ? 1:2))
+        #expect(surface.actions.count==(["first","wait"].contains(scenario) ? 0:1))
     }
 
     @Test func malformedReplyRetriedOnceBeforeDispatch() async {
