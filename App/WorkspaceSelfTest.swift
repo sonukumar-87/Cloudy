@@ -20,7 +20,13 @@ import Darwin
                 "[#1] AXStaticText \"Step one\" (read)\n[#61] AXButton \"Previous\" (press)\n[#4] AXButton \"Next\" (press)",
                 "[#2] AXStaticText \"Step two\" (read)\n[#4] AXButton \"Back\" (press)\n[#89] AXButton \"Finish\" (press)",
                 "[#6] AXStaticText \"Finished\" (read)"]
-            return WindowSample(image:Data(),text:rows[page],size:CGSize(width:480,height:320))
+            let pages:[[Int:WindowReadback.Control]]=[
+                [61:.init(id:61,role:"AXButton",label:"Previous"),4:.init(id:4,role:"AXButton",label:"Next")],
+                [4:.init(id:62,role:"AXButton",label:"Back"),89:.init(id:89,role:"AXButton",label:"Finish")],
+                [6:.init(id:6,role:"AXStaticText",label:"Finished")]
+            ]
+            return WindowSample(image:Data(),text:rows[page],size:CGSize(width:480,height:320),
+                                readback:.init(controls:pages[page],complete:true))
         }
         func press(_ index:Int) async throws {
             guard page<2,index == [4,89][page] else {bad=true;throw Failure.button}
@@ -37,6 +43,7 @@ import Darwin
         let prefs=Ephemeral(),clock=ContinuousClock()
         let store=SettingsStore(defaults:prefs)
         let profiles=AgentProfiles(owner:store.profile,defaults:prefs,credentials:Offline(),includesLocalModel:true)
+        profiles.speechSettings = store
         guard let bitmap=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:128,pixelsHigh:128,bitsPerSample:8,
             samplesPerPixel:3,hasAlpha:false,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:24),
               let pixels=bitmap.bitmapData else {return 3}
@@ -132,22 +139,40 @@ import Darwin
     }
 
     @MainActor private final class Guard {
-        let front: pid_t
         let point = NSEvent.mouseLocation
         var stopped: Failure?
         let workAlongside = CommandLine.arguments.contains("--while-working")
         private(set) var moved = false
+        private let followUnrelatedSwitches: Bool
+        private var lastFront: pid_t
+        private var switches = 0
 
-        init() throws {
+        init(allowUserSwitches: Bool = false) throws {
             guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, pid > 0,
                   AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { throw Failure.preflight }
-            front = pid
+            lastFront = pid
+            followUnrelatedSwitches = allowUserSwitches && workAlongside
         }
 
         func check() throws {
             try Task.checkCancellation()
             if let stopped { throw stopped }
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier != front { stopped = .foreground }
+            let current = NSWorkspace.shared.frontmostApplication
+            if current?.processIdentifier != lastFront {
+                // Only the multi-window fixture can opt in. Never allow the
+                // foreground to become a test target or Cloudy itself. Do
+                // not record the identity of the app the user switched to.
+                if followUnrelatedSwitches, let current, current.processIdentifier > 0,
+                   let bundle = current.bundleIdentifier, bundle != identifier,
+                   bundle != Bundle.main.bundleIdentifier, current.activationPolicy == .regular {
+                    lastFront = current.processIdentifier
+                    switches += 1
+                } else {
+                    let reason = current?.bundleIdentifier.map { $0 == identifier ? "fixture" : "other" } ?? "unknown"
+                    print("Workspace fixture foreground changed", reason)
+                    stopped = .foreground
+                }
+            }
             if NSEvent.mouseLocation != point {
                 moved = true
                 if !workAlongside {stopped = .pointer}
@@ -156,7 +181,8 @@ import Darwin
         }
         var activity:String {
             guard workAlongside else {return "foreground and pointer unchanged"}
-            return moved ? "foreground unchanged, pointer activity observed" : "foreground unchanged, no pointer activity"
+            let observed = switches == 0 ? "foreground unchanged" : "\(switches) switches between other apps"
+            return observed + (moved ? ", pointer activity observed" : ", no pointer activity")
         }
 
         func monitor() async {
@@ -281,8 +307,11 @@ import Darwin
         func readWindow() async throws -> WindowSample {
             try child.check()
             let sample:WindowSample
-            do {sample = try await workspace.readWindow()}
-            catch {print("Read failed",child.side,changed,pressed,error);throw error}
+            do {
+                sample = try await WindowWorkspaceAX.$fixtureSide.withValue(child.side) {
+                    try await workspace.readWindow()
+                }
+            } catch {print("Read failed",child.side,changed,pressed,error);throw error}
             try child.check()
             guard sample.image.starts(with: [0xff, 0xd8]) else { throw Failure.evidence }
             controls = try Controls(sample.text, count: start + (pressed ? 1 : 0),
@@ -295,16 +324,22 @@ import Darwin
         func set(_ index: Int, value: String) async throws {
             try child.check()
             guard !changed, !pressed, index == controls?.field, value == result else { throw Failure.rows }
-            do {try await workspace.set(index, value: value)}
-            catch {print("Set failed",child.side,error);throw error}
+            do {
+                try await WindowWorkspaceAX.$fixtureSide.withValue(child.side) {
+                    try await workspace.set(index, value: value)
+                }
+            } catch {print("Set failed",child.side,error);throw error}
             changed = true
         }
 
         func press(_ index: Int) async throws {
             try child.check()
             guard changed, !pressed, index == controls?.button else { throw Failure.rows }
-            do {try await workspace.press(index)}
-            catch {print("Press failed",child.side,error);throw error}
+            do {
+                try await WindowWorkspaceAX.$fixtureSide.withValue(child.side) {
+                    try await workspace.press(index)
+                }
+            } catch {print("Press failed",child.side,error);throw error}
             pressed = true
             try await Task.sleep(for: .milliseconds(150))
             try child.check()
@@ -312,6 +347,63 @@ import Darwin
 
         func scroll(_ index: Int, down: Bool) async throws { throw Failure.rows }
         func close() { workspace.close() }
+    }
+
+    // The launch nonce proves ownership before AX and capture necessarily
+    // agree. Discard these observations so each batch still starts fresh.
+    private static func waitUntilReady(_ child: Child, deadline: ContinuousClock.Instant) async throws {
+        let probe = Surface(child, start: 0)
+        defer { probe.close() }
+        let delay = Duration.milliseconds(100)
+        for attempt in 1...3 {
+            try child.check()
+            guard ContinuousClock.now < deadline else { throw Failure.ready }
+            print("Workspace fixture readiness", child.side, "attempt", attempt)
+            do {
+                // Surface checks the JPEG and all three initial controls.
+                _ = try await probe.readWindow()
+                guard ContinuousClock.now < deadline else { throw Failure.ready }
+                return
+            } catch let error as WindowWorkspace.Failure where error == .stale || error == .capture {
+                // Surface already logged the failed read. Never retry a
+                // guard failure, unexpected controls or a delivered action.
+                try child.check()
+                guard attempt < 3, ContinuousClock.now.advanced(by: delay) < deadline else { throw error }
+                try await Task.sleep(for: delay)
+            }
+        }
+        throw Failure.ready
+    }
+
+    // The real inactive-window driver and its cursor, with both model
+    // adapters replaced by a failing closure. A fallback fails the check.
+    private static func namedButtons(_ child:Child, profile:AgentProfile) async throws {
+        try child.check()
+        let surface=WindowMenuSurface(child.choice)
+        let job=WindowAgent(target:child.choice,surface:surface,provider:"Offline fixture",
+                            profileID:profile.id,external:false,vision:true,limit:3,deadline:.seconds(20))
+        defer {job.stop()}
+        let start=ContinuousClock.now
+        func elapsed()->Int {Int(start.duration(to:.now)/Duration.milliseconds(1))}
+        var acknowledged=[Int]()
+        surface.onAcknowledged={acknowledged.append(elapsed())}
+        let label=profile.id==AgentProfile.codex.id ? "codex" : "local"
+        WindowWorkspaceAX.$fixtureSide.withValue(child.side+"-named") {
+            job.run("Please press Increment then click Increment") { _,_,_ in
+                throw Failure.evidence // No network, credentials, model or private desktop.
+            }
+        }
+        await job.waitUntilDone()
+        let total=elapsed()
+        try child.check()
+        print("Workspace buttons",child.side,label,"accepted-ms",acknowledged,"verified-ms",total,
+              "attempts",job.calls,"steps",job.steps,"complete",job.complete)
+        guard job.complete,job.calls==0,job.steps==2,acknowledged.count==2 else {throw Failure.evidence}
+        let confirmation=WindowWorkspace(child.choice)
+        defer {confirmation.close()}
+        let frame=try await confirmation.readWindow()
+        _=try Controls(frame.text,count:4,value:child.side+" sky")
+        try child.check()
     }
 
     private static func direct(_ child: Child) async throws {
@@ -425,6 +517,13 @@ import Darwin
 
         private func verify(_ result: [String: Any], name: String, child: Child) throws -> (String, Controls) {
             try child.check()
+            if result["isError"] as? Bool == true {
+                let meta = result["_meta"] as? [String:Any]
+                let receipt = meta?["cloudyAction"] as? [String:Any]
+                print("Workspace fixture MCP tool error", child.side, name,
+                      "attempted", receipt?["attempted"] as? Int ?? -1,
+                      "acknowledged", receipt?["acknowledged"] as? Int ?? -1)
+            }
             guard result["isError"] as? Bool == false,
                   let parts = result["content"] as? [[String: Any]], let text = parts.first?["text"] as? String,
                   let line = text.split(separator: "\n").first, line.hasPrefix("Snapshot "),
@@ -520,6 +619,10 @@ import Darwin
     }
 
     private static func menu(_ blue: Child, unchanged gold: Child) async throws {
+        func menuRowFailure(_ stage: StaticString) -> Failure {
+            print("Workspace fixture menuRow", blue.side, stage)
+            return .menuRow
+        }
         try blue.check()
         try gold.check()
         let batch = WindowBatch(surface: WindowMenuSurface(blue.choice), limit: 2, duration: .seconds(12))
@@ -531,26 +634,29 @@ import Darwin
         let matches = before.sample.text.split(separator: "\n").filter {
             $0.hasPrefix("[#") && $0.hasSuffix("] Menu \"Fixture › Increment Counter\" (press)")
         }
-        guard matches.count == 1, let row = matches.first, let end = row.firstIndex(of: "]"),
-              let index = Int(row[..<end].dropFirst(2)), (4001...4016).contains(index) else { throw Failure.menuRow }
+        guard matches.count == 1, let row = matches.first else { throw menuRowFailure("increment-row-count") }
+        guard let end = row.firstIndex(of: "]"), let index = Int(row[..<end].dropFirst(2)),
+              (4001...4016).contains(index) else { throw menuRowFailure("increment-row-index") }
         try blue.check()
         let catalog=await LiveMenu.read(pid:blue.choice.pid,goal:"Increment Counter")
         let lookup=LiveMenu.shortcutAnswer("What is the shortcut for the Push Pull tool?",
                                            catalog:catalog,pid:blue.choice.pid,app:"Fixture")
-        guard lookup=="Fixture › Draw › Shapes › Solid Tools › Push/Pull  P",
-              let tool=catalog.first(where:{$0.label=="Push/Pull"}),tool.binding==nil,
-              !tool.backgroundEligible else {throw Failure.menuRow}
+        guard let tool=catalog.first(where:{$0.label=="Push/Pull"}) else {throw menuRowFailure("tool-missing")}
+        guard lookup=="Fixture › Draw › Shapes › Solid Tools › Push/Pull  P" else {throw menuRowFailure("tool-lookup")}
+        guard tool.binding==nil,!tool.backgroundEligible else {throw menuRowFailure("tool-eligibility")}
         print("Workspace fixture PASS five-level menu and bare tool shortcut lookup without input")
-        guard let action=catalog.first(where:{$0.label=="Increment Counter"}),
-              let binding=action.binding,binding.display=="⇧⌘I",
-              await LiveMenu.currentKeyIsUnique(action) else {throw Failure.menuRow}
+        guard let action=catalog.first(where:{$0.label=="Increment Counter"}) else {throw menuRowFailure("increment-missing")}
+        guard let binding=action.binding,binding.display=="⇧⌘I" else {throw menuRowFailure("increment-binding")}
+        guard await LiveMenu.currentKeyIsUnique(action) else {throw menuRowFailure("increment-uniqueness")}
         let input=DesktopInput(space:PictureSpace(displayID:0,bounds:.init(x:0,y:0,width:4,height:4),size:.init(width:4,height:4)),
                                pointer:.zero,motion:"Balanced",keyDelay:0,pressMS:10,symbolic:false,
                                guardTarget:{throw Failure.foreground},cursor:{_,_,_ in})
-        guard input.supportsMenuKey(binding.key,virtualKey:binding.virtualKey,shift:true) else {throw Failure.menuRow}
+        guard input.supportsMenuKey(binding.key,virtualKey:binding.virtualKey,shift:true) else {throw menuRowFailure("command-mapping")}
         print("Workspace fixture PASS fresh key equivalent and Command-layer mapping without global events")
         try blue.check()
-        let after = try await batch.apply([.press(index), .wait("Count 3")], snapshot: before.id)
+        let after = try await WindowWorkspaceAX.$fixtureSide.withValue(blue.side) {
+            try await batch.apply([.press(index), .wait("Count 3")], snapshot: before.id)
+        }
         try blue.check()
         _ = try Controls(after.sample.text, count: 3, value: "Blue sky")
         try gold.check()
@@ -560,12 +666,18 @@ import Darwin
     }
 
     /// Local signed-app check. No API, global input, personal tabs or saved images.
-    /// Never play in an existing game. The read-only mode reports counts only.
+    /// Never play in an existing game. --restore-game temporarily restores
+    /// the docked board for a read-only check, then returns it to the Dock.
     static func boardCheck() async ->Int32 {
         var stage="preflight"
         do {
-            let recognizer=await VoiceCaption.installedRecognition(locale:LiveSpeechLocale.preferred())
-            print("Speech",recognizer?.modelLabel ?? "unavailable",recognizer?.locale.identifier ?? "none")
+            let locale=LiveSpeechLocale.preferred()
+            if LocalSpeechEngine.current(locale) == .parakeet {
+                print("Local speech",LocalSpeechEngine.installed ? "Parakeet v3":"unavailable")
+            } else {
+                let recognizer=await VoiceCaption.installedRecognition(locale:locale)
+                print("Local speech",recognizer?.modelLabel ?? "unavailable",recognizer?.locale.identifier ?? "none")
+            }
             let watch=try Guard()
             let running=NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.Chess")
             let move=CommandLine.arguments.contains("--opening-move")
@@ -573,17 +685,41 @@ import Darwin
             guard let request=WindowDispatch("Play chess and win"),
                   request.game?.path=="/System/Applications/Chess.app" else {throw Failure.bundle}
             stage="window"
-            let target=try await request.resolve()
+            let restore=CommandLine.arguments.contains("--restore-game") && !move
+            var minimized:AXUIElement?
+            if let existing=running.first {
+                minimized=try WindowDispatch.minimizedGame(existing)
+                print("Chess minimized",minimized != nil)
+            }
+            defer {
+                if restore,let minimized {
+                    let result=AXUIElementSetAttributeValue(minimized,kAXMinimizedAttribute as CFString,kCFBooleanTrue)
+                    print("Chess previous window state restored",result == .success)
+                }
+            }
+            let target=try await request.resolve(restoreGame:restore)
             guard let app=NSRunningApplication(processIdentifier:target.pid),
                   app.bundleURL?.path==request.game?.path,app.bundleIdentifier=="com.apple.Chess" else {throw Failure.identity}
             try await Task.sleep(for:.milliseconds(900))
             try watch.check()
             stage="observe"
-            if CommandLine.arguments.contains("--check-cursor") {
+            if CommandLine.arguments.contains("--check-cursor") || CommandLine.arguments.contains("--read-local-board") {
                 let probe=WindowWorkspace(target)
                 defer {probe.close()}
                 probe.startLocalMatch()
                 let sample=try await probe.snapshot()
+                if CommandLine.arguments.contains("--read-local-board") {
+                    guard let turn=sample.chessTurn,!turn.waiting,turn.result==nil else {
+                        print("Board read",sample.squares.count,"squares, picture bytes",sample.image.count,"turn known",sample.chessTurn != nil,"finished",sample.chessTurn?.result != nil,"no move sent")
+                        return sample.squares.count==64 && sample.image.isEmpty ? 0:1
+                    }
+                    let board=WindowSample(image:sample.image,text:sample.text,size:sample.size,squares:sample.squares,chessTurn:turn)
+                    let suggestion=try await LocalChess().plan(board,pace:.normal)
+                    let plan=try WindowPlan.parse(suggestion)
+                    try watch.check()
+                    print("Local board",sample.squares.count,"squares, picture bytes",sample.image.count,"planned actions",plan.actions.count,"no move sent")
+                    return sample.squares.count==64 && sample.image.isEmpty ? 0:1
+                }
                 let alignment=probe.boardAlignment(sample.squares)
                 print("Chess alignment",alignment.hits,"of",alignment.probes,"addressable squares, total",sample.squares.count)
                 try watch.check()
@@ -629,9 +765,10 @@ import Darwin
     }
 
     static func run() async -> Int32 {
+        let started = ContinuousClock.now
         var stage = "preflight"
         do {
-            let watch = try Guard()
+            let watch = try Guard(allowUserSwitches: CommandLine.arguments.contains("--switch-apps"))
             let monitor = Task { await watch.monitor() }
             defer { monitor.cancel() }
             let base = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
@@ -661,7 +798,15 @@ import Darwin
                 }
             }
             guard Set(children.map(\.choice.id)).count==children.count else {throw Failure.identity}
-            try await Task.sleep(for: .milliseconds(250))
+            stage = "readiness"
+            let readiness = ContinuousClock.now
+            let deadline = readiness.advanced(by: .seconds(5))
+            for child in children { try await waitUntilReady(child, deadline: deadline) }
+            for child in children { try child.check() }
+            let ready = ContinuousClock.now
+            guard ready < deadline else { throw Failure.ready }
+            print("Workspace fixture startup-ms", Int(started.duration(to: ready) / Duration.milliseconds(1)),
+                  "readiness-ms", Int(readiness.duration(to: ready) / Duration.milliseconds(1)))
             stage = "batch"
             try await withThrowingTaskGroup(of:Void.self) { group in
                 for child in children {group.addTask {try await direct(child)}}
@@ -673,6 +818,20 @@ import Darwin
             try await mcp(children, folder: folder, base: base)
             try watch.check()
             print("Workspace fixture PASS",children.count,"MCP sessions, all counts 2,",watch.activity)
+            if CommandLine.arguments.contains("--named-buttons") {
+                stage = "named buttons"
+                guard !CommandLine.arguments.contains("--combined-client"),
+                      !CommandLine.arguments.contains("--background-menu"),
+                      !CommandLine.arguments.contains("--with-local-planner") else {throw Failure.preflight}
+                try await withThrowingTaskGroup(of:Void.self) { group in
+                    for (i,child) in children.enumerated() {
+                        group.addTask { try await namedButtons(child,profile:i.isMultiple(of:2) ? .codex:.onDevice) }
+                    }
+                    try await group.waitForAll()
+                }
+                try watch.check()
+                print("Workspace fixture PASS",children.count,"verified two-press sequences, all counts 4,",watch.activity)
+            }
             if CommandLine.arguments.contains("--background-menu") {
                 stage = "background-menu"
                 try await menu(blue, unchanged: gold)
@@ -713,6 +872,9 @@ import Darwin
             case let issue as WindowPlanError: result = String(describing: issue)
             default: result = "unavailable"
             }
+            if stage == "launch" || stage == "readiness" {
+                print("Workspace fixture startup failed after ms", Int(started.duration(to: .now) / Duration.milliseconds(1)))
+            }
             print("Workspace fixture FAIL", stage, result)
             return 1
         }
@@ -730,10 +892,15 @@ extension WorkspaceSelfTest {
                             external:false,limit:4,deadline:.seconds(18))
         defer {job.stop()}
         let start=Date()
-        var presses=0
-        surface.onAcknowledged={print(route.model,"accepted at",Int(-start.timeIntervalSinceNow*1000),"ms")}
+        var presses=0,acknowledged=0
+        surface.onAcknowledged={
+            acknowledged+=1
+            print(route.model,"accepted at",Int(-start.timeIntervalSinceNow*1000),"ms")
+        }
         let modelOnly=CommandLine.arguments.contains("--infer-control")
-        job.run(modelOnly ? "Please press Increment":"Press Increment") { input,instructions,picture in
+        // "Choose" requires a planner turn even when the AX label is unique.
+        job.run(modelOnly ? "Please choose Increment":"Press Increment") { input,instructions,picture in
+            guard modelOnly,!picture.isEmpty else {throw Failure.evidence}
             if presses==0 {print(route.model,"captured in",Int(-start.timeIntervalSinceNow*1000),"ms")}
             try child.check()
             let reply=try await route.runWindow(input,instructions:instructions,image:picture)
@@ -755,7 +922,8 @@ extension WorkspaceSelfTest {
         let confirmed=frame.text.contains("AXStaticText \"Count "+String(count+1)+"\" (read)")
         print(route.model,"local agent",job.complete,job.status,"increment readback",confirmed,
               "total ms",Int(-start.timeIntervalSinceNow*1000))
-        guard job.complete,presses==1,confirmed else {throw Failure.evidence}
+        guard job.complete,acknowledged==1,confirmed,presses==(modelOnly ? 1:0),
+              (job.calls>0)==modelOnly else {throw Failure.evidence}
     }
 
     /// Integration probe for the signed app. No desktop control or microphone.

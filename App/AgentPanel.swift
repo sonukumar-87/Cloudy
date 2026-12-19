@@ -18,6 +18,7 @@ import AssistantCore
     @State private var groupIDs:[UUID]=[]
     @State private var sharingGroup=false
     @State private var groupNotice:String?
+    @AppStorage(CodexPlanner.modelKey) private var codexModel: String?
     enum Section:Int {case tasks,mcp,models}
     @State private var section:Section = .tasks
     private var preview:Bool {CommandLine.arguments.contains("--preview-agent-controls")}
@@ -26,8 +27,10 @@ import AssistantCore
     private var colors:SurfaceColors {SurfaceColors(scheme)}
     private var selection:Binding<UUID?> {
         Binding(get:{hub.profiles.selectedID},set:{id in
-            guard session.mayChangeDestination else {return}
+            guard session.mayChangeDestination,hub.running==0,hub.codexAccess.allows(id) else {return}
+            guard id != hub.profiles.selectedID else {return}
             hub.profiles.select(id)
+            guard hub.profiles.selectedID == id else {return}
             selected=hub.profiles.selectedID
             hub.profiles.selected?.runtime?.prewarm()
             session.resetDestination()
@@ -43,6 +46,7 @@ import AssistantCore
             }.pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("agents.sections")
             if section == .models {
                 SetupProviderView(session:session,store:hub.store).padding(.vertical,9).modifier(SoftCard())
+                smartRoutingCard
                 DisclosureGroup("Advanced model settings") {modelCard}
                     .font(.body.weight(.medium))
             }
@@ -111,6 +115,10 @@ import AssistantCore
                 section=hub.tasks.isEmpty ? .models:.mcp
             } else {refresh()}
         }
+        .task(id:hub.profiles.localOnly ? nil : ObjectIdentifier(hub)) {
+            guard !preview,!hub.profiles.localOnly else {return}
+            await hub.codexAccess.check()
+        }
         .onDisappear {reload?.cancel()}
         .onChange(of:hub.profiles.selectedID) {_,id in selected=id}
         .onChange(of:hub.profiles.entries) {_,entries in
@@ -121,11 +129,77 @@ import AssistantCore
         .animation(motion,value:section)
     }
 
+    private var codexModelName: String {
+        guard let codexModel else { return "Account default" }
+        return CodexModels.title(codexModel)
+    }
+
+    private var canManageModels: Bool { session.mayChangeDestination && hub.running == 0 }
+
+    private var smartPrimaryName: String {
+        guard let primary = hub.profiles.selected else { return "OpenAI · " + hub.store.value("agent") }
+        if primary == .codex { return "Codex · " + codexModelName }
+        return primary.name == primary.model ? primary.name : primary.name + " · " + primary.model
+    }
+
+    private var smartQwenInstalled: Bool {
+        let qwen = LocalModelServer.shared
+        return qwen.installed && !qwen.installation.installingQwen && !qwen.installation.qwenUnverified
+    }
+
+    private var smartRoutingCard: some View {
+        let profiles = hub.profiles
+        let primary = profiles.selected
+        let qwen = LocalModelServer.shared
+        let canEdit = !preview && canManageModels && hub.owner == hub.store.profile
+        let installed = smartQwenInstalled
+        let eligible = profiles.canUseSmartRouting && hub.codexAccess.allows(profiles.selectedID)
+        let enabled = Binding(get: { profiles.smartRouting }, set: { value in
+            guard !preview, canManageModels, hub.owner == hub.store.profile,
+                  !value || (primary == profiles.selected && smartQwenInstalled
+                             && hub.codexAccess.allows(profiles.selectedID)) else { return }
+            profiles.setSmartRouting(value)
+            if value, profiles.smartHelper(owner: hub.owner, primary: primary) == .onDevice,
+               qwen.canStart {
+                qwen.prewarm()
+            }
+        })
+        return VStack(alignment: .leading, spacing: 7) {
+            Toggle("Smart routing", isOn: enabled)
+                .toggleStyle(.switch).font(.headline)
+                .disabled(!canEdit || (!profiles.smartRouting && (!installed || !eligible)))
+                .accessibilityIdentifier("agents.smartRouting")
+            if !profiles.canUseSmartRouting {
+                hint(profiles.localOnly
+                     ? "Fully local is on. Smart routing is inactive."
+                     : "Smart routing needs a hosted main model that accepts images.")
+                hint("To pair built-in Qwen, choose ChatGPT plan (Codex), OpenAI API key or a hosted vision model above.")
+            } else {
+                Text("Qwen on this Mac + " + smartPrimaryName)
+                    .font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                hint("Qwen can handle short, standalone requests and read button labels on this Mac. Complex, uncertain or visual tasks go to your main model, which may receive screen images.")
+                hint("If Qwen isn’t ready, your main model may also handle small requests.")
+                hint(profiles.selected == .codex
+                     ? "Codex usage counts toward your ChatGPT plan limits."
+                     : "Your API provider may charge for requests and images.")
+                if !eligible { hint("Check your Codex sign-in above to use this pairing.") }
+            }
+            if qwen.installation.installingQwen {
+                hint(qwen.status)
+            } else if !installed || qwen.offersQwenRepair {
+                hint("Set up or repair Qwen under Fully local, then reselect your hosted model. Smart routing never downloads models.")
+            } else if profiles.smartRouting && eligible {
+                hint("Qwen · " + qwen.status)
+            }
+            if !canManageModels { hint("Finish active tasks and stop listening to change Smart routing.") }
+        }.padding(.vertical, 9).modifier(SoftCard())
+    }
+
     private var modelCard:some View {
         VStack(alignment:.leading,spacing:9) {
             Toggle("Local only",isOn:Binding(get:{hub.profiles.localOnly},set:{local in
-                guard session.mayChangeDestination,hub.running == 0 else {return}
-                hub.profiles.setLocalOnly(local)
+                guard session.mayChangeDestination,hub.running == 0,
+                      hub.profiles.setLocalOnly(local) else {return}
                 selected=hub.profiles.selectedID
                 hub.profiles.selected?.runtime?.prewarm()
                 session.resetDestination()
@@ -142,19 +216,22 @@ import AssistantCore
                 Picker("Main bar model",selection:selection) {
                     if !hub.profiles.localOnly {Text("OpenAI · "+hub.store.value("agent")).tag(UUID?.none)}
                     ForEach(hub.profiles.available.filter(\.vision)) {entry in
-                        Text(entry.name).tag(Optional(entry.id))
+                        Text(entry == .codex ? entry.name+" · "+codexModelName : entry.name).tag(Optional(entry.id)).disabled(!hub.codexAccess.allows(entry.id))
                     }
-                }.labelsHidden().frame(maxWidth:250).disabled(!session.mayChangeDestination)
+                }.labelsHidden().frame(maxWidth:250).disabled(!session.mayChangeDestination || hub.running>0)
                     .accessibilityIdentifier("agents.active")
             }
-            if !session.mayChangeDestination {
-                hint("Finish the current task or end listening to change the main bar.")
+            if !canManageModels {
+                hint("Finish active tasks and stop listening to change models.")
             } else if let runtime=hub.profiles.selected?.runtime {
-                if runtime.canInstall {
-                    Button("Download Qwen and Stockfish · 1.05 GB") {runtime.install()}
-                        .buttonStyle(SoftButton(primary:true))
+                if let notice = runtime.installationNotice { hint(notice) }
+                if let download = runtime.download {
+                    Button(runtime.installTitle(for: download)) {
+                        guard canManageModels, hub.profiles.selected?.runtime === runtime else { return }
+                        runtime.install(download, session: session)
+                    }.buttonStyle(SoftButton(primary:true))
                 } else if runtime.status=="Setup needed" {
-                    hint("Run tools/setup-local-models --download in the Cloudy project or add a local vision model below.")
+                    hint(InstallLocations.packaged ? "The model installer is unavailable. Check your Cloudy installation or add another local model." : "Run tools/setup-local-models --download in the Cloudy project or add a local vision model below.")
                 } else {
                     hint("8-bit · Text and images · No paid fallback")
                 }
@@ -172,7 +249,8 @@ import AssistantCore
                         Image(systemName:item.runsLocally ? "laptopcomputer":"cloud.fill").foregroundStyle(colors.accent)
                         VStack(alignment:.leading,spacing:2) {
                             Text(item.name).font(.body.weight(.medium)).lineLimit(1)
-                            Text(item.runtime?.status ?? ((item.cloudTag ? "Cloud · " : "")+(item.vision ? "Vision · ":"Text only · ")+item.model))
+                            Text(item == .codex ? "Vision · " + codexModelName :
+                                 item.runtime?.status ?? ((item.cloudTag ? "Cloud · " : "")+(item.vision ? "Vision · ":"Text only · ")+item.model))
                                 .font(.caption).foregroundStyle(colors.footnote).lineLimit(1).truncationMode(.middle)
                         }
                         Spacer(minLength:5)
@@ -183,8 +261,11 @@ import AssistantCore
                         if !AgentProfile.reservedIDs.contains(item.id) {
                             Button("Edit") {edited=item;editor=true}.buttonStyle(SoftButton())
                                 .accessibilityLabel("Edit "+item.name)
-                        } else if let runtime=item.runtime,runtime.installed && !runtime.available && !runtime.starting {
-                            Button("Start") {runtime.prewarm()}.buttonStyle(SoftButton())
+                        } else if let runtime = item.runtime, runtime.canStart {
+                            Button("Start") {
+                                guard canManageModels, runtime.canStart else { return }
+                                runtime.prewarm()
+                            }.buttonStyle(SoftButton()).disabled(!canManageModels)
                         }
                     }
                 }
@@ -198,13 +279,14 @@ import AssistantCore
                 hint("Complex or uncertain requests go to your main model. A separate local server is optional.")
             } else {
                 Picker("Local helper",selection:Binding(get:{hub.profiles.localHelperID},set:{id in
+                    guard canManageModels else { return }
                     hub.profiles.selectLocalHelper(id)
                     hub.profiles.localHelpers.first{$0.id==id}?.runtime?.prewarm()
                 })) {
                     Text("Built-in only").tag(UUID?.none)
                     ForEach(hub.profiles.localHelpers) { entry in Text(entry.name).tag(Optional(entry.id)) }
-                }.disabled(!session.mayChangeDestination).accessibilityIdentifier("agents.localHelper")
-                hint("The helper gets the short request only. Complex tasks and uncertain results go to your main model with screen context.")
+                }.disabled(!canManageModels).accessibilityIdentifier("agents.localHelper")
+                hint("This helper receives only the short request. Smart routing takes priority while active.")
             }
             Button {edited=nil;editor=true} label: {Label("Add model",systemImage:"plus")}
                 .buttonStyle(SoftButton()).accessibilityIdentifier("agents.add")
@@ -233,7 +315,18 @@ import AssistantCore
             if section == .tasks {
                 hint("Say “Play Chess” or name an open app and say “in the background”. For several tasks, choose one window per app. Use another app while Cloudy works.")
             } else {
-                hint("Choose a window. Create a session, then copy its configuration into your MCP client.")
+                HStack {
+                    if let issue=hub.mcpIssue {
+                        hint(issue.rawValue)
+                        if issue != .checking {
+                            Button("Check again") {Task {await hub.checkMCP()}}.buttonStyle(SoftButton())
+                        }
+                    } else {
+                        hint("Choose a window. Create a session, then copy its configuration into your MCP client.")
+                    }
+                }.task {
+                    if InstallLocations.packaged {await hub.checkMCP()}
+                }
             }
             Group {
                 VStack(alignment:.leading,spacing:10) {
@@ -250,8 +343,17 @@ import AssistantCore
                     if section == .tasks {
                     Picker("Run with",selection:$selected) {
                         if !hub.profiles.localOnly {Text("OpenAI · "+hub.store.value("agent")).tag(UUID?.none)}
-                        ForEach(hub.profiles.available) {entry in Text(entry.name).tag(Optional(entry.id))}
+                        ForEach(hub.profiles.available) {entry in
+                            Text(entry == .codex ? entry.name+" · "+codexModelName : entry.name).tag(Optional(entry.id)).disabled(!hub.codexAccess.allows(entry.id))
+                        }
                     }.accessibilityIdentifier("agents.planner")
+                    if !hub.profiles.localOnly && !hub.codexAccess.ready {
+                        HStack {
+                            hint(hub.codexAccess.message)
+                            Button("Check again") {Task {await hub.codexAccess.check()}}
+                                .disabled(hub.codexAccess.checking).buttonStyle(SoftButton())
+                        }
+                    }
                     TextField("What should the agent do?",text:$task,axis:.vertical)
                         .lineLimit(2...6).textFieldStyle(.plain).padding(10)
                         .background(colors.rule,in:RoundedRectangle(cornerRadius:13))
@@ -268,7 +370,8 @@ import AssistantCore
                         Text("External agents").font(.body.weight(.medium))
                         Spacer()
                         Button("Connect MCP…"){sharing=true}.buttonStyle(SoftButton())
-                            .disabled(target==nil || hub.restrictedMode).accessibilityIdentifier("agents.share")
+                            .disabled(target==nil || hub.restrictedMode || hub.mcpIssue != nil)
+                            .accessibilityIdentifier("agents.share")
                     }
                     .confirmationDialog("Share this window with an MCP client?",isPresented:$sharing) {
                         Button("Create session"){share()}
@@ -287,22 +390,23 @@ import AssistantCore
 
     @ViewBuilder private var windowButtons:some View {
         Button("Run task") {
-            guard let target else {return}
+            guard let target,hub.codexAccess.allows(selected) else {return}
             do {
                 _=try hub.submit(task,to:target,using:selected)
                 task=""
                 window=nil
                 status=nil
             } catch {status=WindowAgent.reason(error)}
-        }.buttonStyle(SoftButton(primary:true)).disabled(target.map(hub.permits) != true || task.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+        }.buttonStyle(SoftButton(primary:true)).disabled(!hub.codexAccess.allows(selected) || target.map(hub.permits) != true || task.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
             .accessibilityIdentifier("agents.run")
         Button("Use with main bar") {
-            guard let target,session.mayChangeDestination,!hub.restrictedMode else {return}
+            guard let target,session.mayChangeDestination,!hub.restrictedMode,hub.codexAccess.allows(selected) else {return}
             hub.profiles.select(selected)
+            guard hub.profiles.selectedID == selected else {return}
             hub.pinned=target
             session.resetDestination()
             status="Voice and typing now use the chosen window. Return here to switch to your desktop."
-        }.buttonStyle(SoftButton()).disabled(target==nil || hub.restrictedMode || !session.mayChangeDestination ||
+        }.buttonStyle(SoftButton()).disabled(!hub.codexAccess.allows(selected) || target==nil || hub.restrictedMode || !session.mayChangeDestination ||
             hub.profiles.entries.first(where:{$0.id==selected})?.vision == false)
             .accessibilityIdentifier("agents.pin")
     }
@@ -386,6 +490,119 @@ private struct WindowAgentRow:View {
         .task(id:copied) {
             guard copied else {return}
             do {try await Task.sleep(for:.seconds(2));copied=false} catch {}
+        }
+    }
+}
+
+/// Use one account-backed menu in General, Welcome and Agents.
+@MainActor struct CodexModelPicker: View {
+    let hub: AgentHub
+    let session: ComposerSession
+    @AppStorage(CodexPlanner.modelKey) private var codexModel: String?
+    @State private var catalog: (id:CodexAvailability.CatalogID, models:CodexModels?, error:String?)?
+    private var codexModels:CodexModels? {
+        catalog?.id == hub.codexAccess.catalogID ? catalog?.models : nil
+    }
+    private var preview: Bool { CommandLine.arguments.contains("--preview-agent-controls") }
+
+    private func hint(_ message: String) -> some View {
+        Text(message).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var canChangeCodex: Bool {
+        !preview && session.mayChangeDestination && hub.running == 0 && hub.owner == hub.store.profile &&
+        hub.profiles.selected == .codex && !hub.profiles.localOnly && hub.codexAccess.ready
+    }
+
+    private var codexSelection: Binding<String?> {
+        Binding(get: { codexModel }, set: { model in
+            guard canChangeCodex, model != codexModel else { return }
+            if let model {
+                guard codexModels?.choices.contains(model) == true else { return }
+            } else if codexModels?.defaultRejected == true { return }
+            codexModel = model
+            CodexPlanner.discardIdle()
+            session.resetDestination()
+        })
+    }
+
+    var body: some View {
+        let catalogID = hub.codexAccess.catalogID
+        let codexError = catalog?.id == catalogID ? catalog?.error : nil
+        let choices = codexModels?.choices ?? []
+        let loading = !preview && (hub.codexAccess.checking || (hub.codexAccess.ready && codexModels == nil && codexError == nil))
+        let missing = codexModel.map { !choices.contains($0) } ?? false
+        let defaultRejected = codexModels?.defaultRejected == true
+        let defaultLabel = codexModels?.defaultModel.map { "Account default · " + CodexModels.title($0) } ?? "Account default"
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Codex model").font(.headline)
+                Spacer()
+                if loading { ProgressView().controlSize(.small) }
+                Button { Task {await hub.codexAccess.check()} } label: {
+                    if !hub.codexAccess.ready && !loading && !preview { Text("Check again") }
+                    else { Image(systemName: "arrow.clockwise") }
+                }
+                    .buttonStyle(SoftButton()).disabled(loading || preview)
+                    .accessibilityLabel("Refresh Codex models")
+                    .accessibilityIdentifier("agents.codex.refresh")
+            }
+            Picker("Codex model", selection: codexSelection) {
+                Text(defaultLabel).tag(String?.none).disabled(defaultRejected)
+                ForEach(choices, id: \.self) { model in Text(CodexModels.title(model)).tag(Optional(model)) }
+                if missing, let codexModel {
+                    Text(CodexModels.title(codexModel)).tag(Optional(codexModel))
+                }
+            }.pickerStyle(.menu).labelsHidden().accessibilityLabel("Codex model").frame(maxWidth: .infinity, alignment: .leading)
+                .disabled(!canChangeCodex || (choices.isEmpty && codexModel == nil))
+                .accessibilityIdentifier("agents.codex.model")
+            if !hub.codexAccess.ready && !preview {
+                hint(hub.codexAccess.message)
+            } else if !canChangeCodex && !preview {
+                hint("Finish active tasks and stop listening to change models.")
+            }
+            if let codexError {
+                hint(codexError)
+            } else if defaultRejected {
+                hint("Codex rejected the account default. Choose another model or refresh the list.")
+            } else if let codexModels, codexModels.defaultModel == nil {
+                if let recommended = codexModels.recommended {
+                    hint("Codex recommends \(recommended). The account default couldn’t be verified.")
+                } else {
+                    hint("The account default couldn’t be verified.")
+                }
+            }
+            if codexModels != nil && missing {
+                hint("Your saved model isn’t listed. It stays selected until you change it.")
+            } else if codexModels != nil && choices.isEmpty {
+                hint("Codex didn’t list any models that accept text and images.")
+            }
+            // A model can be listed but rejected at turn time. Keep the
+            // explicit reset available even if the catalog failed to load.
+            if let saved = codexModel, hub.codexAccess.ready, !defaultRejected {
+                Button("Use Account default") {
+                    guard catalogID == hub.codexAccess.catalogID, saved == codexModel else {return}
+                    codexSelection.wrappedValue = nil
+                }
+                .buttonStyle(SoftButton()).disabled(!canChangeCodex)
+                .accessibilityIdentifier("agents.codex.useDefault")
+            }
+        }
+        .task(id:ObjectIdentifier(hub)) {
+            if !preview {await hub.codexAccess.check(ifNeeded:true)}
+        }
+        .task(id:catalogID) {
+            guard !preview,!Task.isCancelled,let catalogID,hub.codexAccess.catalogID == catalogID else { return }
+            catalog = nil
+            do {
+                let models = try await CodexPlanner.models()
+                guard !Task.isCancelled,hub.codexAccess.catalogID == catalogID else {return}
+                catalog = (catalogID,models,nil)
+            } catch {
+                guard !Task.isCancelled,hub.codexAccess.catalogID == catalogID else {return}
+                if case CodexFailure.login(let login) = error {hub.codexAccess.loginFailed(login)}
+                else { catalog = (catalogID,nil,"Couldn’t check Codex models or the account default. Try refreshing.") }
+            }
         }
     }
 }

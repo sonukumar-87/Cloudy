@@ -1,10 +1,245 @@
 import AppKit
+import ApplicationServices
 import AssistantControl
 import AssistantCore
 import AssistantScreenText
 
+/// Check a named browser's running instance before and after activation.
+/// No tab command may be delivered to a replacement process.
+@MainActor protocol ShortcutApplication {
+    var processIdentifier:pid_t {get}
+    var bundleIdentifier:String? {get}
+    func activateForShortcut() -> Bool
+    func activateForNewTab() async throws -> Bool
+}
+
+extension ShortcutApplication {
+    func activateForNewTab() async throws -> Bool {activateForShortcut()}
+}
+
+extension NSRunningApplication:ShortcutApplication {
+    func activateForShortcut() -> Bool {
+        !isTerminated && isFinishedLaunching && activationPolicy == .regular && activate(options:[])
+    }
+    /// AXFrontmost can acknowledge without changing focus across Spaces.
+    /// Use Launch Services, as for a direct "Open app" request. This is
+    /// exclusively for an explicitly foreground, standalone action.
+    func activateForNewTab() async throws -> Bool {
+        guard !isTerminated,isFinishedLaunching,activationPolicy == .regular,
+              let id=bundleIdentifier,NativeShortcut.Host(rawValue:id)?.browser==true,
+              let url=bundleURL,Bundle(url:url)?.bundleIdentifier==id else {return false}
+        if isActive {return true}
+        try Task.checkCancellation()
+        let config=NSWorkspace.OpenConfiguration()
+        config.activates=true
+        config.addsToRecentItems=false
+        config.createsNewApplicationInstance=false
+        let active=try await NSWorkspace.shared.openApplication(at:url,configuration:config)
+        try Task.checkCancellation()
+        guard !isTerminated,active.processIdentifier==processIdentifier,active.bundleIdentifier==id
+        else {throw AgentFailure.stale}
+        return true
+    }
+}
+
+extension NativeShortcut.Request {
+    @MainActor func recipient<App:ShortcutApplication>(
+        allowActivation:Bool, focused:() throws -> App, running:(NativeShortcut.Host) -> [App],
+        wait:(Int) async throws -> Void = {try await Task.sleep(for:.milliseconds($0))}
+    ) async throws -> App {
+        try await destination(allowActivation:allowActivation,focused:focused,running:running,
+                              lookup:{_ in .uncertain},registered:{nil},wait:wait).app
+    }
+
+    /// An explicit target wins. For a fresh unqualified tab, prefer the
+    /// current app's own menu, then the registered browser or a sole browser.
+    @MainActor func destination<App:ShortcutApplication>(
+        allowActivation:Bool, focused:() throws -> App, running:(NativeShortcut.Host) -> [App],
+        lookup:(pid_t) async throws -> LiveMenu.TabLookup, registered:() -> NativeShortcut.Host?,
+        launch:(NativeShortcut.Host) async throws -> App = {_ in throw InstantCommand.Fallback.needsAgent},
+        wait:(Int) async throws -> Void = {try await Task.sleep(for:.milliseconds($0))}
+    ) async throws -> (app:App,menu:LiveMenu.Item?) {
+        // Resigning the typed composer is asynchronous. Only an inactive
+        // read can be retried here. Secure input and cancellation stop now.
+        func current() throws -> App? {
+            try Task.checkCancellation()
+            do {return try focused()} catch AgentFailure.inactive {return nil}
+        }
+        @MainActor func settled() async throws -> App? {
+            var front=try current()
+            for delay in [12,24,48,80] where front == nil {
+                try await wait(delay)
+                front=try current()
+            }
+            return front
+        }
+        if action == .newTab {ShortcutTrace.mark(.destination)}
+        guard let front=try await settled() else {throw InstantCommand.Fallback.needsAgent}
+        guard let id=front.bundleIdentifier,!id.isEmpty,front.processIdentifier>0,
+              InstantCommand.allowed(id) else {throw AgentFailure.blocked}
+        guard !action.needsObservation else {throw InstantCommand.Fallback.needsAgent}
+        if plan(for:NativeShortcut.Host(rawValue:id)) != nil {return (front,nil)}
+        var destination=app
+        var solePID:pid_t?
+        if allowActivation,app==nil,action == .newTab {
+            let menu=try await lookup(front.processIdentifier)
+            ShortcutTrace.mark(.destination)
+            guard let active=try await settled(),active.processIdentifier==front.processIdentifier,
+                  active.bundleIdentifier==id else {throw AgentFailure.stale}
+            switch menu {
+            case .found(let item):
+                guard LiveMenu.isNewTabCommand(item,pid:front.processIdentifier) else {
+                    throw InstantCommand.Fallback.needsAgent
+                }
+                return (front,item)
+            case .uncertain:throw InstantCommand.Fallback.needsAgent
+            case .absent:
+                if let preferred=registered(),preferred.browser {
+                    destination=preferred
+                } else {
+                    for host in NativeShortcut.Host.allCases where host.browser {
+                        for candidate in running(host) where candidate.bundleIdentifier==host.rawValue && candidate.processIdentifier>0 {
+                            guard solePID==nil else {throw InstantCommand.Fallback.needsAgent}
+                            destination=host
+                            solePID=candidate.processIdentifier
+                        }
+                    }
+                }
+            }
+        }
+
+        // Only independent commands can change apps. A relative action
+        // such as closing this tab still needs its original context.
+        guard allowActivation,let app=destination,app.browser,action.supports(app),
+              [.newTab,.location,.find,.findPage].contains(action) else {
+            throw InstantCommand.Fallback.needsAgent
+        }
+        let matches=running(app).filter{$0.bundleIdentifier==app.rawValue && $0.processIdentifier>0}
+        if let solePID,matches.first?.processIdentifier != solePID {throw AgentFailure.stale}
+        guard matches.count<=1 else {throw AgentFailure.inactive}
+        let currentApp:App?
+        if action == .newTab {currentApp=try await settled()} else {currentApp=try current()}
+        guard let prior=currentApp else {throw AgentFailure.inactive}
+        if let target=matches.first,prior.processIdentifier==target.processIdentifier,
+           prior.bundleIdentifier==app.rawValue {return (prior,nil)}
+        guard prior.processIdentifier==front.processIdentifier,prior.bundleIdentifier==id else {throw AgentFailure.stale}
+        if action == .newTab {ShortcutTrace.mark(.activation)}
+        let target:App
+        if let live=matches.first {
+            target=live
+            let requested=action == .newTab ? try await live.activateForNewTab() : live.activateForShortcut()
+            guard requested else {throw AgentFailure.inactive}
+        } else {
+            guard action == .newTab else {throw InstantCommand.Fallback.needsAgent}
+            target=try await launch(app)
+            guard target.processIdentifier>0,target.bundleIdentifier==app.rawValue else {throw AgentFailure.stale}
+        }
+        let delays = action == .newTab ? [0,15,25,40,60,90,120,160,220,300] : [0,15,25,40,60,90,120]
+        for delay in delays {
+            if delay>0 {try await wait(delay)}
+            guard let active=try current() else {continue}
+            if active.processIdentifier==front.processIdentifier {continue}
+            guard active.processIdentifier==target.processIdentifier,active.bundleIdentifier==app.rawValue
+            else {throw AgentFailure.stale}
+            return (active,nil)
+        }
+        throw AgentFailure.inactive
+    }
+}
+
+/// One explicit browser navigation, generated from a final user request.
+/// A query is passed as a URL component, never typed into a focused field.
+struct BrowserSearch:Equatable {
+    let browser:NativeShortcut.Host?
+    let query:String
+    let video:Bool
+    var url:URL {LocalRequest.searchURL(query,video:video)}
+
+    private static let names=NativeShortcut.Host.allCases.filter(\.browser).flatMap { host in
+        host.names.map { ($0.components(separatedBy:" "),host) }
+    }.sorted { $0.0.count > $1.0.count }
+
+    static func parse(_ raw:String)->Self? {
+        guard raw.localizedCaseInsensitiveContains("search"),
+              let text=LocalRequest.directCommand(raw) else {return nil}
+        let pieces=text.split(separator:" ")
+        let tokens=pieces.map{$0.lowercased()}
+        var tail=tokens[...]
+        var target:NativeShortcut.Host?
+        func take(_ phrase:String...)->Bool {
+            guard tail.starts(with:phrase) else {return false}
+            tail=tail.dropFirst(phrase.count)
+            return true
+        }
+        if take("open") || take("launch") || take("start") {
+            _=take("up")
+            // Dictation often inserts a comma at the browser boundary.
+            // Only consume it there so punctuation inside a query stays literal.
+            guard let (name,host)=names.first(where:{ alias in
+                let parts=alias.0
+                guard let last=parts.last,tail.starts(with:parts.dropLast()),
+                      let token=tail.dropFirst(parts.count-1).first else {return false}
+                return token==last || token==last+","
+            }) else {return nil}
+            target=host
+            let comma=tail.prefix(name.count).last?.hasSuffix(",")==true
+            tail=tail.dropFirst(name.count)
+            if take("and") {_=take("then")}
+            else if !take("then") && !comma {return nil}
+        }
+        guard take("search") else {return nil}
+        for (name,host) in names where tail.count>name.count && tail.suffix(name.count).elementsEqual(name) {
+            let address=tail.dropLast(name.count)
+            if let preposition=address.last,["in","using","with","on"].contains(preposition) {
+                guard target==nil else {return nil}
+                target=host
+                tail=address.dropLast()
+                break
+            }
+        }
+        // A bare search can refer to the current document or an app.
+        // Require an explicit browser or a public search provider.
+        let video=take("youtube") || take("you","tube")
+        let explicit=video || take("google") || take("the","web")
+        let hasFor=take("for")
+        let onYouTube=tail.suffix(2).elementsEqual(["on","youtube"])
+        let suffix=onYouTube || tail.suffix(2).elementsEqual(["on","google"])
+        if suffix {
+            guard !explicit else {return nil}
+            tail=tail.dropLast(2)
+        }
+        guard explicit || suffix || target != nil,!tail.isEmpty else {return nil}
+        let phrase=pieces[tail.indices].joined(separator:" ")
+        guard let query=LocalRequest.searchSubject(phrase,bareSearch:!hasFor) else {return nil}
+        return Self(browser:target,query:query,video:video || onYouTube)
+    }
+
+    @MainActor func open() async throws -> MacActions.Result {
+        let workspace=NSWorkspace.shared
+        let link=url
+        let recipient:URL?
+        if let browser {
+            recipient=workspace.urlForApplication(withBundleIdentifier:browser.rawValue)
+        } else {recipient=workspace.urlForApplication(toOpen:link)}
+        guard let recipient,let id=Bundle(url:recipient)?.bundleIdentifier,
+              browser==nil || browser?.rawValue==id,InstantCommand.allowed(id) else {
+            return .init("I couldn’t find the requested browser.",problem:true)
+        }
+        try Task.checkCancellation()
+        let app=try await workspace.open([link],withApplicationAt:recipient,configuration:.init())
+        try Task.checkCancellation()
+        guard !app.isTerminated,app.bundleIdentifier==id else {
+            return .init("I couldn’t verify which browser received the search.",problem:true)
+        }
+        // Launch Services confirms handoff only. It cannot prove the page loaded.
+        return .init(video ? "Opened YouTube search":"Opened Google search",
+                     chromePID:id==NativeShortcut.Host.chrome.rawValue ? app.processIdentifier:nil)
+    }
+}
+
 /// Parse a complete, single operation. Extra clauses go to the visual agent.
 enum InstantCommand:Equatable {
+    case search(BrowserSearch)
     case open(String), quit(String), shortcut(NativeShortcut,target:NativeShortcut.Host? = nil), up, down, again
     static let newTab = Self.shortcut(.newTab), closeTab = Self.shortcut(.closeTab)
     static let nextTab = Self.shortcut(.nextTab), previousTab = Self.shortcut(.previousTab)
@@ -14,11 +249,19 @@ enum InstantCommand:Equatable {
     enum Fallback:Error { case needsAgent }
 
     static func parse(_ raw:String) -> Self? {
+        if let search=BrowserSearch.parse(raw) {return .search(search)}
         guard var words = NativeShortcut.words(raw) else {return nil}
         if let request=NativeShortcut.request(raw) {
             guard !request.action.needsObservation else {return nil}
             if let host=request.app,!request.action.supports(host) {return nil}
             return .shortcut(request.action,target:request.app)
+        }
+        // Reuse the agent's whole-request and destination checks. Never take
+        // just the first action of a multi-step goal or a relative navigation.
+        if words.contains("and") || words.contains("then"),
+           let transfer=AgentEvidence.transfer(raw),transfer.host.browser,
+           let action=NativeShortcut.request(transfer.remaining)?.plan(for:transfer.host) {
+            return .shortcut(action,target:transfer.host)
         }
         switch words.joined(separator:" ") {
         case "again","do that again","do it again","repeat that":return .again
@@ -85,9 +328,14 @@ enum InstantCommand:Equatable {
         default:nil
         }
     }
-    @MainActor func run() async throws -> MacActions.Result {
+    /// Only the foreground caller can authorize switching apps. Background
+    /// requests must stay with the window router if the named app is inactive.
+    @MainActor func run(allowBrowserActivation:Bool = false,repeatingTarget:FocusLease? = nil) async throws -> MacActions.Result {
         try Task.checkCancellation()
         switch self {
+        case .search(let search):
+            guard allowBrowserActivation,repeatingTarget==nil else {throw AgentFailure.blocked}
+            return try await search.open()
         case let .open(name),let .quit(name):
             guard let app = InstalledApp.resolve(name),let id = Bundle(url:app)?.bundleIdentifier,
                   Self.allowed(id) else {throw AgentFailure.blocked}
@@ -98,82 +346,306 @@ enum InstantCommand:Equatable {
                 guard target.terminate() else {throw AgentFailure.inactive}
                 return .init("Asked "+name+" to quit")
             }
-            let result = try await NSWorkspace.shared.openApplication(at:app,configuration:.init())
-            guard result.bundleIdentifier == id,!result.isTerminated else {throw AgentFailure.inactive}
-            return .init("Opened "+name,chromePID:id == "com.google.Chrome" ? result.processIdentifier : nil)
+            return try await MacActions.openForeground(app,id:id,name:name)
+        case .again:throw AgentFailure.blocked
         default:break
         }
-        let app:NSRunningApplication
-        do {app = try AgentCapture.foreground()}
-        catch AgentFailure.inactive {
-            // The typed composer may still be yielding focus. The visual
-            // path waits for activation and resolves the target again.
-            if case .shortcut = self {throw Fallback.needsAgent}
-            throw AgentFailure.inactive
+        return try await routeInput(allowBrowserActivation:allowBrowserActivation,repeatingTarget:repeatingTarget) {
+            try await sendInput(allowBrowserActivation:allowBrowserActivation,repeatingTarget:repeatingTarget)
         }
-        guard let id = app.bundleIdentifier,Self.allowed(id),let lines else {throw AgentFailure.blocked}
+    }
+
+    /// A failed New Tab preflight cannot be repaired by guessing a menu or
+    /// another browser from a screenshot. Never re-enter the desktop agent.
+    @MainActor func routeInput(allowBrowserActivation:Bool,repeatingTarget:FocusLease?,
+                               send:@MainActor () async throws -> MacActions.Result) async throws -> MacActions.Result {
+        try Task.checkCancellation()
+        do {return try await send()}
+        catch Fallback.needsAgent {
+            try Task.checkCancellation()
+            guard case .shortcut(.newTab,let host)=self else {throw Fallback.needsAgent}
+            if host==nil,allowBrowserActivation,repeatingTarget==nil {
+                return .init("I couldn’t resolve one New Tab target. Please name the browser in your request.",problem:true)
+            }
+            return .init("I couldn’t verify New Tab in the requested window.",problem:true)
+        }
+    }
+
+    @MainActor private static func registeredBrowser() -> NativeShortcut.Host? {
+        // Launch Services lookup only. No URL is opened.
+        guard let scheme=URL(string:"https://example.invalid/"),
+              let url=NSWorkspace.shared.urlForApplication(toOpen:scheme),
+              let id=Bundle(url:url)?.bundleIdentifier,
+              let host=NativeShortcut.Host(rawValue:id),host.browser else {return nil}
+        return host
+    }
+
+    @MainActor private static func launchBrowser(_ host:NativeShortcut.Host) async throws -> NSRunningApplication {
+        guard host.browser,let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:host.rawValue),
+              Bundle(url:url)?.bundleIdentifier==host.rawValue,
+              NSRunningApplication.runningApplications(withBundleIdentifier:host.rawValue).isEmpty
+        else {throw AgentFailure.inactive}
+        try Task.checkCancellation()
+        return try await NSWorkspace.shared.openApplication(at:url,configuration:.init())
+    }
+
+    /// A newly active browser may publish its process before its standard
+    /// window. Pin the first real window and never reacquire a different one.
+    /// Only AX reads run in this loop. No input device has been armed yet.
+    @MainActor static func acquireNewTab(pid:pid_t,validate:() throws -> Void,
+                                        read:() async throws -> FocusLease,
+                                        target:() async throws -> FocusLease,
+                                        wait:(Int) async throws -> Void = {try await Task.sleep(for:.milliseconds($0))}
+    ) async throws -> FocusLease {
+        var window:Int?
+        for delay in [0,35,80,160,250] {
+            if delay>0 {try await wait(delay)}
+            try Task.checkCancellation()
+            do {
+                try validate()
+                let current=try await read()
+                guard current.pid==pid,window==nil || window==current.window else {throw AgentFailure.stale}
+                guard current.window != 0 else {continue}
+                window=current.window
+                guard let bounds=current.bounds,!bounds.isEmpty else {continue}
+                // Retain NativeShortcut's checks for sheets, dialogs and
+                // protected fields. A transient busy response can settle.
+                let verified=try await target()
+                guard verified.sameWindow(as:current) else {throw AgentFailure.stale}
+                try Task.checkCancellation()
+                try validate()
+                return verified
+            } catch WindowReader.Failure.stale {continue}
+            catch AgentFailure.inactive {continue}
+            catch Fallback.needsAgent {continue}
+        }
+        throw Fallback.needsAgent
+    }
+
+    func matchesLease(_ current:FocusLease,expected:FocusLease,repeating:Bool) -> Bool {
+        if !repeating,case .shortcut(.newTab,_)=self {
+            return expected.window != 0 && current.sameWindow(as:expected)
+        }
+        return current==expected
+    }
+
+    /// Only the automatic, named path can promote an inactive browser.
+    /// No lookup by name, replacement process or cold launch is permitted.
+    @MainActor static func foregroundTab(host:NativeShortcut.Host,app:NSRunningApplication,
+                                         from original:NSRunningApplication,window:WindowWorkspaceAX.Handle)
+    async throws -> MacActions.Result {
+        let request=NativeShortcut.Request(action:.newTab,app:host)
+        let destination=try await request.destination(allowActivation:true,focused:{
+            let front=try AgentCapture.foreground()
+            guard !app.isTerminated,front.isEqual(original) || front.isEqual(app) else {throw AgentFailure.stale}
+            return front
+        },running:{ candidate in candidate==host && !app.isTerminated ? [app]:[] },
+           lookup:{_ in .uncertain},registered:{nil})
+        guard !app.isTerminated,destination.app.isEqual(app) else {throw AgentFailure.stale}
+        return try await InstantCommand.shortcut(.newTab,target:host).deliverNewTab(
+            app:app,menu:nil,repeating:nil,pinned:window)
+    }
+
+    /// Resolve the exact menu and a structural baseline before the one
+    /// possible press. This path never needs a screen, cursor or key event.
+    @MainActor private func deliverNewTab(app:NSRunningApplication,menu:LiveMenu.Item?,
+                                          repeating:FocusLease?,pinned:WindowWorkspaceAX.Handle?=nil)
+    async throws -> MacActions.Result {
+        let pid=app.processIdentifier
+        guard let id=app.bundleIdentifier,Self.allowed(id) else {throw AgentFailure.blocked}
+        let browser=NativeShortcut.Host(rawValue:id)?.browser==true
+        let chromium=WindowAccessibilitySession.requestsBrowserPages(id)
+        func validate() throws {
+            try Task.checkCancellation()
+            let front=try AgentCapture.foreground()
+            guard !app.isTerminated,front.isEqual(app),front.bundleIdentifier==id else {throw AgentFailure.stale}
+            if let pinned {try BackgroundTab.requireFocused(pid:pid,expected:pinned)}
+        }
+        try validate()
+        let session=WindowAccessibilitySession()
+        defer {session.finish()}
+        if chromium {session.select(pid)}
+        ShortcutTrace.mark(.lease)
+        let lease=try await Self.acquireNewTab(pid:pid,validate:validate,
+            read:{try await LiveMenu.tabLease(pid:pid)},
+            target:{try await NativeShortcut.newTab.target(pid:pid,bundleID:id,directMenu:menu)})
+        if let repeating,lease != repeating {throw AgentFailure.stale}
+        func check() throws {
+            try validate()
+            let current=try WindowReader.lease(pid:pid)
+            guard matchesLease(current,expected:lease,repeating:repeating != nil) else {throw AgentFailure.stale}
+        }
+        ShortcutTrace.mark(.menu)
+        let item:LiveMenu.Item
+        if let menu {item=menu}
+        else {
+            guard browser,let found=await LiveMenu.tabCommand(.newTab,pid:pid) else {
+                ShortcutTrace.mark(.noMenu)
+                throw Fallback.needsAgent
+            }
+            item=found
+        }
+        guard LiveMenu.isNewTabCommand(item,pid:pid) else {throw Fallback.needsAgent}
+        var before:BrowserTabState?
+        if browser {
+            ShortcutTrace.mark(.tabBaseline)
+            do {
+                before=try await BrowserTabState.newTabBaseline(pid:pid,warming:chromium,read:{
+                    await BrowserTabState.read(pid:pid,for:.newTab)
+                },check:check)
+            } catch WindowWorkspace.Failure.unsupported {
+                return .init("I couldn’t read the browser’s tabs. No command was sent.",problem:true)
+            }
+            guard before?.window==lease.window else {throw AgentFailure.stale}
+        }
+        let ack=try LiveMenu.openTab(item,lease:lease,validate:check)
+        ShortcutTrace.mark(.readback)
+        if let before {
+            let verified=try await before.verify(.newTab,read:{await BrowserTabState.read(pid:$0,for:.newTab)}) {
+                try validate()
+                // The address field may legitimately gain focus. A new
+                // window invalidates even a temporarily missing strip.
+                let current=try WindowReader.lease(pid:pid)
+                guard current.window==lease.window else {throw AgentFailure.stale}
+            }
+            ShortcutTrace.mark(verified ? .tabChanged : .noTabChange)
+            MicTrace.shared.event("tab_verified",verified ? 1:0)
+            return .init(verified ? "Tab change verified":"Couldn’t verify the tab change",
+                         problem:!verified,deliveredTo:verified ? lease:nil)
+        }
+        guard ack else {return .init("Check the tab bar. I couldn’t verify the new tab.",problem:true)}
+        try validate()
+        return .init("New Tab menu invoked",deliveredTo:lease)
+    }
+
+    @MainActor private func sendInput(allowBrowserActivation:Bool,repeatingTarget:FocusLease?) async throws -> MacActions.Result {
+        let app:NSRunningApplication
+        if case .shortcut(let action,let host)=self {
+            let destination=try await NativeShortcut.Request(action:action,app:host).destination(
+                allowActivation:allowBrowserActivation && repeatingTarget==nil,
+                focused:AgentCapture.foreground,
+                running:{NSRunningApplication.runningApplications(withBundleIdentifier:$0.rawValue)},
+                lookup:{try await LiveMenu.foregroundNewTab(pid:$0)},
+                registered:Self.registeredBrowser,launch:Self.launchBrowser)
+            app=destination.app
+            if action == .newTab {
+                return try await deliverNewTab(app:app,menu:destination.menu,repeating:repeatingTarget)
+            }
+        } else {app=try AgentCapture.foreground()}
+        guard let id = app.bundleIdentifier,Self.allowed(id) else {throw AgentFailure.blocked}
+        let pid=app.processIdentifier
+        @MainActor func validateRecipient() throws {
+            try Task.checkCancellation()
+            let active=try AgentCapture.foreground()
+            guard !app.isTerminated,active.processIdentifier==pid,active.bundleIdentifier==id
+            else {throw AgentFailure.stale}
+        }
         let lease:FocusLease?
         let point:CGPoint
         var catalog:[LiveMenu.Item]=[]
         var observed:LiveMenu.Item?
         var tabCheck:(NativeShortcut,BrowserTabState)?
-        if case .shortcut(let shortcut,let requested) = self {
-            if let requested,requested.rawValue != id {throw Fallback.needsAgent}
-            let pid=app.processIdentifier
-            async let discovery=LiveMenu.scan(pid:pid,budget:.milliseconds(85),goal:shortcut.key)
-            async let before=BrowserTabState.relevant(shortcut) ? BrowserTabState.read(pid:pid) : nil
-            let target = try await shortcut.target(pid:app.processIdentifier,bundleID:id)
+        var directMenu=false
+        if case .shortcut(let shortcut,_) = self,case .pageScroll=shortcut {
+            guard let mouse=CGEvent(source:nil)?.location else {throw Fallback.needsAgent}
+            let target=try await shortcut.target(pid:pid,bundleID:id,pointer:mouse)
+            if let repeatingTarget,target != repeatingTarget {throw AgentFailure.stale}
+            lease=target
+            point=mouse
+        } else if case .shortcut(let shortcut,_) = self {
+            let narrow = shortcut.usesTabMenu(in:id)
+            let browser=NativeShortcut.Host(rawValue:id)?.browser == true
+            let target=try await shortcut.target(pid:pid,bundleID:id)
+            if let repeatingTarget, target != repeatingTarget {throw AgentFailure.stale}
             guard let rect = target.bounds else {throw Fallback.needsAgent}
-            let scan=await discovery
-            catalog=scan.items
-            if let tabs=await before,tabs.window==target.window,tabs.canCheck(shortcut) {
-                tabCheck=(shortcut,tabs)
+            // Start both lookups against the acquired window. A tab count
+            // from before activation settled is not a usable baseline.
+            async let matching=narrow ? LiveMenu.tabCommand(shortcut,pid:pid) : nil
+            async let before=browser && BrowserTabState.relevant(shortcut) ? BrowserTabState.read(pid:pid,for:shortcut,budget:.milliseconds(105)) : nil
+            let matched=await matching
+            if let item=matched {
+                directMenu=true
+                catalog=[item]
+                observed=item
+            } else {
+                (catalog,observed)=try await shortcut.menu(pid:pid,first:LiveMenu.scan(pid:pid,goal:shortcut.menuGoal)) {
+                    try validateRecipient()
+                    return await LiveMenu.scan(pid:pid,budget:.milliseconds(240),goal:shortcut.menuGoal)
+                }
             }
-            guard scan.complete else {throw Fallback.needsAgent}
-            if let index=LiveMenu.index(of:shortcut,in:catalog,pid:pid) {observed=catalog[index]}
-            else if !scan.defaultAvailable(shortcut,pid:pid) {throw Fallback.needsAgent}
+            var initial=await before
+            if browser && narrow && initial==nil {
+                try validateRecipient()
+                initial=await BrowserTabState.read(pid:pid,for:shortcut,budget:.milliseconds(120))
+            }
+            if let tabs=initial {
+                guard tabs.pid==pid,tabs.window==target.window else {throw AgentFailure.stale}
+                if tabs.canCheck(shortcut) {tabCheck=(shortcut,tabs)}
+            }
             lease = target
             point = CGPoint(x:rect.midX,y:rect.midY)
         } else {
             guard let mouse = CGEvent(source:nil)?.location else {throw AgentFailure.blocked}
-            lease = nil
+            lease = repeatingTarget
             point = mouse
         }
         guard let screen = NSScreen.screens.compactMap(AgentCapture.displayID).first(where:{CGDisplayBounds($0).contains(point)}) else {throw AgentFailure.stale}
         let bounds = CGDisplayBounds(screen)
         let space = PictureSpace(displayID:screen,bounds:bounds,size:bounds.size)
         let start = space.picture(point)
-        var parser = CommandStream()
-        try parser.append(lines)
-        let commands = try parser.finish(size:space.size,pointer:start)
+        var commands=[DesktopCommand]()
+        if observed==nil {
+            let recipe:String?
+            if case .shortcut(.pageScroll(let page),_)=self,let window=lease?.bounds {
+                recipe=page.lines(window:window,display:bounds,pointer:point)
+            } else {recipe=lines}
+            guard let recipe else {throw Fallback.needsAgent}
+            commands=try CommandParser.parse(recipe,size:space.size,pointer:start)
+        }
         let validate:@MainActor ()throws->Void = {
-            guard try AgentCapture.foreground().processIdentifier == app.processIdentifier else {throw AgentFailure.stale}
-            if let lease,try WindowReader.lease(pid:lease.pid) != lease {throw AgentFailure.stale}
+            try validateRecipient()
+            if let lease {
+                let current=try WindowReader.lease(pid:lease.pid)
+                guard self.matchesLease(current,expected:lease,repeating:repeatingTarget != nil) else {throw AgentFailure.stale}
+            }
         }
         let device = DesktopInput(space:space,pointer:start,motion:"Balanced",keyDelay:0,pressMS:15,symbolic:false,guardTarget:validate,cursor:{_,_,_ in})
         defer {device.stop()}
-        if observed==nil,case .shortcut(let request,_)=self,
-           !device.supportsMenuKey(request.key,virtualKey:nil,shift:request.usesShift) {
+        if observed==nil,case .shortcut(let request,_)=self,let key=request.key,
+           !device.supportsMenuKey(key,virtualKey:nil,shift:request.usesShift) {
             throw Fallback.needsAgent
         }
         try device.start()
         var uncertain=false
+        let scroll = scrollDirection
+        let baseline = scroll == nil ? nil :
+            try await ScrollFeedback.read(pid:pid,point:point,expected:lease)
         if let observed,let lease {
-            let detail=try await LiveMenu.perform(observed,in:catalog,lease:lease,input:device,validate:validate)
+            let detail=try await LiveMenu.perform(observed,in:catalog,lease:lease,input:device,directMenu:directMenu,validate:validate)
             uncertain=detail.contains("unconfirmed")
         } else {
             for command in commands {try await device.execute(command)}
         }
+        if let scroll {
+            // There is only one dispatch. A delayed or unsupported AX response
+            // can change the status, but must never cause a second scroll.
+            let outcome = try await ScrollFeedback.verify(baseline,direction:scroll,check:{
+                guard !device.interrupted else {throw AgentFailure.interrupted}
+                try validate()
+            },read:{
+                try await ScrollFeedback.read(pid:pid,point:point,expected:lease)
+            })
+            return ScrollFeedback.result(outcome,lease:lease)
+        }
         if let (action,tabs)=tabCheck {
-            let verified=try await tabs.verify(action) {
-                guard !device.interrupted,try AgentCapture.foreground().processIdentifier==app.processIdentifier else {
-                    throw AgentFailure.interrupted
-                }
+            let verified=try await tabs.verify(action,read:{await BrowserTabState.read(pid:$0,for:action)}) {
+                guard !device.interrupted else {throw AgentFailure.interrupted}
+                try validateRecipient()
             }
             MicTrace.shared.event("tab_verified",verified ? 1:0)
-            return .init(verified ? "Tab change verified" : "Couldn’t verify the tab change",problem:!verified)
+            return .init(verified ? "Tab change verified" : "Couldn’t verify the tab change",problem:!verified,deliveredTo:verified ? lease:nil)
         }
         if uncertain {return .init("Couldn’t verify that menu action",problem:true)}
-        return .init("Shortcut sent")
+        return .init("Shortcut sent",deliveredTo:lease)
     }
 }

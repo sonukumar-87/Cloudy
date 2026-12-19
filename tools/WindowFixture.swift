@@ -56,7 +56,10 @@ import AppKit
         w.tabbingMode = .disallowed
         w.ignoresMouseEvents = true
         w.animationBehavior = .none
-        w.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        // A nonactivating fixture cannot move the user to another desktop.
+        // Make these short-lived, click-through windows present on the
+        // current Space even if the active app is full-screen.
+        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         let area = screen.visibleFrame
         let leading=side=="Blue" || side=="Mint"
         let top=side=="Mint" || side=="Rose"

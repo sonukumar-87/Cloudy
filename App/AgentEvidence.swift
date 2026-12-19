@@ -83,7 +83,8 @@ struct AgentEvidence:Sendable {
     private let image:Int
     private let tree:Int
     private let targetPath:String?
-    private let layout:CGRect?
+    private let layout:WindowPlacement.Plan?
+    var requiresPlacementReadback:Bool {layout?.placement.requiresExplicitWindow == true}
     private let menuID:Int?
     private let checked:Bool?
     private let menuPath:[String]?
@@ -92,10 +93,23 @@ struct AgentEvidence:Sendable {
     private let uncertain:Bool
     private var buttonGoal:Int?
 
+    // Owned by one command batch. Binding the cache to its immutable frame
+    // prevents an old digest from being paired with a replacement observation.
+    struct Observation {
+        fileprivate let frame:AgentFrame
+        fileprivate(set) var untargeted:(image:Int,tree:Int)?
+        init(_ frame:AgentFrame) {self.frame=frame}
+    }
+
     init?(command:DesktopCommand,frame:AgentFrame,pointer:CGPoint?=nil,uncertain:Bool=false,endedGesture:Bool=false,goal:String?=nil) {
+        var observation=Observation(frame)
+        self.init(command:command,observation:&observation,pointer:pointer,uncertain:uncertain,endedGesture:endedGesture,goal:goal)
+    }
+
+    init?(command:DesktopCommand,observation:inout Observation,pointer:CGPoint?=nil,uncertain:Bool=false,endedGesture:Bool=false,goal:String?=nil) {
+        let frame=observation.frame
         guard endedGesture || [.click,.confirm,.drag,.press,.hotkey,.text,.scroll].contains(command.kind) else {return nil}
         lease=frame.ax.lease
-        expectedDisplay=frame.space.displayID
         expectedApp=command.options["openApp"].flatMap(InstalledApp.resolve).flatMap {Bundle(url:$0)?.bundleIdentifier}
         self.uncertain=uncertain
         let target=Self.target(command,frame:frame,pointer:pointer ?? frame.pointer)
@@ -104,12 +118,18 @@ struct AgentEvidence:Sendable {
             !frame.ax.partial && frame.ax.lease.window != 0 &&
             Self.singleButton(goal, target:target)
         buttonGoal=namedButton ? goal?.hashValue : nil
-        image=target == nil || namedButton ? Self.fingerprint(frame.image) : 0
-        tree=Self.structure(frame.ax,target:target?.path)
-        if let raw=command.options["window"],let placement=WindowPlacement(rawValue:raw),
-           let area=frame.workArea,let bounds=frame.ax.lease.bounds {
-            layout=WindowPlacement.target(placement,in:area,current:bounds)
+        if target == nil,let hashes=observation.untargeted {
+            image=hashes.image
+            tree=hashes.tree
+        } else {
+            image=target == nil || namedButton ? Self.fingerprint(frame.image) : 0
+            tree=Self.structure(frame.ax,target:target?.path)
+            if target == nil {observation.untargeted=(image,tree)}
+        }
+        if let raw=command.options["window"],let placement=WindowPlacement(rawValue:raw) {
+            layout=try? placement.plan(in:frame)
         } else {layout=nil}
+        expectedDisplay=layout?.destination.id ?? frame.space.displayID
         let menu=command.options["menu"].flatMap { try? LiveMenu.select($0,in:frame.offeredMenus,pid:frame.ax.lease.pid) }
         menuID=menu?.identity
         menuPath=menu?.path
@@ -122,7 +142,7 @@ struct AgentEvidence:Sendable {
         guard let goal,let target,target.role=="AXButton",!target.path.isEmpty,
               target.bounds?.isEmpty==false,target.state.split(separator:",").contains("AXPress"),
               var words=NativeShortcut.words(goal),let verb=words.first,
-              ["open","close","show","hide","toggle","enable","disable","press","click"].contains(verb),
+              ["open","close","show","hide","toggle","enable","disable","press","click","tap"].contains(verb),
               !hasMoreSteps(goal) else {return false}
         words.removeFirst()
         if words.first=="the" {words.removeFirst()}
@@ -176,45 +196,179 @@ struct AgentEvidence:Sendable {
             return words.joined(separator:" ")==label.lowercased() &&
                 frame.menuItems.filter{$0.offered && $0.label.lowercased()==label.lowercased()}.count==1
         }
-        if let expectedApp,var words=NativeShortcut.words(goal),
-           let verb=words.first,["open","launch","start"].contains(verb) {
-            words.removeFirst()
-            if words.first=="up" {words.removeFirst()}
-            if words.first=="the" {words.removeFirst()}
-            if words.last=="app" {words.removeLast()}
-            let name=words.joined(separator:" ")
-            let camera=["camera","webcam","web cam","photobooth"].contains(name)
-            guard let app=InstalledApp.resolve(camera ? "Photo Booth":name) else {return false}
-            return Bundle(url:app)?.bundleIdentifier==expectedApp
-        }
+        if expectedApp != nil {return matchesLaunch(goal)}
         guard let raw=command.options["window"],layout != nil else {return false}
         return Self.matchesPlacement(raw,goal:goal,app:frame.app)
     }
 
-    static func matchesPlacement(_ raw:String,goal:String,app:String)->Bool {
-        guard var words=NativeShortcut.words(goal) else {return false}
-        let verbs=["move","put","place","position","fit","tile","snap","resize","make"]
-        if let first=words.first,verbs.contains(first) {words.removeFirst()}
-        // Qualifying a request by app is valid only for the observed
-        // recipient. "Chrome tab" must never resize a different app.
-        let appName=app.lowercased().split(separator:" ").map(String.init)
-        if let noun=words.firstIndex(where:{$0=="window" || $0=="tab"}) {
-            let prefix=words[..<noun]
-            if !appName.isEmpty && prefix.suffix(appName.count).elementsEqual(appName) {
-                words.removeSubrange((noun-appName.count)..<noun)
-            } else if appName==["google","chrome"],prefix.last=="chrome" {
-                words.remove(at:noun-1)
+    private static func launchName(_ goal:String)->String? {
+        guard var words=NativeShortcut.words(goal),
+              let verb=words.first,["open","launch","start"].contains(verb) else {return nil}
+        words.removeFirst()
+        if words.first=="up" {words.removeFirst()}
+        if words.first=="the" {words.removeFirst()}
+        if words.last=="app" {words.removeLast()}
+        let name=words.joined(separator:" ")
+        return ["camera","webcam","web cam","photobooth"].contains(name) ? "Photo Booth":name
+    }
+    private func matchesLaunch(_ goal:String)->Bool {
+        guard let expectedApp,let name=Self.launchName(goal),let app=InstalledApp.resolve(name) else {return false}
+        return Bundle(url:app)?.bundleIdentifier==expectedApp
+    }
+
+    private static func launchParts(_ goal:String)->(first:String,remaining:String)? {
+        guard let words=NativeShortcut.words(goal),
+              let split=words.firstIndex(where:{$0=="and" || $0=="then"}) else {return nil}
+        var tail=words[(split+1)...]
+        if words[split]=="and",tail.first=="then" {tail=tail.dropFirst()}
+        let remaining=tail.joined(separator:" ")
+        guard !remaining.isEmpty,!hasMoreSteps(remaining) else {return nil}
+        return (words[..<split].joined(separator:" "),remaining)
+    }
+
+    /// Only an independently requested operation can follow a change of app.
+    /// Destructive, selection-dependent and relative actions stay with the planner.
+    static func standalone(_ action:NativeShortcut)->Bool {
+        [.newTab,.newDocument,.newNote,.find,.findPage,.findDocument,.location].contains(action)
+    }
+    struct Transfer {
+        let host:NativeShortcut.Host
+        let remaining:String
+
+        @concurrent func installedName() async -> String? {
+            for alias in host.names {
+                guard !Task.isCancelled else {return nil}
+                if let url=InstalledApp.resolve(alias),Bundle(url:url)?.bundleIdentifier==host.rawValue {
+                    return url.deletingPathExtension().lastPathComponent
+                }
             }
+            return nil
         }
-        let filler:Set<String> = ["this","the","it","my","current","active","window","tab","to","on","in","of","screen","display"]
-        let parts=words.filter{!filler.contains($0)}.joined(separator:" ").replacingOccurrences(of:"-",with:" ")
-        let direction=raw.replacingOccurrences(of:"-",with:" ")
-        if parts=="half",words.contains("screen") || words.contains("display") {return raw=="left"}
-        switch raw {
-        case "center":return ["center","centre","middle"].contains(parts)
-        case "fill":return ["fill","maximize","maximise"].contains(parts)
-        case "left","right","top","bottom":return [direction,direction+" half",direction+" side"].contains(parts)
-        default:return [direction,direction+" corner",direction+" quarter"].contains(parts)
+    }
+    static func transfer(_ goal:String)->Transfer? {
+        if let scoped=NativeShortcut.request(goal),let host=scoped.app,
+           scoped.plan(for:host) != nil,standalone(scoped.action) {
+            return Transfer(host:host,remaining:goal)
+        }
+        guard let parts=launchParts(goal),let name=launchName(parts.first),
+              let target=NativeShortcut.Host.allCases.first(where:{$0.names.contains(name)}),
+              let request=NativeShortcut.request(parts.remaining),
+              let action=request.plan(for:target),standalone(action) else {return nil}
+        return Transfer(host:target,remaining:parts.remaining)
+    }
+
+    /// Derive the remaining instruction from the user's words. No command,
+    /// menu index or coordinates from the previous window can cross a launch.
+    func afterLaunch(_ goal:String,in frame:AgentFrame)->String? {
+        guard !uncertain,let expectedApp,frame.bundleID==expectedApp,frame.ax.lease.window != 0 else {return nil}
+        if let transfer=Self.transfer(goal),transfer.host.rawValue==expectedApp {return transfer.remaining}
+        guard let parts=Self.launchParts(goal),matchesLaunch(parts.first) else {return nil}
+        return parts.remaining
+    }
+
+    static func matchesPlacement(_ raw:String,goal:String,app:String)->Bool {
+        guard let words=NativeShortcut.words(goal) else {return false}
+        return placement(words,app:app)?.rawValue==raw
+    }
+
+    // These are relative actions on the focused window. Require the whole
+    // subject and destination. Never reinterpret a tab, selection, pronoun,
+    // app name, monitor direction or additional instruction as a window.
+    static func explicitPlacement(_ tokens:[String])->WindowPlacement? {
+        guard let verb=tokens.first else {return nil}
+        var words=tokens.dropFirst()
+        func take(_ choices:String...)->Bool {
+            guard let first=words.first,choices.contains(first) else {return false}
+            words=words.dropFirst()
+            return true
+        }
+        _=take("this","the","my")
+        _=take("active","current","frontmost")
+        guard take("window") else {return nil}
+        if verb=="shrink" {return words.isEmpty ? .shrink:nil}
+        if verb=="make" {
+            if take("a"),!take("bit","little") {return nil}
+            return words.elementsEqual(["smaller"]) ? .shrink:nil
+        }
+        guard ["move","put","place","send"].contains(verb) else {return nil}
+        _=take("back")
+        guard take("to","on","onto") else {return nil}
+        let article=take("the","my")
+        let placement:WindowPlacement
+        if take("main","primary") {placement = .mainDisplay}
+        else if take("other") || (!article && take("another")) {placement = .otherDisplay}
+        else {return nil}
+        guard take("display","screen","monitor"),words.isEmpty else {return nil}
+        return placement
+    }
+
+    /// A planner can resolve "move this" from context. Direct execution
+    /// needs an explicit window or a self-contained tiling instruction.
+    static func placement(_ tokens:[String],app:String,direct:Bool=false)->WindowPlacement? {
+        if let adjustment=explicitPlacement(tokens) {return adjustment}
+        guard let verb=tokens.first else {return nil}
+        var words=tokens[...]
+        let tiling=verb=="snap" || verb=="tile"
+        let center=verb=="center" || verb=="centre"
+        let fill=["fill","maximize","maximise"].contains(verb)
+        if tiling || center || fill || ["move","put","place","position","fit","resize","make"].contains(verb) {
+            words=words.dropFirst()
+        } else if direct && verb != "window" {return nil}
+
+        // Parse the subject before the destination. Removing "window"
+        // anywhere in the sentence misreads "move this to the top left
+        // corner of the window" as a request to move the window itself.
+        func consume(_ options:String...)->Bool {
+            guard let first=words.first,options.contains(first) else {return false}
+            words=words.dropFirst()
+            return true
+        }
+        let subject=words.first
+        let article=consume("the","this","my","it")
+        let modifier=consume("active","current")
+        let appName=app.lowercased().split(separator:" ").map(String.init)
+        let named:Bool
+        if !appName.isEmpty && words.starts(with:appName) {
+            words=words.dropFirst(appName.count)
+            named=true
+        } else {named=appName==["google","chrome"] && consume("chrome")}
+        let tab=consume("tab")
+        let window=tab || consume("window")
+        if !window {
+            guard !modifier,!named else {return nil}
+            if fill && consume("screen","display") {return words.isEmpty ? .fill:nil}
+            guard !direct || (tiling && !article) else {return nil}
+            if article && subject != "it" && subject != "this" {return nil}
+        } else if subject=="it" {return nil}
+        if center || fill {
+            guard words.isEmpty,!tab else {return nil}
+            return center ? .center:.fill
+        }
+
+        if consume("take") {_=consume("up")}
+        else {_=consume("to","on","in")}
+        _=consume("the")
+        // Match the whole destination. "Right display" means a monitor,
+        // whereas "right half of the display" means a region on this one.
+        let hasDisplay=words.last=="screen" || words.last=="display"
+        if hasDisplay {
+            words=words.dropLast()
+            if words.last=="the" {words=words.dropLast()}
+            if words.last=="of" || words.last=="on" {words=words.dropLast()}
+            else if words.last != "half" && words.last != "quarter" {return nil}
+        }
+        let suffix=words.last ?? ""
+        if tab && (!hasDisplay || !["half","quarter"].contains(suffix)) {return nil}
+        if words.elementsEqual(["half"]) {return hasDisplay ? .left:nil}
+        if ["half","side","corner","quarter"].contains(suffix) {words=words.dropLast()}
+        let direction=words.joined(separator:"-")
+        if ["centre","middle"].contains(direction) {return .center}
+        guard let value=WindowPlacement(rawValue:direction) else {return nil}
+        switch value {
+        case .shrink,.mainDisplay,.otherDisplay:return nil
+        case .center,.fill:return direction==suffix ? value:nil
+        case .left,.right,.top,.bottom:return ["corner","quarter"].contains(suffix) ? nil:value
+        default:return ["side","half"].contains(suffix) ? nil:value
         }
     }
 
@@ -229,9 +383,7 @@ struct AgentEvidence:Sendable {
         }
         guard frame.space.displayID==expectedDisplay,frame.ax.lease.pid==lease.pid,
               frame.ax.lease.window==lease.window,lease.window != 0 else {return nil}
-        if let layout,let current=frame.ax.lease.bounds,WindowPlacement.matches(current,target:layout) {
-            return "Window positioned"
-        }
+        if layout != nil {return compare(to:frame) == .placementVerified ? "Window positioned":nil}
         if let menuID,let checked,
            let match=frame.menuItems.first(where:{$0.pid==lease.pid && $0.identity==menuID && $0.path==menuPath && $0.offered}),
            checked != match.checked {
@@ -269,9 +421,10 @@ struct AgentEvidence:Sendable {
     }
     func compare(to frame:AgentFrame)->Finding {
         if let layout {
-            guard expectedDisplay==frame.space.displayID,lease.pid==frame.ax.lease.pid,lease.window==frame.ax.lease.window,
+            guard layout.accepts(frame),lease.pid==frame.ax.lease.pid,lease.window==frame.ax.lease.window,
+                  !requiresPlacementReadback || lease.focus==frame.ax.lease.focus,
                   let current=frame.ax.lease.bounds else {return .differentWindow}
-            return WindowPlacement.matches(current,target:layout) ? .placementVerified : .placementMissed
+            return WindowPlacement.matches(current,target:layout.target) ? .placementVerified : .placementMissed
         }
         if lease != frame.ax.lease {return .changed}
         if menuID != nil,confirmedResult(in:frame) != nil {return .changed}

@@ -5,6 +5,9 @@ import Testing
 @testable import DesktopAssistant
 @testable import AssistantCore
 
+// These jobs share the main run loop and use short real-time deadlines. Keep
+// parallel windows within each scenario, without racing 60 unrelated jobs.
+@Suite(.serialized)
 @MainActor struct BackgroundDriveTests {
     @Test func metalBoardYUsesBoardViewIncludingTheTitleInset() {
         let view=CGRect(x:16,y:759,width:971,height:681)
@@ -16,25 +19,59 @@ import Testing
         let offset=view.offsetBy(dx:-1890,dy:-800)
         #expect(WindowWorkspaceAX.projectedCenter(CGPoint(x:-1356,y:155),in:offset) == CGPoint(x:-1356,y:444))
     }
+    @Test func offCenterTipCandidatesFollowTheProjectedBoardPitch() {
+        let p=CGPoint(x:-1154,y:416),neighbor=CGPoint(x:-1154,y:366)
+        let grid=[p,neighbor,CGPoint(x:-1205,y:416)]
+        let tips=WindowWorkspaceAX.tipCandidates(p,neighbor:neighbor,grid:grid)
+        #expect(tips.first==CGPoint(x:-1154,y:431))
+        #expect(tips.contains(CGPoint(x:-1139,y:401)))
+        #expect(!tips.contains(p))
+        #expect(WindowWorkspaceAX.tipCandidates(p,neighbor:nil,grid:[p]).isEmpty)
+    }
+
     final class Surface:WindowSurface {
         var actions=[String]()
         var watched=0
+        var pictures=0
         var count=0
         var value=""
         var ignore=false
         var nativeFirst=false
+        var firstReadComplete=true
+        var usesCompactPictures=false
         var addOCR=false
+        var prependRows=""
         var appendRows=""
         var closed=false
         var onPress:(()->Void)?
         var onFrame:(()->Void)?
+        var clock:Int?
+        var evidenceRequests=0
+        var evidenceRead:((WindowSample) throws -> WindowSample)?
+        func readPressEvidence() async throws -> WindowSample? {
+            evidenceRequests+=1
+            guard let evidenceRead else {return nil}
+            return try evidenceRead(frame(native:true))
+        }
         func readWindow() async throws -> WindowSample {
+            try frame(native:nativeFirst && watched==0)
+        }
+        private func frame(native:Bool) throws -> WindowSample {
             try Task.checkCancellation()
             watched+=1
+            if !native {pictures+=1}
             onFrame?()
-            return .init(image:nativeFirst && watched==1 ? Data() : Data([0xff,0xd8,UInt8(count%256),0xff,0xd9]),
-                         text:"[#1] AXButton \"Increment\" (press)\n[#2] AXStaticText \"Score \(count)\" (read)\n[#3] AXTextField \"Name\" value=\"\(value)\" (set)"+appendRows+(addOCR && watched>1 ? "\nOCR \"Newly read\" (read)":""),
-                         size:.init(width:400,height:200))
+            var evidence=WindowReadback(controls:[
+                1:.init(id:1,role:"AXButton",label:"Increment",group:1),
+                2:.init(id:2,role:"AXStaticText",label:"Score \(count)",group:1),
+                3:.init(id:3,role:"AXTextField",label:"Name",value:value,group:1)
+            ],complete:firstReadComplete || watched>1)
+            if let clock {
+                evidence.controls[4] = .init(id:4,role:"AXStaticText",label:"Clock second \(clock)",group:1)
+            }
+            return .init(image:native ? Data() : Data([0xff,0xd8,UInt8(count%256),0xff,0xd9]),
+                         text:prependRows+"[#1] AXButton \"Increment\" (press)\n[#2] AXStaticText \"Score \(count)\" (read)\n[#3] AXTextField \"Name\" value=\"\(value)\" (set)"+appendRows+(addOCR && !native && watched>1 ? "\nOCR \"Newly read\" (read)":""),
+                         size:.init(width:400,height:200),readback:evidence)
         }
         func press(_ index:Int) async throws {
             guard index==1 else {throw WindowPlanError.unsupported}
@@ -51,6 +88,348 @@ import Testing
         func close(){closed=true}
     }
     let target=WindowWorkspace.Choice(id:458,pid:451,name:"Scratch")
+
+    private final class Form:WindowSurface {
+        typealias Rows=WindowWorkspaceRows<Int>
+        var rows=Rows()
+        var reads=0
+        var writes=[String]()
+        var includeOCR=false
+        var change:(Int,inout [Rows.Entry])->Void = {_,_ in}
+        func readWindow() async throws -> WindowSample {
+            reads+=1
+            var entries=[Rows.Entry(identity:7,control:.init(role:"AXTextField",title:"City",
+                bounds:CGRect(x:10,y:10,width:90,height:20),writable:true,value:writes.last ?? ""))]
+            change(reads,&entries)
+            let text=try rows.publish(entries)
+            return .init(image:Data([1]),text:text+(includeOCR ? "\nOCR \"Form\" (read)":""),
+                         size:CGSize(width:300,height:200),readback:rows.readback)
+        }
+        func set(_ index:Int,value:String) async throws {
+            guard index==1 else {throw WindowPlanError.expired}
+            writes.append(value)
+        }
+        func press(_ index:Int) async throws {throw WindowPlanError.unsupported}
+        func scroll(_ index:Int,down:Bool) async throws {throw WindowPlanError.unsupported}
+        func close() {}
+    }
+
+    @Test(arguments:[1,2,3],[false,true])
+    func quotedEditChecksEveryFieldBeforeAndAfterDelivery(_ collisionOn:Int,_ smart:Bool) async {
+        let form=Form()
+        form.change={ read,entries in
+            if read>=collisionOn {
+                entries.append(.init(identity:8,control:.init(role:"AXTextArea",title:"CITY",
+                    bounds:CGRect(x:10,y:50,width:90,height:20),writable:true,value:"Existing")))
+            }
+        }
+        let agent=WindowAgent(target:target,surface:form,provider:"Fixture",profileID:smart ? nil:AgentProfile.onDevice.id,
+                              external:false,smartBinding:smart)
+        agent.run(#"Type "Blue River" into City"#) { _,_,_ in
+            Issue.record("A second field must not leave the choice to the planner")
+            throw WindowPlanError.invalid
+        }
+        await agent.waitUntilDone()
+        #expect(!agent.complete && agent.calls==0)
+        #expect(form.writes == (collisionOn==3 ? ["Blue River"]:[]))
+        if collisionOn==1 { #expect(agent.conclusion == .ask) }
+        if collisionOn==2 { #expect(agent.status==WindowPlanError.expired.errorDescription) }
+        if collisionOn==3 { #expect(agent.status==WindowPlanError.noChange.errorDescription) }
+    }
+
+    @Test(arguments:[false,true])
+    func quotedEditCannotFinishOnAReusedEditorOrRepeatTheWrite(_ usePlanner:Bool) async {
+        let form=Form()
+        form.includeOCR=usePlanner
+        form.change={ read,entries in
+            if read>=3 {entries[0].control.title="Country"}
+        }
+        let agent=WindowAgent(target:target,surface:form,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+        agent.run(#"Set City to "Blue River""#) { input,_,_ in
+            try LocalWindowPlanner(input).resolve("A")
+        }
+        await agent.waitUntilDone()
+        #expect(!agent.complete && agent.status==WindowPlanError.noChange.errorDescription)
+        #expect(agent.calls == (usePlanner ? 1:0) && form.writes==["Blue River"])
+    }
+
+    @Test func quotedEditAcceptsLateUniqueProofWithoutReplanning() async {
+        let form=Form()
+        form.change={ read,entries in
+            if read==3 {entries[0].control.value=""}
+        }
+        let agent=WindowAgent(target:target,surface:form,provider:"Fixture",profileID:AgentProfile.community.id,external:false)
+        agent.run(#"Set City to "Blue  River""#) { _,_,_ in throw WindowPlanError.invalid }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==0 && form.reads==4)
+        #expect(form.writes==["Blue  River"])
+    }
+
+    @Test(arguments:[false,true])
+    func compoundQuotedWriteStillUsesTheFullPlan(_ smart:Bool) async {
+        let surface=Surface()
+        let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:smart ? nil:AgentProfile.onDevice.id,
+                              external:false,smartBinding:smart)
+        agent.run(#"Type "Blue" into Name then press Increment"#) { _,_,_ in
+            if agent.calls==1 {
+                return #"{"actions":[{"type":"set","index":3,"value":"Blue"},{"type":"press","index":1}]}"#
+            }
+            return #"{"finish":"done","message":"Both changes verified."}"#
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==2 && surface.watched==2)
+        #expect(surface.actions==["set","press"] && surface.value=="Blue" && surface.count==1)
+    }
+
+    @Test func slowerPacingCannotSplitARepeatedMutationIntoAValidPress() async {
+        let surface=Surface()
+        let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:nil,external:false)
+        agent.setPace(.slower)
+        agent.run("Increase the score") { _,_,_ in
+            #"{"actions":[{"type":"press","index":1},{"type":"press","index":1}]}"#
+        }
+        await agent.waitUntilDone()
+        #expect(!agent.complete && agent.calls==2 && surface.actions.isEmpty && surface.count==0)
+    }
+
+    // First readback, compact recheck, and the last scheduled late read.
+    @Test(arguments:[2,3,5])
+    func directPressUsesOnlyFreshAXUntilConfirmed(_ changedOn:Int) async {
+        let s=Surface()
+        s.nativeFirst=true
+        s.usesCompactPictures=true
+        s.ignore=true
+        s.onFrame={ [weak s] in if s?.watched==changedOn {s?.count=1} }
+        s.evidenceRead={ frame in
+            #expect(frame.image.isEmpty)
+            return frame
+        }
+        let agent=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+        agent.run("Press Increment") { input,_,image in
+            #expect(image.isEmpty)
+            return try #require(try LocalWindowPlanner(input).directButtonPlan())
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==0 && s.actions==["press"])
+        #expect(s.watched==changedOn && s.evidenceRequests==changedOn-1)
+        #expect(s.pictures==0)
+    }
+
+    @Test(arguments:["Press Increment","Please press Increment","Cloudy, please click Increment.","Could you tap Increment please"])
+    func qwenBindsOneNamedButtonAndVerifiesWithoutPictures(_ goal:String) async {
+        for profile in [AgentProfile.onDevice.id,AgentProfile.community.id] {
+            let s=Surface()
+            s.nativeFirst=true
+            s.usesCompactPictures=true
+            s.evidenceRead={ $0 }
+            let job=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:profile,external:false)
+            job.run(goal) { _,_,_ in
+                Issue.record("A bound button should bypass the planner")
+                throw WindowPlanError.invalid
+            }
+            await job.waitUntilDone()
+            #expect(job.complete && job.calls==0 && job.steps==1)
+            #expect(s.actions==["press"] && s.count==1)
+            #expect(s.watched==2 && s.evidenceRequests==1 && s.pictures==0)
+        }
+    }
+
+    @Test(arguments:["Press Increment","Please press Increment"])
+    func qwenAmbiguousButtonRequiresAFreshViewAndRejectsAGuess(_ goal:String) async {
+        let s=Surface()
+        s.nativeFirst=true
+        s.usesCompactPictures=true
+        // Only the refreshed view shows the collision. The first rendered
+        // row alone looks actionable, but its typed AX scan is incomplete.
+        s.firstReadComplete=false
+        s.onFrame={ [weak s] in
+            if s?.watched==2 {s?.appendRows="\n[#4001] Menu \"Edit › Increment\" (press)"}
+        }
+        let job=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+        job.run(goal) { input,_,image in
+            #expect(!image.isEmpty && s.watched==2 && s.actions.isEmpty)
+            let view=try LocalWindowPlanner(input)
+            #expect(try view.directButtonPlan()==nil)
+            return try view.resolve("A")
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.conclusion == .blocked && job.calls==1)
+        #expect(s.pictures==1 && s.actions.isEmpty && s.evidenceRequests==0)
+    }
+
+    @Test func qwenUnconfirmedPolitePressNeverReplansOrRepeats() async {
+        let s=Surface()
+        s.nativeFirst=true
+        s.usesCompactPictures=true
+        s.evidenceRead={ $0 }
+        s.ignore=true
+        let job=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.community.id,external:false)
+        job.run("Please press Increment") { _,_,_ in throw WindowPlanError.invalid }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.status==WindowPlanError.noChange.errorDescription && job.calls==0)
+        #expect(s.actions==["press"] && s.count==0 && s.pictures==0 && s.evidenceRequests>0)
+    }
+
+    @Test(arguments:[false,true])
+    func sparseOrClippedProofCannotConfirmAnIgnoredPress(_ clipped:Bool) async {
+        let s=Surface()
+        s.ignore=true
+        s.addOCR=true
+        s.evidenceRead={ frame in
+            // This would be enough to confirm a press if we used the
+            // partial result instead of the fresh, ordinary observation.
+            var partial=WindowReadback(controls:[
+                4:.init(id:1,role:"AXButton",label:"Increment",enabled:false,group:1)
+            ],complete:!clipped)
+            var text = #"[#4] AXButton "Increment" (disabled)"#
+            if clipped {
+                partial.controls[2]=frame.readback.controls[2]
+                text+="\n[#2] AXStaticText \"Score 0\" (read)"
+            }
+            return .init(image:Data(),text:text,size:frame.size,readback:partial)
+        }
+        let agent=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+        agent.run("Press Increment") { input,_,_ in try #require(try LocalWindowPlanner(input).directButtonPlan()) }
+        await agent.waitUntilDone()
+        #expect(!agent.complete && agent.status==WindowPlanError.noChange.errorDescription)
+        #expect(s.actions==["press"] && s.evidenceRequests==1 && s.watched==5)
+    }
+
+    @Test func modelSelectedButtonStillGetsAFullVisualReadback() async {
+        let s=Surface()
+        s.usesCompactPictures=true
+        let agent=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+        agent.run("Please press Increment") { input,_,image in
+            #expect(!image.isEmpty)
+            if agent.calls==1 {return self.increase}
+            #expect(input.contains("Score 1"))
+            return self.finish
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==2 && s.actions==["press"])
+        #expect(s.evidenceRequests==0 && s.watched==2)
+    }
+
+    @Test func verificationOnlyRowsCannotAuthorizeAnAction() async throws {
+        let s=Surface(),batch=WindowBatch(surface:s)
+        defer {batch.close()}
+        s.evidenceRead={ $0 }
+        let first=try await batch.observe()
+        let verified=try await batch.apply([.press(1)],snapshot:first.id,directPress:true)
+        #expect(!batch.needsEvidence && batch.verifiedPressCount==1 && batch.current==nil)
+        await #expect(throws:WindowPlanError.expired) {
+            try await batch.apply([.press(1)],snapshot:verified.id)
+        }
+        let next=try await batch.observe()
+        #expect(!next.sample.image.isEmpty && s.evidenceRequests==1 && s.actions==["press"])
+    }
+
+    @Test func failureDuringPressVerificationCannotFallBackOrReplay() async {
+        for failure in [WindowWorkspace.Failure.blocked,.foreground,.stale] {
+            let s=Surface()
+            s.evidenceRead={ _ in throw failure }
+            let agent=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+            agent.run("Press Increment") { input,_,_ in try #require(try LocalWindowPlanner(input).directButtonPlan()) }
+            await agent.waitUntilDone()
+            #expect(!agent.complete && agent.status==failure.errorDescription)
+            #expect(s.actions==["press"] && s.evidenceRequests==1 && s.watched==2)
+        }
+    }
+
+    @Test func redirectDuringVerificationNeedsANewVisualObservation() async {
+        let s=Surface()
+        let agent=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false)
+        s.evidenceRead={ [weak agent] frame in
+            #expect(agent?.redirect("Read the score")==true)
+            return frame
+        }
+        agent.run("Press Increment") { input,_,image in
+            if let direct=try LocalWindowPlanner(input).directButtonPlan() {return direct}
+            #expect(input.contains("Read the score") && input.contains("Score 1") && !image.isEmpty)
+            return #"{"finish":"answer","message":"One"}"#
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.status=="One" && agent.calls==1)
+        #expect(s.actions==["press"] && s.evidenceRequests==1 && s.watched==3)
+    }
+
+    @Test(arguments: [false, true])
+    func menuConfirmationOnlyWaitsAfterAnAXTimeout(_ busy: Bool) async throws {
+        var calls = [String]()
+        var reads = 0
+        try await WindowWorkspace.confirmMenuRecipient(7, validate: {
+            calls.append("validate")
+        }, wait: { delay in
+            #expect(delay == .milliseconds(42))
+            calls.append("wait")
+        }, read: {
+            calls.append("read")
+            reads += 1
+            if busy && reads == 1 { throw WindowWorkspaceAX.MenuReadTimeout() }
+            return 7
+        })
+        let expected = busy ? ["validate","read","validate","wait","validate","read","validate"] :
+                              ["validate","read"]
+        #expect(calls == expected)
+    }
+
+    @Test func menuConfirmationCannotRecoverChangedOrMissingEvidence() async {
+        for scenario in ["unsupported", "different", "foreground", "replaced", "timeout"] {
+            var reads = 0, waits = 0
+            do {
+                try await WindowWorkspace.confirmMenuRecipient(7, validate: {
+                    if scenario == "foreground" && waits > 0 { throw WindowWorkspace.Failure.foreground }
+                }, wait: { _ in waits += 1 }, read: {
+                    reads += 1
+                    if scenario == "unsupported" { throw WindowWorkspace.Failure.unsupported }
+                    if scenario == "different" { return 8 }
+                    if reads == 1 || scenario == "timeout" { throw WindowWorkspaceAX.MenuReadTimeout() }
+                    return scenario == "replaced" ? 8 : 7
+                })
+                Issue.record("Accepted unconfirmed menu recipient for \(scenario)")
+            } catch {
+                let initialFailure = scenario == "unsupported" || scenario == "different"
+                #expect(waits == (initialFailure ? 0 : 1))
+                #expect(reads == (initialFailure || scenario == "foreground" ? 1 : 2))
+                if scenario == "timeout" { #expect(error is WindowWorkspaceAX.MenuReadTimeout) }
+                else {
+                    let expected: WindowWorkspace.Failure = scenario == "foreground" ? .foreground :
+                        scenario == "unsupported" ? .unsupported : .uncertain
+                    #expect(error as? WindowWorkspace.Failure == expected)
+                }
+            }
+        }
+    }
+
+    @Test func cancellationDuringMenuConfirmationStopsBeforeAnotherRead() async {
+        let task = Task { @MainActor in
+            var reads = 0
+            do {
+                try await WindowWorkspace.confirmMenuRecipient(7, validate: {}, wait: { _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }, read: {
+                    reads += 1
+                    if reads == 1 { throw WindowWorkspaceAX.MenuReadTimeout() }
+                    return 7
+                })
+                Issue.record("Confirmed a cancelled menu read")
+            } catch is CancellationError { #expect(reads == 1) }
+            catch { Issue.record(error) }
+        }
+        await task.value
+    }
+
+    @Test func onlyAnIndependentlyVerifiedMenuCanSkipTheCheckmark() {
+        let index=WindowMenuSurface.menuStart
+        var rows=WindowReadback(complete:true,menus:[index:"File › New Tab"])
+        #expect(!rows.canVerifyWithoutMenu([.press(index)],verifiedMenu:nil))
+        #expect(!rows.canVerifyWithoutMenu([.press(index)],verifiedMenu:index+1))
+        #expect(rows.canVerifyWithoutMenu([.press(index)],verifiedMenu:index))
+        #expect(!rows.canVerifyWithoutMenu([.press(index),.wait("Loaded")],verifiedMenu:index))
+        rows.complete=false
+        #expect(!rows.canVerifyWithoutMenu([.press(index)],verifiedMenu:index))
+    }
+
     @Test func nativeButtonFinishesOnlyAfterAChangedControlAndNeverRepeats() async throws {
         for ignored in [true,false] {
             let surface=Surface()
@@ -72,6 +451,28 @@ import Testing
             #expect(job.calls==0)
         }
     }
+    @Test(arguments:[false,true])
+    func unrelatedClockCannotConfirmIgnoredButton(_ ticking:Bool) async {
+        let surface=Surface()
+        surface.evidenceRead={ $0 }
+        surface.nativeFirst=true
+        surface.ignore=true
+        surface.onFrame={ [weak surface] in
+            guard let surface else {return}
+            let second=ticking ? surface.watched : 0
+            surface.clock=second
+            surface.appendRows="\n[#4] AXStaticText \"Clock second \(second)\" (read)"
+        }
+        let job=WindowAgent(target:target,surface:surface,provider:"Local",profileID:AgentProfile.onDevice.id,external:false)
+        job.run("Press Increment") { text,_,_ in
+            try #require(try LocalWindowPlanner(text).directButtonPlan())
+        }
+        await job.waitUntilDone()
+        #expect(surface.actions==["press"] && surface.count==0 && job.calls==0)
+        #expect(surface.evidenceRequests==3)
+        #expect(!job.complete)
+    }
+
     @Test func agentDoesNotChooseADuplicatePastThePromptLimit() async {
         let surface=Surface()
         surface.appendRows=(4...34).map{"\n[#\($0)] AXStaticText \""+String(repeating:"x",count:180)+"\" (read)"}.joined()
@@ -84,6 +485,488 @@ import Testing
         }
         await job.waitUntilDone()
         #expect(!job.complete && surface.actions.isEmpty)
+    }
+
+    @Test func shorthandAnswerRequiresAnInitialQuestionAndCannotCarryActions() async throws {
+        let response = #"{"answer":"Blue"}"#
+        #expect(throws:WindowPlanError.invalid) {try WindowPlan.parse(response)}
+        for goal in ["Click Blue","Which is blue and then click it"] {
+            #expect(throws:WindowPlanError.invalid) {try WindowPlan.generated(response,rows:"",question:goal)}
+        }
+        for raw in [#"{"answer":""}"#,#"{"answer":"Blue","actions":[]}"#,#"{"answer":1}"#] {
+            #expect(throws:WindowPlanError.invalid) {try WindowPlan.generated(raw,rows:"",question:"Which one?")}
+        }
+        let s=Surface()
+        let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,external:false,smartBinding:true)
+        job.run("Which color is shown?") { _,_,_ in response }
+        await job.waitUntilDone()
+        #expect(job.conclusion == .answer && job.status=="Blue" && job.calls==1 && s.actions.isEmpty)
+    }
+
+    @Test func smartHostedBindingVerifiesOneButtonWithoutPicturesOrPlanning() async {
+        for profile:UUID? in [nil,UUID(),AgentProfile.codex.id] {
+            let s=Surface()
+            s.nativeFirst=true
+            s.evidenceRead={ $0 }
+            let job=WindowAgent(target:target,surface:s,provider:"Hosted",profileID:profile,
+                                external:false,smartBinding:true)
+            job.run("Please click Increment") { _,_,_ in
+                Issue.record("An exact AX press must bypass hosted planning")
+                throw WindowPlanError.invalid
+            }
+            await job.waitUntilDone()
+            #expect(job.complete && job.calls==0 && job.steps==1 && job.profileID==profile)
+            #expect(s.actions==["press"] && s.count==1 && s.pictures==0 && s.evidenceRequests==1)
+        }
+    }
+
+    @Test func smartHostedBindingUsesTheQuotedValueAndVerifiesOnce() async {
+        for profile:UUID? in [nil,UUID(),AgentProfile.codex.id] {
+            let form=Form()
+            let job=WindowAgent(target:target,surface:form,provider:"Hosted",profileID:profile,
+                                external:false,automatic:profile==nil,smartBinding:true)
+            let goal=profile==nil ? #"In Scratch, Type "Rock  and Roll" into City"# : #"Set City to "Rock  and Roll""#
+            job.run(goal) { _,_,_ in
+                Issue.record("An exact field needs no hosted request")
+                throw WindowPlanError.invalid
+            }
+            await job.waitUntilDone()
+            #expect(job.complete && job.calls==0 && job.steps==1)
+            // Original observation, preflight, then proof on the renumbered row.
+            #expect(form.writes==["Rock  and Roll"] && form.reads==3)
+        }
+    }
+
+    @Test(arguments:["Press Increment",#"Set Name to "River""#])
+    func hostedBindingIsOptIn(_ goal:String) async {
+        let s=Surface()
+        let job=WindowAgent(target:target,surface:s,provider:"Hosted",profileID:nil,external:false)
+        job.run(goal) { _,_,_ in
+            #"{"finish":"ask","message":"Confirm the field or button."}"#
+        }
+        await job.waitUntilDone()
+        #expect(!job.smartBinding && job.calls==1 && job.conclusion == .ask)
+        #expect(s.watched==1 && s.actions.isEmpty)
+    }
+
+    @Test(arguments:["Press Increment then press Increment","Press Increment if the graph is blue",
+                     "Which label is highlighted?",#"Set Name to "River""#,"Press Increment"])
+    func smartHostedMissKeepsTheSelectedPlannerAndOriginalPicture(_ goal:String) async {
+        let s=Surface()
+        if goal=="Press Increment" {s.appendRows="\n[#4001] Menu \"Edit › Increment\" (press)"}
+        if goal.hasPrefix("Set") {s.appendRows="\nOCR \"Heading\" (read)"}
+        let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,
+                            external:false,smartBinding:true)
+        job.run(goal) { input,_,image in
+            #expect(input.hasPrefix("Goal "+WindowWorkspacePolicy.quoted(goal)+"\n"))
+            #expect(!input.contains("Verified presses") && image==Data([0xff,0xd8,0,0xff,0xd9]))
+            return #"{"finish":"ask","message":"Which control?"}"#
+        }
+        await job.waitUntilDone()
+        #expect(job.calls==1 && job.conclusion == .ask && job.profileID==AgentProfile.codex.id)
+        #expect(s.actions.isEmpty && s.pictures==1 && s.watched==1)
+    }
+
+    @Test func smartBindingCannotExposeOrAcceptAControlBeyondTheHostedLimit() async {
+        let s=Surface()
+        s.prependRows=(4...34).map { "[#\($0)] AXStaticText \""+String(repeating:"x",count:170)+"\" (read)\n" }.joined()
+        let job=WindowAgent(target:target,surface:s,provider:"Hosted",profileID:nil,
+                            external:false,vision:false,smartBinding:true)
+        job.run("Press Increment") { input,_,image in
+            #expect(image.isEmpty && input.contains("[#4]") && !input.contains("[#1]"))
+            return self.increase
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.calls==1 && job.status==WindowPlanError.expired.errorDescription)
+        #expect(s.watched==1 && s.actions.isEmpty)
+    }
+
+    @Test func smartBindingNeverHandsAnUnverifiedPressToTheHost() async {
+        let s=Surface()
+        s.ignore=true
+        s.nativeFirst=true
+        s.evidenceRead={ $0 }
+        let job=WindowAgent(target:target,surface:s,provider:"Hosted",profileID:nil,external:false,smartBinding:true)
+        job.run("Press Increment") { _,_,_ in
+            Issue.record("An unverified press cannot authorize a second attempt")
+            throw WindowPlanError.invalid
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.calls==0 && job.status==WindowPlanError.noChange.errorDescription)
+        #expect(s.actions==["press"] && s.count==0 && s.pictures==0)
+    }
+
+    @Test func codexBindsLiveControlsWithoutInferringARequestTwice() async {
+        let s=Surface()
+        let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,external:false)
+        job.run("Cloudy, please click Increment.") { _,_,_ in
+            Issue.record("The matched press and readback should not need a model call")
+            throw WindowPlanError.invalid
+        }
+        await job.waitUntilDone()
+        #expect(s.actions==["press"] && s.count==1 && s.watched>=2)
+        #expect(job.complete && job.calls==0 && job.steps==1)
+    }
+
+    @Test func codexDoesNotRepeatAnUnconfirmedFirstPress() async {
+        let s=Surface()
+        s.ignore=true
+        let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,external:false)
+        job.run("Press Increment then press Increment") { _,_,_ in
+            Issue.record("Do not replan an uncertain delivery")
+            throw WindowPlanError.invalid
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.calls==0 && s.actions==["press"] && s.count==0)
+        #expect(job.status==WindowPlanError.noChange.errorDescription)
+    }
+
+    @Test func latePaintAdvancesOnlyOnTheConfirmedPage() async {
+        for profile in [AgentProfile.codex.id,AgentProfile.onDevice.id] {
+            let s=Surface()
+            s.ignore=true
+            s.onFrame={ [weak s] in
+                guard let s else {return}
+                if s.watched==4 {s.count=1;s.ignore=false}
+            }
+            let job=WindowAgent(target:target,surface:s,provider:"Test",profileID:profile,external:false,
+                                automatic:true,vision:false)
+            job.run("In Scratch, press Increment and then tap Increment") { _,_,_ in
+                Issue.record("Both actions were explicit and acquired from separate fresh reads")
+                throw WindowPlanError.invalid
+            }
+            await job.waitUntilDone()
+            #expect(job.complete && job.calls==0 && s.actions==["press","press"] && s.count==2)
+            #expect(s.watched==5)
+        }
+    }
+
+    @Test func missingNextButtonHandsConfirmedProgressToTheModel() async {
+        let s=Surface()
+        let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,external:false)
+        job.run("Click Increment then click Details") { text,_,image in
+            #expect(text.contains("Confirmed the first 1 requested") && text.contains("Do not repeat"))
+            #expect(text.contains("Score 1") && !image.isEmpty)
+            #expect(!text.contains("Score 0"))
+            return #"{"finish":"ask","message":"I pressed Increment. Where is Details?"}"#
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.calls==1 && job.conclusion == .ask)
+        #expect(s.actions==["press"] && s.count==1)
+    }
+
+    @Test(arguments:[false,true])
+    func secondStepCannotBeSkippedOrReplacedWithTheFirst(_ pauseDuringReadback:Bool) async {
+        for reply in [finish,increase,#"{"finish":"answer","message":"All set."}"#] {
+            let s=Surface()
+            let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,external:false,limit:3)
+            s.onFrame={ [weak s,weak job] in
+                guard pauseDuringReadback,s?.watched==2,let job else {return}
+                job.setPaused(true)
+                Task { @MainActor in job.setPaused(false) }
+            }
+            job.run("Press Increment then press Details") {_,_,_ in reply}
+            await job.waitUntilDone()
+            #expect(job.conclusion == .ask && !job.complete && job.calls==1)
+            #expect(s.actions==["press"] && s.count==1)
+        }
+    }
+
+    @Test(arguments:[true,false])
+    func resumeKeepsBothRequestedPresses(_ beforeFirst:Bool) async {
+        for profile in [AgentProfile.codex.id,AgentProfile.onDevice.id] {
+            let s=Surface()
+            let job=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:profile,external:false,limit:3)
+            var interrupted=false
+            let pauseOnce:()->Void={ [weak job] in
+                guard !interrupted,let job else {return}
+                interrupted=true
+                job.setPaused(true)
+                Task { @MainActor in job.setPaused(false) }
+            }
+            if beforeFirst {s.onFrame=pauseOnce} else {s.onPress=pauseOnce}
+            job.run("Press Increment then press Increment") {_,_,_ in finish}
+            await job.waitUntilDone()
+            #expect(interrupted && job.complete && job.steps==2 && job.calls==0)
+            #expect(s.actions==["press","press"] && s.count==2)
+        }
+    }
+
+    @Test func redirectWhilePausedDiscardsTheRemainingPress() async {
+        for profile in [AgentProfile.codex.id,AgentProfile.onDevice.id] {
+            let s=Surface()
+            let job=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:profile,external:false,limit:3)
+            s.onPress={ [weak job] in
+                job?.setPaused(true)
+                #expect(job?.redirect("Read the score")==true)
+            }
+            job.run("Press Increment then press Increment") {input,_,_ in
+                #expect(input.contains("Read the score") && input.contains("Score 1"))
+                return #"{"finish":"answer","message":"One"}"#
+            }
+            await job.waitUntilDone()
+            #expect(job.complete && job.conclusion == .answer && job.calls==1)
+            #expect(s.actions==["press"] && s.count==1)
+        }
+    }
+
+    private final class PendingPage:WindowSurface {
+        var actions=[Int]()
+        var secondReads=0
+        let rename:Bool
+        var loadOn=2
+        var onRecheck:(()->Void)?
+        init(rename:Bool) {self.rename=rename}
+        func readWindow() async throws -> WindowSample {
+            if actions.count==1 {secondReads+=1}
+            let loaded=secondReads>=loadOn
+            let repaint=secondReads>0 && !loaded
+            let first=loaded ? "Back" : repaint && rename ? "Loading" : "Next"
+            let details=loaded ? 45:4
+            let label=actions.count>1 ? "Hide details":"Details"
+            var controls:[Int:WindowReadback.Control]=[
+                1:.init(id:1,role:"AXButton",label:first,enabled:!repaint || rename)]
+            if secondReads==2,let onRecheck {
+                // Details disappears for this observation, then the old ID returns on resume.
+                onRecheck()
+            } else {
+                controls[details] = .init(id:details,role:"AXButton",label:label)
+            }
+            let rows=controls.sorted{$0.key<$1.key}.map { i,c in
+                "[#\(i)] AXButton \"\(c.label)\" ("+(c.enabled ? "press":"disabled")+")"
+            }
+            return WindowSample(image:Data(),text:rows.joined(separator:"\n"),
+                                size:.init(width:480,height:320),readback:.init(controls:controls,complete:true))
+        }
+        func press(_ index:Int) async throws {actions.append(index)}
+        func set(_ index:Int,value:String) async throws {throw WindowPlanError.invalid}
+        func scroll(_ index:Int,down:Bool) async throws {throw WindowPlanError.invalid}
+        func close() {}
+    }
+
+    @Test func transientNavigationDoesNotActivateDetailsOnThePreviousPage() async {
+        for rename in [false,true] {
+            let s=PendingPage(rename:rename)
+            let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,external:false)
+            job.run("Press Next then press Details") {_,_,_ in throw WindowPlanError.invalid}
+            await job.waitUntilDone()
+            #expect(job.complete && s.actions==[1,45] && s.secondReads==2 && job.calls==0)
+        }
+    }
+
+    @Test(arguments:[true,false])
+    func resumeRechecksThePreviousPageBeforePressingDetails(_ loads:Bool) async {
+        for profile in [AgentProfile.codex.id,AgentProfile.onDevice.id] {
+            let s=PendingPage(rename:loads)
+            s.loadOn=loads ? 4 : .max
+            let job=WindowAgent(target:target,surface:s,provider:"Fixture",profileID:profile,external:false,limit:3)
+            s.onRecheck={ [weak job] in
+                guard let job else {return}
+                job.setPaused(true)
+                Task { @MainActor in job.setPaused(false) }
+            }
+            job.run("Press Next then press Details") {_,_,_ in throw WindowPlanError.invalid}
+            await job.waitUntilDone()
+            #expect(job.calls==0 && s.secondReads>=3)
+            if loads {
+                #expect(job.complete && s.actions==[1,45])
+            } else {
+                #expect(!job.complete && job.conclusion == .ask && s.actions==[1])
+            }
+        }
+    }
+
+    enum Repaint:CaseIterable,Sendable {
+        case hiddenOnce,replaced,rollback,counterAdvanced,hiddenUntilFallback
+    }
+
+    @Test(arguments:Repaint.allCases)
+    func returningControlWithoutItsOldRowIsNotANewDestination(_ scenario:Repaint) async {
+        // Real row publication retires the old row when Details disappears.
+        // Its return in the same panel must not make that control look new.
+        final class Surface:WindowSurface {
+            typealias Rows=WindowWorkspaceRows<Int>
+            var rows=Rows()
+            var events=[Int]()
+            var frames=0
+            var latest=[Rows.Entry]()
+            var pause:(()->Void)?
+            let scenario:Repaint
+            init(_ scenario:Repaint) {self.scenario=scenario}
+            func readWindow() async throws -> WindowSample {
+                frames+=1
+                let fresh=scenario == .replaced && frames>=6
+                let restored=(scenario == .rollback || scenario == .counterAdvanced) && frames>=4
+                let second=fresh || (restored && scenario == .counterAdvanced)
+                func button(_ id:Int,_ title:String)->Rows.Entry {
+                    .init(identity:id,control:.init(role:"AXButton",title:title,
+                           bounds:.init(x:id*85,y:10,width:75,height:32),actions:["AXPress"]),parent:100)
+                }
+                let source=button(fresh ? 3:1,fresh ? "Back":events.isEmpty || restored ? "Next":"Loading")
+                let details=button(fresh ? 4:2,events.count>=2 ? "Hide details":"Details")
+                let hidden=scenario == .hiddenUntilFallback ? (3...5).contains(frames):frames==3
+                latest=hidden ? [source]:[source,details]
+                latest.append(.init(identity:5,control:.init(role:"AXStaticText",
+                    title:second ? "Page 2 of 2":"Page 1 of 2",
+                    bounds:.init(x:5,y:64,width:140,height:20),actions:[]),parent:100))
+                let text=try rows.publish(latest)
+                if frames==3 && scenario != .hiddenUntilFallback {pause?()}
+                return .init(image:Data(),text:text,size:.init(width:480,height:320),readback:rows.readback)
+            }
+            func press(_ index:Int) async throws {
+                let current=try rows.verify(index,.press,fresh:latest)
+                events.append(current.identity)
+                rows.completed(index,.press)
+            }
+            func set(_ index:Int,value:String) async throws {throw WindowPlanError.invalid}
+            func scroll(_ index:Int,down:Bool) async throws {throw WindowPlanError.invalid}
+            func close() {}
+        }
+        for profile in [AgentProfile.codex.id,AgentProfile.onDevice.id] {
+            let surface=Surface(scenario)
+            let job=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:profile,
+                                external:false,vision:false,limit:3)
+            surface.pause={ [weak job] in
+                job?.setPaused(true)
+                Task { @MainActor in job?.setPaused(false) }
+            }
+            job.run("Press Next then press Details") {_,_,_ in
+                if scenario == .hiddenUntilFallback && job.calls==1 {surface.pause?()}
+                return #"{"finish":"ask","message":"Wait for page?"}"#
+            }
+            await job.waitUntilDone()
+            #expect(job.calls==(scenario == .hiddenUntilFallback ? 1:0) && surface.frames>=4)
+            switch scenario {
+            case .replaced: #expect(job.complete && surface.events==[1,4])
+            case .counterAdvanced: #expect(job.complete && surface.events==[1,2])
+            default: #expect(!job.complete && job.conclusion == .ask && surface.events==[1])
+            }
+        }
+    }
+
+    @Test func codexNavigationBindsEachFreshPageAndRequiresEvidence() async {
+        final class Pages:WindowSurface {
+            var indices=[Int]()
+            var reads=0
+            func readWindow() async throws -> WindowSample {
+                reads+=1
+                let p=indices.count
+                let entries:[Int:WindowReadback.Control]=switch p {
+                case 0:[4:.init(id:20,role:"AXButton",label:"Browse"),5:.init(id:21,role:"AXButton",label:"Preview")]
+                case 1:[4:.init(id:22,role:"AXButton",label:"Back"),89:.init(id:23,role:"AXButton",label:"Details")]
+                default:[9:.init(id:91,role:"AXStaticText",label:"Detail page")]
+                }
+                let rows=entries.sorted{$0.key<$1.key}.map { i,c in
+                    "[#\(i)] \(c.role) \"\(c.label)\" ("+(c.role=="AXButton" ? "press":"read")+")"
+                }
+                return WindowSample(image:Data(),text:rows.joined(separator:"\n"),size:.init(width:480,height:320),
+                                    readback:.init(controls:entries,complete:true))
+            }
+            func press(_ index:Int) async throws {indices.append(index)}
+            func set(_ index:Int,value:String) async throws {throw WindowPlanError.invalid}
+            func scroll(_ index:Int,down:Bool) async throws {throw WindowPlanError.invalid}
+            func close(){}
+        }
+        let s=Pages()
+        let job=WindowAgent(target:target,surface:s,provider:"Codex",profileID:AgentProfile.codex.id,
+                            external:false,vision:false)
+        job.run("Please press Browse then click Details") {_,_,_ in
+            Issue.record("Both titles are fully specified and verified")
+            throw WindowPlanError.invalid
+        }
+        await job.waitUntilDone()
+        #expect(job.complete && job.steps==2 && job.calls==0)
+        #expect(s.indices==[4,89] && s.reads==3)
+    }
+
+    @Test func codexDirectResolutionNeedsMatchingTypedAndExposedEvidence() {
+        let row=#"[#4] AXButton "Browse" (press)"#
+        var s=WindowSample(image:Data(),text:row,size:.init(width:480,height:320),
+                           readback:.init(controls:[4:.init(id:1,role:"AXButton",label:"Browse")],complete:true))
+        func match(_ goal:String="Click Browse",_ rows:String?=nil,verified:Int=0)->Bool {
+            LocalWindowPlanner.bindPress(goal,to:s,exposed:rows ?? row,verified:verified) != nil
+        }
+        #expect(match())
+        #expect(!match("Press .Browse"))
+        #expect(LocalWindowPlanner.pressTitles("Please press .NET")==[".net"])
+        #expect(!match("Press Browse..."))
+        #expect(!match("Press Browse…"))
+        #expect(!match("Click Browse?"))
+        s.readback.controls[4]?.bounds=CGRect(x:479,y:15,width:70,height:24)
+        #expect(!match())
+        s.readback.windowBounds=CGRect(x:400,y:0,width:480,height:320)
+        #expect(match())
+        s.readback.controls[9] = .init(id:91,role:"AXButton",label:"Browse...")
+        #expect(!match())
+        s.readback.controls.removeValue(forKey:9)
+        #expect(!match("Click Browse",String(row.dropLast())))
+        #expect(!match("Click Browse",verified:1))
+        for goal in ["Don't press Browse","What if I click Browse?","Click Browse then buy a book",
+                     "Click Browse and wait","Please click Browse if it’s on the right",
+                     "Press Browse then press Delete","Click Browse then","Click Browse twice"] {
+            #expect(!match(goal))
+        }
+        s.readback.complete=false
+        #expect(!match())
+        s.readback.complete=true
+        s.readback.controls[4]?.enabled=false
+        #expect(!match())
+        s.readback.controls[4]?.enabled=true
+        s.readback.controls[9] = .init(id:91,role:"AXButton",label:"BROWSE")
+        #expect(!match())
+        s.readback.controls.removeValue(forKey:9)
+        s.readback.controls[4] = .init(id:1,role:"AXButton",label:"Back")
+        #expect(!match())
+    }
+
+    @Test func plannerRowsRejectHiddenAndClippedControlsBeforeSplitting() async {
+        for (offset,slow) in [(6081,false),(4990,false),(4990,true)] {
+            let surface=Surface()
+            let start="[#4] AXScrollBar (scrollUp,scrollDown)\n"
+            let padding=(5...30).map{"[#\($0)] AXStaticText \""+String(repeating:"x",count:145)+"\" (read)\n"}.joined()
+            surface.prependRows=start+padding+String(repeating:"y",count:offset-start.count-padding.count-1)+"\n"
+            let agent=job(surface,vision:false)
+            if slow {agent.setPace(.slower)}
+            agent.run("Work in this window") { input,_,image in
+                guard agent.calls==1 else {return self.finish}
+                #expect(image.isEmpty && input.contains(start) && !input.contains("[#1]"))
+                if offset>5000 {return self.increase}
+                return #"{"actions":[{"type":"scroll","index":4,"down":true},{"type":"press","index":1}]}"#
+            }
+            await agent.waitUntilDone()
+            #expect(!agent.complete && agent.calls==1 && surface.actions.isEmpty)
+            #expect(surface.watched==1 && surface.closed)
+        }
+    }
+
+    @Test func plannerRowsIncludeAnExactBoundaryAndExpireOnRecapture() async {
+        let surface=Surface()
+        let row="[#1] AXButton \"Increment\" (press)"
+        surface.prependRows=String(repeating:"é",count:5000-row.count-1)+"\n"
+        surface.onPress={ [weak surface] in surface?.prependRows+="x\n" }
+        let agent=job(surface,vision:false)
+        agent.run("Check the counter") { input,_,_ in
+            if agent.calls==1 {#expect(input.hasSuffix(row))}
+            else {#expect(!input.contains("[#1]"))}
+            return agent.calls<=2 ? self.increase:self.finish
+        }
+        await agent.waitUntilDone()
+        #expect(agent.calls==2 && surface.actions==["press"] && !agent.complete)
+    }
+
+    @Test func plannerRowsCannotExpandAfterRedactionOrAuthorizeAnIncompleteRow() async {
+        let redacted="[#4] AXStaticText \"Authorization: "+String(repeating:"x",count:140)+"\" (read)\n"
+        let surface=Surface()
+        surface.prependRows=String(repeating:"p",count:5000-redacted.count-1)+"\n"+redacted
+        let agent=job(surface,vision:false)
+        agent.run("Read the visible controls") {input,_,_ in
+            #expect(!input.contains("[#1]") && !input.contains("Authorization:"))
+            return agent.calls==1 ? self.increase:self.finish
+        }
+        await agent.waitUntilDone()
+        #expect(!agent.complete && agent.calls==1 && surface.actions.isEmpty)
+        let rows=WindowAgent.exposed("[#1] AXButton \"Authorization: example\" (press)\nOCR \"[#2]\" (read)")
+        #expect(rows.ids.isEmpty)
     }
 
     @Test func mcpNeverDeliversAnIndexBeyondTheLastCompleteRow() async throws {
@@ -108,6 +991,7 @@ import Testing
     private let finish=#"{"finish":"done","message":"Score advanced."}"#
 
     final class Board:WindowSurface {
+        var terminalAt:Int?
         var events=[String]()
         var reads=0
         var moved=true
@@ -131,7 +1015,8 @@ import Testing
             let color=pawn==36 && opponent==39 && !lateTitle ? "Black" : "White"
             return .init(image:Data([UInt8(truncatingIfNeeded:reads)]),text:rows.joined(separator:"\n"),
                          size:.init(width:400,height:400),squares:squares,
-                         chessTurn:computerGame ? ChessTurn("Game 1 | Player - Computer   (\(color) to Move)") : nil)
+                         chessTurn:terminalAt==reads ? ChessTurn("Game 1 | Player - Computer (White wins!)") :
+                            (computerGame ? ChessTurn("Game 1 | Player - Computer   (\(color) to Move)") : nil))
         }
         func press(_ index:Int) async throws {
             if staleAtPress==index {
@@ -507,22 +1392,25 @@ import Testing
         #expect(surface.actions==["press"] && surface.value.isEmpty)
     }
 
-    @Test func pauseInvalidatesOldRowsAndResumeObservesBeforePlanning() async {
+    @Test(arguments:[1,9])
+    func pauseInvalidatesOldRowsAndResumeObservesBeforePlanning(_ score:Int) async {
         let surface=Surface(),agent=job(surface)
         surface.onPress={agent.setPaused(true)}
         agent.run("Increment the score and update a name") { text,_,_ in
             if agent.calls==1 {
                 return #"{"actions":[{"type":"press","index":1},{"type":"set","index":3,"value":"old"}]}"#
             }
-            #expect(text.contains("Score 9"))
+            #expect(text.contains("Score \(score)") && text.contains("Fresh observation"))
             return finish
         }
         for _ in 0..<50 where !agent.paused {try? await Task.sleep(for:.milliseconds(5))}
         #expect(agent.paused && surface.actions==["press"])
-        surface.count=9
+        surface.count=score
+        surface.appendRows="\n[#5] AXStaticText \"Fresh observation\" (read)"
         agent.setPaused(false)
         await agent.waitUntilDone()
-        #expect(agent.complete && agent.calls==2 && surface.value.isEmpty)
+        #expect(agent.complete == (score==1))
+        #expect(agent.calls==2 && surface.value.isEmpty && surface.actions==["press"])
     }
 
     @Test func partialGuidanceHoldsTheNextOperationWithoutDiscardingThePlan() async {
@@ -620,6 +1508,46 @@ import Testing
         #expect(agent.request.isEmpty && agent.status=="Zero.")
     }
 
+    @Test(arguments:[false,true])
+    func redirectOrResumeReplansWhileCancelledPlannerIsStillSuspended(_ redirect:Bool) async throws {
+        let surface=Surface(),agent=job(surface,deadline:.seconds(2))
+        var late:CheckedContinuation<String,Never>?
+        var returned=false
+        defer {
+            agent.stop()
+            late?.resume(returning:increase)
+        }
+        agent.run("Increment") { text,_,_ in
+            if agent.calls==1 {
+                let stale=await withCheckedContinuation {late=$0}
+                #expect(Task.isCancelled)
+                returned=true
+                return stale
+            }
+            #expect(text.contains("Score 7"))
+            let goal=redirect ? "Read the current score":"Increment"
+            #expect(text.hasPrefix("Goal "+WindowWorkspacePolicy.quoted(goal)+"\n"))
+            // Let the cancelled proposal arrive while the replacement is pending.
+            let reply=try #require(late)
+            late=nil
+            reply.resume(returning:increase)
+            while !returned {try await Task.sleep(for:.milliseconds(5))}
+            return #"{"finish":"answer","message":"Seven."}"#
+        }
+        for _ in 0..<100 where late==nil {try await Task.sleep(for:.milliseconds(5))}
+        try #require(late != nil)
+        surface.count=7
+        if redirect {
+            #expect(agent.redirect("Read the current score"))
+        } else {
+            agent.setPaused(true)
+            agent.setPaused(false)
+        }
+        await agent.waitUntilDone()
+        #expect(returned && agent.complete && agent.status=="Seven.")
+        #expect(agent.calls==2 && agent.steps==1 && surface.actions.isEmpty && surface.closed)
+    }
+
     @Test func localWaitDoesNotCostAnotherPlanningCall() async {
         let surface=Surface(),agent=job(surface)
         var calls=0
@@ -633,6 +1561,7 @@ import Testing
         }
         await agent.waitUntilDone()
         #expect(agent.complete && agent.calls==2 && agent.steps==2 && surface.count==1)
+        #expect(surface.evidenceRequests==0)
     }
 
     @Test func textOnlyWindowNeverReceivesAPicture() async {
@@ -656,6 +1585,143 @@ import Testing
         await slow.waitUntilDone()
         #expect(!slow.active && one.closed && one.actions.isEmpty)
         #expect(slow.status.contains("time limit"))
+    }
+
+    @Test func terminalBoardDoesNotWaitForAnImpossibleReply() async {
+        let board=Board()
+        board.computerGame=true
+        board.terminalAt=2
+        board.replyAt=Int.max
+        let agent=WindowAgent(target:target,surface:board,provider:"Fixture",profileID:nil,external:false,
+                              deadline:.seconds(1))
+        agent.run("Play a move") { _,_,_ in
+            if agent.calls==1 {return #"{"actions":[{"type":"press","index":34},{"type":"press","index":36}]}"#}
+            Issue.record("The final board must not go back to the planner")
+            return self.finish
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.status=="White won." && agent.verifiedMoves==1)
+        #expect(board.reads==2 && agent.calls==1)
+    }
+
+    @Test func slowPaceRetainsTheVerificationWaitForOneMutation() async {
+        let surface=Surface(),agent=job(surface)
+        agent.setPace(.slower)
+        agent.run("Increment and check the result") { text,_,_ in
+            if agent.calls==1 {return #"{"actions":[{"type":"press","index":1},{"type":"wait","text":"Score 1"}]}"#}
+            #expect(text.contains("AX text found"))
+            return self.finish
+        }
+        await agent.waitUntilDone()
+        #expect(agent.complete && surface.actions==["press"])
+    }
+
+    @Test func terminalStateReleasesQueueWhileCancelledPlannerIsStillUnwinding() async throws {
+        let surface=Surface(),agent=job(surface)
+        var reply:CheckedContinuation<String,Never>?
+        var returned=false
+        agent.run("Increment") { _,_,_ in
+            let late=await withCheckedContinuation {reply=$0}
+            returned=true
+            return late
+        }
+        var released=0
+        let first=Task {await agent.waitUntilDone();released+=1}
+        let second=Task {await agent.waitUntilDone();released+=1}
+        for _ in 0..<100 where reply==nil {try await Task.sleep(for:.milliseconds(5))}
+        let late=try #require(reply)
+        agent.stop()
+        for _ in 0..<30 where released<2 {try? await Task.sleep(for:.milliseconds(5))}
+        #expect(released==2 && surface.closed && !agent.active && !returned)
+        late.resume(returning:increase)
+        await first.value
+        await second.value
+        for _ in 0..<50 where !returned {try? await Task.sleep(for:.milliseconds(5))}
+        #expect(returned && agent.status=="Stopped" && surface.actions.isEmpty)
+    }
+
+    @Test func exactPressRechecksALatePaintWithoutReissuingInput() async {
+        let surface=Surface()
+        surface.ignore=true
+        surface.onFrame={ [weak surface] in if surface?.watched==3 {surface?.count=1} }
+        let agent=WindowAgent(target:target,surface:surface,provider:"Local",profileID:AgentProfile.onDevice.id,external:false)
+        agent.run("Press Increment") { text,_,_ in try #require(try LocalWindowPlanner(text).directButtonPlan()) }
+        await agent.waitUntilDone()
+        #expect(agent.complete && agent.calls==0 && surface.actions==["press"] && surface.watched==3)
+    }
+
+    @Test func resumingDuringAnAcknowledgedPressNeverDeliversItAgain() async {
+        let surface=Surface()
+        let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:AgentProfile.onDevice.id,
+                              external:false,limit:3,deadline:.seconds(2))
+        surface.onPress={ [weak agent] in agent?.setPaused(true) }
+        agent.run("Press Increment") { text,_,_ in
+            try LocalWindowPlanner(text).resolve("A")
+        }
+        for _ in 0..<100 where !agent.paused {try? await Task.sleep(for:.milliseconds(5))}
+        #expect(agent.paused && surface.count==1)
+        surface.onPress=nil
+        agent.setPaused(false)
+        await agent.waitUntilDone()
+        #expect(surface.actions==["press"] && agent.calls==0)
+        #expect(!agent.complete && agent.status==WindowWorkspace.Failure.uncertain.errorDescription)
+    }
+
+    @Test func verifiedSequenceStopsAtTheLastRequestedPress() async {
+        for ignored in [false,true] {
+            let surface=Surface()
+            surface.onPress={if ignored {surface.ignore=true}}
+            let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:AgentProfile.onDevice.id,
+                                  external:false,limit:4)
+            agent.run("Press Increment then Increment") { text,_,_ in
+                try LocalWindowPlanner(text).resolve("A")
+            }
+            await agent.waitUntilDone()
+            #expect(agent.complete == !ignored)
+            #expect(surface.actions==["press","press"])
+            #expect(surface.count==(ignored ? 1:2))
+            #expect(agent.calls==2)
+            #expect(surface.evidenceRequests==0)
+            surface.onPress=nil
+        }
+    }
+
+    @Test func automaticAddressIsNotAControlLabelOrTypedContent() async throws {
+        for (goal,expected) in [("Press Increment in Scratch","Press Increment"),
+                                ("Inside Scratch, Press Increment","Press Increment"),
+                                ("Set Name to Blue  Sky in Scratch in the background","Set Name to Blue  Sky"),
+                                ("In Scratch, what is the score?","what is the score?")] {
+            let surface=Surface()
+            let agent=WindowAgent(target:target,surface:surface,provider:"Fixture",profileID:AgentProfile.onDevice.id,
+                                  external:false,automatic:true,limit:3)
+            agent.run(goal) { text,_,_ in
+                #expect(agent.request==goal)
+                #expect(text.hasPrefix("Goal "+WindowWorkspacePolicy.quoted(expected)+"\n"))
+                let view=try LocalWindowPlanner(text)
+                if expected.hasPrefix("what") {
+                    #expect(!view.input.contains("Actions:"))
+                    return try view.resolve("Zero")
+                }
+                if expected.hasPrefix("Set") {return try view.resolve(surface.value.isEmpty ? "B":"DONE")}
+                return try #require(try view.directButtonPlan())
+            }
+            await agent.waitUntilDone()
+            #expect(agent.complete)
+            if expected.hasPrefix("Press") {#expect(agent.calls==0 && surface.actions==["press"])}
+            if expected.hasPrefix("Set") {#expect(surface.value=="Blue  Sky" && surface.actions==["set"])}
+            if expected.hasPrefix("what") {#expect(surface.actions.isEmpty && agent.conclusion == .answer)}
+        }
+    }
+
+    @Test func scopedGoalPreservesLiteralTextAndIgnoresDocumentTitles() {
+        let folder=WindowWorkspace.Choice(id:61,pid:55,name:"Scratch · Inbox")
+        for goal in ["Press Increment in Inbox","Press Increment in Scratchpad",
+                     "Set Name to \"Made in Scratch\"","Set Name to “In the background”",
+                     "Set Name to Black in Scratch and wait","Press the button in Scratch if visible"] {
+            #expect(WindowDispatch.scopedGoal(goal,for:folder)==goal)
+        }
+        #expect(WindowDispatch.scopedGoal("In Scratch, Set Name to \"Made in Scratch\"",for:folder)
+                == "Set Name to \"Made in Scratch\"")
     }
 
     @Test func malformedReplyRetriedOnceBeforeDispatch() async {

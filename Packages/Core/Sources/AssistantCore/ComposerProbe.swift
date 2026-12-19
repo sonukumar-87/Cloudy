@@ -286,7 +286,7 @@ extension CredentialVault {
         default: throw ComposerFailure.invalid
         }
     }
-    public func trial(_ input:TextTrial,delta:@escaping @MainActor @Sendable (String,Int) -> Void) async throws -> String? {
+    public func trial(_ input:TextTrial,allowRetry:Bool=true,delta:@escaping @MainActor @Sendable (String,Int) -> Void) async throws -> String? {
         let start = DispatchTime.now().uptimeNanoseconds
         let url = URL(string:"https://api.openai.com/v1/responses")!
         var request = URLRequest(url:url)
@@ -329,7 +329,7 @@ extension CredentialVault {
                 return stream.tier
             } catch {
                 try Task.checkCancellation()
-                guard input.shouldRetry(error,attempt:attempt,hasOutput:!stream.answer.isEmpty) else { throw error }
+                guard allowRetry,input.shouldRetry(error,attempt:attempt,hasOutput:!stream.answer.isEmpty) else { throw error }
                 try await Task.sleep(for:.milliseconds(180))
             }
         }

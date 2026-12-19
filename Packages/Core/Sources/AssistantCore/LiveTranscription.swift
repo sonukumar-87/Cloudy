@@ -102,6 +102,12 @@ public actor LiveTranscription {
     }
 
     public func finish() async throws -> String {
+        try await finish(timeout: timeout)
+    }
+
+    // The in-memory transport can exercise a missing final independently
+    // of the setup and append deadline.
+    func finish(timeout: Duration) async throws -> String {
         guard !closed, !sending else { throw CancellationError() }
         sending = true
         defer { stop() }

@@ -6,6 +6,51 @@ import Testing
 
 /// Pure policy and protocol fixtures. No recorder, key, socket or playback.
 @MainActor struct VoiceRepliesTests {
+    @Test func hostedSpeechReadinessIsIndependentOfPlannerAndDisabledOutput() {
+        #expect(SpeechKeyUse(live:false,clip:false,replies:false) == nil)
+        let use=SpeechKeyUse(live:true,clip:false,replies:true)
+        #expect(use?.status(nil).contains("Checking") == true)
+        #expect(use?.status(.empty).contains("GPT Live") == true)
+        #expect(use?.status(.empty).contains("Replies use System voice") == true)
+        #expect(use?.status(.locked).contains("locked") == true)
+        #expect(use?.status(.unavailable).contains("unavailable") == true)
+        #expect(use?.status(.present) == "Saved in Keychain")
+        let clip=SpeechKeyUse(live:false,clip:true,replies:false)
+        #expect(clip?.status(.empty).contains("Recorded clip") == true)
+        #expect(clip?.status(.empty).contains("System voice") == false)
+    }
+
+    @Test func briefReplyFallbackHasAReasonAndStaysInItsProfile() {
+        struct Offline:Error {}
+        let owner=UUID()
+        #expect(VoiceFallback.Reason(CredentialIssue.missing) == .missingKey)
+        #expect(VoiceFallback.Reason(CredentialIssue.locked) == .lockedKey)
+        #expect(VoiceFallback.Reason(CredentialIssue.unavailable) == .unavailableKey)
+        #expect(VoiceFallback.Reason(Offline()) == .service)
+        var fallback=VoiceFallback(profile:owner,reason:.service)
+        #expect(fallback.caption(for:owner) == "Using System voice")
+        #expect(fallback.caption(for:UUID()) == nil)
+        fallback.finish()
+        #expect(fallback.caption(for:owner) == nil)
+        #expect(fallback.message(for:owner)?.contains("System voice") == true)
+        #expect(fallback.message(for:owner)?.contains("GPT Realtime was unavailable") == true)
+        #expect(fallback.message(for:UUID()) == nil)
+    }
+
+    @Test func startsLocalVoicePreparationOnceAndOnlyForEnabledMacReplies() {
+        var prep = LocalReplyPreparation()
+        var count = 0
+        for route in [VoiceReplyRoute.silent, .openAI, .silent] {
+            prep.prepare(route) { count += 1 }
+        }
+        #expect(count == 0)
+        prep.prepare(.mac) { count += 1 }
+        prep.prepare(.mac) { count += 1 }
+        prep.prepare(.openAI) { count += 1 }
+        prep.prepare(.mac) { count += 1 }
+        #expect(count == 1)
+    }
+
     @Test func bothDefaultsStayLocalAndSpeechIsOptional() throws {
         for id in ["speechInput","speechReply"] {
             let row=try #require(SettingsRegistry.rows[id])

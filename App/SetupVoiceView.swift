@@ -1,6 +1,53 @@
 import AssistantCore
 import SwiftUI
 
+/// Picker identity is the saved preference. Only resolution decides which
+/// decoder actually runs. The automatic case must remain selectable.
+struct LocalVoiceSelection {
+    let choice:LocalSpeechEngine
+    let decoder:LocalSpeechEngine
+    init(_ raw:String,locale:Locale,installed:Bool) {
+        choice=LocalSpeechEngine(rawValue:raw) ?? .automatic
+        decoder=LocalSpeechEngine.resolved(raw,locale:locale,installed:installed)
+    }
+    var showsLanguage:Bool {choice != .parakeet}
+
+    static func setupCommand(bundle: URL) -> String {
+        let script = bundle.appendingPathComponent("Contents/Resources/setup-local-speech")
+        let path = script.path.replacingOccurrences(of: "'", with: "'\\''", options: .literal)
+        return "python3 -IB '\(path)' --download"
+    }
+}
+
+/// Describes only effective opt-ins. A saved key does not imply API access.
+struct SpeechKeyUse:Equatable {
+    let input:String?
+    let replies:Bool
+    init?(live:Bool,clip:Bool,replies:Bool) {
+        guard live || clip || replies else {return nil}
+        input=live ? "GPT Live" : clip ? "Recorded clip" : nil
+        self.replies=replies
+    }
+    func status(_ state:KeyState?)->String {
+        let issue:String
+        switch state {
+        case nil:return "Checking key status…"
+        case .present:return "Saved in Keychain"
+        case .empty:issue="No OpenAI API key saved."
+        case .locked:issue="Keychain is locked."
+        case .unavailable:issue="Key status unavailable."
+        }
+        var parts=[issue]
+        if let input {
+            parts.append(input+(state == .empty ? " needs a key to start." : " may be unavailable."))
+        }
+        if replies {
+            parts.append(state == .empty ? "Replies use System voice." : "Replies may use System voice.")
+        }
+        return parts.joined(separator:" ")
+    }
+}
+
 @MainActor struct SetupVoiceView: View {
     let session:ComposerSession
     let store:SettingsStore
@@ -12,20 +59,41 @@ import SwiftUI
     @State private var failed=false
     private var colors:SurfaceColors {SurfaceColors(scheme)}
     private var hosted:Bool {session.permitsSpeechAPI(store)}
-    private var idle:Bool {!session.busy && !session.preparingVoice && !session.autoAsk}
+    private var idle:Bool {session.mayChangeVoiceInput}
     private var spoken:Bool {store.enabled("spokenStatus")}
     private var installed:Bool {LocalSpeechEngine.installed}
+    private var local:LocalVoiceSelection {
+        LocalVoiceSelection(localEngine,locale:LiveSpeechLocale.preferred(locale),installed:installed)
+    }
     private var recognition:String {
         if session.usesLiveAPI(store) {return "GPT Live"}
         if session.usesHostedVoice(store) {return "OpenAI"}
-        return LocalSpeechEngine.resolved(localEngine,locale:LiveSpeechLocale.preferred(locale),installed:installed).rawValue
+        return local.choice.rawValue
     }
-    private var detail:String {
-        switch recognition {
-        case "GPT Live":return "GPT Live Transcribe streams speech to OpenAI. Your API key is billed separately from ChatGPT."
-        case "OpenAI":return "Stop recording to send a clip to OpenAI. Uses your API key. Escape discards it."
-        case "parakeet":return installed ? "On this Mac · Fast English commands and 24 other European languages. No speech API charges." : "Parakeet is missing. Select Apple Speech or reinstall the local model."
-        default:return "On this Mac · Uses the speech language installed in macOS."
+    private var apiUse:SpeechKeyUse? {
+        SpeechKeyUse(live:session.usesLiveAPI(store),clip:session.usesHostedVoice(store),
+                     replies:spoken && session.usesReplyAPI(store))
+    }
+    @ViewBuilder private var recognitionDetail:some View {
+        if session.usesLiveAPI(store) {
+            hint("GPT Live streams speech to OpenAI. API charges apply.")
+        } else if session.usesHostedVoice(store) {
+            hint("Stop recording to send a clip to OpenAI. API charges apply. Escape discards it.")
+        } else {
+            if store.value("speechInput") != "On this Mac" {
+                hint("Your saved API input is inactive. Cloudy listens on this Mac.")
+            }
+            if local.decoder == .parakeet {
+                hint(installed ? "NVIDIA Parakeet v3 listens on this Mac. It detects 25 languages automatically, including English." :
+                     "Parakeet is missing. Select Apple Speech or reinstall the local model.")
+            }
+            if InstallLocations.packaged && !installed {
+                hint("Optional Parakeet requires Python 3.12 and uv. Run this command in Terminal\n\(LocalVoiceSelection.setupCommand(bundle: Bundle.main.bundleURL))")
+                    .textSelection(.enabled)
+            }
+            if local.showsLanguage {
+                LiveRecognitionPreference(session:session,usesApple:local.decoder == .apple)
+            }
         }
     }
 
@@ -33,6 +101,7 @@ import SwiftUI
         VStack(alignment:.leading,spacing:10) {
             Picker(selection:Binding(get:{recognition},set:{ option in
                 guard idle else {return}
+                SpeechStandby.shared.discard()
                 if option=="GPT Live" || option=="OpenAI" {
                     if hosted {requested=option}
                 } else if store.set("speechInput","On this Mac") {
@@ -40,7 +109,8 @@ import SwiftUI
                     failed=false
                 } else {failed=true}
             })) {
-                Text(installed ? "Parakeet v3":"Parakeet v3 · Missing").tag("parakeet").disabled(!installed)
+                Text("Automatic").tag(LocalSpeechEngine.automatic.rawValue)
+                Text(installed ? "NVIDIA Parakeet v3":"NVIDIA Parakeet v3 · Missing").tag("parakeet").disabled(!installed)
                 Text("Apple Speech").tag("apple")
                 if hosted {
                     Divider()
@@ -49,7 +119,8 @@ import SwiftUI
                 }
             } label: {label("Listen with","waveform")}
             .disabled(!idle).accessibilityIdentifier("setup.speechInput")
-            hint(detail)
+            ListeningNotice()
+            recognitionDetail
             Divider()
             Toggle(isOn:Binding(get:{spoken},set:{save("spokenStatus",$0 ? "1":"0")})) {
                 label("Speak brief replies","speaker.wave.2")
@@ -63,13 +134,27 @@ import SwiftUI
                     if hosted {Text("GPT Realtime · API").tag("Realtime API")}
                 } label:{label("Reply voice","text.bubble")}
                 .accessibilityIdentifier("setup.speechReply")
-                hint(session.usesReplyAPI(store)
-                     ? "OpenAI generates speech from brief reply text. API charges apply. If unavailable, your Mac reads it."
-                     : "Your Mac reads brief replies with its built-in voice.")
+                if session.usesReplyAPI(store) {
+                    hint("OpenAI receives brief reply text. API charges apply. System voice reads the reply if Realtime is unavailable.")
+                    if let note=session.lastVoiceFallback?.message(for:store.profile) {
+                        hint(note).accessibilityIdentifier("setup.voiceFallback")
+                    }
+                } else if store.value("speechReply") != "On this Mac" {
+                    hint("Your saved API voice is inactive. System voice reads replies on this Mac.")
+                } else {
+                    hint("Your Mac reads brief replies with its built-in voice.")
+                }
             }
-            if session.hub?.profiles.selected == .codex {
-                hint("Your ChatGPT plan covers Codex tasks. Voice options marked API are billed separately.")
-            } else if !hosted {hint("Local only is on. Audio stays on this Mac.")}
+            if hosted,let apiUse {
+                Divider()
+                hint("Hosted speech needs an OpenAI API key and is billed separately from ChatGPT.")
+                KeyPane(profile:store.profile,model:store.value("agent"),compact:true,speech:apiUse)
+                    .id(store.profile)
+            } else if hosted && session.hub?.profiles.selected == .codex {
+                hint("ChatGPT covers Codex tasks. Voice options marked API require a separate OpenAI API key.")
+            } else if session.hub?.profiles.localOnly == true {
+                hint("Local only is on. Audio stays on this Mac.")
+            }
             if failed {Text("Couldn’t save this choice. Try again.").font(.callout).foregroundStyle(.red)}
         }
         .multilineTextAlignment(.leading)
@@ -82,15 +167,16 @@ import SwiftUI
             isPresented:Binding(get:{requested != nil},set:{if !$0 {requested=nil}}),
             titleVisibility:.visible,presenting:requested) { option in
             Button("Use paid API") {
-                guard hosted,option=="Realtime API" || idle else {return}
+                guard hosted,option=="Realtime API" || idle,
+                      option != "OpenAI" || session.allowsHostedRequests else {return}
                 save(option=="Realtime API" ? "speechReply":"speechInput",option)
             }
             Button("Cancel",role:.cancel) {}
         } message:{option in
             Text(option=="GPT Live"
-                 ? "While listening, Cloudy sends detected speech, including nearby voices, to OpenAI before speaker filtering. This also applies in Guide and Private. It uses your saved API key and costs extra. This choice stays on until you change it."
-                 : option=="OpenAI" ? "Stopping a recording sends it to OpenAI for transcription, including in Guide and Private. This uses your saved API key and may cost money."
-                 : "OpenAI receives up to 100 characters of each brief reply, including in Guide and Private. The voice is AI-generated. API charges may apply.")
+                 ? "While listening, Cloudy streams detected speech, including nearby voices, to OpenAI. This also applies in Guide and Private. GPT Live requires an OpenAI API key and is billed separately from ChatGPT. This choice stays on until you change it."
+                 : option=="OpenAI" ? "When you stop recording, Cloudy sends the clip to OpenAI for transcription, even in Guide and Private. The clip may include nearby voices. Transcription requires an OpenAI API key and is billed separately from ChatGPT."
+                 : "OpenAI receives up to 100 characters of each brief reply, including in Guide and Private. The voice is AI-generated. This requires an OpenAI API key and is billed separately from ChatGPT.")
         }
         .onChange(of:store.profile) {_,_ in requested=nil}
         .onChange(of:hosted) {_,enabled in if !enabled {requested=nil;session.stopVoiceReply()} }

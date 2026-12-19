@@ -1,6 +1,111 @@
 # Cloudy releases
 
-## Unreleased · 18 December 2026
+## Unreleased · 19 December 2026
+
+### On the Mac
+
+* Hear a quieter fourth command after three short pauses, even if speech began as soon as the mic opened. Use stable quiet samples from the end of a pause without cutting off the preceding words.
+* Release a provisional “Stop” when the sound is too short to become a real request. Ignore delayed captions from that sound while preserving earlier valid speech.
+* Keep Apple Speech from joining a discarded word or a missing middle clause to the next command. Ask for a repeat only when the missing part belongs to an unfinished request.
+* Identify OpenRouter in Quick Controls even if a profile has a custom name or uses the standard HTTPS port explicitly.
+
+* Check the vertical scrollbar at the pointer after local scrolling. Report unchanged or unavailable feedback instead of treating a posted event as proof. No replay or screenshot is needed.
+* Recheck the chosen window just before clicking. Stop on an offscreen target or a different window of the same app.
+* If a background window moved before the first action, read its controls again once. Only recover when the app can prove the original action was never delivered.
+
+* Pin up to six drafts in Quick Controls, reopen them to edit and send only when ready. Pinned drafts disappear when Cloudy quits.
+* Keep an unfinished phrase if a second push-to-talk attempt ends before it captures audio. Allow the local decoder extra time on its first start while keeping shorter deadlines on subsequent turns.
+* Use a working Codex installation when the first one cannot launch. Keep replies that arrive before the CLI acknowledges a turn and ignore messages for a different turn.
+* Recheck the exact provider, model and key after edits. A late result from a cancelled test cannot authorize a different key.
+
+* Re-arm quieter speech after a pause. An expired partial caption can no longer interrupt work, and a late final cannot clear a newer interruption.
+* Release stale push-to-talk fragments after a failed continuation. Recover the next Apple Speech turn even when the previous final had no timing.
+
+* Use the selected microphone for recorded clips too. Check the active device after starting, reject unexpected sample formats and keep the same unprocessed input channel when two channels have similar levels. Interfaces with more than eight channels can supply audio.
+
+* Wait for incoming audio before showing Listening. When a hands-free start gets no frames, retry the same input once if available. Report a stalled stream and clear stale meter levels. Push-to-talk preserves the beginning of a short phrase.
+
+* Open Quick Controls from the Cloudy menu bar icon. Type a request, start voice, preview the route locally or select Automatic, Background, Guide or Private. Right-click the icon for the classic commands.
+* See recent action categories, elapsed time and status without saving your requests. Pause internal window jobs or stop an active window session, including MCP.
+* Show the active speech service, hosted replies and the pinned destination. Keep typed drafts when switching modes.
+* Add a direct OpenRouter option to setup. Browse the public catalog without sending a key, filter by image support and keep the provider key in Keychain.
+
+* Ask “Can you hear me?” during a live voice session. Cloudy writes a short reply on screen and can speak it if you enabled spoken replies. This check needs no screenshot or planner.
+* Select a line or an error in a foreground window and ask “Can you explain this?” With drawing on, Cloudy can underline or point at the target while the answer appears. The built-in Qwen model gets a short reading prompt. Cloudy places its underline using the selection bounds when the app provides them.
+* Reveal answers in place, with stable line breaks, page controls and a movable text panel. Reduce Motion shows the whole answer immediately.
+* Keep an ongoing Chess task available for pause, resume and cancellation by name when another app opens. Check an interrupted move against the board before making another move.
+* Remove the last cross-turn comparison of pitch and volume. Improve detection of short words and quieter speech after louder commands. Show the active device and live level during the audible microphone check. Continuous speech in the room can still delay a command.
+
+* Remove saved voice matching and the automatic first-speaker lock. Short commands and changes in tone no longer need a voice match. Anyone nearby can issue commands when the mic is on. Use push-to-talk or the optional wake name in a shared room.
+* Remove the speaker model download and startup work. Old voice references are never loaded. You can delete a legacy reference in **Assistant → Voice check**.
+* Add a separate speaker-to-mic check. Six audible prompts alternate between Calculator and Chess. Only a recognized expected command can open an app, and Cloudy verifies the foreground app each time.
+* Keep each local speech result with its own microphone turn. A stale callback cannot submit the same audio twice. A fresh request can use exactly the same words.
+* Let the mic recover after steady fan noise without shortening pauses in a longer instruction. Keep partial results out of the desktop executor. Time out a stalled speech worker even if it stops reading input halfway through a packet.
+* Use **Assistant → Voice check → Test voice commands** to check the selected mic, level, speech detection and rejection counts for one minute. This local check never runs a task. No recording or transcript is written to the diagnostic log.
+* Keep simple app launches and new tabs on the Mac, including polite spoken requests. Read the browser’s tab strip to confirm a single new tab. If the target is uncertain, ask for the browser without taking a screenshot or pressing twice.
+* Keep an existing Chess game running through an unrelated tab request. Recognize common requests to play and win with an installed local engine.
+* Keep the agent cursor anchored at the click point when pointer size or display scale changes. Follow Reduce Motion during a flight.
+* Update the Parakeet installer to an available upstream revision. The four model file hashes are unchanged.
+
+### Windows and Linux source preview
+
+* Retry a blank Parakeet segment with a short silence margin if the mic heard sustained speech. Keep the original recording boundaries and never submit a request missing an unrecovered piece.
+
+* Keep a tray Mute click active through a lost microphone signal and recovery. An old click cannot turn the mic on or mute the next session.
+* Keep a new tab in the browser you are already using. Naming a different browser still selects it explicitly.
+* Refresh both OpenRouter model lists from one response. Clear saved image choices that lose image support, including when you refresh in text mode. Keep unlisted manual IDs and ignore late responses from a previous selection.
+
+* Move a whole window to the monitor on the left, right, above or below on Windows and X11. Keep half-screen tiling separate. If there is no clear neighbor, leave the window where it is.
+* Use “the other monitor” only with exactly two displays. Use “next” or “previous” to cycle on larger desktops.
+* Check the X11 work area and display arrangement again before moving the window. A detected change stops the request.
+
+* Stop typing between complete characters on Windows and X11. If a stop or timeout may have left a partial edit, Cloudy tells you to check the editor before trying again.
+* Do not close a tab after an unverified tab change. Window focus alone cannot identify the selected tab.
+* Check visual scrolling against actual vertical page movement. A resize or unrelated repaint cannot confirm it. Reuse frames already requested for the task and never resend a scroll to verify it.
+* Keep separate OpenRouter model choices for text and images. Clear incompatible catalog selections, label manual IDs and leave automatic image sharing off.
+* Exercise cancellation during editor input on hosted Windows and Ubuntu desktops.
+
+* Keep a chain of commands on the original window. If focus moves to another window of the same app, stop before sending the next shortcut. Accept confirmed new windows and intentional app launches.
+* Make Stop interrupt blocked planner reads, avoid retries after the task deadline and release the Wayland share helper on cancellation. A timeout now has its own status.
+* Recover from a local speech decoder that misses its deadline. Discard late callbacks and learn a quieter room between requests. A stuck native inference call can still require an app restart.
+* Keep Chrome and Chromium targets distinct on Linux. Use F6 or Shift+F6 to move through available controls and see whether a draft can run before submitting it.
+
+* On Windows, give focus back to the last app before dispatch. Wait for the actual minimize event, handle Stop while the panel is moving and restore only Cloudy’s own window.
+* Run window and speech checks, real desktop commands and tray handoff separately in CI. Each required phase must run and pass.
+
+* Pin up to six typed drafts for this session with Alt+P. Open Saved with Alt+S, review a draft and choose the mode before submitting. Reusing a draft never replays recorded clicks.
+* Exercise repeated voice commands, cancellation and recovery through the GUI and engine using a test microphone and desktop. Mark failed native tests with a source location in GitHub checks.
+
+* Hold F8 or the microphone button in the Cloudy window for one spoken request. Release to submit once. Discard a cancelled hold or a late result from an earlier session. Keep listening available for hands-free commands.
+* Show where a request goes before sending. The tray can return to Act directly. Old tray callbacks and key repeats can no longer switch a later request to another mode.
+* On Windows, open Notepad when asked for Notepad. Use the separate Visual Studio Code target for “VS Code”. Keep Linux’s local text editor association.
+
+* Open an explicit website or web search directly in a selected browser. Keep the address intact, avoid typing into the active field and skip both screen capture and planning. Refresh or restore a tab using the focused browser’s shortcut.
+* Count format retries as model requests without replaying desktop actions. Clarify model errors, limits and incomplete responses. Guide labels replies as advice even if a planner says it completed a task.
+* Request concise responses from OpenRouter and local Ollama. Handle an explicit format rejection with one retry. Keep a warm local model available for the next request and reconnect to an exited Codex process before a new turn.
+* Check the running process and foreground editor on Windows. Stop targeting an X11 window if it becomes hidden or a dialog takes over. Close Wayland streams when the portal ends and reject incomplete frames.
+
+* Recover once from a missing input stream at startup or during an idle pause when the same device can be confirmed. Clear the level meter while reconnecting. Keep separate phrases distinct as speech fades into steady background noise.
+* Keep text requests on the selected window during Codex startup. If a new window fails to open, stop before editing the original document.
+* Check left and right tiling, maximize, restore and typing through the local dispatcher on disposable Windows and X11 desktops. A missing desktop now fails the hosted checks.
+
+* Tile, center, maximize, restore and move the foreground window across displays on Windows and Linux X11. Verify the result locally without a planner request or an image.
+* Show the recipient before enabling images, distinguish captures from planner calls and keep longer status messages readable when resizing.
+* Show when the mic is starting, listening or losing its signal. Ignore late callbacks from a stopped session.
+* Check Codex setup before capture. Stop on an unexpected window switch, even in the same application. Give a slow scroll time to repaint and stop before replaying a cycle on an unchanged image.
+
+* Change Act, Guide and Background from the request panel. Use the optional tray for listening, stopping and recent results. Recent summaries include elapsed time and stay in memory.
+* Append a line to a chosen inactive editor on classic Windows Notepad or supported X11 editors. This mode cannot control other apps in the background.
+* Keep Guide requests in Guide when the mode changes during speech recognition. Ignore a queued Listen after Stop.
+* Add OpenRouter, public model discovery and image filtering. Only OpenRouter tasks use the provider’s own key.
+* Recheck Windows app identity, X11 keyboard state and foreground focus during repeated inputs. Exercise cancellation, queue clearing and restart with disposable desktop tests.
+
+* Add a [setup guide](Portable/README.md), a desktop window and a command line for Python 3.12. Check the desktop with `--doctor` and preview supported local actions with `--plan`.
+* Add local launch and keyboard actions on Windows and X11. Wayland has reduced control. Guide mode explains the plan without executing it.
+* Add optional local speech, local drawings and planner choices for Ollama, Codex or the OpenAI API. Visual input is opt-in.
+* Package the Python sources with the mascot, tests and license files. The preview has no native installers or background Chess agent. The existing Mac DMG is unchanged.
+
+### Previous development changes · 18 December 2026
 
 The following changes are in development. The Preview 3 download below is unchanged.
 

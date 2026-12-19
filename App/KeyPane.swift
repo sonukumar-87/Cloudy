@@ -1,28 +1,134 @@
 import AssistantCore
+import Observation
 import SwiftUI
 
-struct KeyPane: View {
-    let vault: CredentialVault
-    let model: String
-    let compact: Bool
-    @State private var expanded = false
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    @State private var state: KeyState = .empty
-    @State private var draft = ""
-    @State private var passed = false
-    @State private var notice: String?
-    @State private var checking = false
-    @State private var confirmRemove = false
-    @State private var operation: Task<Void, Never>?
+protocol KeyPaneStore: Actor {
+    func state() async -> KeyState
+    func test(candidate: String?, model: String) async throws -> ModelAccess
+    func save(_ value: String) async throws
+    func remove() async throws
+}
 
-    init(profile: UUID, model: String, compact: Bool = false) {
+extension CredentialVault: KeyPaneStore {}
+
+@MainActor @Observable final class KeyPaneState {
+    struct Scope: Equatable {
+        let profile: UUID
+        let model: String
+        let provider: UUID?
+    }
+    enum Action { case test, save, remove, refresh }
+
+    private(set) var state: KeyState = .empty
+    private(set) var loaded = false
+    private(set) var draft = ""
+    private(set) var notice: String?
+    private(set) var action: Action?
+    var expanded = false
+    private var verified: Scope?
+    @ObservationIgnored private var operation: Task<Void, Never>?
+    @ObservationIgnored private var generation = 0
+    var checking: Bool { action != nil }
+
+    func canSave(_ scope: Scope) -> Bool {
+        !checking && verified == scope && !draft.isEmpty
+    }
+
+    // Invalidate in the binding setter, before Return or Save can be handled.
+    func edit(_ value: String) {
+        guard draft != value, action == nil || action == .test else { return }
+        cancel()
+        draft = value
+    }
+
+    func cancel() {
+        operation?.cancel()
+        operation = nil
+        action = nil
+        verified = nil
+        draft = ""
+        notice = nil
+    }
+
+    @discardableResult
+    func perform(_ request: Action, scope: Scope, vault: any KeyPaneStore) -> Task<Void, Never>? {
+        guard !checking, request != .save || canSave(scope) else { return nil }
+        if request == .test { verified = nil }
+        let candidate = draft
+        action = request
+        notice = nil
+        generation += 1
+        let current = generation
+        let task = Task { @MainActor in
+            // cancel() releases the controls immediately. A late task cannot
+            // release a newer check or publish its result in the new pane.
+            defer {
+                if current == generation {
+                    action = nil
+                    operation = nil
+                }
+            }
+            do {
+                try Task.checkCancellation()
+                switch request {
+                case .test:
+                    let result = try await vault.test(candidate: candidate.isEmpty ? nil : candidate, model: scope.model)
+                    try Task.checkCancellation()
+                    if result.authenticated && !candidate.isEmpty { verified = scope }
+                    notice = result.message + (verified != nil ? " Save to keep it on this Mac." : "")
+                    // Testing a typed draft did not change the stored key.
+                    if !candidate.isEmpty { return }
+                case .save:
+                    try await vault.save(candidate)
+                    try Task.checkCancellation()
+                    verified = nil
+                    draft = ""
+                    expanded = false
+                case .remove:
+                    try await vault.remove()
+                    try Task.checkCancellation()
+                    verified = nil
+                    draft = ""
+                case .refresh: break
+                }
+            } catch is CancellationError { return }
+            catch {
+                guard !Task.isCancelled else { return }
+                notice = (error as? CredentialIssue)?.errorDescription ?? "Couldn’t update the key. Try again."
+            }
+            let latest = await vault.state()
+            guard !Task.isCancelled else { return }
+            state = latest
+            loaded = true
+        }
+        operation = task
+        return task
+    }
+}
+
+@MainActor struct KeyPane: View {
+    let vault: CredentialVault
+    let scope: KeyPaneState.Scope
+    let compact: Bool
+    let speech: SpeechKeyUse?
+    @State private var form = KeyPaneState()
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var confirmRemove = false
+    private var state: KeyState { form.state }
+
+    init(profile: UUID, model: String, compact: Bool = false, speech: SpeechKeyUse? = nil, provider: UUID? = nil) {
+        self.speech = speech
         self.compact = compact
         vault = CredentialVault(profile: profile)
-        self.model = model
+        scope = .init(profile: profile, model: model, provider: provider)
     }
 
     private var status: String {
-        if let notice { return notice }
+        if let notice = form.notice { return notice }
+        if form.action == .save { return "Saving in Keychain…" }
+        if form.action == .test { return "Checking access with OpenAI…" }
+        if !form.loaded { return "Checking key status…" }
+        if !form.draft.isEmpty && state == .present { return "Test the new key before replacing the saved key." }
         switch state {
         case .empty: return "No key saved. You can set up the app offline."
         case .present: return "Saved in Keychain. Enter a new key to replace it."
@@ -37,43 +143,48 @@ struct KeyPane: View {
                 if compact { RowSymbol(name:"key.fill",hue:0xefa42e) }
                 else { Image(systemName:"key").font(.system(size:16,weight:.medium)).frame(width:34,height:34) }
                 VStack(alignment:.leading,spacing:3) {
-                    Text(compact ? "API key" : "OpenAI API key").font(.system(size:15,weight:.medium,design:.rounded))
-                    if compact && !expanded && state != .present {
-                        Text(state == .present ? "Saved in Keychain" : state == .empty ? "Offline setup available" : status)
-                            .foregroundStyle(.secondary).font(.system(size:12)).accessibilityIdentifier("key.status")
+                    Text(compact && speech == nil ? "API key" : "OpenAI API key").font(.system(size:15,weight:.medium,design:.rounded))
+                    if compact && !form.expanded && state != .present {
+                        Text(speech?.status(form.loaded ? state : nil) ?? (state == .empty ? "Offline setup available" : status))
+                            .foregroundStyle(.secondary).font(.system(size:12)).fixedSize(horizontal:false,vertical:true)
+                            .accessibilityIdentifier("key.status")
                     }
                 }
                 Spacer()
                 if compact {
-                    if state == .present && !expanded {
+                    if state == .present && !form.expanded {
                         Label("Saved",systemImage:"checkmark")
                             .font(.system(size:12.5,weight:.semibold,design:.rounded))
                             .foregroundStyle(.primary).padding(.horizontal,10).frame(height:27)
                             .background(Color.mint.opacity(0.21),in:Capsule())
                             .accessibilityLabel("Saved in Keychain").accessibilityIdentifier("key.status")
                     }
-                    Button(expanded ? "Close" : state == .present ? "Manage" : "Add key") {
-                        if expanded { cancel() }
-                        withAnimation(reduced ? nil : .easeOut(duration:0.16)) { expanded.toggle() }
-                    }.buttonStyle(SoftButton(primary: !expanded && state == .empty)).disabled(checking)
+                    Button(form.expanded ? "Close" : state == .present ? "Manage" : "Add key") {
+                        if form.expanded { form.cancel() }
+                        withAnimation(reduced ? nil : .easeOut(duration:0.16)) { form.expanded.toggle() }
+                    }.buttonStyle(SoftButton(primary: !form.expanded && state == .empty))
+                        .disabled((form.checking && form.action != .test) || (speech != nil && !form.loaded))
                         .accessibilityIdentifier("key.manage")
                 }
             }
-            if expanded || !compact {
+            if form.expanded || !compact {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) { controls }
                     VStack(alignment: .leading, spacing: 8) { controls }
-                }.disabled(checking)
+                }
                 Text(status).font(.system(size:12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal:false,vertical:true).accessibilityIdentifier("key.status")
                 Text("Test contacts OpenAI to check model access. It sends no audio or screen content.")
                     .font(.system(size:11.5)).foregroundStyle(.secondary)
             }
         }
-        .task { state = await vault.state() }
-        .onChange(of: draft) { _, _ in passed = false; notice = nil }
-        .onChange(of: model) { _, _ in cancel() }
-        .onDisappear { cancel() }
+        .onAppear { perform(.refresh) }
+        .onChange(of: scope) { _, _ in
+            confirmRemove = false
+            form.cancel()
+            perform(.refresh)
+        }
+        .onDisappear { confirmRemove = false; form.cancel() }
         .confirmationDialog("Remove the saved API key from this Mac?", isPresented: $confirmRemove) {
             Button("Remove key", role: .destructive) { perform(.remove) }
             Button("Cancel", role: .cancel) {}
@@ -81,65 +192,27 @@ struct KeyPane: View {
     }
 
     @ViewBuilder private var controls: some View {
-        SecureField(state == .present ? "New key" : "Enter API key", text: $draft)
+        SecureField(state == .present ? "New key" : "Enter API key",
+                    text: Binding(get: { form.draft }, set: { form.edit($0) }))
+            .disabled(form.checking && form.action != .test)
             .frame(width: 230).textFieldStyle(.roundedBorder).accessibilityIdentifier("key.input")
-            .onSubmit { if !draft.isEmpty { perform(.test) } }
+            .onSubmit { if !form.draft.isEmpty { perform(.test) } }
         HStack(spacing: 8) {
-            Button("Test") { perform(.test) }.disabled(draft.isEmpty && state != .present)
+            Button("Test") { perform(.test) }.disabled(form.draft.isEmpty && state != .present)
             Button(state == .present ? "Replace" : "Save") { perform(.save) }
-                .disabled(!passed || draft.isEmpty).buttonStyle(.borderedProminent)
+                .disabled(!form.canSave(scope)).buttonStyle(.borderedProminent)
             if state == .present {
                 Button("Remove", role: .destructive) { confirmRemove = true }
             }
             if state == .locked || state == .unavailable {
                 Button("Retry") { perform(.refresh) }
             }
-            if checking { ProgressView().controlSize(.small) }
-        }
+            if form.checking { ProgressView().controlSize(.small) }
+        }.disabled(form.checking)
     }
 
-    private enum Action { case test, save, remove, refresh }
-    private func cancel() {
-        operation?.cancel()
-        operation = nil
-        checking = false
-        passed = false
-        draft = ""
-        notice = nil
-    }
-
-    private func perform(_ action: Action) {
-        guard !checking else { return }
-        checking = true
-        notice = nil
-        operation = Task { @MainActor in
-            defer { if !Task.isCancelled { checking = false } }
-            do {
-                switch action {
-                case .test:
-                    passed = false
-                    let result = try await vault.test(candidate: draft.isEmpty ? nil : draft, model: model)
-                    try Task.checkCancellation()
-                    passed = result.authenticated && !draft.isEmpty
-                    notice = result.message + (passed ? " Save to keep it on this Mac." : "")
-                case .save:
-                    guard passed, !draft.isEmpty else { return }
-                    try await vault.save(draft)
-                    if compact { expanded = false }
-                    draft = ""
-                    passed = false
-                case .remove:
-                    try await vault.remove()
-                    draft = ""
-                    passed = false
-                case .refresh: break
-                }
-            } catch is CancellationError { return }
-            catch let issue as CredentialIssue { notice = issue.errorDescription }
-            catch { notice = "Couldn’t check this key. Try again." }
-            let latest = await vault.state()
-            if !Task.isCancelled { state = latest }
-        }
+    private func perform(_ action: KeyPaneState.Action) {
+        form.perform(action, scope: scope, vault: vault)
     }
 }
 

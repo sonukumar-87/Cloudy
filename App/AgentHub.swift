@@ -6,34 +6,60 @@ import Observation
 /// Each background window is bound to its own independently chosen planner.
 /// MCP clients use the same window operations, never the app's model keys.
 @MainActor @Observable final class AgentHub {
+    let activity = RecentWork()
+    let codexAccess = CodexAvailability()
     let profiles:AgentProfiles
     let store:SettingsStore
     let owner:UUID
     var openPanel=0
-    var pinned:WindowWorkspace.Choice?
+    @ObservationIgnored var onPinLost:(()->Void)?
+    var pinned:WindowWorkspace.Choice? {
+        didSet {
+            if let oldValue,oldValue != pinned {onPinLost?()}
+        }
+    }
     // An automatic job is a voice-control target, never a permanent pin. A
     // second, unrelated request must not replace a running background task.
     private(set) weak var latestAutomatic:WindowAgent?
     var controlledTask:WindowAgent? {
         if pinned != nil {return pinnedTask}
-        return latestAutomatic?.active == true ? latestAutomatic:nil
+        // Newest first. Completing a task restores the previous live owner,
+        // without making it the newest result shown in the composer.
+        return tasks.first { $0.active && $0.automatic }
     }
+    @ObservationIgnored var foregroundPID:()->pid_t? = {NSWorkspace.shared.frontmostApplication?.processIdentifier}
+    @ObservationIgnored var runningApps:()->[(pid:pid_t,name:String)] = {
+        NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .regular, !app.isTerminated, !app.isHidden,
+                  app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                  let name=app.localizedName else {return nil}
+            return (app.processIdentifier,name)
+        }
+    }
+    @ObservationIgnored var openBackgroundTab:(@MainActor (NativeShortcut.Host,pid_t) async throws ->MacActions.Result)?
     @ObservationIgnored var findTarget:@MainActor (WindowDispatch) async throws -> WindowWorkspace.Choice = {request in
         try await request.resolve()
     }
 
     @discardableResult func submitAutomatic(_ goal:String,to target:WindowWorkspace.Choice) throws -> WindowAgent {
-        let job=try submit(goal,to:target,using:profiles.selectedID)
-        latestAutomatic=job
+        let job=try submit(goal,to:target,using:profiles.selectedID,automatic:true)
         MicTrace.shared.event("background_started",running)
         return job
     }
     private(set) var tasks:[WindowAgent]=[]
     @ObservationIgnored private var bridge:AgentBridge?
+    private(set) var mcpIssue:MCPIssue? = InstallLocations.packaged ? .checking : nil
+    @ObservationIgnored private var checkingMCP=false
     @ObservationIgnored private var exitObserver:NSObjectProtocol?
     @ObservationIgnored private let directory:URL
     @ObservationIgnored private let factory:(WindowWorkspace.Choice)->any WindowSurface
     var onChange:()->Void={}
+    // Revoke dependent work synchronously, before completion waiters resume.
+    // A nil ID stops all window work, including target resolution.
+    @ObservationIgnored var onWindowStop:((UUID?)->Void)?
+    // The main bar and Settings can both launch work in the pinned window.
+    // The hub owns completion so callers cannot omit or duplicate delivery.
+    @ObservationIgnored var onPinnedFinish:((WindowAgent)->Void)?
     var running:Int {tasks.filter(\.active).count}
     private(set) var watchMotion:Bool
     var route:AgentRoute {AgentRoute(store:store,profiles:profiles,custom:profiles.selected)}
@@ -50,10 +76,11 @@ import Observation
         self.profiles=profiles ?? AgentProfiles(owner:store.profile)
         self.factory=factory
         let parent=Bundle.main.bundleURL.deletingLastPathComponent()
-        let root=parent.lastPathComponent=="Build" ? parent :
+        let root=parent.lastPathComponent=="Build" && !InstallLocations.packaged ? parent :
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Cloudy")
         self.directory=directory ?? root.appendingPathComponent("AgentSessions")
         watchMotion=UserDefaults.standard.bool(forKey:"Cloudy.motionContext."+store.profile.uuidString)
+        self.profiles.speechSettings = store
         let applicationKey=NSWorkspace.applicationUserInfoKey
         exitObserver=NSWorkspace.shared.notificationCenter.addObserver(
             forName:NSWorkspace.didTerminateApplicationNotification,object:nil,queue:.main
@@ -113,25 +140,64 @@ import Observation
         guard permits(job.target) else {throw WindowPlanError.revised}
         _ = try checkedRoute(using:job.profileID)
         guard job.redirect(goal) else {throw WindowPlanError.invalid}
+        activity.redirectWindow(job.id,action:RecentAction.goal(job.request))
     }
 
-    func submit(_ goal:String,to target:WindowWorkspace.Choice,using id:UUID?) throws -> WindowAgent {
+    func submit(_ goal:String,to target:WindowWorkspace.Choice,using id:UUID?,automatic:Bool=false) throws -> WindowAgent {
         guard permits(target) else {throw WindowPlanError.revised}
         let request=goal.trimmingCharacters(in:.whitespacesAndNewlines)
         guard store.profile==owner,!request.isEmpty,request.utf8.count<=8192,LogRedactor.clean(request)==request else {
             throw WindowPlanError.invalid
         }
         let route=try checkedRoute(using:id)
-        let job=try attach(target,name:route.title,profile:id,external:false,vision:route.vision)
+        let job=try attach(target,name:route.title,profile:id,external:false,vision:route.vision,
+                           automatic:automatic,smartBinding:route.smartHelper != nil,action:RecentAction.goal(request))
         job.run(request) { text,instructions,image in
             try await route.runWindow(text,instructions:instructions,image:image)
         }
         return job
     }
+    nonisolated enum MCPIssue:String,LocalizedError,Sendable {
+        case checking = "Checking Python for MCP…"
+        case tools = "MCP needs Python 3.9 or later from Apple’s Command Line Tools or Xcode. Check that the tools are installed and selected, then try again."
+        case adapter = "Cloudy’s MCP adapter is missing. Check your copy of Cloudy."
+        var errorDescription:String? {rawValue}
+    }
+
+    func checkMCP(_ probe:@escaping @Sendable () -> MCPIssue? = { AgentHub.mcpPreflight() }) async {
+        guard !checkingMCP else {return}
+        checkingMCP=true
+        mcpIssue = .checking
+        mcpIssue=await Task.detached(priority:.userInitiated) {probe()}.value
+        checkingMCP=false
+    }
+
+    // Both single and grouped clients use /usr/bin/python3. That shim can
+    // prompt to install tools, so probe the selected interpreter directly.
+    nonisolated static func mcpPreflight(
+        adapter:URL? = Bundle.main.url(forResource:"cloudy-mcp",withExtension:nil),
+        executable:(String)->Bool = FileManager.default.isExecutableFile(atPath:),
+        run:(String,[String])->String? = toolOutput
+    ) -> MCPIssue? {
+        guard let adapter,FileManager.default.isReadableFile(atPath:adapter.path) else {return .adapter}
+        guard executable("/usr/bin/python3"),
+              let developer=run("/usr/bin/xcode-select",["--print-path"])?.trimmingCharacters(in:.whitespacesAndNewlines),
+              developer.hasPrefix("/"),developer != "/" else {return .tools}
+        let python=URL(fileURLWithPath:developer,isDirectory:true).appendingPathComponent("usr/bin/python3",isDirectory:false).path
+        let check="""
+        import ctypes, socket, sys
+        ctypes.CDLL(None).getpeereid
+        print(sys.version_info >= (3, 9))
+        """
+        guard executable(python),run(python,["-I","-B","-c",check]) == "True\n" else {return .tools}
+        return nil
+    }
+
     func share(_ target:WindowWorkspace.Choice) throws -> WindowAgent {
         guard !restrictedMode else {throw WindowPlanError.revised}
         guard store.profile==owner,active(for:target)==nil else {throw WindowPlanError.inUse}
         guard running<4 else {throw WindowPlanError.capacity}
+        if let mcpIssue {throw mcpIssue}
         if bridge==nil {
             bridge=try AgentBridge(directory:directory) { [weak self] request in
                 guard let self, self.owner==self.store.profile,
@@ -148,29 +214,47 @@ import Observation
         return job
     }
 
-    private func attach(_ target:WindowWorkspace.Choice,name:String,profile:UUID?,external:Bool,vision:Bool) throws -> WindowAgent {
+    private func attach(_ target:WindowWorkspace.Choice,name:String,profile:UUID?,external:Bool,vision:Bool,
+                        automatic:Bool=false,smartBinding:Bool=false,action:RecentAction?=nil) throws -> WindowAgent {
         guard active(for:target)==nil else {throw WindowPlanError.inUse}
         guard running<4 else {throw WindowPlanError.capacity}
         let surface=factory(target)
         if restrictedMode {(surface as? WindowMenuSurface)?.excludeApplicationMenus()}
         let task=WindowAgent(target:target,surface:surface,provider:name,profileID:profile,external:external,
-                             vision:vision,limit:Int(Double(store.value("steps")) ?? 100))
-        task.ended={ [weak self] in
-            guard let self else {return}
+                             automatic:automatic,vision:vision,smartBinding:smartBinding,
+                             limit:Int(Double(store.value("steps")) ?? 100))
+        activity.begin(task.id, external ? .shared : .window, action:action)
+        task.pauseChanged={ [weak activity, id=task.id] paused in
+            activity?.pauseWindow(id,paused:paused)
+        }
+        task.ended={ [weak self, weak task] in
+            guard let self, let task else {return}
+            let result:RecentWork.State
+            if task.conclusion == .ask {result = .question}
+            else if task.status == "Stopped" {result = .stopped}
+            else if task.complete {result = .finished}
+            else {result = .failed}
+            if !task.complete && task.conclusion != .ask {onWindowStop?(task.id)}
+            activity.finish(task.id,result,steps:task.steps,calls:task.calls,issue:task.issue)
+            if !task.external && !task.automatic && pinned==task.target {onPinnedFinish?(task)}
             if !tasks.contains(where:{$0.external && $0.active}) {bridge?.stop();bridge=nil}
             onChange()
         }
         while tasks.count>=8,let prior=tasks.lastIndex(where:{!$0.active}) {tasks.remove(at:prior)}
         tasks.insert(task,at:0)
+        if automatic {latestAutomatic=task}
         onChange()
         return task
     }
     func config(_ item:WindowAgent)->String? {
         guard store.profile==owner,tasks.contains(where:{$0 === item}),
               item.active,item.external,let socket=bridge?.url.path else {return nil}
-        let app=Bundle.main.bundleURL
-        let tool=Bundle.main.url(forResource:"cloudy-mcp",withExtension:nil) ??
-                app.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("tools/cloudy-mcp")
+        let bundled = Bundle.main.url(forResource:"cloudy-mcp",withExtension:nil)
+        #if CLOUDY_STANDALONE
+        guard let tool=bundled else {return nil}
+        #else
+        let tool=bundled ?? Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("tools/cloudy-mcp")
+        #endif
         let object:[String:Any]=["mcpServers":["cloudy-"+String(item.id.uuidString.prefix(6)).lowercased():[
             "command":"/usr/bin/python3","args":["-I",tool.path,"--workspace",item.id.uuidString,"--socket",socket]]]]
         guard let data=try? JSONSerialization.data(withJSONObject:object,options:[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes]) else {return nil}
@@ -199,7 +283,7 @@ import Observation
         let home=FileManager.default.homeDirectoryForCurrentUser
         let candidates=["/opt/homebrew/bin/node","/usr/local/bin/node",
                         home.appendingPathComponent(".local/node/bin/node").path]
-        return supportedNode(in:candidates,version:nodeVersion)
+        return supportedNode(in:candidates) {toolOutput($0,["--version"])}
     }()
 
     nonisolated static func supportedNode(in candidates:[String],version:(String)->String?)->String? {
@@ -211,11 +295,11 @@ import Observation
         }
     }
 
-    private nonisolated static func nodeVersion(_ path:String)->String? {
+    private nonisolated static func toolOutput(_ path:String,_ arguments:[String])->String? {
         guard FileManager.default.isExecutableFile(atPath:path) else {return nil}
         let process=Process(), output=Pipe(), exited=DispatchSemaphore(value:0)
         process.executableURL=URL(fileURLWithPath:path)
-        process.arguments=["--version"]
+        process.arguments=arguments
         process.environment=["PATH":"/usr/bin:/bin"]
         process.standardInput=FileHandle.nullDevice
         process.standardError=FileHandle.nullDevice
@@ -227,7 +311,7 @@ import Observation
             return nil
         }
         guard process.terminationReason == .exit,process.terminationStatus==0,
-              let data=try? output.fileHandleForReading.read(upToCount:64) else {return nil}
+              let data=try? output.fileHandleForReading.read(upToCount:4096) else {return nil}
         return String(data:data,encoding:.utf8)
     }
 
@@ -240,7 +324,7 @@ import Observation
         var servers=[String:Any]()
         if let node=node() {
             let resource=Bundle.main.url(forResource:"cloudy-windows",withExtension:"mjs")
-            #if SWIFT_PACKAGE
+            #if SWIFT_PACKAGE && !CLOUDY_STANDALONE
             let checkout=URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent()
             let path=resource ?? checkout.appendingPathComponent("tools/WindowMCP/cloudy-windows.mjs")
             #else
@@ -268,6 +352,8 @@ import Observation
         tasks.removeAll{$0.id==job.id}
     }
     func shutdown() {
+        onWindowStop?(nil)
+        latestAutomatic=nil
         pinned=nil
         for task in tasks {task.stop()}
         bridge?.stop()
@@ -281,20 +367,137 @@ import Observation
 struct WindowDispatch {
     typealias Choice = WindowWorkspace.Choice
     let terms:[String]
+    private let addressWords:[String]
+    private var playDestination:[String]?
     let game:URL?
+    private(set) var expectedProcess:pid_t?
+    private var browser:NativeShortcut.Host?
+    private static let backgroundPhrases=[["in","the","background"],["in","background"],["while","i","work"],
+                                          ["while","i","keep","working"],["without","taking","over"],["as","a","background","task"]]
+
+    private static func command(_ words:[String])->[String] {
+        guard let suffix=backgroundPhrases.first(where:{words.suffix($0.count).elementsEqual($0)}) else {return words}
+        return Array(words.dropLast(suffix.count))
+    }
+    static func shortcut(_ text:String)->NativeShortcut.Request? {
+        guard let words=NativeShortcut.words(text) else {return nil}
+        return NativeShortcut.request(command(words).joined(separator:" "))
+    }
+
+    // A correction may carry over only a proven New Tab action. Keep a
+    // missing or unsupported destination on the window path to fail closed.
+    static func correctedTab(_ text:String,previous:String)->String? {
+        let instruction=SpokenInstruction(text)
+        guard instruction.correction || instruction.body.last=="instead",
+              !instruction.reported,let tokens=NativeShortcut.words(text),
+              tokens.suffix(instruction.body.count).elementsEqual(instruction.body) else {return nil}
+        var words=instruction.body
+        if words.last=="instead" {words.removeLast()}
+        let goal=words.joined(separator:" ")
+        if let action=shortcut(goal) {return action.action == .newTab && action.app != nil ? goal:nil}
+        guard shortcut(previous)?.action == .newTab else {return nil}
+        if ["in","on"].contains(words.first) {return goal+" open a new tab"}
+        guard let i=words.firstIndex(of:"in"),NativeShortcut.parse(Array(words[..<i])) == .newTab else {return nil}
+        return goal
+    }
+
+    // Only infer a destination from an explicit app qualifier. A reference
+    // to text, a document title or the name of the front app isn't enough.
+    func independent(in apps:[(pid:pid_t,name:String)],front:pid_t?, browserTab:Bool=false) -> Self? {
+        guard let front, front>0, game==nil,
+              !terms.contains(where:{["then","while","instead","using","between","foreground","desktop"].contains($0)}) else {return nil}
+        // Reuse the complete shortcut parser, including aliases and fronted
+        // locations. A miss here would otherwise activate an inactive browser.
+        if browserTab {
+            guard let browser else {return nil}
+            let targets=apps.filter {browser.names.contains($0.name.lowercased())}
+            guard targets.count==1,let target=targets.first,target.pid>0,target.pid != front else {return nil}
+            var scoped=self
+            scoped.expectedProcess=target.pid
+            return scoped
+        }
+        let targets=apps.filter { app in
+            let tokens=SpeechPhrase.terms(app.name)
+            guard !tokens.isEmpty else {return false}
+            return Self.contains(terms,tokens) ||
+                (tokens.first=="google" && tokens.count>1 && Self.contains(terms,Array(tokens.dropFirst())))
+        }
+        guard targets.count==1,let target=targets.first,target.pid>0,target.pid != front else {return nil}
+        // Apply the same exclusions on either side of the app address.
+        // "In Preview, close ..." still asks to close a document.
+        guard let body=addressedBody(for:target.name),
+              let verb=SpokenInstruction(body.joined(separator:" ")).body.first,
+              !["open","quit","close","launch","switch","show","activate","play","type","write","dictate","draw"].contains(verb)
+        else {return nil}
+        var scoped=self
+        scoped.expectedProcess=target.pid
+        return scoped
+    }
 
     enum Failure:LocalizedError {
-        case choose, missing
+        case choose, missing, boardUnavailable
         var errorDescription:String? {
             switch self {
             case .choose: "More than one window matches. Choose one in Agents & MCP."
-            case .missing: "Open the target in a separate window and choose it in Agents & MCP."
+            case .missing: "Name an open app, or choose Automatic in Settings → General."
+            case .boardUnavailable: "Bring the game window to this desktop and keep it open. You can work in another app."
             }
         }
     }
 
     static func contains(_ words:[String],_ phrase:[String])->Bool {
         !phrase.isEmpty && words.indices.contains {words[$0...].starts(with:phrase)}
+    }
+
+    // SpeechPhrase drops quotes and apostrophes. Use the original token
+    // boundaries for an address so a quoted search term cannot bind a window.
+    private static func tokens(_ parts:[Substring])->[String] {
+        let punctuation=CharacterSet(charactersIn:",.!?")
+        return parts.map {$0.lowercased().trimmingCharacters(in:punctuation)}
+    }
+    private static func address(in body:ArraySlice<String>,name:[String])->ArraySlice<String>? {
+        let width=name.count+1
+        guard !name.isEmpty,body.count>width else {return nil}
+        if let lead=body.first,["in","inside"].contains(lead),body.dropFirst().starts(with:name) {
+            return body.dropFirst(width)
+        }
+        let tail=body.last=="please" ? body.dropLast():body
+        if tail.count>width,let lead=tail.suffix(width).first,["in","inside"].contains(lead),
+           tail.suffix(name.count).elementsEqual(name) {
+            return tail.dropLast(width)
+        }
+        return nil
+    }
+    private func addressedBody(for app:String)->ArraySlice<String>? {
+        let name=Self.tokens(app.split(whereSeparator:\.isWhitespace))
+        if let body=Self.address(in:addressWords[...],name:name) {return body}
+        guard name.first=="google",name.count>1 else {return nil}
+        return Self.address(in:addressWords[...],name:Array(name.dropFirst()))
+    }
+
+    /// Only for automatically routed requests, after binding the exact window.
+    /// Keep the user's original casing, quotes and interior whitespace. Never
+    /// treat a document title or a word inside a quoted value as the address.
+    static func scopedGoal(_ raw:String, for target:Choice) -> String {
+        let parts=raw.split(whereSeparator:\.isWhitespace)
+        let tokens=Self.tokens(parts)
+        var body=tokens[...]
+        if let suffix=backgroundPhrases.first(where:{body.suffix($0.count).elementsEqual($0)}) {
+            body=body.dropLast(suffix.count)
+        }
+        let app=target.name.components(separatedBy:" · ").first ?? ""
+        let names=[app]+(target.shortcutHost?.names ?? [])
+        for label in names {
+            let name=label.lowercased().split(whereSeparator:\.isWhitespace).map(String.init)
+            if let content=address(in:body,name:name) {
+                body=content
+                break
+            }
+        }
+        guard !body.isEmpty,body.count != tokens.count else {return raw}
+        let start=parts[body.startIndex].startIndex
+        let end=parts[body.endIndex-1].endIndex
+        return String(raw[start..<end])
     }
 
     static func installedGame(_ name:String)->URL? {
@@ -310,18 +513,29 @@ struct WindowDispatch {
         let words=command.body
         guard !words.isEmpty,!command.reported,!Self.contains(words,["in","the","foreground"]),
               !Self.contains(words,["on","my","desktop"]) else {return nil}
-        let requested=[["in","the","background"],["in","background"],["while","i","work"],
-                       ["while","i","keep","working"],["without","taking","over"],["as","a","background","task"]]
-            .contains { Self.contains(words,$0) }
+        let addressWords=NativeShortcut.words(text) ?? Self.tokens(text.split(whereSeparator:\.isWhitespace))
+        let requested=Self.backgroundPhrases.contains { Self.contains(addressWords,$0) }
+        self.addressWords=Self.command(addressWords)
+        if (automatic || requested),let shortcut=NativeShortcut.request(self.addressWords.joined(separator:" ")),shortcut.action == .newTab,
+           let host=shortcut.app,host.browser {browser=host}
         var installed:URL?
         // "Play <installed game>" should have its own agent. Music,
         // videos and unrelated mentions of a game keep normal routing.
         if words.first=="play",words.count>1 {
-            let name=words.dropFirst().prefix(while:{!["and","while","until","in","for","on","using","with"].contains($0)})
+            let name=words.dropFirst().prefix(while:{!["and","while","until","in","inside","for","on","using","with"].contains($0)})
             let tail=words.dropFirst(name.count+1)
-            let elsewhere=tail.contains("using") || (tail.contains("on") &&
-                !tail.starts(with:["on","my","mac"]) && !tail.starts(with:["on","your","own"]))
-            if (1...5).contains(name.count), !elsewhere {
+            // A game mentioned inside another app is not authorization
+            // to launch or restore an installed game on this desktop.
+            let location=tail.indices.first { index in
+                ["in","inside","using","on"].contains(tail[index]) &&
+                !Self.backgroundPhrases.contains {tail[index...].starts(with:$0)} &&
+                !tail[index...].starts(with:["on","my","mac"]) && !tail[index...].starts(with:["on","your","own"])
+            }
+            if let location {
+                let destination=tail[(location+1)...]
+                let end=destination.indices.first { i in Self.backgroundPhrases.contains {destination[i...].starts(with:$0)} }
+                playDestination=Array(destination[..<(end ?? destination.endIndex)])
+            } else if (1...5).contains(name.count) {
                 installed=lookup(name.joined(separator:" "))
             }
         }
@@ -331,16 +545,34 @@ struct WindowDispatch {
     }
 
     func choose(_ choices:[Choice],isDocument:(Choice)->Bool = {_ in true}) throws -> Choice {
+        let addressed=addressWords.indices.contains { index in
+            ["in","inside"].contains(addressWords[index]) &&
+            !Self.backgroundPhrases.contains {addressWords[index...].starts(with:$0)}
+        }
         let hits=choices.filter { item in
+            guard expectedProcess == nil || expectedProcess == item.pid else {return false}
+            if let browser {
+                // App names can collide. Verify the bundle after the async lookup.
+                return item.shortcutHost==browser
+            }
             let name=item.name.components(separatedBy:" · ").first ?? ""
             let tokens=name.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber}).map(String.init)
             guard !tokens.isEmpty else {return false}
+            if let playDestination {
+                return playDestination==tokens || item.shortcutHost?.names.contains(playDestination.joined(separator:" "))==true
+            }
             if Self.contains(terms,tokens) {return true}
             // Installed aliases such as Chrome for Google Chrome.
             return tokens.count>1 && tokens.first=="google" && Self.contains(terms,Array(tokens.dropFirst()))
         }.filter(isDocument)
         guard hits.count<2 else {throw Failure.choose}
         guard let item=hits.first else {throw Failure.missing}
+        // Preserve ambiguity checks even when one name looks like an
+        // address. A named control cannot stand in for a missing app.
+        if addressed,browser==nil,playDestination==nil {
+            let name=item.name.components(separatedBy:" · ").first ?? ""
+            guard addressedBody(for:name) != nil else {throw Failure.missing}
+        }
         return item
     }
 
@@ -366,7 +598,39 @@ struct WindowDispatch {
             return WindowWorkspacePolicy.matches(CGRect(origin:point,size:size),bounds)
         }.count==1
     }
-    @MainActor func resolve() async throws -> Choice {
+    /// A minimized game disappears from ScreenCaptureKit's on-screen set.
+    /// Restore only the sole standard window of the requested game. No
+    /// activation, global input, Space switch or fallback to a different app.
+    @MainActor static func minimizedGame(_ app:NSRunningApplication) throws -> AXUIElement? {
+        guard !app.isTerminated,!app.isHidden,AXIsProcessTrusted() else {return nil}
+        var value:CFTypeRef?
+        let owner=AXUIElementCreateApplication(app.processIdentifier)
+        guard AXUIElementSetMessagingTimeout(owner,0.14) == .success,
+              AXUIElementCopyAttributeValue(owner,kAXWindowsAttribute as CFString,&value) == .success,
+              let windows=value as? [AXUIElement],!windows.isEmpty else {return nil}
+        var documents=[(AXUIElement,Bool)]()
+        for window in windows {
+            var fields:CFArray?
+            guard AXUIElementSetMessagingTimeout(window,0.10) == .success,
+                  AXUIElementCopyMultipleAttributeValues(window,[kAXSubroleAttribute,kAXMinimizedAttribute,kAXModalAttribute,kAXRoleAttribute] as CFArray,[],&fields) == .success,
+                  let row=fields as? [Any],row.count==4,let subrole=row[0] as? String,
+                  let role=row[3] as? String,role==kAXWindowRole,
+                  row[2] as? Bool == false else {return nil}
+            // Chess presents a docked game as a nonmodal AXDialog until it
+            // is restored. It still has to resolve as a standard document.
+            let dockedBoard=app.bundleIdentifier=="com.apple.Chess" &&
+                app.bundleURL?.standardizedFileURL.path=="/System/Applications/Chess.app" &&
+                WindowWorkspacePolicy.inDock(role:role,subrole:subrole,modal:row[2] as? Bool,minimized:row[1] as? Bool)
+            if subrole==kAXStandardWindowSubrole || dockedBoard {
+                guard let minimized=row[1] as? Bool else {return nil}
+                documents.append((window,minimized))
+            }
+        }
+        if documents.count>1,documents.allSatisfy({$0.1}) {throw Failure.choose}
+        guard documents.count==1,let (window,minimized)=documents.first,minimized else {return nil}
+        return window
+    }
+    @MainActor func resolve(restoreGame:Bool=true) async throws -> Choice {
         if let game,let identifier=Bundle(url:game)?.bundleIdentifier {
             let running=NSRunningApplication.runningApplications(withBundleIdentifier:identifier)
             guard running.count<2 else {throw Failure.choose}
@@ -380,6 +644,12 @@ struct WindowDispatch {
                 app=try await NSWorkspace.shared.openApplication(at:game,configuration:config)
             }
             guard app.bundleURL?.standardizedFileURL==game.standardizedFileURL else {throw Failure.missing}
+            if !running.isEmpty && app.isHidden {throw Failure.boardUnavailable}
+            if restoreGame,!running.isEmpty,let window=try Self.minimizedGame(app) {
+                try Task.checkCancellation()
+                guard AXUIElementSetAttributeValue(window,kAXMinimizedAttribute as CFString,kCFBooleanFalse) == .success
+                else {throw Failure.boardUnavailable}
+            }
             for attempt in 0..<20 {
                 try Task.checkCancellation()
                 // Games can have separate, tiny title widgets at layer zero.
@@ -391,7 +661,7 @@ struct WindowDispatch {
                 if let item=matches.first {return item}
                 if attempt != 19 {try await Task.sleep(for:.milliseconds(160))}
             }
-            throw Failure.missing
+            throw Failure.boardUnavailable
         }
         return try choose(await WindowWorkspace.choices(),isDocument:{Self.isDocument($0)})
     }

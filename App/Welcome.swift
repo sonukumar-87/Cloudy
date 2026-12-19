@@ -321,7 +321,7 @@ struct Welcome: View {
         case .model:
             // SetupProviderView owns the project installer, its status and all key fields.
             card { SetupProviderView(session:session,store:preferences) }
-            if session.hub?.profiles.selected?.runtime?.canInstall == true {
+            if session.hub?.profiles.selected?.runtime?.download == .both {
                 Text("Open Fully local to download Qwen and Stockfish. You can continue setup while they download.")
                     .font(.callout).foregroundStyle(.secondary)
             }

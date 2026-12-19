@@ -2,11 +2,114 @@ import AppKit
 import ApplicationServices
 import AssistantScreenText
 
+// A snapshot of the extended desktop in global, top-down points. Neither
+// the key window's NSScreen.main nor the pointer identifies the primary.
+nonisolated struct WindowScreens: Equatable, Sendable {
+    struct Display: Equatable, Sendable {
+        let id: CGDirectDisplayID
+        let bounds: CGRect
+        let area: CGRect
+    }
+    let main: CGDirectDisplayID
+    let displays: [Display]
+    let locked: Bool
+
+    @MainActor static func current(locked: Bool) -> Self? {
+        let main = CGMainDisplayID()
+        var displays: [Display] = []
+        for screen in NSScreen.screens {
+            guard let id = AgentCapture.displayID(screen), CGDisplayIsActive(id) != 0,
+                  CGDisplayIsOnline(id) != 0, CGDisplayIsInMirrorSet(id) == 0 else { return nil }
+            let bounds = CGDisplayBounds(id)
+            guard let area = WindowPlacement.visibleArea(display: bounds, screen: screen.frame,
+                                                         visible: screen.visibleFrame) else { return nil }
+            displays.append(Display(id: id, bounds: bounds, area: area))
+        }
+        guard main == CGMainDisplayID() else { return nil }
+        return Self(main: main, displays: displays.sorted { $0.id < $1.id }, locked: locked)
+    }
+}
+
 nonisolated enum WindowPlacement: String, CaseIterable, Sendable {
     case left, right, top, bottom
     case topLeft = "top-left", topRight = "top-right"
     case bottomLeft = "bottom-left", bottomRight = "bottom-right"
     case fill, center
+    case shrink
+    case otherDisplay = "other-display", mainDisplay = "main-display"
+
+    var changesDisplay: Bool { self == .otherDisplay || self == .mainDisplay }
+    var requiresExplicitWindow: Bool { changesDisplay || self == .shrink }
+    // These describe a state. A relative shrink or transfer is an action
+    // and cannot be inferred from the shape of the current window.
+    static let layouts = allCases.filter { !$0.requiresExplicitWindow }
+
+    enum Unavailable: String, Error {
+        case screens = "I couldn’t identify the active displays."
+        case locked = "Limit to a single display is on."
+        case single = "There’s no other display available."
+        case ambiguous = "There’s more than one other display. Which one do you mean?"
+        case window = "I couldn’t identify the current window on one display."
+        case size = "I couldn’t determine a smaller size for this window."
+    }
+
+    struct Plan: Sendable {
+        let placement: WindowPlacement
+        let destination: WindowScreens.Display
+        let screens: WindowScreens?
+        let target: CGRect
+
+        func accepts(_ frame: AgentFrame) -> Bool {
+            frame.space.displayID == destination.id && frame.space.bounds == destination.bounds &&
+            frame.workArea == destination.area && (screens == nil || screens == frame.windowScreens)
+        }
+    }
+
+    // Resolve "other" once against the original observation. Never resolve it
+    // again from the window after the move, which would reverse the request.
+    func plan(in frame: AgentFrame) throws -> Plan {
+        let lease = frame.ax.lease
+        guard let current = Self.verifiedBounds(lease, for: lease), let area = frame.workArea,
+              Self.valid(area) else { throw Unavailable.window }
+        let source = WindowScreens.Display(id: frame.space.displayID, bounds: frame.space.bounds, area: area)
+        if requiresExplicitWindow {
+            guard source.id != 0, Self.valid(source.bounds), source.bounds.contains(area),
+                  !source.bounds.intersection(current).isEmpty else { throw Unavailable.window }
+        }
+        var destination = source
+        if changesDisplay {
+            guard let screens = frame.windowScreens,
+                  Set(screens.displays.map(\.id)).count == screens.displays.count,
+                  screens.displays.contains(source),
+                  let main = screens.displays.first(where: { $0.id == screens.main }),
+                  screens.displays.allSatisfy({ $0.id != 0 && Self.valid($0.bounds) &&
+                      Self.valid($0.area) && $0.bounds.contains($0.area) }) else { throw Unavailable.screens }
+            let others = screens.displays.filter { $0.id != source.id }
+            // A split window with equal areas must not pick a side by mouse position.
+            let overlap = source.bounds.intersection(current)
+            guard others.allSatisfy({ other in
+                let part = other.bounds.intersection(current)
+                return part.isEmpty || part.width * part.height < overlap.width * overlap.height
+            }) else { throw Unavailable.window }
+            if self == .mainDisplay {
+                destination = main
+            } else {
+                guard let other = others.first else { throw Unavailable.single }
+                guard others.count == 1 else { throw Unavailable.ambiguous }
+                destination = other
+            }
+            if destination.id == source.id {
+                // Already on main. Preserve position even when off-center.
+                return Plan(placement: self, destination: source, screens: screens, target: current)
+            }
+            guard !screens.locked else { throw Unavailable.locked }
+        }
+        guard let target = Self.target(self, in: destination.area, current: current) else {
+            throw self == .shrink ? Unavailable.size : Unavailable.window
+        }
+        return Plan(placement: self, destination: destination,
+                    screens: changesDisplay ? frame.windowScreens : nil, target: target)
+    }
 
     // AppKit's visibleFrame is bottom-up. Convert the insets on this particular
     // display to top-down, global AX points, independent of the capture scale.
@@ -27,30 +130,39 @@ nonisolated enum WindowPlacement: String, CaseIterable, Sendable {
         switch placement {
         case .left, .topLeft, .bottomLeft: size.width = leftWidth
         case .right, .topRight, .bottomRight: size.width -= leftWidth
-        case .center: size.width = min(current.width, area.width)
+        case .center, .mainDisplay, .otherDisplay: size.width = min(current.width, area.width)
+        case .shrink: size.width = min(floor(current.width * 0.8), area.width)
         default: break
         }
         switch placement {
         case .top, .topLeft, .topRight: size.height = topHeight
         case .bottom, .bottomLeft, .bottomRight: size.height -= topHeight
-        case .center: size.height = min(current.height, area.height)
+        case .center, .mainDisplay, .otherDisplay: size.height = min(current.height, area.height)
+        case .shrink: size.height = min(floor(current.height * 0.8), area.height)
         default: break
         }
-        let result = CGRect(origin: placement.origin(for: size, in: area), size: size)
+        // A one-point edge tolerance must never count an unchanged tiny
+        // window as a successful shrink.
+        if placement == .shrink && (current.width - size.width <= 2 || current.height - size.height <= 2) {
+            return nil
+        }
+        let result = CGRect(origin: placement.origin(for: size, in: area, from: current), size: size)
         return valid(result) ? result : nil
     }
 
-    private func origin(for size: CGSize, in area: CGRect) -> CGPoint {
+    private func origin(for size: CGSize, in area: CGRect, from current: CGRect) -> CGPoint {
         let dx = max(0, area.width - size.width), dy = max(0, area.height - size.height)
         var point = area.origin
         switch self {
         case .right, .topRight, .bottomRight: point.x += dx
-        case .center: point.x += floor(dx / 2)
+        case .center, .otherDisplay, .mainDisplay: point.x += floor(dx / 2)
+        case .shrink: point.x += min(dx, max(0, floor(current.midX - size.width / 2) - area.minX))
         default: break
         }
         switch self {
         case .bottom, .bottomLeft, .bottomRight: point.y += dy
-        case .center: point.y += floor(dy / 2)
+        case .center, .otherDisplay, .mainDisplay: point.y += floor(dy / 2)
+        case .shrink: point.y += min(dy, max(0, floor(current.midY - size.height / 2) - area.minY))
         default: break
         }
         return point
@@ -81,36 +193,44 @@ nonisolated enum WindowPlacement: String, CaseIterable, Sendable {
                checkActivity: @MainActor () throws -> Void = {}) async throws -> String {
         try Task.checkCancellation()
         let lease = frame.ax.lease
-        @MainActor func workArea() throws -> CGRect {
+        @MainActor func validateGeometry() throws {
             try Task.checkCancellation()
             guard try AgentCapture.foreground().processIdentifier == lease.pid,
                   CGDisplayIsActive(frame.space.displayID) != 0 else { throw AgentFailure.stale }
             guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { throw AgentFailure.permissions }
             let screen = try AgentCapture.screen(frame.space)
             guard let area = Self.visibleArea(display: frame.space.bounds, screen: screen.frame,
-                                             visible: screen.visibleFrame) else { throw AgentFailure.stale }
-            return area
+                                             visible: screen.visibleFrame), area == frame.workArea
+            else { throw AgentFailure.stale }
+            if changesDisplay {
+                guard let screens = frame.windowScreens,
+                      screens == WindowScreens.current(locked: screens.locked) else { throw AgentFailure.stale }
+            }
         }
 
         // The caller's original lease includes geometry. It is only valid up
         // to the first write. Subsequent writes are pinned to the AX object.
         try validate()
         try checkActivity()
-        let area = try workArea()
+        try validateGeometry()
         guard let start = Self.verifiedBounds(lease, for: lease),
-              !start.intersection(frame.space.bounds).isEmpty else { throw AgentFailure.stale }
+              !start.intersection(frame.space.bounds).isEmpty,
+              let plan = try? plan(in: frame) else { throw AgentFailure.stale }
+        if changesDisplay && plan.destination.id == frame.space.displayID {
+            return "Window already on the main display."
+        }
         let window = PlacementWindow(lease: lease, display: frame.space.bounds)
         do {
             try await window.prepare()
-            let result = try await place(in: area, current: start, write: { change, before in
+            let result = try await place(in: plan.destination.area, current: start, write: { change, before in
                 try await window.write(change, from: before) {
-                    guard try workArea() == area else { throw AgentFailure.stale }
+                    try validateGeometry()
                     try checkActivity()
                 }
             }, read: {
                 try await window.settledBounds(checkActivity:checkActivity)
             }, checkActivity: checkActivity)
-            guard try workArea() == area else { throw AgentFailure.stale }
+            try validateGeometry()
             try checkActivity()
             return result
         } catch let reason as PlacementWindow.Unavailable {
@@ -196,13 +316,16 @@ nonisolated enum WindowPlacement: String, CaseIterable, Sendable {
         guard try await perform(.resize(first)) else { return receipt() }
         let final = movingBeforeGrowth ? target.size : CGSize(width: growX ? target.width : actual.width,
                                                              height: growY ? target.height : actual.height)
-        let point = origin(for: final, in: area)
+        // Do not relocate a window that refused the requested shrink, or
+        // move an oversized window onto a screen where it cannot fit.
+        if requiresExplicitWindow && actual.size != target.size { return receipt() }
+        let point = origin(for: final, in: area, from: current)
         guard try await perform(.move(point)) else { return receipt() }
         if (growX || growY) && abs(actual.minX - point.x) <= 1 && abs(actual.minY - point.y) <= 1 {
             let moved = actual.origin
             guard try await perform(.resize(final)) else { return receipt() }
             // An app may cap the deferred growth or reposition on resize.
-            let aligned = origin(for: actual.size, in: area)
+            let aligned = origin(for: actual.size, in: area, from: current)
             if aligned != point || actual.origin != moved {
                 _ = try await perform(.move(aligned))
             }

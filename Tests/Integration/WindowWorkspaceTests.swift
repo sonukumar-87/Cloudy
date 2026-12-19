@@ -8,6 +8,348 @@ import UniformTypeIdentifiers
 
 /// No live app, window server, AX calls or permissions are needed.
 struct WindowWorkspaceTests {
+    @MainActor @Test func excludedMenusSkipDiscoveryButKeepTheWindowPicture() async throws {
+        typealias Purpose = WindowWorkspace.ReadPurpose
+        var reads = 0
+        for purpose in [Purpose.windowOnly, .pressVerification, .buttonLookup, .newTabLookup, .observation] {
+            let before = reads
+            let recipient = try await WindowWorkspace.discoverMenu(for: purpose, validate: {}, read: {
+                reads += 1
+                return 42
+            })
+            let menus = purpose == .observation || purpose == .buttonLookup || purpose == .newTabLookup
+            #expect(reads == before + (menus ? 1 : 0))
+            #expect(recipient == (menus ? 42 : nil))
+            #expect(purpose.needsPicture(appleChess: false) == (purpose == .observation || purpose == .windowOnly))
+            #expect(purpose.needsPicture(appleChess: true) == (purpose != .pressVerification && purpose != .newTabLookup))
+        }
+    }
+
+    private static let tab = LiveMenu.Item(pid: 42, indices: [2, 1], path: ["File", "New Tab"],
+                                         binding: .init("t", modifiers: 0), checked: false, identity: 14, enabled: true)
+
+    @MainActor private func tabSurface(bundle: String? = "com.google.Chrome") -> WindowMenuSurface {
+        WindowMenuSurface(.init(id: 12, pid: 42, name: "Google Chrome", bundle: bundle))
+    }
+
+    @MainActor private func tabSample(_ purpose: WindowWorkspace.ReadPurpose, complete: Bool = true) -> WindowSample {
+        let image = purpose.needsPicture(appleChess: false) ? Data([7]) : Data()
+        return WindowSample(image: image, text: "[#1] AXButton \"New Tab\" (press)", size: CGSize(width: 800, height: 600),
+                            readback: WindowReadback(complete: complete))
+    }
+
+    @MainActor @Test func everyNewTabReadPublishesOnlyTheBoundMenu() async throws {
+        for goal in ["New tab", "Open another tab in Chrome while I work"] {
+            let surface = tabSurface()
+            let batch = WindowBatch(surface: surface)
+            defer { batch.close() }
+            batch.rankMenus(for: goal)
+            let index = WindowMenuSurface.menuStart
+            var reads = [WindowWorkspace.ReadPurpose]()
+            for _ in 0..<2 {
+                surface.lookForButton("New Tab")
+                let sample = try await surface.readWindow { terms, purpose in
+                    #expect(terms == goal)
+                    reads.append(purpose)
+                    return (tabSample(purpose), [Self.tab])
+                }
+                #expect(sample.image.isEmpty && !sample.text.contains("AXButton"))
+                #expect(!batch.needsFullPicture)
+                let plan = try #require(batch.menuPlan(for: goal))
+                #expect(try WindowPlan.parse(plan).actions == [.press(index)])
+                #expect(sample.readback.menus == [index: Self.tab.route])
+                #expect(sample.readback.newTabMenu == index)
+                var repaint = sample.readback
+                repaint.checked.insert(Self.tab.route)
+                #expect(!sample.readback.confirms([.press(index)], in: repaint))
+                #expect(sample.readback.confirms([.press(index)], in: repaint, verifiedMenu: index))
+            }
+            await #expect(throws: WindowPlanError.unsupported) { try await surface.press(1) }
+            await #expect(throws: Failure.unsupported) {
+                _ = try await surface.readWindow { _, purpose in
+                    reads.append(purpose)
+                    return (tabSample(purpose), [])
+                }
+            }
+            #expect(reads == [.newTabLookup, .newTabLookup, .newTabLookup])
+            #expect(batch.menuPlan(for: goal) == nil)
+        }
+    }
+
+    @MainActor @Test func missingOrAmbiguousTabMenuNeverReadsThePage() async {
+        let goal = "Open a new tab in Chrome"
+        let wrong = LiveMenu.Item(pid: 42, indices: [3, 1], path: ["Tools", "New Tab"],
+                                  binding: Self.tab.binding, checked: false, identity: 15, enabled: true)
+        let cases: [([LiveMenu.Item], Bool)] = [([], true), ([Self.tab, Self.tab], true),
+                                               ([Self.tab], false), ([wrong], true)]
+        for (menu, complete) in cases {
+            let surface = tabSurface()
+            defer { surface.close() }
+            surface.focusSearch(goal)
+            var reads = [WindowWorkspace.ReadPurpose]()
+            await #expect(throws: Failure.unsupported) {
+                _ = try await surface.readWindow { _, purpose in
+                    reads.append(purpose)
+                    return (tabSample(purpose, complete: complete), menu)
+                }
+            }
+            #expect(reads == [.newTabLookup] && surface.menuPlan(for: goal) == nil)
+        }
+    }
+
+    @MainActor @Test func missingTabRecipientCannotAuthorizeAnotherRead() async {
+        let surface = tabSurface()
+        defer { surface.close() }
+        surface.focusSearch("New tab")
+        var reads = [WindowWorkspace.ReadPurpose]()
+        await #expect(throws: Failure.unsupported) {
+            _ = try await surface.readWindow { _, purpose in
+                reads.append(purpose)
+                let inventory = await WindowMenuSurface.MenuInventory<Int>(recipient: { 12 }, read: {
+                    .init(items: [Self.tab], complete: true, bindings: [])
+                })
+                let menu = await inventory?.menu(for: nil, matches: { _ in true }, recipient: { 12 }, read: {
+                    Issue.record("Cannot rediscover a menu without its recipient")
+                    return .init(items: [], complete: true, bindings: [])
+                })
+                return (tabSample(purpose), menu ?? [])
+            }
+        }
+        #expect(reads == [.newTabLookup] && surface.menuPlan(for: "New tab") == nil)
+    }
+
+    @MainActor @Test func tabLookupCannotRetryAProtectedOrChangedRecipient() async {
+        for failure in [Failure.stale, .foreground, .blocked] {
+            let surface = tabSurface()
+            defer { surface.close() }
+            surface.focusSearch("New tab")
+            var reads = [WindowWorkspace.ReadPurpose]()
+            await #expect(throws: failure) {
+                _ = try await surface.readWindow { _, purpose in
+                    reads.append(purpose)
+                    throw failure
+                }
+            }
+            #expect(reads == [.newTabLookup] && surface.menuPlan(for: "New tab") == nil)
+        }
+    }
+
+    @MainActor @Test func tabLookupRequiresAnExactBrowserAndApplicationMenus() async throws {
+        let chrome = "com.google.Chrome"
+        let cases: [(String, String?, Bool)] = [
+            ("Open a new tab in Safari", chrome, false), ("New tab", nil, false),
+            ("New tab", "com.apple.Notes", false), ("New tab", chrome, true)
+        ]
+        for (goal, bundle, windowOnly) in cases {
+            let surface = tabSurface(bundle: bundle)
+            defer { surface.close() }
+            if windowOnly { surface.excludeApplicationMenus() }
+            surface.focusSearch(goal)
+            await #expect(throws: Failure.unsupported) {
+                _ = try await surface.readWindow { _, purpose in
+                    Issue.record("Wrong browser or excluded menu must stop before observation")
+                    return (tabSample(purpose), [Self.tab])
+                }
+            }
+            #expect(surface.menuPlan(for: goal) == nil)
+        }
+        for goal in ["Close tab", "Open a new tab and search for maps"] {
+            let surface = tabSurface()
+            defer { surface.close() }
+            surface.focusSearch(goal)
+            let sample = try await surface.readWindow { _, purpose in
+                #expect(purpose == .observation)
+                return (tabSample(purpose), [Self.tab])
+            }
+            #expect(!sample.image.isEmpty && surface.menuPlan(for: goal) == nil)
+        }
+    }
+
+    @MainActor @Test func redirectedTabLookupCannotEscalateOrReuseTheMenu() async {
+        let surface = tabSurface()
+        defer { surface.close() }
+        surface.focusSearch("New tab")
+        var requests = [String]()
+        await #expect(throws: WindowPlanError.revised) {
+            _ = try await surface.readWindow { terms, purpose in
+                requests.append(terms)
+                surface.focusSearch("Describe this page")
+                return (tabSample(purpose), [Self.tab])
+            }
+        }
+        #expect(requests == ["New tab"] && surface.menuPlan(for: "New tab") == nil)
+    }
+
+    @MainActor private final class TabReceiptSurface: WindowSurface {
+        var reads = 0
+        var presses = 0
+        var verifiedMenu: Int?
+        let row = WindowMenuSurface.menuStart
+        func readWindow() async throws -> WindowSample {
+            reads += 1
+            guard reads == 1 else { throw Failure.capture }
+            let evidence = WindowReadback(complete: true, menus: [row: "File › New Tab"], newTabMenu: row)
+            return WindowSample(image: Data(), text: "", size: .zero, readback: evidence)
+        }
+        func press(_ index: Int) async throws {
+            #expect(index == row)
+            presses += 1
+        }
+        func set(_ index: Int, value: String) async throws { Issue.record("Unexpected edit") }
+        func scroll(_ index: Int, down: Bool) async throws { Issue.record("Unexpected scroll") }
+        func close() {}
+    }
+
+    @MainActor @Test func tabReceiptTerminatesWithoutASecondSnapshotOrPress() async throws {
+        for proof in [nil, 4002, 4001] as [Int?] {
+            let surface = TabReceiptSurface()
+            surface.verifiedMenu = proof
+            let batch = WindowBatch(surface: surface)
+            defer { batch.close() }
+            let first = try await batch.observe()
+            let press = WindowOperation.press(surface.row)
+            if proof == surface.row {
+                let result = try await batch.apply([press], snapshot: first.id, directPress: true)
+                #expect(result.verificationOnly && !batch.needsEvidence && batch.verifiedPressCount == 1)
+            } else {
+                await #expect(throws: Failure.uncertain) {
+                    _ = try await batch.apply([press], snapshot: first.id, directPress: true)
+                }
+                #expect(batch.needsEvidence && batch.verifiedPressCount == 0)
+            }
+            await #expect(throws: WindowPlanError.expired) {
+                _ = try await batch.apply([press], snapshot: first.id)
+            }
+            #expect(surface.presses == 1 && surface.reads == 1)
+        }
+    }
+
+    @MainActor @Test func tabBaselineRetriesOnlyMissingReads() async throws {
+        var reads = 0
+        let state = try await BrowserTabState.newTabBaseline(pid: 42, read: {
+            reads += 1
+            return reads == 1 ? nil : BrowserTabState(pid: 42, window: 9, count: 3, selected: nil)
+        }, check: {})
+        #expect(reads == 2 && state.count == 3)
+        reads = 0
+        await #expect(throws: Failure.unsupported) {
+            _ = try await BrowserTabState.newTabBaseline(pid: 42, read: { reads += 1; return nil }, check: {})
+        }
+        #expect(reads == 3)
+        reads = 0
+        await #expect(throws: Failure.foreground) {
+            _ = try await BrowserTabState.newTabBaseline(pid: 42, read: {
+                reads += 1
+                return state
+            }, check: { if reads > 0 { throw Failure.foreground } })
+        }
+        #expect(reads == 1)
+    }
+
+    @MainActor @Test func backgroundTabReadbackRejectsInterveningChanges() async throws {
+        let before = try #require(BrowserTabState(pid: 42, window: 9, count: 3, selected: nil))
+        for count in [2, 3, 5] {
+            var reads = 0
+            let confirmed = try await before.verify(.newTab, background: true, read: { pid in
+                reads += 1
+                return BrowserTabState(pid: pid, window: 9, count: reads == 1 ? count : 4, selected: nil)
+            }, check: {})
+            #expect(confirmed == (count == 3))
+            #expect(reads == (count == 3 ? 2 : 1))
+        }
+        var switched = false
+        await #expect(throws: Failure.foreground) {
+            _ = try await before.verify(.newTab, background: true, read: { _ in
+                switched = true
+                return nil
+            }, check: { if switched { throw Failure.foreground } })
+        }
+    }
+
+    @MainActor @Test func menuDiscoveryRevalidatesFailuresAndBoundsRetries() async throws {
+        for failure in [Failure.stale, .foreground, .closed] {
+            var reads = 0
+            await #expect(throws: failure) {
+                _ = try await WindowWorkspace.discoverMenu(for: .observation, validate: {throw failure}, read: { () async throws -> Int in
+                    reads += 1
+                    if failure == .stale {throw WindowWorkspaceAX.MenuReadTimeout()}
+                    if failure == .closed {throw Failure.unsupported}
+                    return 17
+                })
+            }
+            #expect(reads == 1)
+        }
+        for retry in [false, true] {
+            var reads = 0, checks = 0
+            let recipient = try await WindowWorkspace.discoverMenu(for: .observation, validate: {checks += 1}, read: { () async throws -> Int in
+                reads += 1
+                if retry {throw WindowWorkspaceAX.MenuReadTimeout()}
+                throw Failure.unsupported
+            })
+            #expect(recipient == nil && reads == (retry ? 2 : 1) && checks == reads)
+        }
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func pendingMenuDiscoveryDoesNotHoldAnotherWindowAndCancellationWins() async throws {
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let (hold, gate) = AsyncStream<Void>.makeStream()
+        defer {signal.finish();gate.finish()}
+        let pending = Task { @MainActor in
+            try await WindowWorkspace.discoverMenu(for: .observation, validate: {}, read: {
+                signal.finish()
+                for await _ in hold {}
+                return 1
+            })
+        }
+        for await _ in started {}
+        let other = try await WindowWorkspace.discoverMenu(for: .observation, validate: {}, read: {2})
+        #expect(other == 2)
+        pending.cancel()
+        gate.finish()
+        await #expect(throws: CancellationError.self) { _ = try await pending.value }
+    }
+
+    @MainActor @Test func menuOwnerProbesLeaveTheMainThreadForBothBudgets() async {
+        for recovering in [false, true] {
+            await #expect(throws: Failure.stale) {
+                _ = try await WindowWorkspaceAX.probeMenuRecipient(pid: 42, recovering: recovering) { pid, timeout, discovering in
+                    #expect(!Thread.isMainThread)
+                    #expect(pid == 42 && discovering == !recovering)
+                    #expect(timeout == (recovering ? 0.08 : 0.025))
+                    throw Failure.stale
+                }
+            }
+        }
+    }
+
+    @MainActor @Test func cancellationInsideAnyMenuOwnerProbeStopsDiscovery() async {
+        for stop in 1...4 {
+            await Task { @MainActor in
+                var probes = 0, scans = 0
+                @MainActor func owner() async -> Int? {
+                    probes += 1
+                    await Task.yield()
+                    if probes == stop { withUnsafeCurrentTask { $0?.cancel() } }
+                    return 42
+                }
+                let lookup = await WindowMenuSurface.MenuInventory<Int>(recipient: owner, read: {
+                    scans += 1
+                    return .init(items: [], complete: false, bindings: [], timedOut: true)
+                })
+                let menu = await lookup?.menu(for: 42, matches: { _ in false }, recipient: owner, read: {
+                    scans += 1
+                    let item = LiveMenu.Item(pid: 42, indices: [2, 1], path: ["View", "Panel"],
+                                             binding: nil, checked: false, identity: 14, enabled: true)
+                    return .init(items: [item], complete: true, bindings: [])
+                })
+                #expect(probes == stop && scans == stop / 2)
+                #expect((lookup == nil) == (stop <= 2))
+                #expect(menu?.isEmpty != false)
+            }.value
+        }
+    }
+
     @Test func aDelayedWindowGetsItsOwnReadBudgetAndRecoversAfterAFullScan() throws {
         var slow = WindowWorkspaceAX.ReadBudget()
         var other = WindowWorkspaceAX.ReadBudget()
@@ -22,6 +364,88 @@ struct WindowWorkspaceTests {
         #expect(other.seconds == 0.25)
         slow.completedScan()
         #expect(slow.seconds == 0.25)
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func windowPictureAndRowsJoinBeforeFinalValidation() async throws {
+        let size=CGSize(width:640,height:480)
+        let (started,encoder)=AsyncStream<Void>.makeStream()
+        let (tokens,scan)=AsyncStream<UInt8>.makeStream()
+        defer {encoder.finish();scan.finish()}
+        var validated=0
+        let (image,rows)=try await WindowWorkspace.finishRead(size:size,encode:{
+            // Each side needs the other to start. No clocks or live pixels.
+            encoder.finish()
+            for await token in tokens {return (Data([token]),size)}
+            throw CancellationError()
+        },publish:{
+            for await _ in started {}
+            try Task.checkCancellation()
+            #expect(validated==1)
+            scan.yield(7)
+            return ["row 7"]
+        },validate:{validated+=1})
+        #expect(image.data==Data([7]) && image.size==size && rows==["row 7"])
+        #expect(validated==2)
+        let (empty,native)=try await WindowWorkspace.finishRead(size:size,encode:nil,
+            publish:{["native"]},validate:{validated+=1})
+        #expect(empty.data.isEmpty && empty.size==size && native==["native"] && validated==3)
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func protectedSecondScanCancelsTheEncoderAndReturnsNoPicture() async throws {
+        let (started,encoder)=AsyncStream<Void>.makeStream()
+        let (hold,gate)=AsyncStream<Void>.makeStream()
+        defer {encoder.finish();gate.finish()}
+        do {
+            _=try await WindowWorkspace.finishRead(size:.zero,encode:{
+                encoder.finish()
+                for await _ in hold {}
+                #expect(Task.isCancelled)
+                throw CancellationError()
+            },publish:{ () async throws -> String in
+                for await _ in started {}
+                throw Failure.blocked
+            },validate:{})
+            Issue.record("Protected rows must reject the whole observation")
+        } catch let error as Failure {#expect(error == .blocked)}
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func cancelledWindowReadDiscardsTheCompletedHalf() async {
+        let (started,encoder)=AsyncStream<Void>.makeStream()
+        let (hold,gate)=AsyncStream<Void>.makeStream()
+        defer {encoder.finish();gate.finish()}
+        let task=Task { @MainActor in
+            try await WindowWorkspace.finishRead(size:.zero,encode:{
+                encoder.finish()
+                return (Data([9]),.zero)
+            },publish:{
+                for await _ in hold {}
+                return "late rows"
+            },validate:{})
+        }
+        for await _ in started {}
+        task.cancel()
+        await #expect(throws:CancellationError.self) { _=try await task.value }
+    }
+
+    @MainActor @Test func failedWindowReadCannotExposeEitherHalf() async throws {
+        for failure in [Failure.closed,.capture,.foreground] {
+            var scans=0
+            do {
+                _=try await WindowWorkspace.finishRead(size:.zero,encode:{
+                    if failure == .closed {Issue.record("Encoded after the target closed")}
+                    if failure == .capture {throw failure}
+                    return (Data([7]),.zero)
+                },publish:{scans+=1;return "rows"},validate:{
+                    if failure == .closed || (scans>0 && failure == .foreground) {throw failure}
+                })
+                Issue.record("Accepted an incomplete observation")
+            } catch let error as Failure {
+                #expect(error==failure && scans==(failure == .closed ? 0:1))
+            }
+        }
     }
 
     @MainActor @Test func temporaryReadFailuresRecoverButStoppingAndChangesAreBounded() async throws {
@@ -433,7 +857,7 @@ struct WindowWorkspaceTests {
         #expect(throws: Failure.stale) { try rows.verify(1, .press, fresh: [second, first]) }
     }
 
-    @MainActor @Test func unreportedAndDuplicateEntriesAreNeverActionable() throws {
+    @Test @concurrent nonisolated func unreportedAndDuplicateEntriesAreNeverActionable() async throws {
         var refs = Rows()
         var long = button
         long.title = String(repeating: "a", count: 160)
@@ -444,7 +868,9 @@ struct WindowWorkspaceTests {
         #expect(shown < list.count)
         #expect(refs.centers.count == shown && refs.centers[shown + 1] == nil)
         #expect(throws: Failure.stale) { try refs.lookup(shown, .press) }
-        try WindowActionReceipt.$current.withValue(WindowActionReceipt.Progress()) { () throws -> Void in
+        // Only the press counters belong on the main actor. The 512-row scan is pure.
+        let progress = await MainActor.run { WindowActionReceipt.Progress() }
+        try WindowActionReceipt.$current.withValue(progress) { () throws -> Void in
             let published=try refs.lookup(shown, .press)
             let verified=try refs.verify(shown, .press, fresh: list)
             #expect(published.identity == shown - 1)

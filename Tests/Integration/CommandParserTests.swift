@@ -117,6 +117,34 @@ struct CommandParserTests {
         }
     }
 
+    @Test func repairOnlyRecognizesAnExactCurrentQuotedMenuPath() throws {
+        let paths=["View › Zoom In","View › Zoom Out","Format › Café"]
+        let line = #"menu #1 "View › Zoom In""#
+        var stream=CommandStream(repairFormatting:true,menuPaths:paths)
+        try stream.append("menu #1 \"View › Zoom")
+        #expect(try stream.takeReady(size:size,pointer:pointer).isEmpty)
+        try stream.append(" In\"\r\n")
+        let ready=try stream.takeReady(size:size,pointer:pointer)
+        let expected=try parse("menu #1")
+        #expect(ready==expected)
+        #expect(try stream.finish(size:size,pointer:pointer)==ready)
+        for bad in [#"menu #2 "View › Zoom In""#,line+" and click",line+" ⌘=",
+                    #"menu #1 "Zoom In""#,#"menu #01 "View › Zoom In""#,
+                    #"menu #4 "View › Zoom In""#,"menu #3 \"Format › Cafe\u{301}\""] {
+            var check=CommandStream(repairFormatting:true,menuPaths:paths)
+            try check.append(bad)
+            #expect(throws:CommandError.self) {try check.finish(size:size,pointer:pointer)}
+        }
+        for configured in [false,true] {
+            var check=CommandStream(repairFormatting:configured,menuPaths:configured ? [] : paths)
+            try check.append(line)
+            #expect(throws:CommandError.self) {try check.finish(size:size,pointer:pointer)}
+        }
+        var literal=CommandStream(repairFormatting:true,menuPaths:paths)
+        try literal.append("text "+line)
+        #expect(try literal.finish(size:size,pointer:pointer).first?.text==line)
+    }
+
     @Test func literalPayloads() throws {
         let text = "  e\u{301}  日本語 👩🏽‍💻 \"hello\" : click; $(echo x)  "
         let answer = "12 results  (all checked) — " + String(repeating: "🙂", count: 150)

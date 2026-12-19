@@ -51,6 +51,39 @@ struct SpokenInstruction {
         ranges = pieces[i..<end].map { $0.startIndex..<$0.endIndex }
     }
     private var phrase:String {body.joined(separator:" ")}
+
+    /// Use the same spoken preface as the voice policy. Never flatten a
+    /// quotation, an app name with punctuation, or another sentence into
+    /// an action. The normal complete command parser must still agree.
+    var standaloneLaunch:String? {
+        guard raw.count<=140,!raw.contains(where:\.isNewline),
+              !reported,plan == .ordinary || plan == .replace,
+              let first=ranges.first, let last=ranges.last,
+              let head=body.first,["open","launch","start","make","create","new"].contains(head),
+              raw.allSatisfy({$0.isLetter || $0.isNumber || $0==" " || ",.?!".contains($0)}) else {return nil}
+        let middle=String(raw[first.lowerBound..<last.upperBound])
+        guard middle.allSatisfy({$0.isLetter || $0.isNumber || $0==" "}),middle != raw else {return nil}
+        return middle
+    }
+    /// Only for a stop/cancel turn. Keep an explicit destination even if
+    /// it is unknown, so it can never fall back to the most recent job.
+    var cancellationApp:String? {
+        var words=body.drop(while:{["no","and","but"].contains($0)})
+        guard let verb=words.first,verb=="cancel" || verb=="stop" else {return nil}
+        words=words.dropFirst()
+        if words.last=="now" {words=words.dropLast()}
+        if words.first=="the" {words=words.dropFirst()}
+        let tasks=["task","job","agent"]
+        if let first=words.first,tasks.contains(first) {words=words.dropFirst()}
+        else if let last=words.last,tasks.contains(last) {words=words.dropLast()}
+        guard !words.isEmpty else {return nil}
+        if words.count==1,let first=words.first,
+           ["it","that","this","current","playing","working","talking","speaking"].contains(first) {return nil}
+        if let first=words.first,["in","on","for"].contains(first) {words=words.dropFirst()}
+        // Quoted content is not evidence of an app address.
+        guard SpeechPhrase.quotedRanges(raw).isEmpty else {return ""}
+        return words.joined(separator:" ")
+    }
     /// A cancellation rationale can be the second half of a redirection.
     /// Only consider the named, abandoned activity. A bare Stop always wins.
     var declinedActivity:String? {
@@ -111,8 +144,8 @@ struct SpokenInstruction {
     private static let imperatives:Set<String> = [
         "open","launch","start","wait","close","quit","exit","stop","cancel","go","switch","new","next","previous",
         "back","scroll","move","click","press","focus","search","find","show","check","read","add","create","make",
-        "draw","label","write","type","dictate","transcribe","compose","draft","put","copy","paste","cut","save","undo","redo","again","do","run","continue",
-        "resume","play","pause","explain","tell","help","compare","summarize","summarise","translate","describe","set",
+        "draw","sketch","illustrate","label","write","type","dictate","transcribe","compose","draft","put","copy","paste","cut","save","undo","redo","again","do","run","continue",
+        "resume","play","pause","explain","tell","help","compare","summarize","summarise","review","edit","translate","describe","set",
         "turn","take","look","use","bring","select","highlight","clear","erase","send","delete","remove","change",
         "fill","drag","give","repeat","navigate","list","expand","minimize","minimise","maximize","maximise","resize",
         "show","hide","finish","choose","pick","try","keep","switch","retry","draw","organize","organise","plan",
@@ -168,6 +201,66 @@ struct SpokenInstruction {
         }
         return ""
     }
+    // Window references can occur anywhere in a full request. Preserve token
+    // boundaries so quoted content cannot supply or join parts of an address.
+    private var locationWords:[String] {
+        let quotes=SpeechPhrase.quotedRanges(raw)
+        let punctuation=CharacterSet(charactersIn:",.!?;:")
+        return raw.split(whereSeparator:\.isWhitespace).map {
+            quotes.contains($0.startIndex) ? "" : $0.lowercased().trimmingCharacters(in:punctuation)
+        }
+    }
+    /// A standalone action such as closing a tab in a named app can
+    /// start another window job. Keep corrections and compound redirects
+    /// on the current task's path. The resolver still has to bind the app.
+    var independentlyAddressed:Bool {
+        guard !reported,!correction,body.first != "no",declinedActivity==nil else {return false}
+        let words=locationWords
+        guard !words.contains(where:{["instead","then","it","that","there","same"].contains($0)}),
+              !words.dropFirst().contains("and") else {return false}
+        return words.indices.contains { i in
+            guard ["in","inside","on"].contains(words[i]) else {return false}
+            let tail=words.dropFirst(i+1)
+            guard let first=tail.first,!first.isEmpty else {return false}
+            return first != "background" && !tail.starts(with:["the","background"])
+        }
+    }
+    var followsWindow:Bool {
+        // “Now” changes scheduling. Explicit stops and replacements still win.
+        let intent=plan(immediate:false)
+        if intent == .clarify {return true}
+        guard intent == .ordinary,!reported,
+              !["type","dictate","transcribe","write"].contains(body.first) else {return false}
+        let words=locationWords
+        for i in words.indices {
+            var tail=words[(i+1)...]
+            if words[i]=="there" {
+                if tail.last=="please" {tail=tail.dropLast()}
+                if tail.isEmpty || tail.elementsEqual(["for","me"]) || ["and","then"].contains(tail.first) {return true}
+            }
+            guard ["in","on","inside","within"].contains(words[i]) else {continue}
+            if tail.first=="that" {tail=tail.dropFirst()}
+            else if tail.starts(with:["the","same"]) {tail=tail.dropFirst(2)}
+            else {continue}
+            if ["tab","window","app"].contains(tail.first) {return true}
+        }
+        return false
+    }
+    /// A conjunction by itself can modify the current task. A second
+    /// standalone imperative can run alongside an unpinned window job.
+    var parallelRequest:String? {
+        guard !reported,!correction,!body.isEmpty else {return nil}
+        let i=body.prefix(while:{["and","also"].contains($0)}).count
+        guard i>0 || immediate, i<body.count else {return nil}
+        let words=suffix(after:i)
+        let next=SpokenInstruction(words)
+        guard next.direct, next.plan == .ordinary, !SpeechPhrase.unfinished(words) else {return nil}
+        let quotes=SpeechPhrase.quotedRanges(words)
+        for j in next.body.indices where ["it","that","this","there","same","instead"].contains(next.body[j]) {
+            if !quotes.contains(next.ranges[j].lowerBound) {return nil}
+        }
+        return words
+    }
     private var pace: TaskPace? {
         let fillers:Set<String> = ["a","bit","little","much","more","even","lot","very","really","way","slightly","please","now","it","that","this","the","task","things","move","play","do","work","go","get","be","make","try","to","as","possible","your","pace","speed","up","down","quickly","slowly","fast","normal","back","at","regular","faster","quicker","slower","slow","hurry","can","you","asap"]
         guard !body.isEmpty,body.allSatisfy(fillers.contains) else {return nil}
@@ -178,7 +271,8 @@ struct SpokenInstruction {
             (body.contains("speed") && body.contains("up")) || (body.contains("fast") && body.contains("go")) {return .faster}
         return nil
     }
-    var plan:Plan {
+    var plan:Plan {plan(immediate:immediate)}
+    private func plan(immediate:Bool)->Plan {
         guard let head = body.first else {return .ordinary}
         if let next = deferred {return .later(next)}
         switch phrase {
@@ -192,6 +286,17 @@ struct SpokenInstruction {
         default:break
         }
         if let pace {return .pace(pace)}
+        // A leading pause cue can introduce a constraint on work already
+        // in progress. Keep the full caption. A bare pause was handled above,
+        // and instructions to wait for something are still ordinary requests.
+        let preface = head == "wait" ? 1 : body.starts(with:["hold","on"]) ? 2 : 0
+        if preface > 0 {
+            let rest = body.dropFirst(preface).drop(while:{["please","just","no","actually"].contains($0)})
+            if let first=rest.first,
+               ["keep","only","without","never","except","don"].contains(first) ||
+               rest.starts(with:["do","not"]) || rest.starts(with:["i","mean"]) ||
+               rest.starts(with:["make","sure"]) {return .clarify}
+        }
         var action = body[...]
         while let h = action.first,["no","and","but","please","just","now","actually"].contains(h) {action = action.dropFirst()}
         if action.starts(with:["don","t"]) || action.starts(with:["do","not"]) || action.starts(with:["never"]) {return .clarify}
@@ -202,6 +307,12 @@ struct SpokenInstruction {
             || action.starts(with:["shut","it"]) || action.starts(with:["shut","this"]) || action.starts(with:["shut","the","app"])
         if abandoning || quitting {
             if abandoning || ["cancel","stop","abandon","forget"].contains(action.first ?? "") {
+                // A list of names without a second command still needs
+                // an exact match. It cannot replace the newest window.
+                if ["cancel","stop"].contains(action.first ?? ""),
+                   let join=action.firstIndex(of:"and"),join>action.startIndex+1,
+                   !action[(join+1)...].contains(where:Self.imperatives.contains),
+                   !action.contains("then"),!action.contains("instead") {return .cancel}
                 let second = action.dropFirst().contains(where:{["close","quit","exit","open","launch","switch","instead","and","then"].contains($0)})
                 if !second {return .cancel}
             }
@@ -222,18 +333,37 @@ struct SpokenInstruction {
         case .later,.pace,.resume:return false
         }
     }
+    /// A whole, spoken check-in. Never lift a question out of a quoted
+    /// passage, dictation or a second instruction after the greeting.
+    var microphoneCheck:Bool {
+        guard raw.utf8.count<=100,!raw.contains(where:\.isNewline),
+              !reported,!correction,!immediate,SpeechPhrase.quotedRanges(raw).isEmpty else {return false}
+        var tokens=SpeechPhrase.terms(raw)
+        guard tokens.count<=10 else {return false}
+        while let first=tokens.first,["hi","hello","hey","cloudy","ok","okay","please","uh","um"].contains(first) {
+            tokens.removeFirst()
+        }
+        if tokens.last=="now" {tokens.removeLast()}
+        return [["can","you","hear","me"],["are","you","able","to","hear","me"],
+                ["can","you","hear","me","clearly"],["are","you","listening"]].contains(tokens)
+    }
     var direct: Bool {
         guard let head = body.first else {return false}
-        if addressed {return true}
+        if addressed || microphoneCheck {return true}
         // Speech reported to someone else is not a command addressed to us.
         guard !reported else {return false}
         switch plan {
         case .ordinary:
             if Self.imperatives.contains(head) || followsLocation {return true}
             if Self.questions.contains(head) {return body.count>1}
+            if head == "am" {return body.count>2 && body[1]=="i"}
             if body.starts(with:["i","want"]) || body.starts(with:["i","need"]) ||
                 body.starts(with:["let","s"]) || body.starts(with:["let","us"]) {return true}
             if ["can","could","would","will"].contains(head) {return body.count == 1 || body.dropFirst().first == "you"}
+            // A complete native command can start with a noun ("Page down").
+            // Reuse the exact parser without resolving or activating an app.
+            if let request=NativeShortcut.request(raw),
+               request.app.map({request.action.supports($0)}) ?? true {return true}
             return raw.unicodeScalars.contains { $0.value > 0x02ff && CharacterSet.letters.contains($0) }
         case .clarify: return body.count>1
         default: return true

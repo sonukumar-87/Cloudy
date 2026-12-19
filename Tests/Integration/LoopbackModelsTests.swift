@@ -250,8 +250,11 @@ private func syntheticFrame(_ gray: CGFloat) throws -> Data {
     func readWindow() async throws -> WindowSample {
         guard closes == 0 else { throw WindowPlanError.unknown }
         reads += 1
-        let content = pressed.isEmpty ? "#1 Button \(label) closed [press]" : "#2 Text \(label) open"
-        return WindowSample(image: pressed.isEmpty ? before : after, text: content, size: CGSize(width: 8, height: 8))
+        let title=label+(pressed.isEmpty ? " closed":" open")
+        let button=WindowReadback.Control(id:1,role:"AXButton",label:title)
+        let content="[#1] AXButton \"\(title)\" (press)"
+        return WindowSample(image: pressed.isEmpty ? before : after, text: content, size: CGSize(width: 8, height: 8),
+                            readback:.init(controls:[1:button]))
     }
 
     func press(_ index: Int) async throws {

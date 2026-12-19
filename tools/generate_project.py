@@ -112,7 +112,7 @@ for name in TARGETS:
     for module, ref in modules.items():
         if name == TESTS[1] or (name == HELPER and module != 'ShortcutKit'):
             continue
-        if name == TESTS[0] and module not in ('ShortcutKit', 'System', 'Core', 'Permissions', 'Control', 'ScreenText'):
+        if name == TESTS[0] and module not in ('ShortcutKit', 'System', 'Core', 'Permissions', 'Control', 'ScreenText', 'Capture'):
             continue
         label = name + '/' + module
         product = add('XCSwiftPackageProductDependency', label, productName='Assistant' + module, package=ref)
@@ -130,9 +130,6 @@ for name in TARGETS:
             item = add('PBXFileReference',component,path='tools/WindowMCP/'+component,
                        lastKnownFileType='text',sourceTree='SOURCE_ROOT')
             resources.append(add('PBXBuildFile',component,fileRef=item))
-        match = add('PBXFileReference','VoiceMatch',path='App/Resources/VoiceMatch',
-                    lastKnownFileType='folder',sourceTree='SOURCE_ROOT')
-        resources.append(add('PBXBuildFile','VoiceMatch',fileRef=match))
         for asset in ('CloudReactions', 'MoonReactions', 'CloudMark', 'MoonMark'):
             characters = add('PBXFileReference', asset, path='App/Resources/'+asset+'.png',
                              lastKnownFileType='image.png', sourceTree='SOURCE_ROOT')

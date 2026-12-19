@@ -59,13 +59,29 @@ private struct NoBridgeCredentials: AgentCredentialStore {
             failNextRead = false
             throw WindowWorkspace.Failure.capture
         }
+        var count=0, label="", scroll=0.0
+        for operation in operations {
+            switch operation {
+            case .press: count+=1
+            case .set(_,let value): label=value
+            case .scroll(_,let down): scroll += down ? 1 : -1
+            case .wait: break
+            }
+        }
+        let evidence=WindowReadback(controls:[
+            1:.init(id:1,role:"AXButton",label:"Increment",group:1),
+            4:.init(id:4,role:"AXStaticText",label:"Count \(count)",group:1),
+            2:.init(id:2,role:"AXTextField",label:"Label",value:label),
+            3:.init(id:3,role:"AXScrollBar",label:"",number:scroll)
+        ],complete:true)
         let text = """
-        [#1] AXButton "Count" (press)
-        [#2] AXTextField "Label" (set)
+        [#1] AXButton "Increment" (press)
+        [#2] AXTextField "Label" value="\(label)" (set)
         [#3] AXScrollBar (scrollUp,scrollDown)
-        [#4] AXStaticText "\(name) operations \(operations.count)" (read)
+        [#4] AXStaticText "Count \(count)" (read)
+        [#5] AXStaticText "\(name) operations \(operations.count)" (read)
         """
-        return WindowSample(image: jpeg, text: text, size: CGSize(width: 1, height: 1))
+        return WindowSample(image: jpeg, text: text, size: CGSize(width: 1, height: 1), readback:evidence)
     }
 
     func press(_ index: Int) async throws {
@@ -112,8 +128,9 @@ private struct BridgeResponse: Decodable {
         struct Tool: Decodable { let name: String }
         struct Receipt: Decodable, Equatable, Sendable {
             let state: String
-            let attempted: Int
-            let acknowledged: Int
+            // A disconnected adapter cannot know either count.
+            let attempted: Int?
+            let acknowledged: Int?
             let requiresFreshObservation: Bool
             let retrySafe: Bool
         }
@@ -378,6 +395,99 @@ private enum BridgeFixtureError: Error {
 }
 
 @MainActor struct BridgeIntegrationTests {
+    @Test func packagedMCPChecksTheSelectedPythonWithoutInvokingTheInstallShim() {
+        let adapter = URL(fileURLWithPath: #filePath)
+        let selector = "/usr/bin/xcode-select"
+        let developer = "/Fixture Tools/Contents/Developer"
+        let python = developer + "/usr/bin/python3"
+        var commands: [String] = []
+        var selected: String?
+        var shim = false
+        var installed = false
+        var result: String?
+        func check() -> AgentHub.MCPIssue? {
+            commands.removeAll()
+            return AgentHub.mcpPreflight(adapter: adapter, executable: { path in
+                path == "/usr/bin/python3" ? shim : installed && path == python
+            }) { path, arguments in
+                commands.append(path)
+                if path == selector {
+                    #expect(arguments == ["--print-path"])
+                    return selected
+                }
+                #expect(path == python)
+                #expect(Array(arguments.prefix(3)) == ["-I", "-B", "-c"])
+                return result
+            }
+        }
+        #expect(check() == .tools)
+        #expect(commands.isEmpty)
+        shim = true
+        #expect(check() == .tools)
+        #expect(commands == [selector])
+        selected = developer + "\n"
+        #expect(check() == .tools)
+        #expect(commands == [selector])
+        installed = true
+        #expect(check() == .tools)
+        result = "False\n"
+        #expect(check() == .tools)
+        result = "True\n"
+        #expect(check() == nil)
+        #expect(commands == [selector, python])
+        #expect(AgentHub.mcpPreflight(adapter: nil) == .adapter)
+    }
+
+    @Test func unavailableMCPDoesNotOpenASocketOrReserveAWindowAndCanRetry() async throws {
+        try await BridgeFixture.run { f in
+            await f.hub.checkMCP { .tools }
+            #expect(throws: AgentHub.MCPIssue.tools) { _ = try f.hub.share(f.first) }
+            #expect(f.hub.tasks.isEmpty && f.hub.running == 0)
+            let contents = try FileManager.default.contentsOfDirectory(atPath: f.directory.path)
+            #expect(contents.isEmpty)
+            await f.hub.checkMCP { nil }
+            let job = try f.hub.share(f.first)
+            #expect(f.hub.config(job) != nil)
+            job.stop()
+            try await bridgeEventually {
+                (try? FileManager.default.contentsOfDirectory(atPath: f.directory.path)) == []
+            }
+        }
+    }
+
+    @Test func longSocketPathsKeepThePrivateDirectoryAndReserveTheTerminatingByte() async throws {
+        try await BridgeFixture.run { f in
+            let limit = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
+            let padding = limit - 1 - "/0123456789".utf8.count - f.directory.path.utf8.count - "/π".utf8.count
+            func folder(_ count: Int) -> URL {
+                f.directory.appendingPathComponent("π" + String(repeating: "x", count: count), isDirectory: true)
+            }
+            if padding >= 11 {
+                let normal = try AgentBridge.socketURL(in: folder(padding - 11))
+                #expect(normal.path.utf8.count == limit - 1 && normal.pathExtension == "sock")
+            }
+            let tooLong = folder(max(0, padding + 1))
+            #expect(throws: AgentBridge.Failure.pathTooLong) { _ = try AgentBridge.socketURL(in: tooLong) }
+
+            let directory = padding >= 0 ? folder(padding) : f.directory
+            let bridge = try AgentBridge(directory: directory) { _ in .failed }
+            defer { bridge.stop() }
+            let path = bridge.url.path
+            #expect(bridge.url.deletingLastPathComponent().path == directory.path)
+            #expect(path.utf8.count < limit && bridge.url.lastPathComponent.utf8.count == 10)
+            if padding >= 0 { #expect(path.utf8.count == limit - 1) }
+            var info = stat()
+            let parentStatus = lstat(directory.path, &info)
+            try #require(parentStatus == 0)
+            #expect(info.st_uid == getuid() && info.st_mode & 0o777 == 0o700)
+            let socketStatus = lstat(path, &info)
+            try #require(socketStatus == 0)
+            #expect(info.st_mode & S_IFMT == S_IFSOCK && info.st_uid == getuid() && info.st_mode & 0o777 == 0o600)
+            bridge.stop()
+            try await bridgeEventually { !FileManager.default.fileExists(atPath: path) }
+        }
+    }
+
     @Test func onlyObserveEvaluatesTheImageEncoder() async throws {
         let workspace = UUID()
         let observe = AgentBridgeRequest(tool: .observe, arguments: .init(
@@ -418,8 +528,16 @@ private enum BridgeFixtureError: Error {
             }
             let press: [String: Any] = ["type": "press", "index": 1]
             let unsupported: [String: Any] = ["type": "press", "index": 2]
+            // A syntactically valid duplicate must return a refusal with
+            // counts, not an ambiguous transport error or partial input.
+            let duplicate = try await guest.act(snapshot(), [press, unsupported, press], app: app)
+            #expect(duplicate.isError == true && duplicate.image == nil)
+            #expect(duplicate.receipt == .init(state: "refused", attempted: 0, acknowledged: 0,
+                                               requiresFreshObservation: true, retrySafe: false))
+            #expect(f.north.operations.isEmpty && f.south.operations.isEmpty)
+            let pending: [String: Any] = ["type": "wait", "text": "fixture only"]
             let initial = try await snapshot()
-            let partial = try await guest.act(initial, [press, unsupported, press], app: app)
+            let partial = try await guest.act(initial, [press, unsupported, pending], app: app)
             #expect(partial.isError == true && partial.image == nil)
             #expect(partial.text.contains("Partial result") && partial.text.contains("Observe again"))
             #expect(partial.receipt == .init(state: "partial", attempted: 2, acknowledged: 1,
@@ -434,7 +552,7 @@ private enum BridgeFixtureError: Error {
 
             f.north.unconfirmedPress = true
             let edit: [String: Any] = ["type": "set", "index": 2, "value": "fixture only"]
-            let unknown = try await guest.act(snapshot(), [edit, press, press], app: app)
+            let unknown = try await guest.act(snapshot(), [edit, press, pending], app: app)
             #expect(unknown.receipt == .init(state: "uncertain", attempted: 2, acknowledged: 1,
                                              requiresFreshObservation: true, retrySafe: false))
             #expect(unknown.text.contains("uncertain") && !unknown.text.contains("fixture only"))
@@ -584,6 +702,94 @@ private enum BridgeFixtureError: Error {
             #expect(f.hub.groupedConfig(ids)==nil)
         }
     }
+    @Test(arguments: [false, true])
+    func stoppedClientCannotObserveOrActOnResharedWindow(keepListener: Bool) async throws {
+        try await BridgeFixture.run { f in
+            if keepListener { _ = try f.hub.share(f.second) }
+            // This fixture target gets a new surface on every share, even
+            // with exactly the same window ID, PID and name.
+            let target = WindowWorkspace.Choice(id: 33, pid: 70_003, name: "East")
+            let first = try f.hub.share(target)
+            let old = try await f.connect(first)
+            let original = try await old.observe().snapshot()
+            first.stop()
+            if !keepListener {
+                try await bridgeEventually { !FileManager.default.fileExists(atPath: old.socket.path) }
+            }
+
+            let next = try f.hub.share(target)
+            let fresh = try await f.connect(next)
+            #expect((old.socket == fresh.socket) == keepListener)
+            #expect(first.id != next.id && f.hub.config(first) == nil)
+            let snapshot = try await fresh.observe().snapshot()
+            #expect(original != snapshot)
+            let press: [[String: Any]] = [["type": "press", "index": 1]]
+            // Even a current snapshot cannot turn a stopped client's call
+            // into a success. The current client still owns that snapshot.
+            let refused = try await old.act(snapshot, press)
+            #expect(refused.isError == true && refused.image == nil)
+            let count: Int? = keepListener ? 0 : nil
+            #expect(refused.receipt == .init(state: keepListener ? "refused" : "uncertain",
+                                             attempted: count, acknowledged: count,
+                                             requiresFreshObservation: true, retrySafe: false))
+            let applied = try await fresh.act(snapshot, press)
+            #expect(applied.isError == false && applied.text.contains("East operations 1"))
+            let stale = try await old.observe()
+            #expect(stale.isError == true && stale.image == nil)
+            #expect(!first.active && !first.complete && next.active && !next.complete)
+            let entries = f.hub.activity.entries
+            #expect(entries.first(where: { $0.id == first.id })?.state == .stopped)
+            #expect(entries.first(where: { $0.id == next.id })?.state == .running)
+        }
+    }
+
+    @Test func bridgeRejectsPlannerClarificationAndAcceptsLiteralQuestionText() async throws {
+        try await BridgeFixture.run { f in
+            let job = try f.hub.share(f.first)
+            let guest = try await f.connect(job)
+            let snapshot = try await guest.observe().snapshot()
+            let question = "Which label?"
+            let actions: [[String: Any]] = [
+                ["type": "press", "index": 1], ["finish": "ask", "message": question]
+            ]
+            let args: [String: Any] = ["workspace": job.id.uuidString, "snapshot": snapshot.uuidString,
+                                       "actions": actions]
+            let wire = try JSONSerialization.data(withJSONObject: ["tool": "act", "arguments": args])
+            #expect(throws: (any Error).self) { try AgentBridgeRequest.decode(wire) }
+            let rejected = try await guest.act(snapshot, actions)
+            #expect(rejected.isError == true && rejected.receipt?.state == "refused")
+            #expect(rejected.receipt?.attempted == 0 && f.north.operations.isEmpty)
+            // The same text as a literal field value is ordinary data.
+            // A successful tool call leaves the shared window running.
+            let write = try await guest.act(snapshot, [["type": "set", "index": 2, "value": question]])
+            #expect(write.isError == false && f.north.operations == [.set(2, question)])
+            #expect(job.active && !job.complete && job.conclusion == nil)
+        }
+    }
+
+    @Test(arguments: [WindowPlan.Conclusion.ask, .answer])
+    func plannerClarificationAndAnswerStaySeparateFromMCP(_ outcome: WindowPlan.Conclusion) async {
+        let surface = BridgeSurface("North", tag: 1)
+        let job = WindowAgent(target: BridgeFixture.northWindow(launched: BridgeFixture.northLaunch),
+                              surface: surface, provider: "Fixture", profileID: nil, external: false)
+        defer { job.stop() }
+        let request = AgentBridgeRequest(tool: .observe, arguments: .init(
+            workspace: job.id, snapshot: nil, actions: nil))
+        let handler: AgentBridge.Handler = { await job.call($0) }
+        let before = await AgentBridge.respond(to: request, handler: handler)
+        #expect(!before.ok && before.jpeg == nil && surface.reads == 0)
+        // Identical text, different planner outcomes. Punctuation cannot
+        // tell a request for clarification from a quoted answer.
+        job.run("Read the label") { _, _, _ in
+            #"{"finish":"\#(outcome.rawValue)","message":"Which label?"}"#
+        }
+        await job.waitUntilDone()
+        #expect(job.status == "Which label?" && job.conclusion == outcome)
+        #expect(!job.active && job.complete == (outcome == .answer))
+        let after = await AgentBridge.respond(to: request, handler: handler)
+        #expect(!after.ok && after.jpeg == nil && after.text == AgentBridgeReply.failed.text)
+    }
+
     @Test func officialSDKRoutesOnlyTheConfiguredWindows() async throws {
         guard AgentHub.nodePath != nil else {return}
         try await BridgeFixture.run { f in

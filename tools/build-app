@@ -82,16 +82,6 @@ with tempfile.TemporaryDirectory(prefix=".staging-",dir=out) as location:
         shutil.copy2(root/"tools/WindowMCP"/component,resources/component)
     for name in ("CloudReactions.png", "MoonReactions.png", "CloudMark.png", "MoonMark.png"):
         shutil.copy2(root/"App/Resources"/name, resources)
-    model = root/"App/Resources/VoiceMatch/wespeaker_v2.mlmodelc"
-    if model.is_symlink():
-        sys.exit("Unexpected link in voice resources.")
-    if model.exists():
-        subprocess.run([sys.executable,"-I","tools/fetch_speaker_model.py"],check=True)
-    elif not args.unsigned:
-        sys.exit("Run python3 -IB tools/fetch_speaker_model.py --fetch before a signed build.")
-    else:
-        print("Unsigned layout only. Optional voice weights are absent.")
-    shutil.copytree(root/"App/Resources/VoiceMatch",resources/"VoiceMatch",ignore=shutil.ignore_patterns('.DS_Store'))
     shutil.copy2(root/"Packages/Core/Sources/AssistantCore/Resources/ModelDefaults.json",resources)
     agents = app/"Contents/Library/LaunchAgents"
     agents.mkdir(parents=True)

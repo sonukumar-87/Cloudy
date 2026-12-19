@@ -102,6 +102,38 @@ import AssistantControl
             #expect(world.performed.isEmpty && session.queuedSpeech.isEmpty)
         }
     }
+    @Test func spokenWaitWithAConstraintUpdatesTheCurrentGoalDuringPlanning() async {
+        await setup {store,world in
+            let voice=VoiceSession()
+            var goals=[String]()
+            let session=ComposerSession(respond:{_,input,emit in
+                goals.append(input.text)
+                if goals.count==1 {
+                    voice.receiveCaption("Wait",final:false)
+                    emit("click\n",0)
+                    for _ in 0..<10 {await Task.yield()}
+                    #expect(world.performed.isEmpty)
+                    voice.receiveCaption("Wait, keep the title. Change only the second paragraph.",final:true)
+                    emit("finish Old reply",0)
+                } else {
+                    emit("finish [answer] Revision noted",0)
+                }
+                return nil
+            })
+            connect(session,store,world,voice)
+            voice.receiveCaption("Review my draft",final:true)
+            await session.waitForTask()
+            #expect(goals.count==2)
+            #expect(goals.last?.hasPrefix("Current user request \"Review my draft Wait, keep the title.") == true)
+            #expect(goals.last?.contains("Change only the second paragraph.") == true)
+            #expect(world.performed.isEmpty && session.queuedSpeech.isEmpty)
+            #expect(session.answer=="Revision noted")
+            #expect(SpokenInstruction("Wait").plan == .pause)
+            #expect(SpokenInstruction("Wait for the page to load").plan == .ordinary)
+            #expect(SpokenInstruction("Wait, close it instead").plan == .replace)
+        }
+    }
+
     @Test func partialHoldSurvivesRevisionsAndExpiresOnlyOnAbandonment() {
         let voice=VoiceSession()
         var holds=[Bool]()
@@ -252,27 +284,30 @@ import AssistantControl
         }
     }
     @Test func shortcutFallbackRequiresProofThatNoInputWasSent() async {
-        for safeToRetry in [true,false] {
-            await setup {store,world in
-                var requests=0,keys=0
-                let session=ComposerSession(respond:{_,input,emit in
-                    requests+=1
-                    #expect(input.image != nil && input.text.contains("Open the new tab"))
-                    emit("finish Look at the tab",0)
-                    return nil
-                })
-                session.runInstant={action in
-                    #expect(action == .newTab)
-                    keys+=1
-                    if safeToRetry {throw InstantCommand.Fallback.needsAgent}
-                    throw AgentFailure.stale
+        for (phrase,action) in [("Go back",InstantCommand.back),("Open the new tab",.newTab),
+                                 ("Open a new tab in Chrome",.shortcut(.newTab,target:.chrome))] {
+            for safeToRetry in [true,false] {
+                await setup {store,world in
+                    var requests=0,keys=0
+                    let session=ComposerSession(respond:{_,input,emit in
+                        requests+=1
+                        #expect(input.image != nil && input.text.contains(phrase))
+                        emit("finish Look at the browser",0)
+                        return nil
+                    })
+                    session.runInstant={received in
+                        #expect(received == action)
+                        keys+=1
+                        if safeToRetry {throw InstantCommand.Fallback.needsAgent}
+                        throw AgentFailure.stale
+                    }
+                    let voice=connect(session,store,world)
+                    voice.receiveCaption(phrase,final:true)
+                    await session.waitForTask()
+                    #expect(keys==1)
+                    #expect(requests == (safeToRetry && action == .back ? 1:0) && world.frames==requests)
+                    #expect(!session.agentActive && !session.busy && world.performed.isEmpty)
                 }
-                let voice=connect(session,store,world)
-                voice.receiveCaption("Open the new tab",final:true)
-                await session.waitForTask()
-                #expect(keys==1)
-                #expect(requests == (safeToRetry ? 1:0) && world.frames==requests)
-                #expect(!session.agentActive && !session.busy && world.performed.isEmpty)
             }
         }
     }
@@ -511,6 +546,75 @@ import AssistantControl
             #expect(instant == [.open("Notes")])
         }
     }
+    @Test(arguments:["Wait, keep the title.","Hold on, don't click Save."])
+    func currentConstraintBypassesRecentDeferredSpeech(_ constraint:String) async {
+        await setup {store,world in
+            let voice=VoiceSession()
+            var goals=[String](),shortcuts=[InstantCommand]()
+            let session=ComposerSession(respond:{_,input,emit in
+                goals.append(input.text)
+                if goals.count==1 {
+                    voice.receiveCaption("After this open a new tab",final:true)
+                    voice.receiveCaption("Wait",final:false)
+                    emit("click\n",0)
+                    voice.receiveCaption(constraint,final:true)
+                    emit("finish Old reply",1)
+                } else {emit("finish [answer] Updated",0)}
+                return nil
+            })
+            session.runInstant={shortcuts.append($0);return .init("Done")}
+            connect(session,store,world,voice)
+            voice.receiveCaption("Review my draft",final:true)
+            await session.waitForTask()
+            #expect(goals.count==2)
+            let revised=String(reflecting:"Review my draft "+constraint)
+            #expect(goals.last?.hasPrefix("Current user request "+revised)==true)
+            #expect(world.performed.isEmpty && shortcuts == [.newTab] && session.queuedSpeech.isEmpty)
+        }
+    }
+
+    @Test func ordinaryContinuationStillQualifiesTheQueuedRequest() async {
+        await setup {store,world in
+            let session=ComposerSession(respond:{_,_,emit in emit("finish Done",0);return nil})
+            let voice=connect(session,store,world)
+            voice.receiveCaption("Review my draft",final:true)
+            voice.receiveCaption("Pause",final:true)
+            voice.receiveCaption("After this explain the result",final:true)
+            voice.receiveCaption("And keep it short",final:true)
+            #expect(session.pausedRequest=="Review my draft")
+            #expect(session.queuedSpeech==["explain the result And keep it short"])
+            voice.receiveCaption("Cancel everything",final:true)
+            await session.waitForTask()
+            #expect(world.performed.isEmpty && session.queuedSpeech.isEmpty)
+        }
+    }
+
+    @Test(arguments:["and write a shopping list.","And write a shopping list."])
+    func splitRequestKeepsItsDestinationAfterForegroundProgress(_ continuation:String) async {
+        await setup {store,world in
+            let voice=VoiceSession()
+            var goals=[String]()
+            let session=ComposerSession(respond:{_,input,emit in
+                goals.append(input.text)
+                switch goals.count {
+                case 1:emit("inspect\n",0)
+                case 2:
+                    voice.receiveCaption("Open Notes and.",final:true)
+                    voice.receiveCaption(continuation,final:true)
+                    emit("click\nfinish Old reply",0)
+                default:emit("finish [answer] Updated",0)
+                }
+                return nil
+            })
+            connect(session,store,world,voice)
+            voice.receiveCaption("Review my draft",final:true)
+            await session.waitForTask()
+            #expect(goals.count==3)
+            #expect(goals.last?.hasPrefix("Current user request \"Open Notes and write a shopping list.\"")==true)
+            #expect(session.pausedRequest==nil && session.queuedSpeech.isEmpty && world.performed.isEmpty)
+        }
+    }
+
     @Test func idleMicAndUnrelatedSpeechNeverInterruptOrScheduleWork() async {
         await setup {store,world in
             let session = ComposerSession(respond:{_,_,emit in emit("finish Done",0);return nil})

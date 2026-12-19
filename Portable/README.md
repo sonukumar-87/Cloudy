@@ -1,0 +1,183 @@
+# Cloudy portable preview for Windows and Linux
+
+Cloudy takes typed or spoken requests. Each window starts in **Act** with **Native** selected, the microphone off and image sharing off. Choose **Guide only** to preview a request before letting Cloudy act.
+
+The Tk window recognizes a fixed set of English commands. Drawings appear on Cloudy’s own temporary panel. Voice input delivers a completed phrase without live captions.
+
+## Set up Python 3.12
+
+Open a terminal in the source tree’s `Portable` folder or the extracted ZIP’s `Cloudy-Portable` folder. If `python -m cloudy_portable --help` lists only a launcher, use the current source tree for the full CLI.
+
+Use Python with Tk for the window. Basic typed commands need no third-party Python packages. Create a [virtual environment](https://docs.python.org/3.12/library/venv.html) once. In later terminals, repeat only the activation command.
+
+**Windows PowerShell** (Python launcher)
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+If PowerShell blocks activation, replace `python` in the commands below with `.\.venv\Scripts\python.exe`.
+
+**Linux** (Bash or Zsh)
+
+```sh
+python3.12 -m venv .venv
+source .venv/bin/activate
+```
+
+Your distribution may package the matching Python venv and Tk modules separately.
+
+## Try it without controlling an app
+
+```sh
+python -m cloudy_portable --help
+python -m cloudy_portable --doctor
+python -m cloudy_portable --plan "Open Chrome then open a new tab"
+python -m cloudy_portable --run "Open calculator" --guide
+```
+
+`--doctor` checks desktop capabilities, speech components and whether it can find the Codex executable. It does not record audio or test an app. `--plan` prints the local route and actions without contacting a planner. A `native` route means Cloudy recognized the words. The current desktop may still reject the action.
+
+## Quick controls
+
+Open the window with `python -m cloudy_portable`. Choose **Guide only**, type **Open calculator** and press **Enter**. To launch it, choose **Act** and submit the request again. Switching modes alone never runs a request.
+
+The **Try** buttons fill the request box. As you edit, the hint shows the recognized action, planner destination or missing setup. **Run**, **Guide** or **Append** stays disabled for an empty draft or a request that fails these local checks. Cloudy checks again on submission. A ready button does not verify credentials or access to the target app.
+
+| Mode | What happens when you submit |
+| --- | --- |
+| **Act** · **Alt+A** | Cloudy can take real actions. For foreground commands, put the target app just behind Cloudy. Cloudy minimizes for typed and hold-to-talk foreground requests. Continuous listening leaves focus where it is. |
+| **Guide only** · **Alt+G** | Cloudy previews recognized commands without performing them. For other requests, the selected planner can receive the request, app context and any enabled images to suggest a next step. |
+| **Background** · **Alt+B** | Append text to one selected, supported document without switching apps. Only a single **Type …** request is accepted for editing. No planner or screenshots are used. |
+
+Mode changes apply to new requests. Queued tasks keep the mode, planner and image choice they had when accepted. Changing mode or planner turns off image sharing for new requests. Mute before entering or leaving Background.
+
+### Keyboard and tray menu
+
+These shortcuts work inside Cloudy. Use the optional tray menu when the window is minimized.
+
+| Key | Action |
+| --- | --- |
+| **Ctrl+L** | Focus the request box and show **Current task**. |
+| **F6** / **Shift+F6** | Move forward or back between the request, available planner or editor settings and the current result. Locked settings are skipped. |
+| **Enter** in the request box | Submit using the current mode. |
+| **Alt+M** | Start or mute continuous listening. During a hold, cancel the voice request. |
+| **Hold F8** | Speak one request with continuous listening off. Release to send. |
+| **Alt+R** | Open **Recent tasks**. |
+| **Alt+P** / **Alt+S** | Pin the typed draft or open **Saved**. |
+| **Esc** | Stop work, clear the queue, cancel a hold and mute the mic. A step already in progress may finish. |
+
+The [optional tray menu](docs/tray.md) offers **Show Cloudy**, **Listen** or **Mute**, **Act (foreground)**, **Guide only**, **Background**, **Stop**, **Recent tasks** and **Quit Cloudy**. Choosing Background brings up the editor picker. Recent tasks opens the list in the window. The tray shows a count and status without request text. If the desktop has no compatible tray, use the window. Closing the window quits Cloudy.
+
+### Saved drafts and recent tasks
+
+**Saved** holds up to six distinct drafts in memory until quit. Press **Alt+P** to pin the text in the request box. To reuse it, empty the box, press **Alt+S**, choose a draft with the arrow keys and press **Enter** or **Load**. Review the text before submitting separately. Loading never runs a command or restores a previous mode, document, model or image setting. **Delete** or **Remove** unpins the selected draft.
+
+**Recent tasks** keeps the last ten task summaries for this session, newest first. Each shows the input method, mode, category, outcome and elapsed time including queueing. It omits requests, transcripts, document names, URLs, search terms and replies. **Clear recent** leaves saved drafts and running work alone. Quitting clears both lists.
+
+| Outcome | What to check |
+| --- | --- |
+| **Guide** or **Step shown** in Recent | Cloudy provided a preview without sending a desktop action. |
+| **Sent** | Cloudy dispatched the request. Check the result in the app. |
+| **Check result** | Cloudy could not confirm that a step worked. For example, it leaves a tab open if it cannot tell whether the previous tab switch happened. |
+| **Stopped** | Cancellation was requested. If typing had begun, check the document before trying again. The editor may already contain part of the text. |
+| **Timed out** | The engine reached its three-minute time limit. Check the app before retrying to avoid repeating a change. The CLI reports `timeout` and exits with status 1. |
+| **Limit reached** | The engine used its 24 steps. Review progress before continuing. |
+
+### Try Background
+
+Use a practice document. Put the caret at the end, leave the editor visible behind Cloudy, select **Background** and choose the document. Use **Find editors** to refresh the list. Enter **Type buy coffee** and choose **Append**. Check your document before retrying a failed edit.
+
+- Windows supports classic Notepad with a standard multiline EDIT control. Modern tabbed Notepad often uses a different control.
+- Linux supports eligible gedit, Xed and Mousepad documents on X11 with pyatspi. Each edit needs a fresh selection. Cloudy reads the candidate documents locally to detect changes. [Linux setup](docs/linux.md)
+
+## Move a window without a model
+
+On Windows or X11, put the target window in front, then open Cloudy. Start with Guide to preview a command or Act to run it.
+
+| Say or type | Result |
+| --- | --- |
+| Move Chrome to the left half of the screen | Tile Chrome if it is already the active app. |
+| Put this window on the right | Use the right half of the working area. |
+| Center it | Center the active window. |
+| Maximize the window, then restore it | Request two native changes in sequence. |
+| Move it to the next display | Use the next monitor. Previous and main display also work. |
+| Move Chrome to the left monitor | Move the whole window to a physical neighbor. Right, above and below also work. |
+| Send it to the other screen | Move to the one other monitor when exactly two displays are available. |
+
+**Left half** tiles a window. **Left monitor** moves it to the nearest screen that shares part of its vertical span. Directional moves never wrap. If two monitors are equally good candidates, Cloudy leaves the window in place.
+
+These commands run locally, even with a visual planner selected. If the app changes, the layout is unsupported or the desktop cannot confirm the new position, Cloudy stops. Check the position before retrying. Wayland supports a preview in Guide only.
+
+## Open a website or search the web
+
+Try **Open Chrome and search NASA satellite photos**, **Visit example.org in Firefox**, or **Search YouTube for lunar eclipses**. Cloudy sends a single HTTPS address to the requested browser, even on Wayland. Without a browser name, the system chooses. **Reload this tab** and **Reopen the last tab** need a focused browser on Windows or X11.
+
+These direct commands skip the planner and screen capture. The browser contacts the site, and Google or YouTube receives your search. **Guide only** shows the destination host without opening it. A browser accepting a request does not confirm that the page loaded. The browser may keep its own history. If you include another task or refer to the contents of an app, the whole request may need your selected planner.
+
+## Run a request
+
+To request a launch from the terminal, use `python -m cloudy_portable --run "Open calculator"`. For foreground shortcuts, try **New tab** in a supported browser or **Scroll down**. Direct typing is limited to recognized editors and notes apps. A terminal can only be launched.
+
+| Desktop | What to expect |
+| --- | --- |
+| [Windows](docs/windows.md) | Use an unlocked local interactive desktop. Unsupported app identities, changed focus and Windows permission boundaries can block input. |
+| [Linux X11](docs/linux.md) | Requires a local X11 session and an EWMH window manager. Some apps ignore synthetic events. Keep the pointer over the target when scrolling. |
+| [Linux Wayland](docs/linux.md#wayland) | Act can launch one app, open a website or search through a browser via GIO without a focused window. The GUI also supports drawings. No foreground shortcuts, typing, clicks, scrolling or Background edits. Use Guide for planners. Visual Guide can request one window through the ScreenCast portal where supported. |
+
+## Optional local voice
+
+In the same environment, install the [optional packages](requirements-optional.txt) and download the speech model. The first two commands download packages and model files on a fresh setup.
+
+```sh
+python -m pip install -r requirements-optional.txt
+python -m cloudy_portable.voice --install-model
+python -m cloudy_portable.voice
+```
+
+The installer downloads and verifies the pinned Parakeet v3 files from Hugging Face. The last command checks presence only. Linux may also need PortAudio. See [voice setup](docs/voice.md) for model locations and offline provisioning.
+
+Allow microphone access. Choose **Guide only** for a first try. Select your planner before listening, then use **Find inputs** or keep the default. In Background, choose a document first. **Anyone nearby can be heard while the mic is on.** Cloudy recognizes speech locally on the CPU. The resulting words follow the same routing rules as typed requests.
+
+- **One request.** With continuous listening off, keep Cloudy in front and hold **F8** or **Hold to talk**. You can also focus the button with **Tab** and hold **Space**. Speak, then release once. The mic closes and Cloudy submits the recognized phrase automatically. Losing window focus, releasing the mouse outside the button or pressing **Esc** cancels the hold.
+- **Continuous listening.** Choose **Listen** or press **Alt+M**. Each recognized phrase can enter the task queue, even while another app has focus. **Mute** ends listening. To cancel queued work too, use **Stop**, press **Esc** in Cloudy or say **stop** while listening.
+
+**Listening** appears after Cloudy receives a non-silent audio signal. If **No microphone signal** persists, check mute and the selected input. During reconnection, wait for **Listening** to return. If a hold times out, try a shorter request. Cloudy discards the unfinished turn.
+
+## Planners and privacy
+
+Recognized commands skip the planner and screen capture. Direct web commands still use the browser. **Native** stops on unmatched requests. Other planners can receive the entire unmatched request, including transcribed speech, along with the platform, app identifier when available and recent step descriptions. **Guide only** prevents desktop actions but can still send this context.
+
+- **Ollama** uses the local service at `127.0.0.1:11434`. Choose an installed model with **Find models**.
+- **Codex** requires the native CLI on PATH and a ChatGPT sign-in. The model field can stay blank.
+- **OpenAI** requires `OPENAI_API_KEY` in the environment and a model ID. Keep credentials out of requests.
+- **[OpenRouter](#use-openrouter)** lets you browse its public model catalog before setting up a key.
+
+Codex, OpenAI and OpenRouter can send request data off the device. In the CLI, `--provider` accepts `native`, `ollama`, `codex`, `openai` or `openrouter`. Use it and the optional `--model`, `--guide` and `--visual` flags only with `--run`. The window has separate controls.
+
+Cloudy’s speech module does not save recordings or transcript logs. Shell history can retain typed CLI requests.
+
+### Use OpenRouter
+
+You can browse without a key. To send a planner request, set `OPENROUTER_API_KEY` in the environment before starting Cloudy. Keep the key out of the request and model fields. OpenRouter and the model provider can receive the request, context and any enabled images. Charges may apply.
+
+1. Choose **OpenRouter** under **Planner** in Act or Guide. On Wayland, choose **Guide only** first. Mute the mic and let queued work finish to unlock planner settings.
+2. Type a model ID, or choose **Find models** and select an ID. Only **Find models** contacts the public catalog. It sends no API key, request text or screenshot.
+3. The list defaults to models advertising text input and output. To find models with image input and text output, enable image sharing for the named recipient and choose **Find models** again. Cloudy remembers text and image choices separately during this session. If the catalog conflicts with a selection, choose a matching model. For a manual ID outside both lists, Cloudy cannot verify support. A listing does not confirm account access.
+
+For a CLI request, use `--run` with `--provider openrouter --model MODEL_ID`. Replace `MODEL_ID` with the chosen ID. Add `--guide` for guidance without actions and `--visual` only if you intend to share images.
+
+### Window images
+
+For a visual scroll, Cloudy compares the next frame with the previous one on your computer. It looks for movement in the requested direction in the same window. If the view has not settled, it can check once more without sending the failed frames to the planner or scrolling again. A resize, a static page or an unrelated repaint is not proof that a scroll worked. Native and text-only requests never switch on capture to check a scroll.
+
+Window images require Pillow from the optional packages. Check the recipient named beside the sharing option before enabling it. On Windows and X11, each visual planning step can share visible pixels, including overlapping windows. On Wayland, visual Guide asks you to choose one window. Close sensitive content before sharing.
+
+Before requesting the first frame, Cloudy checks Codex sign-in or the presence of the selected API key. Ollama checks its local model list before sending a prompt. Cloudy keeps the task on the same window between steps unless it requests a new target. An unchanged visual scroll gets one local repaint check. If the pixels are still identical, Cloudy stops without sending that frame again. A short history also catches alternating actions on the same image.
+
+**Current task** counts captured images separately from planner calls. Some captures are used for local checks. A visual change alone cannot prove that the intended action succeeded.
+
+## Offline checks
+
+Leave `CLOUDY_PORT_SMOKE` unset and run `python -IB -m unittest discover -s tests`. The offline tests use mocks. They cannot establish native input delivery, microphone accuracy, portal compatibility or live provider connectivity.
