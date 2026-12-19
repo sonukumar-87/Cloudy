@@ -47,6 +47,8 @@ For one request, keep continuous listening off, bring Cloudy to the front and ho
 
 **Recent tasks** (Alt+R) shows the last ten results, mode, input method and elapsed time including queueing. Cloudy keeps category names in memory for this session. The list excludes request text, document names and replies.
 
+**Saved** keeps up to six requests until quit. Type a request and press **Alt+P** to pin it. Use **Alt+S** to choose one and **Enter** to load it into an empty draft. Check the current mode and target before you submit. Loading a draft never runs a command.
+
 **Try Background** with a practice document. Put the caret at the end, leave the editor visible behind Cloudy, select Background, choose the document and enter **Type buy coffee**. Cloudy appends the words without foreground input, screenshots or a model. Check your document before retrying a failed edit.
 
 - Windows supports classic Notepad with a standard multiline EDIT control. Modern tabbed Notepad often uses a different control.

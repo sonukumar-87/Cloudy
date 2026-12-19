@@ -978,6 +978,7 @@ class LinuxSmoke(unittest.TestCase):
                 time.sleep(0.02)
 
         with patch.dict(linux._CLASSES, {name.lower().encode(): "editor"}, clear=True), \
+                patch.object(linux, "_Launcher", side_effect=AssertionError("unexpected app launch")), \
                 patch.object(linux._X11, "wm_message", only_fixture_wm), \
                 patch.object(linux._X11, "pair", only_fixture):
             wait_for(lambda: desktop.active() == "editor" and entry.focus_get() == entry,
@@ -1060,3 +1061,28 @@ class LinuxSmoke(unittest.TestCase):
                 self.assertEqual(desktop.identity(), pinned)
                 send_local("Type xy")
                 wait_for(lambda: entry.get() == "xy", "Typing after a move did not reach the same editor")
+
+                # Stop a two-step edit at an observable boundary. Pump Tk on
+                # this thread after real X11 delivery, before Engine can start
+                # the next step. No race with the engine's settle timer.
+                from threading import Event
+                stop = Event()
+                self.assertEqual(entry.index(tk.INSERT), 2)
+
+                def stop_after_move(connection, destination, kind, *args):
+                    self.assertFalse(stop.is_set(), "An extra key was sent after cancellation")
+                    self.assertEqual((destination, kind), (pinned[2], 2))
+                    only_fixture(connection, destination, kind, *args)
+                    wait_for(lambda: entry.index(tk.INSERT) == 1, "Left did not move the caret")
+                    stop.set()
+
+                with patch.object(linux._X11, "pair", stop_after_move):
+                    result = runner.run("Press left then press backspace", stop=stop)
+                self.assertEqual((result.outcome, result.actions, result.captures, result.calls),
+                                 ("stopped", 1, 0, 0), result.text)
+                self.assertEqual((entry.get(), entry.index(tk.INSERT)), ("xy", 1))
+                self.assertEqual(desktop.identity(), pinned)
+                send_local("Type A")
+                wait_for(lambda: (entry.get(), entry.index(tk.INSERT)) == ("xAy", 2),
+                         "Fresh request did not insert once at the stopped caret")
+                self.assertEqual(desktop.identity(), pinned)

@@ -572,6 +572,39 @@ class Windows(unittest.TestCase):
             self.d.type_text("ab", "notes")
         self.a.inject.assert_called_once()
 
+    def test_interrupted_request_reenters_original_editor_once(self):
+        runner = Engine(self.d, settle=0)
+        first = self.a.hwnd, self.a.focus
+        identity = self.d.identity()
+
+        def switch():
+            self.a.hwnd += 1
+            self.a.focus += 1
+
+        _interrupt_typing(runner, self.a, switch)
+        self.assertEqual(self.d.active(), "notes")
+        self.assertNotEqual(self.d.identity(), identity)
+        self.a.hwnd, self.a.focus = first
+        self.assertEqual(self.d.identity(), identity)
+        result = runner.run("Type Z")
+        self.assertEqual((result.outcome, result.actions), ("sent", 1))
+        self.assertEqual([call.args[1][0].key.scan for call in self.a.inject.call_args_list],
+                         [ord("A"), ord("Z")])
+
+    def test_interruption_fixture_fails_if_backend_attempts_suffix(self):
+        # Negative control. Even a missing production guard must not let the
+        # regression test submit a second batch through the native boundary.
+        with patch.object(self.a, "guard", return_value=None), self.assertRaisesRegex(
+                AssertionError, "unexpected input batch"):
+            _interrupt_typing(Engine(self.d), self.a, lambda: setattr(self.a, "hwnd", self.a.hwnd + 1))
+        self.a.inject.assert_called_once()
+
+    def test_interruption_fixture_rejects_unrelated_failure(self):
+        with patch.object(w.time, "sleep", side_effect=RuntimeError("unrelated failure")), \
+                self.assertRaisesRegex(AssertionError, "foreground refusal"):
+            _interrupt_typing(Engine(self.d), self.a, lambda: setattr(self.a, "hwnd", self.a.hwnd + 1))
+        self.a.inject.assert_called_once()
+
     def test_typing_pauses_between_scalars_and_stops_on_held_escape(self):
         with patch.object(w.time, "sleep") as pause:
             self.d.type_text("a🙂b", "notes")
@@ -1121,6 +1154,63 @@ _SMOKE = sys.platform == "win32" and os.environ.get("CLOUDY_PORT_SMOKE") == "1"
 _NO_CONSOLE = 77
 
 
+def _interrupt_typing(runner, api, switch):
+    """Switch only after the real first scalar. Keep the runtime guard intact."""
+    original = api.target()
+    inject, guard = api.inject, api.guard
+    switched = refused = False
+
+    def observe_guard(target, *args, **kwargs):
+        nonlocal refused
+        try:
+            return guard(target, *args, **kwargs)
+        except RuntimeError as exc:
+            # Engine converts adapter errors into a generic failed result.
+            refused = switched and target == original and str(exc) == "foreground changed"
+            raise
+
+    def first_batch(count, records, stride):
+        nonlocal switched
+        if switched or api.target() != original or count != 2 or any(
+            e.kind != 1 or e.key.vk or e.key.scan != ord("A") or e.key.flags != flags
+            for e, flags in zip(records, (w._UNICODE, w._UNICODE | w._UP))
+        ):
+            # AssertionError propagates past Engine's runtime-error handling.
+            raise AssertionError("unexpected input batch during interrupted typing")
+        sent = inject(count, records, stride)
+        if sent != count:
+            raise AssertionError("first scalar was not dispatched")
+        switch()
+        other = api.target()
+        if other.window == original.window or (other.app, other.pid) != (original.app, original.pid):
+            raise AssertionError("expected another window of the same app")
+        switched = True
+        return sent
+
+    with patch.object(api, "inject", first_batch), patch.object(api, "guard", observe_guard):
+        result = runner.run("Type AB")
+    if not refused or (result.outcome, result.actions, result.captures, result.calls) != ("failed", 0, 0, 0):
+        raise AssertionError("missing foreground refusal after the first scalar")
+
+
+@contextmanager
+def _editor_window(create, destroy, area, initial=""):
+    x, y, width, height = area
+    window = create(0, "STATIC", "Cloudy disposable test", 0x10CF0000,
+                    x + max(0, (width - 420) // 2), y + max(0, (height - 150) // 2),
+                    420, 150, None, None, None, None)
+    if not window:
+        raise RuntimeError("cannot create disposable window")
+    try:
+        edit = create(0, "EDIT", initial, 0x50800080, 10, 10, 350, 36, window, None, None, None)
+        if not edit:
+            raise RuntimeError("cannot create disposable edit")
+        yield window, edit
+    finally:
+        if not destroy(window):
+            raise RuntimeError("cannot destroy disposable window")
+
+
 @contextmanager
 def _smoke_window(api, create, destroy):
     # Only this preflight can skip. Losing the desktop during the test fails.
@@ -1132,20 +1222,8 @@ def _smoke_window(api, create, destroy):
     # and destruction. Destroy the parent before attempting to restore DPI.
     with api.pixels():
         area = next(d.work for d in api.displays() if d.primary)
-        x, y, width, height = area
-        window = create(0, "STATIC", "Cloudy disposable test", 0x10CF0000,
-                        x + max(0, (width - 420) // 2), y + max(0, (height - 150) // 2),
-                        420, 150, None, None, None, None)
-        if not window:
-            raise RuntimeError("cannot create disposable window")
-        try:
-            edit = create(0, "EDIT", "", 0x50800080, 10, 10, 350, 36, window, None, None, None)
-            if not edit:
-                raise RuntimeError("cannot create disposable edit")
+        with _editor_window(create, destroy, area) as (window, edit):
             yield window, edit, area
-        finally:
-            if not destroy(window):
-                raise RuntimeError("cannot destroy disposable window")
 
 
 class FixtureLifecycle(unittest.TestCase):
@@ -1209,20 +1287,21 @@ class FixtureLifecycle(unittest.TestCase):
 class NativeSmoke(unittest.TestCase):
     def test_disposable_edit_process(self):
         result = subprocess.run([sys.executable, "-IB", str(Path(__file__).resolve()), "--own-edit"],
-                                shell=False, check=False, timeout=15)
+                                shell=False, check=False, timeout=30)
         if result.returncode == _NO_CONSOLE:
             self.skipTest("requires an unlocked local Windows console, runner has no input desktop")
         result.check_returncode()
 
 
 def _smoke_child():
-    """Use only this child process's new in-memory Win32 EDIT control."""
+    """Use only this child process's disposable Win32 EDIT controls."""
     if not _SMOKE:
         raise RuntimeError("native smoke test disabled")
     u = w._dll("user32")
     p, i, d, s = w._P, w._I, w._D, w._S
     create = w._bind(u, "CreateWindowExW", p, d, s, s, d, i, i, i, i, p, p, p, p)
     destroy = w._bind(u, "DestroyWindow", i, p)
+    activate = w._bind(u, "SetActiveWindow", p, p)
     focus = w._bind(u, "SetFocus", p, p)
     focused = w._bind(u, "GetFocus", p)
     peek = w._bind(u, "PeekMessageW", i, p, p, d, d, d)
@@ -1241,21 +1320,24 @@ def _smoke_child():
             dispatch(msg)
         time.sleep(0.01)
 
+    editors = {}
+
     class OwnWindow(w._Win32):
         def _identify(self, hwnd, pid):
-            if hwnd != window or pid != os.getpid():
+            if hwnd not in editors or pid != os.getpid():
                 raise RuntimeError("smoke window not foreground")
             return pid, "notes"
 
         def target(self):
             result = super().target()
-            if result.focus != edit:
+            if result.focus != editors[result.window]:
                 raise RuntimeError("smoke edit lost focus")
             return result
 
     desktop = w.Desktop()
     api = desktop._api = OwnWindow()
     with _smoke_window(api, create, destroy) as (window, edit, area):
+        editors[window] = edit
         deadline = time.monotonic() + 2
         while api.foreground() != window and time.monotonic() < deadline:
             pump()
@@ -1306,7 +1388,9 @@ def _smoke_child():
             deadline = time.monotonic() + 1.5
             while time.monotonic() < deadline:
                 pump()
-                if desktop.identity() != identity:
+                # Also used while the first SendInput call is returning,
+                # inside an existing adapter operation.
+                if tuple(api.target()) != identity:
                     raise RuntimeError("smoke target changed")
                 count = get_text(edit, buf, len(buf))
                 selection = send_message(edit, 0x00B0, 0, 0)  # EM_GETSEL on our own EDIT
@@ -1326,9 +1410,65 @@ def _smoke_child():
         desktop.shortcut("delete", expected="notes")
         expect_edit("Cloudy\u03a9", 6)
 
+        # Both windows must be eligible as the same app. The production
+        # per-scalar target comparison must reject the changed HWND itself.
+        seed = "Untouched"
+        with _editor_window(create, destroy, area, seed) as (other, second):
+            editors[other] = second
+
+            def switch_to(hwnd):
+                control = editors[hwnd]
+                api.session()
+                if (api.foreground() not in editors or api._owner(hwnd) != owner or
+                        api._owner(control) != owner or api.root(control, 2) != hwnd):
+                    raise AssertionError("lost disposable foreground or ownership")
+                # Same thread only. Never force another process to the front.
+                activate(hwnd)
+                focus(control)
+                pump()
+                if api.target().window != hwnd or focused() != control:
+                    raise AssertionError("disposable editor switch failed")
+
+            def check_documents():
+                for control, text in ((edit, "CloudyA\u03a9"), (second, seed)):
+                    if get_text(control, buf, len(buf)) != len(text) or buf.value != text:
+                        raise AssertionError("interrupted request changed unexpected text")
+
+            def after_prefix():
+                # Wait for WM_CHAR and the caret, not an arbitrary delay.
+                expect_edit("CloudyA\u03a9", 7)
+                switch_to(other)
+
+            switch_to(window)
+            expect_edit("Cloudy\u03a9", 6)
+            _interrupt_typing(runner, api, after_prefix)
+            pump()
+            if desktop.active() != "notes" or desktop.identity()[0] != other:
+                raise AssertionError("second editor did not retain foreground")
+            check_documents()
+            switch_to(window)
+            del editors[other]
+            if desktop.identity() != identity:
+                raise AssertionError("original editor identity changed")
+            expect_edit("CloudyA\u03a9", 7)
+            send_local("Type Z")
+            expect_edit("CloudyAZ\u03a9", 8)
+            if get_text(second, buf, len(buf)) != len(seed) or buf.value != seed:
+                raise AssertionError("recovery reached the other editor")
+
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--own-edit"]:
-        _smoke_child()
+        try:
+            _smoke_child()
+        except Exception as exc:
+            # The parent can see only a numeric exit code. Expose a fixture
+            # line on the check page, never the request or window contents.
+            import traceback
+            sites = [str(number) for frame, number in traceback.walk_tb(exc.__traceback__)
+                     if Path(frame.f_code.co_filename).name == "test_windows.py"]
+            marker = ", ".join(sites[-3:])
+            print(f"::error::Disposable Windows editor at test_windows.py lines {marker}", flush=True)
+            raise
     else:
         unittest.main()

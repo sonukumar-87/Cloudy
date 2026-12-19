@@ -35,6 +35,9 @@
 
 ### Windows and Linux source preview
 
+* Pin up to six typed drafts for this session with Alt+P. Open Saved with Alt+S, review a draft and choose the mode before submitting. Reusing a draft never replays recorded clicks.
+* Exercise repeated voice commands, cancellation and recovery through the GUI and engine using a test microphone and desktop. Mark failed native tests with a source location in GitHub checks.
+
 * Hold F8 or the microphone button in the Cloudy window for one spoken request. Release to submit once. Discard a cancelled hold or a late result from an earlier session. Keep listening available for hands-free commands.
 * Show where a request goes before sending. The tray can return to Act directly. Old tray callbacks and key repeats can no longer switch a later request to another mode.
 * On Windows, open Notepad when asked for Notepad. Use the separate Visual Studio Code target for “VS Code”. Keep Linux’s local text editor association.

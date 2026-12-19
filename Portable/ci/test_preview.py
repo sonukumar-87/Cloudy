@@ -80,6 +80,22 @@ class ArchiveTests(unittest.TestCase):
 
 
 class NativeGateTests(unittest.TestCase):
+    def test_hosted_failure_annotations_show_source_location_without_exception_text(self):
+        class BrokenWidget(unittest.TestCase):
+            def runTest(self):
+                raise AssertionError("fixture-content-never-in-annotations")
+
+        report = io.StringIO()
+        with patch("builtins.print") as annotation:
+            runner = unittest.TextTestRunner(stream=report, resultclass=native["_NativeResult"])
+            self.assertFalse(runner.run(BrokenWidget()).wasSuccessful())
+            annotation.assert_called_once()
+        line = annotation.call_args.args[0]
+        self.assertIn("::error::BrokenWidget AssertionError", line)
+        self.assertIn("test_preview.py line", line)
+        self.assertNotIn("fixture-content", line)
+        self.assertNotIn(str(CI), line)
+
     def test_lifecycle_follows_input_on_the_same_disposable_desktop(self):
         env = {"CLOUDY_PORT_SMOKE": "1", "RUNNER_ENVIRONMENT": "github-hosted"}
         gui = ("test_native_desktop_sequence.py", "GuiLifecycleSmoke")

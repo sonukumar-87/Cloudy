@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import traceback
 import unittest
 
 
@@ -39,13 +40,40 @@ def _window_manager():
                 manager.wait()
 
 
+class _NativeResult(unittest.TextTestResult):
+    """A failed hosted run should identify the fixture without sharing its data."""
+
+    def _notice(self, test, err):
+        category, _, tb = err
+        root = Path(__file__).resolve().parents[1]
+        sites = []
+        for frame, number in traceback.walk_tb(tb):
+            here = Path(frame.f_code.co_filename).resolve()
+            if here.is_relative_to(root) and here.stem.isidentifier():
+                sites.append(f"{here.name} line {number}")
+        label = test.__class__.__name__
+        name = category.__name__
+        if not (label.isidentifier() and name.isidentifier()):
+            return
+        trail = " -> ".join(sites[-4:]) or "outside the preview"
+        print(f"::error::{label} {name} at {trail}", flush=True)
+
+    def addError(self, test, err):
+        self._notice(test, err)
+        super().addError(test, err)
+
+    def addFailure(self, test, err):
+        self._notice(test, err)
+        super().addFailure(test, err)
+
+
 def _run(module, case):
     loader = unittest.TestLoader()
     loader.testNamePatterns = [f"*.{case}.*"]
     suite = loader.discover(str(Path(__file__).resolve().parents[1] / "tests"), pattern=module)
     if loader.errors or suite.countTestCases() != 1:
         raise RuntimeError(f"expected exactly one native test in {module}")
-    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    result = unittest.TextTestRunner(verbosity=2, resultclass=_NativeResult).run(suite)
     if not result.wasSuccessful():
         raise SystemExit(1)
     if result.skipped:

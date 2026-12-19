@@ -30,6 +30,7 @@ _CATEGORIES = {"window": "Window layout", "web": "Open in browser", "launch": "A
                "draw": "Drawing", "scroll": "Scrolling"}
 # Match both "mic" and "microphone", including progress text after the name.
 _MIC_STARTING = ("Preparing local speech", "Starting mic", "Reconnecting mic")
+_SAVED_LIMIT = 6
 
 
 def _web_hint(action, guide):
@@ -232,6 +233,7 @@ class _Preview:
         self.editors = []
         self.one_shot = sys.platform == "linux"
         self.recent = deque(maxlen=10)
+        self.saved: list[str] = []  # Explicit drafts only. Never copy jobs, targets or voice turns.
         self.launch_only = getattr(desktop, "launch_only", lambda: False)() is True
         self.current = self.mic = self.voice_token = self.overlay = None
         self.listening = False
@@ -393,7 +395,7 @@ class _Preview:
         activity.rowconfigure(1, weight=1)
         label(activity, "", self.bold, _BLUE, textvariable=self.state, wraplength=460,
               justify="left").grid(row=0, column=0, columnspan=2, sticky="ew")
-        self.output = tk.Text(activity, width=48, height=4, wrap="word", font=self.normal,
+        self.output = tk.Text(activity, width=42, height=3, wrap="word", font=self.normal,
                               bg=activity["bg"], fg=_INK, relief="flat", bd=0, takefocus=True,
                               highlightcolor=_BLUE, highlightbackground=activity["bg"], highlightthickness=1)
         self.output.grid(row=1, column=0, sticky="nsew", pady=(5, 0))
@@ -415,7 +417,7 @@ class _Preview:
         self.clear_recent.configure(font=self.small, pady=2)
         self.clear_recent.grid(row=0, column=1, columnspan=2, sticky="e")
         self.history_list = tk.Listbox(
-            history, height=4, width=1, font=self.normal, bg=_CARD, fg=_INK, bd=0,
+            history, height=3, width=1, font=self.normal, bg=_CARD, fg=_INK, bd=0,
             takefocus=True, exportselection=False, highlightcolor=_BLUE, highlightbackground=_EDGE,
             selectbackground=_BLUE, selectforeground="white",
         )
@@ -424,6 +426,35 @@ class _Preview:
         recent_scroll.grid(row=1, column=2, sticky="ns", pady=(5, 0))
         self.history_list.configure(yscrollcommand=recent_scroll.set)
         self._refresh_recent()
+
+        # Reuse the activity area. Long drafts must not set the window's minimum size.
+        saved = self.saved_page = tk.Frame(self.activity, bg=_CARD, padx=12, pady=8)
+        self.activity.add(saved, text="Saved  Alt+S")
+        saved.columnconfigure(0, weight=1)
+        saved.rowconfigure(1, weight=1)
+        self.saved_note = label(saved, "Only until quit", self.small, _MUTED, justify="left", wraplength=180)
+        self.saved_note.grid(row=0, column=0, sticky="ew")
+        self.pin_button = button(saved, "Pin draft  Alt+P", self._pin_draft)
+        self.load_button = button(saved, "Load", self._load_saved, _BG)
+        self.remove_button = button(saved, "Remove", self._remove_saved, _BG)
+        for column, control in enumerate((self.pin_button, self.load_button, self.remove_button), 1):
+            control.configure(font=self.small, padx=6, pady=2)
+            control.grid(row=0, column=column, padx=(4, 0))
+        self.saved_list = tk.Listbox(
+            saved, height=3, width=1, font=self.normal, bg=_CARD, fg=_INK, bd=0,
+            takefocus=True, exportselection=False, selectmode="browse", highlightcolor=_BLUE,
+            highlightbackground=_EDGE, selectbackground=_BLUE, selectforeground="white",
+        )
+        self.saved_list.grid(row=1, column=0, columnspan=4, sticky="nsew", pady=(5, 0))
+        saved_scroll = ttk.Scrollbar(saved, command=self.saved_list.yview)
+        saved_scroll.grid(row=1, column=4, sticky="ns", pady=(5, 0))
+        self.saved_list.configure(yscrollcommand=saved_scroll.set)
+        for control, handler in ((self.saved_list, self._load_saved), (self.load_button, self._load_saved),
+                                 (self.pin_button, self._pin_draft), (self.remove_button, self._remove_saved)):
+            control.bind("<Return>", handler)
+            control.bind("<KP_Enter>", handler)
+        self.saved_list.bind("<Delete>", self._remove_saved)
+        self._refresh_saved()
         self._message("Ready", "Alt+A selects Act. Alt+G selects Guide only. Examples fill the request box. "
                       "Esc stops work, clears the queue and mutes the microphone.")
         self._settings()
@@ -431,6 +462,8 @@ class _Preview:
         root.bind("<Escape>", self._stop)
         root.bind("<Control-l>", self._focus_request)
         root.bind("<Alt-r>", self._show_recent)
+        root.bind("<Alt-s>", self._show_saved)
+        root.bind("<Alt-p>", self._pin_draft)
         root.bind("<Alt-a>", lambda event: self._select_mode(False))
         root.bind("<Alt-g>", lambda event: self._select_mode(True))
         root.bind("<Alt-m>", self._mic_shortcut)
@@ -474,6 +507,93 @@ class _Preview:
         self.activity.select(self.history_page)
         self.history_list.focus_set()
         return "break"
+
+    def _refresh_saved(self, index=0):
+        self.activity.tab(self.saved_page, text=f"Saved ({len(self.saved)}/{_SAVED_LIMIT})  Alt+S")
+        self.saved_list.delete(0, "end")
+        for number, draft in enumerate(self.saved, 1):
+            preview = " ".join(draft.split())
+            if len(preview) > 52:
+                preview = preview[:35] + "…" + preview[-16:]
+            self.saved_list.insert("end", f"{number}  ·  {preview}")
+        if self.saved:
+            index = min(index, len(self.saved) - 1)
+            self.saved_list.selection_set(index)
+            self.saved_list.activate(index)
+            self.saved_list.see(index)
+        else:
+            self.saved_list.insert("end", "Type a request above, then choose Pin draft.")
+        state = "normal" if self.saved else "disabled"
+        self.load_button.configure(state=state)
+        self.remove_button.configure(state=state)
+
+    def _show_saved(self, event=None):
+        if not self.closed:
+            self.activity.select(self.saved_page)
+            self.saved_note.configure(text="Only until quit")
+            (self.saved_list if self.saved else self.pin_button).focus_set()
+        return "break"
+
+    def _pin_draft(self, event=None):
+        if self.closed or not self._first_press(event):
+            return "break"
+        self._show_saved()
+        draft = self.entry.get()
+        if not draft.strip() or len(draft) > 4096 or "\x00" in draft:
+            self.saved_note.configure(text="Type 1–4096 characters.")
+            self.entry.focus_set()
+        elif draft in self.saved:
+            self._refresh_saved(self.saved.index(draft))
+            self.saved_note.configure(text="Already pinned.")
+        elif len(self.saved) >= _SAVED_LIMIT:
+            self.saved_note.configure(text="Remove a pin first.")
+        else:
+            self.saved.insert(0, draft)
+            self._refresh_saved()
+            self.saved_note.configure(text="Pinned until quit.")
+            self.saved_list.focus_set()
+        return "break"
+
+    def _saved_index(self):
+        selected = self.saved_list.curselection()
+        if selected and 0 <= selected[0] < len(self.saved):
+            return selected[0]
+        self.saved_note.configure(text="Select a pinned draft.")
+        return None
+
+    def _load_saved(self, event=None):
+        # Latch Return before moving focus to the entry. Auto-repeat must not submit.
+        if self.closed or not self._first_press(event):
+            return "break"
+        index = self._saved_index()
+        if index is None:
+            return "break"
+        if self.entry.get():
+            self.saved_note.configure(text="Clear the draft first.")
+            self.entry.focus_set()
+            return "break"
+        self.entry.insert(0, self.saved[index])
+        self.entry.icursor(0)
+        self.entry.xview_moveto(0)
+        self._refresh_hint()
+        return self._focus_request()
+
+    def _remove_saved(self, event=None):
+        if self.closed or not self._first_press(event):
+            return "break"
+        index = self._saved_index()
+        if index is not None:
+            del self.saved[index]
+            self._refresh_saved(index)
+            self._show_saved()
+        return "break"
+
+    def _forget_saved(self):
+        self.saved.clear()
+        try:
+            self.saved_list.delete(0, "end")
+        except self.tk.TclError:
+            pass  # The window may already have been destroyed by the host.
 
     def _focus_request(self, event=None):
         self.activity.select(self.result_page)
@@ -1026,6 +1146,7 @@ class _Preview:
         if self.closed:
             return
         self.closed = True
+        self._forget_saved()
         self._stop_tray()
         self._stop()
         self.recent.clear()
@@ -1277,4 +1398,5 @@ def run(desktop):
         root.mainloop()
     finally:
         if not preview.closed:
+            preview._forget_saved()
             preview._stop_tray()

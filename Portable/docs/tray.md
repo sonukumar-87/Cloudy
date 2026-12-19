@@ -23,6 +23,14 @@ Open the cloud icon on the Windows taskbar or the Linux indicator panel. Check t
 
 With Cloudy in front and continuous listening off, hold **F8** or press and hold **Hold to talk**. You can also tab to the button and hold **Space**. Release to send one request. The microphone may close while Cloudy finishes recognition. Losing window focus, dragging off the button before release, or pressing **Esc** cancels the hold. Esc also stops queued work. These shortcuts work only inside Cloudy.
 
+## Pin a draft until quit
+
+Type a request and press **Alt+P**, or open **Saved** and choose **Pin draft**. The text stays in the request box. Cloudy keeps up to six distinct drafts in memory. At six, remove one to make room.
+
+Press **Alt+S** to open Saved. Use the arrow keys to choose a draft. **Load** or **Enter** fills an empty request box for review. If there’s already text, Cloudy leaves it alone. **Remove** or **Delete** removes the selected pin and leaves the request box unchanged.
+
+Review or edit the draft, then submit it separately. Cloudy uses the mode, destination, planner and image setting selected at submission. Pinning and loading never run a command. The list shows short previews inside Saved. The tray and Recent tasks never show saved text. Clearing Recent leaves pins intact. Quitting forgets them.
+
 ## Check the destination
 
 Act uses the foreground app for window commands. Put the target just behind Cloudy before typing or holding to talk. Guide shows a step without acting. Mode changes apply to new requests. A task already accepted keeps its destination. Mute before entering or leaving Background.

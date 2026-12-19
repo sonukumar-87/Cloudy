@@ -309,4 +309,18 @@ to the right, maximizes, restores and centers it. Both Tk and X11 must
 report the centered position with unchanged restored dimensions before
 typing into the original editor. The test fails if the fixture does not gain
 focus naturally or the window manager does not perform the resize.
-It launches no other app. The mock suite does not establish real app compatibility.
+
+The hosted check also starts with `xy` in that entry and runs “Press left
+then press backspace”. After the first directed X11 key pair, the test waits
+for Tk to report the caret between the two letters and signals Stop before
+the engine can send Backspace. The text must remain `xy`. A fresh “Type A”
+request must produce exactly `xAy` with the caret after the capital A and
+the same window and focus IDs. This checks cancellation between actions.
+It does not test interruption halfway through a single typing action.
+The fixture blocks app launches, uses no clipboard and opens no other window.
+
+Normal offline discovery skips native tests without opt-in. In hosted
+`ci/native.py`, both `LinuxSmoke` and `GuiLifecycleSmoke` must each discover
+and pass exactly one test. Any skip fails the job. The lifecycle test uses
+a memory-only editor with real Tk controls. Neither check covers other
+applications, a Wayland compositor or a native AT-SPI editor.

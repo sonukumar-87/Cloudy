@@ -142,7 +142,23 @@ class GuiLifecycleSmoke(unittest.TestCase):
             # Exercise the actual Tk controls, including a mode transition while
             # a guide is in flight. Never enumerate a runner's real documents.
             selectors = {w.cget("text"): w for w in widgets if isinstance(w, tk.Radiobutton)}
-            history, = [w for w in widgets if isinstance(w, tk.Listbox)]
+            history, = [w for w in widgets if isinstance(w, tk.Listbox) and "No finished tasks" in w.get(0)]
+            saved, = [w for w in widgets if isinstance(w, tk.Listbox) and w is not history]
+            pin, = [w for w in buttons if w.cget("text").startswith("Pin draft")]
+            load, = [w for w in buttons if w.cget("text") == "Load"]
+            remove, = [w for w in buttons if w.cget("text") == "Remove"]
+            entry.insert(0, "new tab")
+            pin.invoke()
+            self.assertIn("new tab", saved.get(0))
+            self.assertEqual(entry.get(), "new tab")
+            self.assertEqual(editor.actions, [])
+            entry.delete(0, "end")
+            load.invoke()
+            self.assertEqual(entry.get(), "new tab")
+            entry.delete(0, "end")
+            remove.invoke()
+            self.assertNotIn("new tab", saved.get(0))
+            self.assertEqual(editor.actions, [])
             selectors["Guide only"].invoke()
             self.assertTrue(run.cget("text").startswith("Guide"))
             submit("new tab")

@@ -191,7 +191,7 @@ class Preview(unittest.TestCase):
         self.tk.BooleanVar = lambda master: Variable(master, False)
         self.tk.StringVar = Variable
         self.tk.Entry.return_value.get.return_value = ""
-        for widget in (self.tk.Frame, self.tk.Label, self.tk.Button, self.tk.ttk.Combobox):
+        for widget in (self.tk.Frame, self.tk.Label, self.tk.Button, self.tk.Listbox, self.tk.ttk.Combobox):
             widget.side_effect = lambda *args, **kwargs: MagicMock()
         self.root = MagicMock()
         self.root.winfo_reqwidth.return_value = 550
@@ -222,6 +222,176 @@ class Preview(unittest.TestCase):
 
     def finish(self, job):
         self.ui._event("done", job, gui.engine.Result("sent", 1, 0, 0, "Complete."))
+
+    def saved_draft(self, text):
+        ui = self.ui
+        ui.entry.get.return_value = text
+        ui._pin_draft()
+        ui.saved_list.curselection.return_value = (0,)
+        ui.entry.get.return_value = ""
+
+        def insert(index, draft):
+            self.assertEqual(index, 0)
+            ui.entry.get.return_value = draft
+
+        ui.entry.insert.side_effect = insert
+        return ui
+
+    def test_saved_pin_is_explicit_bounded_and_preserves_the_draft(self):
+        ui = self.ui
+        for text in ("", "  ", "bad\x00input", "x" * 4097):
+            ui.entry.get.return_value = text
+            self.assertEqual(self.keys["<Alt-p>"](None), "break")
+        self.assertFalse(ui.saved)
+        drafts = ["  Type exact  ", "x" * 4096, "save", "Type one", "Type two", "stop"]
+        for text in drafts:
+            ui.entry.get.return_value = text
+            ui._pin_draft()
+        self.assertEqual(ui.saved, drafts[::-1])
+        ui.entry.get.return_value = drafts[0]
+        ui._pin_draft()
+        ui.saved_list.selection_set.assert_called_with(5)
+        ui.entry.get.return_value = "Type seventh"
+        ui._pin_draft()
+        self.assertEqual(ui.saved, drafts[::-1])
+        self.assertIn("Remove", ui.saved_note.configure.call_args.kwargs["text"])
+        ui.entry.delete.assert_not_called()
+        ui.entry.insert.assert_not_called()
+        self.assertFalse(ui.recent)
+        self.assertIsNone(ui.current)
+        self.thread.assert_not_called()
+        self.background.assert_not_called()
+
+    def test_saved_load_requires_empty_entry_and_enter_cannot_repeat_into_submit(self):
+        text = "Type  review this  "
+        ui = self.saved_draft(text)
+        self.assertEqual(self.keys["<Alt-s>"](None), "break")
+        ui.activity.select.assert_called_with(ui.saved_page)
+        ui.saved_list.focus_set.assert_called()
+        for draft in ("in progress", "  "):
+            ui.entry.get.return_value = draft
+            ui._load_saved()
+            self.assertEqual(ui.entry.get(), draft)
+            ui.entry.insert.assert_not_called()
+            ui.entry.delete.assert_not_called()
+        ui.entry.get.return_value = ""
+        key = Mock(keycode=36)
+        bindings = dict(c.args for c in ui.saved_list.bind.call_args_list)
+        self.assertNotIn("<<ListboxSelect>>", bindings)
+        with patch.object(ui, "_submit") as submit:
+            self.assertEqual(bindings["<Return>"](key), "break")
+            self.assertEqual(ui._typed(key), "break")
+            submit.assert_not_called()
+        self.assertEqual(ui.entry.get(), text)
+        ui.activity.select.assert_called_with(ui.result_page)
+        ui.entry.focus_set.assert_called()
+        self.assertFalse(ui.pending)
+        self.assertIsNone(ui.current)
+        self.keys["<KeyRelease>"](key)
+        self.root.after_idle.call_args.args[0]()
+        ui._typed(key)
+        self.assertEqual(ui.current.text, text)
+        self.assertFalse(ui.current.spoken)
+
+    def test_saved_request_uses_guide_and_planner_choices_only_at_submit(self):
+        ui = self.saved_draft("Explain this")
+        ui._load_saved()
+        self.assertEqual(ui.provider, "native")
+        self.assertIsNone(ui.current)
+        ui._select_mode(True)
+        ui.provider_name.set("OpenRouter")
+        ui._provider()
+        ui.model.set("fixture/current")
+        ui.images.set(True)
+        ui._images_changed()
+        ui._typed()
+        self.assertTrue(ui.current.guide and ui.current.images)
+        self.assertEqual((ui.current.provider, ui.current.model), ("openrouter", "fixture/current"))
+        self.assertEqual(ui.saved, ["Explain this"])
+
+    def test_saved_background_draft_uses_current_editor_and_never_restores_an_old_target(self):
+        ui = self.ui
+        ui._select_mode(False, True)
+        first, second = object(), object()
+        ui._event("editors", ui.target_scan, [(first, "Old editor"), (second, "New editor")])
+        ui.editor_box.current.return_value = 0
+        self.saved_draft("Type edited later")
+        ui._load_saved()
+        self.assertTrue(ui.background_mode)
+        self.assertIsNone(ui.current)
+        ui.editor_box.current.return_value = -1
+        ui._typed()
+        self.assertIsNone(ui.current)
+        self.assertEqual(ui.entry.get(), "Type edited later")
+        ui.editor_box.current.return_value = 1
+        ui.entry.get.return_value = "Type edited now"
+        ui._typed()
+        self.assertIs(ui.current.target, second)
+        self.assertEqual(ui.current.text, "Type edited now")
+        self.assertEqual(ui.saved, ["Type edited later"])
+        self.minimize.assert_not_called()
+
+    def test_saved_remove_does_not_interrupt_work_or_change_history_and_tray(self):
+        ui = self.ui
+        ui._submit("Type fixture speech", True)
+        job = ui.current
+        ui._submit("open notes", False)
+        queued = ui.pending[0]
+        self.assertFalse(ui.saved)
+        ui.tray.update.reset_mock()
+        self.saved_draft("stop")
+        ui._load_saved()
+        self.assertFalse(job.cancel.is_set())
+        self.assertIs(ui.current, job)
+        self.assertEqual(list(ui.pending), [queued])
+        ui.entry.get.return_value = "Type private fixture"
+        ui._pin_draft()
+        for selection in ((), (-1,), (2,)):
+            ui.saved_list.curselection.return_value = selection
+            ui._remove_saved()
+            self.assertEqual(len(ui.saved), 2)
+        ui.saved_list.curselection.return_value = (0,)
+        delete = dict(c.args for c in ui.saved_list.bind.call_args_list)["<Delete>"]
+        delete(Mock(keycode=119))
+        delete(Mock(keycode=119))
+        self.assertEqual(ui.saved, ["stop"])
+        self.assertEqual(ui.entry.get(), "Type private fixture")
+        ui.tray.update.assert_not_called()
+        self.finish(job)
+        self.assertNotIn("private fixture", repr(ui.tray.mock_calls))
+        self.assertNotIn("private fixture", repr(ui.history_list.mock_calls))
+        self.assertNotIn("fixture speech", repr(ui.saved_list.mock_calls))
+        ui._clear_recent()
+        self.assertEqual(ui.saved, ["stop"])
+        ui._remove_saved()
+        self.assertFalse(ui.saved)
+        ui.load_button.configure.assert_called_with(state="disabled")
+        ui.remove_button.configure.assert_called_with(state="disabled")
+
+    def test_saved_list_is_compact_and_quit_forgets_pins_and_previews(self):
+        ui = self.saved_draft("Type " + "x" * 4000)
+        options = self.tk.Listbox.call_args.kwargs
+        self.assertEqual(options["width"], 1)
+        self.assertLessEqual(options["height"], 4)
+        self.assertFalse(options["exportselection"])
+        self.assertLess(len(ui.saved_list.insert.call_args.args[1]), 64)
+        self.root.minsize.assert_not_called()
+        ui._stop()
+        self.assertEqual(len(ui.saved), 1)
+        self.tray_factory.call_args.args[0]("quit")
+        ui._poll()
+        self.assertFalse(ui.saved)
+        ui.saved_list.delete.assert_called_with(0, "end")
+        ui._pin_draft()
+        self.assertFalse(ui.saved)
+        self.root.destroy.assert_called_once()
+
+    def test_saved_pins_are_forgotten_on_mainloop_exit(self):
+        ui = self.saved_draft("Type session fixture")
+        with patch.dict(sys.modules, {"tkinter": self.tk}), patch.object(gui, "_Preview", return_value=ui):
+            gui.run(ui.desktop)
+        self.assertFalse(ui.saved)
+        ui.saved_list.delete.assert_called_with(0, "end")
 
     def test_recent_is_bounded_session_only_and_never_contains_request_or_result(self):
         ui = self.ui
