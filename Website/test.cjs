@@ -15,7 +15,7 @@ const start = pathToFileURL(path.join(__dirname, 'index.html')).href;
 async function checkLayout(page, width, height) {
   await page.setViewportSize({width, height});
   const cover = await page.evaluate(() => {
-    const controls = document.querySelectorAll('.primary,.install-link,.social,#play,.details-link,.motion-key');
+    const controls = document.querySelectorAll('.primary,.cover-links a,.social,#play,.details-link,.motion-key');
     return {
       width: document.documentElement.scrollWidth,
       tagline: document.querySelector('.tagline').getBoundingClientRect().left,
@@ -126,10 +126,16 @@ async function checkResizes(page) {
         previous = b;
       }
       if (box('.film-screen').height > innerHeight) errors.push('oversize player');
-      for (const s of ['.brand','nav','h1','.tagline','.primary','.install-link','#play','.details-link','.motion-key']) {
+      for (const s of ['.brand','nav','h1','.tagline','.downloads','.cover-links','#play','.details-link','.motion-key']) {
         const b = box(s);
         if (b.left < cover.left - 1 || b.right > cover.right + 1 || b.bottom > cover.bottom + 1)
           errors.push('clipped ' + s);
+      }
+      for (const link of document.querySelectorAll('.downloads a,.cover-links a')) {
+        const b=link.getBoundingClientRect();
+        if (b.top<0 || b.bottom>innerHeight+1 || b.left<0 || b.right>innerWidth ||
+            !link.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2)) ||
+            link.scrollWidth>link.clientWidth+1) errors.push('download group: '+link.innerText);
       }
       if (box('.story-links').bottom > innerHeight + 1) errors.push('actions below fold');
       for (const [index, scene] of [...document.querySelectorAll('.scene')].entries()) {
@@ -225,9 +231,13 @@ async function checkStory(page) {
   assert.equal(await page.locator('.intro .reader[role="status"]').textContent(), '');
   await page.keyboard.press('Tab');
   assert(await page.locator('.settings-frame').evaluate(el => el === document.activeElement));
-  for (const selector of ['#sheet','.setup .dmg','.setup .release-notes','.setup .checksum','.setup-note a',
+  for (const selector of ['#sheet','.release-notes','.release-links a:last-child','.verify a',
+                          '.platform.mac .package','#preview-signing a','.mac .checksum','.mac .file-links a:last-child',
+                          '.platform.windows .package','.windows .checksum','.windows .file-links a:last-child',
+                          '.platform.linux .package','.linux .checksum','.linux .file-links a:last-child',
                           '.setup details:nth-of-type(1) summary','.setup details:nth-of-type(2) summary',
-                          '.setup details:nth-of-type(3) summary','.setup .developer summary','.watch-film']) {
+                          '.setup details:nth-of-type(3) summary','.setup details:nth-of-type(4) summary',
+                          '.setup .developer summary','.watch-film']) {
     await page.keyboard.press('Tab');
     assert(await page.locator(selector).evaluate(el => el === document.activeElement), 'Expected focus on ' + selector);
   }
@@ -298,13 +308,16 @@ async function checkStory(page) {
     assert.equal(await href('nav .film-link'), '#four-moves');
     assert.equal(await page.getByRole('link', {name:'Watch film, Four Moves, 50 seconds'}).count(), 1);
     assert.equal(await href('nav a[aria-label*="LinkedIn"]'), 'https://www.linkedin.com/in/sonu-k-99a860354/');
-    const dmg = repo + '/releases/download/v0.1.0-preview.4/Cloudy-0.1.0-preview.4-arm64.dmg';
-    assert.equal(await href('.primary'), dmg);
+    const asset = repo + '/releases/download/v0.1.0-preview.5/Cloudy-0.1.0-preview.5-';
+    for (const [system,suffix] of [['mac','arm64.dmg'],['windows','windows-x64.exe'],['linux','linux-x64.tar.gz']]) {
+      assert.equal(await href('.primary.'+system),asset+suffix);
+      assert.equal(await href('.platform.'+system+' .package'),asset+suffix);
+    }
     assert.equal(await href('.install-link'), '#get-cloudy');
-    assert.equal(await href('.setup .dmg'), dmg);
+    assert.equal(await href('.tag-source'),repo+'/tree/v0.1.0-preview.5');
     assert.equal(await href('.source'), repo);
-    assert.equal(await href('.setup .developer a'), repo + '/tree/v0.1.0-preview.4#build-on-your-mac');
-    assert.equal(await href('.footnote a[target]'), repo + '/blob/v0.1.0-preview.4/CLOUDY.md');
+    assert.equal(await href('.setup .developer a:first-child'), repo + '/tree/v0.1.0-preview.5#build-on-your-mac');
+    assert.equal(await href('.footnote a[target]'), repo + '/blob/v0.1.0-preview.5/CLOUDY.md');
     assert.equal(await href('.settings-frame'), 'assets/cloudy-settings.webp');
     assert.equal(await page.locator('.settings img').getAttribute('src'), 'assets/cloudy-settings.webp');
     assert(await page.locator('.settings img').getAttribute('alt'));

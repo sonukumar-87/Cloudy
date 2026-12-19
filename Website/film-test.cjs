@@ -6,10 +6,10 @@ const out=path.resolve(process.env.CLOUDY_TEST_OUTPUT || path.join(__dirname,'..
 fs.mkdirSync(path.join(out,'tmp'),{recursive:true});
 process.env.TMPDIR=path.join(out,'tmp');
 (async()=>{
- const b=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking','--mute-audio']});
+ const b=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking','--disable-sync','--mute-audio','--host-resolver-rules=MAP * ~NOTFOUND']});
  try{
   for(const width of [1440,390,320,667]){
-   const p=await b.newPage({viewport:{width,height:width===667?375:900},reducedMotion:'reduce'});
+   const p=await b.newPage({offline:true,viewport:{width,height:width===667?375:900},reducedMotion:'reduce'});
    const errors=[];
    p.on('pageerror',e=>errors.push(e.message));
    p.on('console',m=>{if(m.type()==='error')errors.push(m.text().slice(0,110))});

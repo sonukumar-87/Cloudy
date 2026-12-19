@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fff5ec">
-  <meta name="description" content="Download the Cloudy Mac preview (DMG) for Apple silicon and macOS 26 or later. Control your Mac by voice or text. Run offline after the optional local model download.">
+  <meta name="description" content="Download Cloudy Preview 5 for Mac (Apple silicon, macOS 26+), Windows 10/11 x64 or Linux x64. Give your desktop a task by voice or text.">
   <link rel="canonical" href="https://cloudy-for-mac.netlify.app/">
   <meta property="og:site_name" content="Cloudy">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Cloudy! One voice. Four windows.">
-  <meta property="og:description" content="Ask Cloudy to help with a spreadsheet, explain a number or play a move while you work. An open-source voice assistant for Mac with a fully local mode.">
+  <meta property="og:title" content="Cloudy! Speak or type a task.">
+  <meta property="og:description" content="An open-source desktop assistant for Mac, Windows and Linux. Explore the comic, watch Four Moves and download Preview 5.">
   <meta property="og:url" content="https://cloudy-for-mac.netlify.app/">
   <meta property="og:image" content="https://cloudy-for-mac.netlify.app/assets/cloudy-share.jpg">
   <meta property="og:image:width" content="1200">
@@ -17,11 +17,11 @@
   <meta property="og:image:type" content="image/jpeg">
   <meta property="og:image:alt" content="Cloudy by Sonu Kumar. A comic shows a cloud working with a checklist and a calendar on a Mac.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Cloudy! One voice. Four windows.">
-  <meta name="twitter:description" content="An open-source Mac assistant. Watch the 50-second film and try the Apple silicon preview.">
+  <meta name="twitter:title" content="Cloudy! Speak or type a task.">
+  <meta name="twitter:description" content="Watch the 50-second film and try Cloudy Preview 5 on Mac, Windows or Linux.">
   <meta name="twitter:image" content="https://cloudy-for-mac.netlify.app/assets/cloudy-share.jpg">
   <meta name="twitter:image:alt" content="Cloudy by Sonu Kumar. A comic shows a cloud working with a checklist and a calendar on a Mac.">
-  <title>Cloudy! · Mac preview · Download DMG</title>
+  <title>Cloudy! · Preview 5 for Mac, Windows and Linux</title>
   <link rel="icon" href="assets/mark.svg">
   <link rel="preload" href="assets/panels.webp" as="image">
   <link rel="stylesheet" href="cloudy.css">
@@ -47,15 +47,23 @@
       </nav>
     </header>
 
-    <section class="intro" aria-label="Cloudy voice assistant for Mac">
+    <section class="intro" aria-label="Cloudy desktop assistant">
       <h1><img src="assets/cloudy.webp" width="1774" height="887" alt="Cloudy!" fetchpriority="high"></h1>
       <p class="byline">by Sonu Kumar</p>
-      <p class="tagline">One voice. Four windows.</p>
-      <a class="primary" aria-describedby="mac-requirements preview-signing" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.4/Cloudy-0.1.0-preview.4-arm64.dmg">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
-        Download DMG
-      </a>
-      <a class="install-link" href="#get-cloudy">Open source · <span>Install guide</span></a>
+      <p class="tagline">Speak or type a task.</p>
+      <svg width="0" height="0" aria-hidden="true" class="symbols">
+        <path id="download-icon" d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <p class="edition" id="download-title">Download Preview 5</p>
+      <div class="downloads" role="group" aria-labelledby="download-title">
+        <a class="primary mac" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.5/Cloudy-0.1.0-preview.5-arm64.dmg" aria-label="Download Cloudy for Mac (DMG)" aria-describedby="mac-requirements preview-signing">Mac<small><svg aria-hidden="true" viewBox="0 0 24 24"><use href="#download-icon"/></svg>DMG<span> · arm64</span></small></a>
+        <a class="primary windows" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.5/Cloudy-0.1.0-preview.5-windows-x64.exe" aria-label="Download Cloudy for Windows (EXE)" aria-describedby="windows-requirements">Windows<small><svg aria-hidden="true" viewBox="0 0 24 24"><use href="#download-icon"/></svg>EXE<span> · x64</span></small></a>
+        <a class="primary linux" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.5/Cloudy-0.1.0-preview.5-linux-x64.tar.gz" aria-label="Download Cloudy for Linux (tar.gz)" aria-describedby="linux-requirements">Linux<small><svg aria-hidden="true" viewBox="0 0 24 24"><use href="#download-icon"/></svg>tar.gz<span> · x64</span></small></a>
+      </div>
+      <div class="cover-links">
+        <a class="install-link" href="#get-cloudy">Install guide</a>
+        <a class="tag-source" href="https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.5">Source code</a>
+      </div>
       <div class="story-links">
         <button type="button" id="play" aria-controls="comic" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10.5"/><path d="M10 8l6 4-6 4z" /></svg><span>Play comic</span>
@@ -85,7 +93,7 @@
     <div class="petals" aria-hidden="true"><i></i><i></i><i></i></div>
 
     <div class="art">
-      <section id="comic" aria-label="An illustrated example of Cloudy working across four windows">
+      <section id="comic" aria-label="An illustrated example of Cloudy working across four windows on Mac">
         <img class="frame" src="assets/panels.webp" width="1345" height="1169" fetchpriority="high" alt="Cloudy hears a request, works among four floating windows, and smiles when the job is finished.">
         <svg class="motion" viewBox="0 0 1345 1169" preserveAspectRatio="none" aria-hidden="true">
           <defs>
@@ -141,20 +149,20 @@
             <path fill="#ffbfd3" d="M6 8Q1 9 2 19l3 20q1 8 9 7l8-1 10 10 1-11 19-2q6-1 5-8L54 9q-1-6-8-5Z"/>
             <path d="M13 27v3m8-11v17m8-23v25m8-19v13m8-10v4"/>
           </svg>
-          <p>With Chrome in front, try <strong>“Put this window on the left half.”</strong></p>
+          <p>Click the cloud in the menu bar for <strong>Quick Controls</strong>. Try a <strong>Dry run</strong>, pin a draft or check recent tasks.</p>
         </li>
         <li>
           <svg viewBox="0 0 60 60" aria-hidden="true">
             <g transform="rotate(-8 30 30)"><rect x="5" y="6" width="40" height="33" rx="5" fill="#c7b9ff"/><path d="M5 16h40m-34-5h.2m5 0h.2"/></g>
             <g transform="rotate(6 30 30)"><rect x="16" y="21" width="40" height="31" rx="5" fill="#bde7ff"/><path d="M16 31h40m-34-5h.2m5 0h.2"/></g>
           </svg>
-          <p>Keep working while Cloudy handles tasks in <strong>up to four windows</strong> at once, one per app.</p>
+          <p>Choose <strong>Auto</strong>, <strong>Background</strong>, <strong>Guide</strong> or <strong>Private</strong>. Supported background tasks can run in up to four windows, one per app.</p>
         </li>
         <li>
           <svg viewBox="0 0 60 60" aria-hidden="true">
             <g transform="rotate(7 30 30)"><circle cx="30" cy="30" r="24" fill="#ffe688"/><path d="M24 22v16m12-16v16" stroke-width="6"/></g>
           </svg>
-          <p>Say <strong>“Hold on”</strong> to pause or <strong>“Continue”</strong> to resume. <strong>“Stop everything”</strong> cancels all tasks.</p>
+          <p>Say <strong>“Hold on”</strong> to pause, <strong>“Continue”</strong> to resume or <strong>“Go faster”</strong> to change pace.</p>
         </li>
       </ul>
     </div>
@@ -249,7 +257,7 @@
       <p class="snack-note">Interactive illustration · No microphone or account needed</p>
     </section>
     <section class="in-three" aria-labelledby="steps-title">
-      <h2 id="steps-title">Your first move</h2>
+      <h2 id="steps-title">Your first move on Mac</h2>
       <ol>
         <li><img src="assets/01-choose-a-model.webp" alt="1. Choose a model. Cloudy points to Fully local." width="1200" height="1080"><p>Use your ChatGPT plan or keep tasks on your Mac with <strong>Fully local</strong>.</p></li>
         <li><img src="assets/02-speak-a-task.webp" alt="2. Speak a task. Cloudy listens for a chess request." width="1200" height="1080"><p>Start a computer game in Apple Chess with Stockfish installed. Say <strong>“Play chess while I work.”</strong></p></li>
@@ -267,51 +275,96 @@
           <img src="assets/mascot.png" width="1254" height="1254" loading="lazy" alt="">
         </div>
         <h2 id="setup-title">Get Cloudy</h2>
-        <p id="mac-requirements" class="requirements">Apple silicon · macOS 26 or later</p>
-        <a class="dmg" aria-describedby="mac-requirements preview-signing" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.4/Cloudy-0.1.0-preview.4-arm64.dmg">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
-          Download DMG
-        </a>
         <p class="release-links">
-          <a class="release-notes" href="https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.4">Preview 4 release notes</a>
-          <a class="checksum" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.4/Cloudy-0.1.0-preview.4-arm64.dmg.sha256">SHA-256 checksum</a>
+          <a class="release-notes" href="https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.5">Preview 5 release notes</a>
+          <a href="https://github.com/sonukumar-87/Cloudy/archive/refs/tags/v0.1.0-preview.5.zip">Source code (ZIP)</a>
         </p>
-        <p id="preview-signing" class="setup-note">Apple hasn’t verified this preview. macOS may block it on first launch. See <a href="https://support.apple.com/en-us/102445">Apple’s guidance</a> or build and sign Cloudy yourself using Developer notes.</p>
+      </div>
+      <p class="verify">Before opening your download, <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.5/docs/local-setup.md#verify-your-download">check its SHA-256 checksum</a>.</p>
+      <div class="platforms">
+        <section class="platform mac" aria-labelledby="mac-install">
+          <h3 id="mac-install">Mac</h3>
+          <p id="mac-requirements" class="requirements">Apple silicon · macOS 26 or later</p>
+          <a class="package mac" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.5/Cloudy-0.1.0-preview.5-arm64.dmg" aria-label="Download Cloudy for Mac (DMG)" aria-describedby="mac-requirements preview-signing">Download DMG<svg aria-hidden="true" viewBox="0 0 24 24"><use href="#download-icon"/></svg></a>
+          <ol class="install-steps" role="list">
+            <li>Open the disk image and drag <b>Cloudy</b> into <b>Applications</b>.</li>
+            <li>Eject the disk image, then open <b>Cloudy</b> from <b>Applications</b>.</li>
+            <li>Keep Cloudy open for shortcuts. In Welcome, choose <b>Practice → Try an example</b> without a mic or model.</li>
+          </ol>
+          <p id="preview-signing" class="setup-note">Apple hasn’t verified this preview. macOS may block it on first launch. See <a href="https://support.apple.com/en-us/102445">Apple’s guidance</a>.</p>
+          <div class="file-links">
+            <a class="checksum" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.5/Cloudy-0.1.0-preview.5-arm64.dmg.sha256">DMG checksum</a>
+            <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.5/CLOUDY.md">Mac guide</a>
+          </div>
+        </section>
+        <section class="platform windows" aria-labelledby="windows-install">
+          <h3 id="windows-install">Windows</h3>
+          <p id="windows-requirements" class="requirements">Windows 10/11 · x64</p>
+          <a class="package windows" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.5/Cloudy-0.1.0-preview.5-windows-x64.exe" aria-label="Download Cloudy for Windows (EXE)" aria-describedby="windows-requirements">Download EXE<svg aria-hidden="true" viewBox="0 0 24 24"><use href="#download-icon"/></svg></a>
+          <ol class="install-steps" role="list">
+            <li>Double-click the <b>standalone EXE</b> on an unlocked desktop. It’s unsigned, so Windows may warn about an unknown publisher.</li>
+            <li>Keep <b>Native</b>, choose <b>Guide only</b> and type <b>“Open calculator”</b>. Press Enter for a preview.</li>
+            <li>Choose <b>Act</b> and submit again to launch Calculator.</li>
+          </ol>
+          <p class="setup-note"><b>Background</b> can append text in classic Notepad. Tabbed versions may use an unsupported editor.</p>
+          <div class="file-links">
+            <a class="checksum" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.5/Cloudy-0.1.0-preview.5-windows-x64.exe.sha256">EXE checksum</a>
+            <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.5/Portable/docs/windows.md">Windows controls</a>
+          </div>
+        </section>
+        <section class="platform linux" aria-labelledby="linux-install">
+          <h3 id="linux-install">Linux</h3>
+          <p id="linux-requirements" class="requirements">Ubuntu 24.04 · x64 · X11</p>
+          <a class="package linux" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.5/Cloudy-0.1.0-preview.5-linux-x64.tar.gz" aria-label="Download Cloudy for Linux (tar.gz)" aria-describedby="linux-requirements">Download tar.gz<svg aria-hidden="true" viewBox="0 0 24 24"><use href="#download-icon"/></svg></a>
+          <ol class="install-steps" role="list">
+            <li>Extract the <b>.tar.gz</b> archive. Keep all files in the <b>Cloudy</b> folder together.</li>
+            <li>From the folder you extracted into, run <code>./Cloudy/Cloudy</code>.</li>
+            <li>On <b>X11</b>, try <b>“Center this window”</b> in Guide only. Use Act to move the focused window.</li>
+          </ol>
+          <p class="setup-note"><b>Wayland is limited.</b> Try Guide only or launch apps and websites. Foreground typing, clicks and Background edits need X11.</p>
+          <div class="file-links">
+            <a class="checksum" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.5/Cloudy-0.1.0-preview.5-linux-x64.tar.gz.sha256">tar.gz checksum</a>
+            <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.5/Portable/docs/linux.md">Linux requirements</a>
+          </div>
+        </section>
       </div>
       <div class="setup-steps">
-        <h3>Install on your Mac</h3>
-        <ol class="install-steps" role="list">
-          <li>Open the disk image and drag <b>Cloudy</b> into <b>Applications</b>.</li>
-          <li>Eject the disk image, then open <b>Cloudy</b> from <b>Applications</b>.</li>
-          <li>Keep Cloudy open for shortcuts to work in this preview.</li>
-        </ol>
+        <h3>Make it yours</h3>
         <details>
-          <summary>How do I try Cloudy?</summary>
+          <summary>Mac shortcuts and permissions</summary>
           <div class="step-body">
-            <p>In Welcome, choose <b>Practice → Try an example</b> to explore without a microphone or model.</p>
-            <p>For a real request, choose a model and check <b>Welcome → Shortcuts</b>. Tap the shortcut to type or hold it to talk and release to send.</p>
+            <p>Check <b>Welcome → Shortcuts</b>. Tap the shortcut to type, or hold it until the mic lights up, speak and release to send. Click the mic for hands-free requests.</p>
+            <p>For desktop control, even when typing, open <b>Welcome → Permissions</b>. Allow <b>Screen recording</b>, <b>Accessibility</b>, <b>Control the pointer and keyboard</b> and <b>Input monitoring</b>. For voice, also allow <b>Microphone</b> under <b>Welcome → Voice</b>.</p>
           </div>
         </details>
         <details>
-          <summary>What do I need to run offline?</summary>
+          <summary>Mac models and Smart routing</summary>
           <div class="step-body">
-            <p>While online, open <b>Welcome → Model → Fully local</b> and choose <b>Download Qwen only · 967 MB</b> or <b>Download Qwen and Stockfish · 1.05 GB</b> for chess. This optional in-app download is separate from the DMG. Qwen plans tasks and Stockfish handles chess.</p>
-            <p>For offline use, keep the built-in Qwen model and on-device speech selected. Other options include a compatible server, <b>ChatGPT plan</b> through Codex or a provider API key. Hosted planners can receive requests and screen context.</p>
-            <p>Want to use both? In <b>Settings → Agents → Models</b>, turn on <b>Smart routing</b>. Simple steps can run on your Mac, saving Codex usage or API tokens for harder work.</p>
+            <p>In <b>Welcome → Model → Fully local</b>, choose <b>Download Qwen only · 967 MB</b> or <b>Download Qwen and Stockfish · 1.05 GB</b> for Apple Chess. These downloads are separate from the DMG. Keep <b>Local only</b> on with built-in Qwen and on-device speech to work offline.</p>
+            <p>Prefer a hosted planner? Choose <b>ChatGPT plan</b> through Codex or a provider with image support, such as OpenAI or OpenRouter.</p>
+            <p><b>Smart routing is Mac only.</b> With Qwen installed and a hosted planner selected, turn it on in <b>Settings → Agents → Models</b>. Simple steps can run locally and may reduce hosted usage. Harder steps can send requests and screen context to your provider. Savings vary.</p>
           </div>
         </details>
         <details>
-          <summary>Which permissions do I need?</summary>
+          <summary>Windows and Linux controls and planners</summary>
           <div class="step-body">
-            <p>For foreground control, even when typing, open <b>Welcome → Permissions</b>. Allow <b>Screen recording</b>, <b>Accessibility</b>, <b>Control the pointer and keyboard</b> and <b>Input monitoring</b>. macOS groups pointer and keyboard control under Accessibility.</p>
-            <p>For live voice, also allow <b>Microphone</b> under <b>Welcome → Voice</b>. This preview uses Apple’s on-device speech by default.</p>
-            <p>For faster starts in a quiet room, try the built-in mic and turn off <b>Speak brief replies</b>. See the <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.4/BENCHMARKS.md">settings and measured times</a> for our local tests.</p>
+            <p>Both native previews include Tk and run without a separate Python install. They start in <b>Act</b> with the <b>Native</b> planner. The mic, spoken replies and image sharing start off. Built-in English commands work without a key or model. For other requests, open <b>Set up → Planner</b> and choose Ollama, Codex, OpenAI or OpenRouter. On Wayland, use <b>Guide only</b> for planners.</p>
+            <p>In Cloudy, press <b>Alt+G</b> for Guide only, <b>Alt+A</b> for Act or <b>Alt+B</b> for Background. Choose one supported editor to append text. Linux Background needs X11 and AT-SPI. On Windows or X11, try <b>Slow next task</b> from the window or the optional tray menu.</p>
+            <p><b>Alt+R</b> opens Recent tasks. Pin a draft with <b>Alt+P</b> and load it from <b>Saved</b> with <b>Alt+S</b>. Loading a draft leaves it ready to edit. Both lists clear on quit. <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.5/Portable/README.md">Desktop preview guide</a></p>
+          </div>
+        </details>
+        <details>
+          <summary>Voice input and spoken replies</summary>
+          <div class="step-body">
+            <p><b>Mac.</b> In <b>Settings → Voice</b>, choose a microphone and Apple Speech or download Parakeet v3 with Python 3.12 and uv. Automatic uses installed Parakeet for English and Apple Speech otherwise. For a long hands-free Parakeet request, click <b>Finish</b> when you’re done.</p>
+            <p><b>Windows and Linux.</b> The packages bundle the optional Parakeet and GPT speech libraries. Download the local model (about 670 MB) separately under <b>Set up → Listening → Download / verify Parakeet</b>. With continuous listening off, hold <b>F8</b> in Cloudy and release to submit. <b>Alt+M</b> toggles listening. If you see <b>No microphone signal</b>, check mute and the selected input. Linux audio may need PortAudio and system replies need <b>espeak-ng</b>. <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.5/Portable/docs/voice.md">Voice setup</a></p>
+            <p>Choose input and replies separately. Use a system voice for local replies. <b>GPT Live</b> streams audio to OpenAI, even before release. GPT voice replies send text. Both require a separately billed OpenAI API key, outside your ChatGPT plan.</p>
           </div>
         </details>
         <details class="developer">
           <summary>Developer notes</summary>
           <div class="step-body">
-            <p>If macOS blocks the preview or you prefer a source build, follow the <a href="https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.4#build-on-your-mac">instructions on GitHub</a> to clone, build and sign Cloudy on your Mac.</p>
+            <p>Use the tagged <a href="https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.5#build-on-your-mac">Mac build and signing instructions</a> or the <a href="https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.5/Portable">Windows and Linux source</a>.</p>
           </div>
         </details>
       </div>
@@ -341,7 +394,7 @@
       <div>
         <details>
           <summary>Do I need an API key?</summary>
-          <p>No. After setup, the built-in Qwen model can run on your Mac. If you already use the Codex CLI with ChatGPT, pick <b>ChatGPT plan</b> for planning. You can also bring your own provider key. Hosted speech has its own billing.</p>
+          <p>No. Windows and Linux start with Native commands. On Mac, you can download Qwen for local planning. If you already use the Codex CLI with ChatGPT, pick <b>ChatGPT plan</b> for planning. You can also bring your own provider key. Hosted speech has its own billing.</p>
         </details>
         <details>
           <summary>What stays on my Mac?</summary>
@@ -349,25 +402,25 @@
         </details>
         <details>
           <summary>Can I keep using my mouse?</summary>
-          <p>Yes, for supported <b>Background</b> jobs. Keep the target window open on this desktop. Separate apps can run up to four jobs. Two tabs in the same browser process share one slot. In <b>Guide</b>, Cloudy points and you click.</p>
+          <p>On Mac, yes for supported <b>Background</b> jobs. Keep the target window open on this desktop. Separate apps can run up to four jobs. Two tabs in the same browser process share one slot. In <b>Guide</b>, Cloudy points and you click. Windows and Linux offer a narrower Background mode for text edits.</p>
         </details>
         <details>
           <summary>How do I stop it?</summary>
-          <p>Choose <b>Stop</b> from the Cloudy menu. With Input Monitoring enabled, press <kbd>Esc</kbd> twice within a second to stop all tasks.</p>
+          <p>On Mac, say <b>“Stop everything”</b> while listening or press <kbd>Esc</kbd> twice within a second with Input Monitoring enabled. On Windows and Linux, use <b>Stop</b> or press <kbd>Esc</kbd> in Cloudy to cancel work and mute the mic.</p>
         </details>
         <details>
           <summary>Can I connect another agent?</summary>
-          <p>Share one window with a trusted MCP client. That client can read its contents, act on its controls and send results to its own provider. Turn sharing off when you’re finished.</p>
+          <p>On Mac, share one window with a trusted MCP client. That client can read its contents, act on its controls and send results to its own provider. Turn sharing off when you’re finished.</p>
         </details>
         <div class="learn">
-          <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.4/BENCHMARKS.md">Benchmarks</a>
-          <a href="https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.4/tools/WindowMCP">MCP setup</a>
+          <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.5/BENCHMARKS.md">Benchmarks</a>
+          <a href="https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.5/tools/WindowMCP">MCP setup</a>
         </div>
       </div>
     </section>
     <footer class="footnote">
-      <p><img src="assets/mark.svg" width="36" height="28" alt="">Apple silicon <span aria-hidden="true">·</span> macOS 26 or later</p>
-      <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.4/CLOUDY.md" target="_blank" rel="noopener noreferrer">User guide
+      <p><img src="assets/mark.svg" width="36" height="28" alt="">Cloudy <span aria-hidden="true">·</span> Preview 5</p>
+      <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.5/CLOUDY.md" target="_blank" rel="noopener noreferrer">Mac guide
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 4M5 4h11v11"/></svg>
         <span class="reader"> (opens in a new tab)</span>
       </a>
