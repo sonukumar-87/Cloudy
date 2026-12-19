@@ -560,8 +560,27 @@ class OpenRouterTests(OfflineCase):
         self.assertEqual(response.close.call_count, 2)
         self.http.assert_not_called()
 
+    def test_catalog_partitions_both_inputs_from_one_public_response(self):
+        def model(name, inputs, outputs=("text",)):
+            return {"id": name, "architecture": {"input_modalities": inputs, "output_modalities": outputs}}
+
+        both = model("vendor/both", ["image", "text"])
+        response = connection({"data": [
+            model("vendor/image", ["image"]), both, model("vendor/text", ["text"]), both,
+            model("vendor/output", ["text", "image"], ["image"]),
+            model("bad id", ["image"]), model("vendor/invalid", "text"),
+        ]})
+        self.https.return_value = response
+        self.assertEqual(planners.openrouter_catalog(),
+                         {False: ("vendor/both", "vendor/text"), True: ("vendor/image", "vendor/both")})
+        self.https.assert_called_once_with("openrouter.ai", timeout=15)
+        response.request.assert_called_once_with("GET", "/api/v1/models", None,
+                                                 {"Content-Type": "application/json"})
+        response.close.assert_called_once()
+
     def test_catalog_limit_and_bad_envelopes(self):
-        for payload in (b"{}" + b" " * (planners._CATALOG_LIMIT - 1), {"data": {}}, {"error": "private"}):
+        for payload in (b"{}" + b" " * (planners._CATALOG_LIMIT - 1), {"data": {}}, {"error": "private"},
+                        {"data": [], "error": "private"}):
             response = connection(payload)
             self.https.return_value = response
             with self.assertRaises((ValueError, RuntimeError)):

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from . import engine, voice
 from .commands import SHAPES, local_plan, request_shape
-from .planners import _valid_model, installed_models, openrouter_models, planner_for
+from .planners import _valid_model, installed_models, openrouter_catalog, planner_for
 from .tray import IMAGE_RECIPIENTS as _RECIPIENTS, QuickTray
 
 
@@ -846,6 +846,9 @@ class _Preview:
                 self._show_recent()
             else:
                 self._focus_request()
+        elif name == "mute":
+            if self.mic is not None:
+                self._mic_off()
         elif name == "mic":
             if self.mic is None or self.listening or (self.voice_token and
                     (self.voice_token.waiting_for_signal or self.voice_token.released)):
@@ -872,10 +875,15 @@ class _Preview:
         if self.closed:
             return
         visual = self.provider == "openrouter" and self.images.get()
-        self.models[self.provider, visual] = self.model.get()
+        key = (self.provider, visual)
+        model = self.model.get()
+        # An untouched input mode can inherit a manual ID. A cleared choice
+        # must stay empty when the user switches back to that mode.
+        if self.provider != "openrouter" or model or key in self.models:
+            self.models[key] = model
         self._refresh_hint()
         if self.provider == "openrouter":
-            if self.model_scan is None and self.model.get().strip():
+            if self.model_scan is None and model.strip():
                 self.catalog_note = ""
             self._notice()
 
@@ -892,7 +900,7 @@ class _Preview:
             self.model_box.configure(values=self.router_catalogs.get(visual, ()))
             # An unlisted manual ID may work in either mode. Never carry a
             # catalog choice across modes without matching input evidence.
-            choice = self.models.get(("openrouter", visual)) or self.model.get()
+            choice = self.models.get(("openrouter", visual), self.model.get())
             if self._router_mismatch(choice.strip()):
                 choice = ""
             self.model.set(choice)
@@ -1022,22 +1030,28 @@ class _Preview:
         self.catalog_note = "Looking for models…"
         self._notice()
         self.scan_models.configure(state="disabled")
-        fetch = (lambda: openrouter_models(visual)) if self.provider == "openrouter" else installed_models
+        fetch = openrouter_catalog if self.provider == "openrouter" else installed_models
         _background(self.events, "models", self.model_scan, fetch)
 
-    def _router_results(self, value):
-        # A failed lookup gives no new evidence. An empty list is a successful
-        # response with no matching models, and supersedes the old list.
-        if value is None:
+    def _router_results(self, catalogs):
+        if catalogs is None:
             self.catalog_note = "Couldn’t refresh models. Retry or enter an exact model ID."
             return
+        # Both lists belong to the same response, even when one or both are
+        # empty. Only IDs outside both the old and new catalogs are unverified.
+        for mode in (False, True):
+            key = ("openrouter", mode)
+            model = self.models.get(key, "").strip()
+            if not model or model in catalogs[mode]:
+                continue
+            if model in catalogs[not mode] or any(model in old for old in self.router_catalogs.values()):
+                self.models[key] = ""
+        self.router_catalogs = catalogs
         visual = self.images.get()
-        model = self.model.get().strip()
-        listed = model in self.router_catalogs.get(visual, ())
-        choices = self.router_catalogs[visual] = tuple(value)
+        choices = catalogs[visual]
         self.model_box.configure(values=choices)
         kind = "image" if visual else "text"
-        if model not in choices and (listed or self._router_mismatch(model)):
+        if self.model.get() and not self.models.get(("openrouter", visual)):
             self.model.set("")
             self.catalog_note = f"Previous model no longer listed for {kind} input. Choose another or enter an ID."
         elif choices:
@@ -1073,7 +1087,8 @@ class _Preview:
             self.model_scan = None
             self.catalog_note = ""
         self.device_scan = None
-        self.tray_epoch["mic"] = object()
+        # Mute belongs to this capture, including any signal loss or recovery.
+        self.tray_epoch.update(mic=object(), mute=object())
         token = self.voice_token = _VoiceToken(self.guide.get(), hold=hold, waiting_for_signal=hold is not None)
         events = self.events
         self.voice_state.set("Preparing local speech")
@@ -1116,7 +1131,7 @@ class _Preview:
 
     def _mic_off(self, reason=None):
         mic, self.mic = self.mic, None
-        self.tray_epoch["mic"] = object()
+        self.tray_epoch.update(mic=object(), mute=object())
         self.device_scan = None
         self.voice_token = None
         self.listening = self.no_signal = False
@@ -1421,6 +1436,10 @@ class _Preview:
                     return
                 self.voice_state.set(value)
                 if value == "Listening" or starting or no_signal:
+                    # Retire generic Listen clicks on startup or a new reconnect.
+                    # Recovery from a waiting state keeps the same Mute action.
+                    if not owner.waiting_for_signal and (starting or not self.listening):
+                        self.tray_epoch["mic"] = object()
                     self.listening = value == "Listening"
                     self.no_signal = no_signal
                     # Reconnection keeps the session token. A late meter sample
@@ -1428,7 +1447,6 @@ class _Preview:
                     owner.waiting_for_signal = not self.listening
                     if owner.waiting_for_signal:
                         self.level.configure(value=0)
-                    self.tray_epoch["mic"] = object()
                     self._mic_title()
                     self._update_tray()
         elif kind == "muted":

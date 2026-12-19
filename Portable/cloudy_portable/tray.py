@@ -26,12 +26,18 @@ class _State(NamedTuple):
     image_provider: str = ""
 
     @property
+    def mic_action(self):
+        if self.mic_status == "muting":
+            return None
+        return "mute" if self.listening or self.mic_status else "mic"
+
+    @property
     def mic_label(self):
         if self.mic_status == "muting":
             return "Muting…"
         if self.mic_status == "finishing":
             return "Cancel voice request"
-        return "Mute" if self.listening or self.mic_status else "Listen"
+        return "Mute" if self.mic_action == "mute" else "Listen"
 
     @property
     def status(self):
@@ -76,7 +82,7 @@ def _make_icon(session):
         item(lambda _: session.state.status, None, enabled=False),
         pystray.Menu.SEPARATOR,
         item(lambda _: session.state.mic_label, session.action("mic"),
-             enabled=lambda _: session.state.mic_status != "muting"),
+             enabled=lambda _: session.state.mic_action is not None),
         *modes,
         item("Guide only", session.action("guide"), checked=lambda _: session.state.guide),
         item("Background", session.action("background"), checked=lambda _: session.state.background),
@@ -103,7 +109,10 @@ class _Session:
         def clicked(icon, item):
             if self.closed.is_set() or not self.ready.is_set():
                 return
-            self.emit(name)
+            # Queue the intent now so a delayed Mute can never start capture.
+            action = self.state.mic_action if name == "mic" else name
+            if action is not None:
+                self.emit(action)
 
         return clicked
 

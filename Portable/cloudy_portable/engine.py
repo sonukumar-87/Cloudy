@@ -46,6 +46,11 @@ class Unverified(RuntimeError):
 EDIT_WARNING = "Some text may have been entered. Check the editor before retrying."
 
 
+def _matches_recipient(current: str, requested: str) -> bool:
+    """Only the generic browser request can match a different app slug."""
+    return current == requested or (requested == "browser" and current in BROWSERS)
+
+
 @dataclass(frozen=True)
 class Result:
     outcome: str
@@ -211,7 +216,7 @@ class Engine:
             while time.monotonic() < until:
                 check()
                 current = self.desktop.active()
-                if current == app or (app == "browser" and current in BROWSERS):
+                if _matches_recipient(current, app):
                     if track_window:
                         # Bind the confirmed launch before the settling wait.
                         pinned_window = read_window(current)
@@ -252,10 +257,13 @@ class Engine:
             if expected and current != expected:
                 raise Changed("The previous app lost focus.")
             if action.kind == "key" and action.value == "new_tab":
-                if current not in BROWSERS or (action.target and action.target != current):
-                    current = launch(action.target or "browser")
-            if (current not in APPS - {"terminal"} or (action.target and current != action.target
-                    and not (action.target == "browser" and current in BROWSERS))):
+                browser = "browser" if action.target == "" else action.target
+                if not isinstance(browser, str) or browser not in BROWSERS:
+                    raise Changed("Select the requested browser first.")
+                if not _matches_recipient(current, browser):
+                    current = launch(browser)
+            if (current not in APPS - {"terminal"}
+                    or (action.target and not _matches_recipient(current, action.target))):
                 raise Changed("Select the target app first.")
             # A single-target adapter without identity can perform the first
             # step, but must never authorize a second foreground action.

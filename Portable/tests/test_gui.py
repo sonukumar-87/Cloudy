@@ -1,6 +1,7 @@
 """Headless UI tests. Never open Tk, a desktop, a provider or an audio device."""
 
 import ctypes
+import json
 from pathlib import Path
 import queue
 import sys
@@ -1771,13 +1772,8 @@ class Preview(unittest.TestCase):
         ui._provider()
         self.assertIn("OpenRouter", ui.notice.get())
         ui.images.set(True)
-        ui._models()
+        self.router_scan(images=["provider/vision"])
         self.assertEqual(self.background.call_args.args[1], "models")
-        with patch.object(gui, "openrouter_models", return_value=["provider/vision"]) as catalog:
-            result = self.background.call_args.args[-1]()
-            catalog.assert_called_once_with(True)
-        scan = ui.model_scan
-        ui._event("models", scan, result)
         ui.model_box.configure.assert_any_call(values=("provider/vision",))
         self.assertFalse(ui.model.get())
         self.assertFalse(ui._submit("Explain this", False))
@@ -1791,7 +1787,7 @@ class Preview(unittest.TestCase):
         ui.provider_name.set("Native")
         ui._provider()
         ui.model_box.reset_mock()
-        ui._event("models", stale, ["provider/late"])
+        ui._event("models", stale, {False: (), True: ("provider/late",)})
         ui.model_box.configure.assert_not_called()
 
     def router_setup(self):
@@ -1800,14 +1796,23 @@ class Preview(unittest.TestCase):
         self.background.assert_not_called()
         return self.ui
 
-    def router_scan(self, result):
+    def router_scan(self, text=(), images=(), both=()):
+        # Exercise the real catalog fetch and filtering with one in-memory response.
+        rows = []
+        for ids, inputs in ((text, ["text"]), (images, ["image"]), (both, ["text", "image"])):
+            architecture = {"input_modalities": inputs, "output_modalities": ["text"]}
+            for model in ids:
+                rows.append({"id": model, "architecture": architecture})
         ui = self.ui
-        ui._models()
-        self.assertIsNotNone(ui.model_scan)
-        with patch.object(gui, "openrouter_models", return_value=result) as catalog:
-            response = self.background.call_args.args[-1]()
-            catalog.assert_called_once_with(ui.images.get())
-        ui._event("models", ui.model_scan, response)
+        with patch("http.client.HTTPSConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({"data": rows}).encode()
+            ui._models()
+            self.assertIsNotNone(ui.model_scan)
+            result = self.background.call_args.args[-1]()
+            connection.return_value.request.assert_called_once()
+        ui._event("models", ui.model_scan, result)
 
     def toggle_images(self, enabled):
         self.ui.images.set(enabled)
@@ -1815,7 +1820,7 @@ class Preview(unittest.TestCase):
 
     def test_openrouter_text_and_vision_choices_survive_toggles_and_provider_switch(self):
         ui = self.router_setup()
-        self.router_scan(["vendor/text", "vendor/both"])
+        self.router_scan(text=["vendor/text"], images=["vendor/vision"], both=["vendor/both"])
         ui.model.set("vendor/text")
         self.edit_draft("Explain this")
         self.toggle_images(True)
@@ -1823,8 +1828,7 @@ class Preview(unittest.TestCase):
         ui.run_button.configure.assert_called_with(text="Run  ↵", state="disabled")
         self.assertFalse(ui._submit("Explain this", False))
         self.assertIn("image input", ui.notice.get())
-        self.router_scan(["vendor/vision", "vendor/both"])
-        self.assertFalse(ui.model.get())
+        ui.model_box.configure.assert_any_call(values=("vendor/vision", "vendor/both"))
         ui.model.set("vendor/vision")
         self.toggle_images(False)
         self.assertEqual(ui.model.get(), "vendor/text")
@@ -1841,7 +1845,7 @@ class Preview(unittest.TestCase):
         self.assertEqual(ui.model.get(), "vendor/text")
         self.toggle_images(True)
         self.assertEqual(ui.model.get(), "vendor/vision")
-        self.assertEqual(self.background.call_count, 2)
+        self.assertEqual(self.background.call_count, 1)
         self.thread.assert_not_called()
         self.assertTrue(ui._submit("Explain this", False))
         job = ui.current
@@ -1853,34 +1857,88 @@ class Preview(unittest.TestCase):
 
     def test_openrouter_refresh_removes_catalog_choice_only_on_success(self):
         ui = self.router_setup()
-        self.router_scan(["vendor/text"])
+        self.router_scan(text=["vendor/text"], images=["vendor/vision"])
         ui.model.set("vendor/text")
         self.toggle_images(True)
-        self.router_scan(["vendor/vision"])
         ui.model.set("vendor/vision")
-        self.router_scan(None)
+        ui._models()
+        ui._event("models", ui.model_scan, None)
         self.assertIn("refresh", ui.notice.get())
         self.assertEqual(ui.model.get(), "vendor/vision")
-        self.router_scan(["vendor/other"])
+        self.assertEqual(ui.router_catalogs, {False: ("vendor/text",), True: ("vendor/vision",)})
+        self.assertEqual(ui.models["openrouter", False], "vendor/text")
+        self.router_scan(text=["vendor/text"], images=["vendor/other"])
         self.assertFalse(ui.model.get())
         self.assertIn("no longer listed", ui.notice.get())
         self.assertFalse(ui._submit("Explain this", True))
         self.toggle_images(False)
         self.assertEqual(ui.model.get(), "vendor/text")
-        self.router_scan([])
+        self.router_scan()
         self.assertFalse(ui.model.get())
         self.toggle_images(True)
         self.assertFalse(ui.model.get())
         self.thread.assert_not_called()
 
+    def test_openrouter_text_refresh_revokes_saved_image_support(self):
+        ui = self.router_setup()
+        self.router_scan(both=["vendor/dual"])
+        ui.model.set("vendor/dual")
+        self.toggle_images(True)
+        self.router_scan(both=["vendor/dual"])
+        ui.model.set("vendor/dual")
+        self.toggle_images(False)
+        self.edit_draft("Explain this")
+        self.router_scan(text=["vendor/dual"], images=["vendor/new"])
+        self.assertEqual(ui.model.get(), "vendor/dual")
+        ui.run_button.configure.assert_called_with(text="Run  ↵", state="normal")
+        self.toggle_images(True)
+        self.assertFalse(ui.model.get())
+        ui.model_box.configure.assert_any_call(values=("vendor/new",))
+        ui.run_button.configure.assert_called_with(text="Run  ↵", state="disabled")
+        ui.model.set("vendor/dual")
+        self.assertFalse(ui._submit("Explain this", False))
+        self.assertFalse(ui._submit("Explain this", True))
+        self.assertIsNone(ui.current)
+
+    def test_openrouter_image_refresh_clears_hidden_text_without_substituting_a_model(self):
+        ui = self.router_setup()
+        self.router_scan(both=["vendor/first", "vendor/second"])
+        ui.model.set("vendor/first")
+        self.toggle_images(True)
+        ui.model.set("vendor/second")
+        self.router_scan(images=["vendor/first"], both=["vendor/second"])
+        self.assertEqual(ui.model.get(), "vendor/second")
+        self.toggle_images(False)
+        self.assertFalse(ui.model.get())
+        self.assertEqual(ui.router_catalogs[False], ("vendor/second",))
+        self.assertFalse(ui._submit("Explain this", False))
+        self.toggle_images(True)
+        self.assertEqual(ui.model.get(), "vendor/second")
+
+    def test_openrouter_empty_refresh_retires_both_choices_but_allows_manual_entry(self):
+        ui = self.router_setup()
+        self.router_scan(text=["vendor/text"], images=["vendor/vision"])
+        ui.model.set("vendor/text")
+        self.toggle_images(True)
+        self.router_scan(text=["vendor/text"], images=["vendor/vision"])
+        ui.model.set("vendor/vision")
+        self.router_scan()
+        self.assertFalse(ui.model.get())
+        self.toggle_images(False)
+        self.assertFalse(ui.model.get())
+        self.assertEqual(ui.router_catalogs, {False: (), True: ()})
+        ui.model.set("custom/private")
+        self.assertIn("Text support unknown", ui.notice.get())
+        self.assertTrue(ui._submit("Explain this", False))
+
     def test_openrouter_manual_id_kept_with_unknown_support_until_listed(self):
         ui = self.router_setup()
         ui.model.set("custom/private")
-        self.router_scan(["vendor/text"])
+        self.router_scan(text=["vendor/text"])
         self.assertEqual(ui.model.get(), "custom/private")
         self.assertIn("Text support unknown", ui.notice.get())
         self.toggle_images(True)
-        self.router_scan(["vendor/vision"])
+        self.router_scan(images=["vendor/vision"])
         self.assertEqual(ui.model.get(), "custom/private")
         self.assertIn("Image support unknown", ui.notice.get())
         self.assertIn("Images on for OpenRouter and the model provider", ui.notice.get())
@@ -1889,9 +1947,11 @@ class Preview(unittest.TestCase):
         self.assertTrue(ui._submit("Explain this", False))
         self.assertEqual((ui.current.model, ui.current.images), ("custom/private", True))
         self.finish(ui.current)
-        self.router_scan(["custom/private"])
+        self.router_scan(images=["custom/private"])
         self.assertEqual(ui.model.get(), "custom/private")
         self.assertNotIn("support unknown", ui.notice.get())
+        self.toggle_images(False)
+        self.assertFalse(ui.model.get())
 
     def test_openrouter_manual_vision_id_can_be_reviewed_as_text_until_quit(self):
         ui = self.router_setup()
@@ -1914,9 +1974,8 @@ class Preview(unittest.TestCase):
 
     def test_openrouter_known_wrong_input_cannot_bypass_typed_or_voice_checks(self):
         ui = self.router_setup()
-        self.router_scan(["vendor/text", "vendor/both"])
+        self.router_scan(text=["vendor/text"], both=["vendor/both"])
         self.toggle_images(True)
-        self.router_scan(["vendor/both"])
         ui.model.set(" vendor/text ")
         self.edit_draft("Explain this")
         ui.run_button.configure.assert_called_with(text="Run  ↵", state="disabled")
@@ -1937,19 +1996,22 @@ class Preview(unittest.TestCase):
         self.toggle_images(True)
         ui._models()
         vision = ui.model_scan
-        ui._event("models", old_text, ["vendor/text"])
+        ui._event("models", old_text, {False: ("vendor/text",), True: ()})
         self.assertIs(ui.model_scan, vision)
-        ui._event("models", vision, ["vendor/vision"])
+        catalog = {False: ("vendor/text",), True: ("vendor/vision",)}
+        ui._event("models", vision, catalog.copy())
         ui.model.set("vendor/vision")
         ui._models()
         refresh = ui.model_scan
-        ui._event("models", vision, [])
+        ui._event("models", vision, {False: (), True: ()})
         self.assertIs(ui.model_scan, refresh)
+        self.assertEqual(ui.router_catalogs, catalog)
         self.assertEqual(ui.model.get(), "vendor/vision")
         ui._toggle_mic()
         self.background.reset_mock()
         ui._models()
-        ui._event("models", refresh, ["vendor/replacement"])
+        ui._event("models", refresh, {False: (), True: ("vendor/replacement",)})
+        self.assertEqual(ui.router_catalogs, catalog)
         self.assertEqual(ui.model.get(), "vendor/vision")
         self.assertTrue(ui.images.get())
         self.background.assert_not_called()

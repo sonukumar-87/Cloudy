@@ -209,6 +209,19 @@ class TrayTests(unittest.TestCase):
         self.assertEqual(status.value("text"), "Ready")
         self.assertEqual(mic.value("text"), "Listen")
 
+    def test_mic_click_preserves_mute_intent_across_signal_updates(self):
+        icon = self.start()
+        mic = icon.menu[2]
+        mic.action(icon, mic)
+        for listening, status in ((False, "starting"), (True, ""), (False, "silent"),
+                                  (True, ""), (False, "finishing")):
+            self.quick.update(listening, False, False, (), mic_status=status)
+            mic.action(icon, mic)
+        self.quick.update(False, False, False, (), mic_status="muting")
+        self.assertFalse(mic.value("enabled"))
+        mic.action(icon, mic)
+        self.assertEqual(self.events, ["mic"] + ["mute"] * 5)
+
     def test_pystray_callback_shapes(self):
         # pystray dispatches actions by positional arity. Capture names in
         # closures, never in an extra default positional parameter.

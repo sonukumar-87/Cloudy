@@ -49,6 +49,10 @@
 
 ### Windows and Linux source preview
 
+* Keep a tray Mute click active through a lost microphone signal and recovery. An old click cannot turn the mic on or mute the next session.
+* Keep a new tab in the browser you are already using. Naming a different browser still selects it explicitly.
+* Refresh both OpenRouter model lists from one response. Clear saved image choices that lose image support, including when you refresh in text mode. Keep unlisted manual IDs and ignore late responses from a previous selection.
+
 * Move a whole window to the monitor on the left, right, above or below on Windows and X11. Keep half-screen tiling separate. If there is no clear neighbor, leave the window where it is.
 * Use “the other monitor” only with exactly two displays. Use “next” or “previous” to cycle on larger desktops.
 * Check the X11 work area and display arrangement again before moving the window. A detected change stops the request.

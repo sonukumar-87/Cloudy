@@ -219,13 +219,13 @@ def _valid_model(model):
             and not any(c.isspace() for c in model))
 
 
-def openrouter_models(visual: bool = False) -> list[str]:
-    """Fetch the public catalog only on request. Never attach a planner key."""
+def openrouter_catalog() -> dict[bool, tuple[str, ...]]:
+    """Return text (False) and image (True) IDs from a single public response."""
     payload = _json(http.client.HTTPSConnection(_OPENROUTER, timeout=15),
                     "GET", "/api/v1/models", limit=_CATALOG_LIMIT)
     if payload.get("error") is not None or not isinstance(payload.get("data"), list):
         raise ValueError("Invalid OpenRouter catalog")
-    ids = {}
+    text, images = {}, {}
     for model in payload["data"]:
         if not isinstance(model, dict) or not _valid_model(model.get("id")):
             continue
@@ -233,12 +233,18 @@ def openrouter_models(visual: bool = False) -> list[str]:
         if not isinstance(architecture, dict):
             continue
         inputs, outputs = architecture.get("input_modalities"), architecture.get("output_modalities")
-        if not isinstance(outputs, list) or "text" not in outputs:
+        if not isinstance(inputs, list) or not isinstance(outputs, list) or "text" not in outputs:
             continue
-        if not isinstance(inputs, list) or ("image" if visual else "text") not in inputs:
-            continue
-        ids[model["id"]] = None
-    return list(ids)
+        if "text" in inputs:
+            text[model["id"]] = None
+        if "image" in inputs:
+            images[model["id"]] = None
+    return {False: tuple(text), True: tuple(images)}
+
+
+def openrouter_models(visual: bool = False) -> list[str]:
+    """Fetch just the requested view of the public catalog."""
+    return list(openrouter_catalog()[visual])
 
 
 def command_path():
