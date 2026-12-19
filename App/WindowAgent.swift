@@ -398,6 +398,35 @@ private struct WindowGoal {
         return nil
     }
 
+    // A preflight refusal permits a fresh row number for the same operation.
+    // The planner cannot substitute another visible control or add a press.
+    private struct MovedAction {
+        let action:WindowOperation
+        let control:WindowReadback.Control
+        let bounds:CGRect
+
+        func row(in view:WindowReadback) throws -> Int {
+            guard view.complete,view.windowBounds==bounds,
+                  let (row,live)=view.controls.first(where:{$0.value.id==control.id}),
+                  live.role==control.role,live.label.utf8.elementsEqual(control.label.utf8),
+                  live.enabled,live.number==control.number,
+                  live.value?.data(using:.utf8)==control.value?.data(using:.utf8) else {
+                throw WindowWorkspace.Failure.stale
+            }
+            return row
+        }
+
+        func allows(_ actions:[WindowOperation],row:Int)->Bool {
+            guard actions.count==1 else {return false}
+            switch action {
+            case .press:return actions[0] == .press(row)
+            case .set(_,let value):return WindowPlan.isSingleWrite(actions,row:row,value:value)
+            case .scroll(_,let down):return actions[0] == .scroll(row,down)
+            case .wait:return false
+            }
+        }
+    }
+
     private func drive(planner:@escaping Planner) async throws {
         var priorVersion=revision
         var state:WindowBatch.View
@@ -442,6 +471,7 @@ private struct WindowGoal {
         }
         var staleRefreshes=0
         var refreshedAfterMove=false
+        var movedAction:MovedAction?
         while active,steps<limit {
             try await waitForCaption()
             if paused {
@@ -468,6 +498,7 @@ private struct WindowGoal {
                 let newGoal=redirected
                 if newGoal {
                     try batch.beginNewGoal()
+                    movedAction=nil
                     previousPress=nil
                     handoff=nil
                     redirected=false
@@ -484,6 +515,7 @@ private struct WindowGoal {
                 parseRetried=false
                 continue
             }
+            let movedRow=try movedAction?.row(in:state.sample.readback)
             // A planner wait or a later observation can also prove a move
             // that wasn't visible on the original post-delivery read.
             if let pending=pendingMove,!batch.needsEvidence,pending.destinationPossible,
@@ -698,7 +730,7 @@ private struct WindowGoal {
             let evidence=state.sample.readback
             if let outcome=plan.finish {
                 if outcome == .done || outcome == .answer {
-                    guard !batch.needsEvidence else {throw WindowPlanError.noChange}
+                    guard !batch.needsEvidence,movedAction==nil else {throw WindowPlanError.noChange}
                     if let edit=intent.edit,!edit.satisfied(in:evidence) {throw WindowPlanError.unconfirmedEdit}
                 }
                 steps+=1
@@ -707,6 +739,9 @@ private struct WindowGoal {
                 return
             }
             // Check the full proposal before slower pacing can discard its suffix.
+            if let movedAction,let movedRow,!movedAction.allows(plan.actions,row:movedRow) {
+                throw WindowWorkspace.Failure.stale
+            }
             if menu==nil {try WindowPlan.checkExposure(plan.actions,rows:visible?.ids)}
             if intent.readOnly,plan.actions.contains(where:{$0.controlIndex != nil}) {
                 throw WindowPlanError.readOnly
@@ -806,29 +841,24 @@ private struct WindowGoal {
                 executing=delivery
                 defer {executing=nil}
                 next=try await delivery.value
+                movedAction=nil
             } catch WindowPlanError.expired where relocation?.movedTo != nil && batch.completed<=1 && !batch.needsEvidence {
                 refreshedAfterMove=true
                 pendingFinalPress=false
                 handoff=nil
+                guard let bounds=relocation?.movedTo,let action=actions.first,
+                      let row=action.controlIndex,let old=evidence.controls[row] else {
+                    throw WindowWorkspace.Failure.stale
+                }
+                movedAction=MovedAction(action:action,control:old,bounds:bounds)
                 guard active,atStart==revision else {continue}
                 guard batch.completed<limit else {throw WindowPlanError.limit}
                 status="Checking the moved window"
                 if bound != nil {batch.lookForButton(initialTitles?.first)}
                 let fresh=try await batch.observe()
                 guard active,atStart==revision else {continue}
-                // The workspace retains its pinned AX window. Also require
-                // the original control and parent to survive renumbering.
-                let view=fresh.sample.readback
-                guard view.complete,view.windowBounds==relocation?.movedTo,
-                      let row=actions.first?.controlIndex,let old=evidence.controls[row],
-                      let live=view.controls.values.first(where:{$0.id==old.id}),
-                      live.role==old.role,live.label.utf8.elementsEqual(old.label.utf8),
-                      live.enabled,live.number==old.number,
-                      live.value?.data(using:.utf8)==old.value?.data(using:.utf8) else {
-                    throw WindowWorkspace.Failure.stale
-                }
                 state=fresh
-                feedback="The window moved before delivery. No action ran. Use only the new window rows."
+                feedback="The window moved before delivery. No action ran. Propose only the same operation on the same control using its new row."
                 continue
             } catch WindowWorkspace.Failure.stale where move && batch.completed==operationsBefore+1 && staleRefreshes<2 {
                 // Verification rejected the first square before delivery.

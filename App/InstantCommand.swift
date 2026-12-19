@@ -168,9 +168,9 @@ private struct BrowserInstruction {
         var rest=tokens[...]
         var target:NativeShortcut.Host?
         var start=rest
-        if let verb=start.first,["open","launch","start"].contains(verb) {
+        if let verb=start.first,["open","launch","start","in"].contains(verb) {
             start=start.dropFirst()
-            if start.first=="up" {start=start.dropFirst()}
+            if verb != "in",start.first=="up" {start=start.dropFirst()}
             if let (name,host)=Self.names.first(where:{ alias in
                 let parts=alias.0
                 guard let last=parts.last,start.starts(with:parts.dropLast()),
@@ -179,11 +179,15 @@ private struct BrowserInstruction {
             }) {
                 let comma=start.prefix(name.count).last?.hasSuffix(",")==true
                 start=start.dropFirst(name.count)
-                if start.first=="and" {
-                    start=start.dropFirst()
-                    if start.first=="then" {start=start.dropFirst()}
-                } else if start.first=="then" {start=start.dropFirst()}
-                else if !comma {return nil}
+                // "In Chrome, open …" names the recipient directly. Keep
+                // it attached to the URL instead of losing it to local launch.
+                if verb != "in" {
+                    if start.first=="and" {
+                        start=start.dropFirst()
+                        if start.first=="then" {start=start.dropFirst()}
+                    } else if start.first=="then" {start=start.dropFirst()}
+                    else if !comma {return nil}
+                }
                 rest=start
                 target=host
             }
@@ -558,12 +562,9 @@ enum InstantCommand:Equatable {
         let ack=try LiveMenu.openTab(item,lease:lease,validate:check)
         ShortcutTrace.mark(.readback)
         if let before {
-            let verified=try await before.verify(.newTab,read:{await BrowserTabState.read(pid:$0,for:.newTab)}) {
+            let verified=try await BrowserTabState.verifyForeground(.newTab,before:before,read:{await BrowserTabState.read(pid:$0,for:.newTab)}) {
                 try validate()
-                // The address field may legitimately gain focus. A new
-                // window invalidates even a temporarily missing strip.
-                let current=try WindowReader.lease(pid:pid)
-                guard current.window==lease.window else {throw AgentFailure.stale}
+                return try WindowReader.lease(pid:pid)
             }
             ShortcutTrace.mark(verified ? .tabChanged : .noTabChange)
             MicTrace.shared.event("tab_verified",verified ? 1:0)
@@ -601,7 +602,7 @@ enum InstantCommand:Equatable {
         let point:CGPoint
         var catalog:[LiveMenu.Item]=[]
         var observed:LiveMenu.Item?
-        var tabCheck:(NativeShortcut,BrowserTabState)?
+        var tabBefore:BrowserTabState?
         var directMenu=false
         if case .shortcut(let shortcut,_) = self,case .pageScroll=shortcut {
             guard let mouse=CGEvent(source:nil)?.location else {throw Fallback.needsAgent}
@@ -625,9 +626,15 @@ enum InstantCommand:Equatable {
                 catalog=[item]
                 observed=item
             } else {
-                (catalog,observed)=try await shortcut.menu(pid:pid,first:LiveMenu.scan(pid:pid,goal:shortcut.menuGoal)) {
+                do {
+                    (catalog,observed)=try await shortcut.menu(pid:pid,first:LiveMenu.scan(pid:pid,goal:shortcut.menuGoal)) {
+                        try validateRecipient()
+                        return await LiveMenu.scan(pid:pid,budget:.milliseconds(240),goal:shortcut.menuGoal)
+                    }
+                } catch Fallback.needsAgent {
                     try validateRecipient()
-                    return await LiveMenu.scan(pid:pid,budget:.milliseconds(240),goal:shortcut.menuGoal)
+                    guard try WindowReader.lease(pid:pid)==target else {throw AgentFailure.stale}
+                    throw Fallback.needsAgent
                 }
             }
             var initial=await before
@@ -636,8 +643,8 @@ enum InstantCommand:Equatable {
                 initial=await BrowserTabState.read(pid:pid,for:shortcut,budget:.milliseconds(120))
             }
             if let tabs=initial {
-                guard tabs.pid==pid,tabs.window==target.window else {throw AgentFailure.stale}
-                if tabs.canCheck(shortcut) {tabCheck=(shortcut,tabs)}
+                try NativeShortcut.requireWindow(target,pid:tabs.pid,window:tabs.window)
+                tabBefore=tabs
             }
             lease = target
             point = CGPoint(x:rect.midX,y:rect.midY)
@@ -694,10 +701,11 @@ enum InstantCommand:Equatable {
             })
             return ScrollFeedback.result(outcome,lease:lease)
         }
-        if let (action,tabs)=tabCheck {
-            let verified=try await tabs.verify(action,read:{await BrowserTabState.read(pid:$0,for:action)}) {
+        if case .shortcut(let action,_)=self,BrowserTabState.relevant(action) {
+            let verified=try await BrowserTabState.verifyForeground(action,before:tabBefore,read:{await BrowserTabState.read(pid:$0,for:action)}) {
                 guard !device.interrupted else {throw AgentFailure.interrupted}
                 try validateRecipient()
+                return try WindowReader.lease(pid:pid)
             }
             MicTrace.shared.event("tab_verified",verified ? 1:0)
             return .init(verified ? "Tab change verified" : "Couldn’t verify the tab change",problem:!verified,deliveredTo:verified ? lease:nil)

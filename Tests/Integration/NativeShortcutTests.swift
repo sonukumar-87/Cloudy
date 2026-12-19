@@ -13,6 +13,8 @@ struct NativeShortcutTests {
         for host in NativeShortcut.Host.allCases where host.browser {
             for name in host.names {
                 for prompt in ["Visit "+raw+" in "+name,
+                               "In "+name+", open "+raw,
+                               "In "+name+" go to "+raw,
                                "Open "+name+" and go to "+raw,
                                "Launch "+name+", visit https://"+raw,
                                "Please open "+raw+" using "+name+" for me."] {
@@ -45,6 +47,7 @@ struct NativeShortcutTests {
                        "Visit http://example.org","Open https://name@example.org in Safari",
                        "Visit private.local","Open Calendar","Go to example.org in Notes","Open -wrong.org in Chrome",
                        "Open Firefox and visit example.org in Chrome","Open example.org and open another tab",
+                       "In Chrome, open example.org in Safari","In Firefox, open example.org and read it",
                        "Explain how to visit example.org","Do not visit example.org","Open example.org in the background",
                        "Go to example.org\nOpen Mail","Search for example.org","Open http://localhost:3000",
                        "Open file:///tmp/example.txt","Visit \"example.org\""] {
@@ -68,6 +71,7 @@ struct NativeShortcutTests {
             for name in host.names {
                 let phrase="NASA satellite photos"
                 let requests=["Open "+name+" and search "+phrase,
+                              "In "+name+", search for "+phrase,
                               "Open "+name+", search "+phrase,
                               "Open "+name+", and search "+phrase,
                               "Cloudy, could you launch "+name+" and then search for "+phrase+"?",
@@ -98,6 +102,7 @@ struct NativeShortcutTests {
                      "Open Chrome and search NASA satellite photos then explain the first photo",
                      "Open Chrome and search for these photos","Open Chrome and search for this",
                      "Open Chrome and search for payroll in Notes","Open Chrome and search for NASA in Safari",
+                     "In Chrome, search for NASA in Safari","In Firefox, search for this page",
                      "Search for pizza in the current tab","Open Safari and search in my history",
                      "Search Google for photos in a new tab","Search Google for it","Search for this in Chrome",
                      "Open Chrome and search for NASA in the background","Open Chrome and search for the selected text",
@@ -366,6 +371,73 @@ struct NativeShortcutTests {
                 return BrowserTabState(pid:pid,window:9,count:2,selected:1)
             },check:{if !active {throw AgentFailure.stale}})
         }
+    }
+
+    @MainActor @Test func aReplacementWindowCannotRedirectAShortcutToTheAgent() async throws {
+        let target=FocusLease(pid:42,window:9,bounds:nil,focus:1)
+        for replacement in [FocusLease(pid:42,window:10,bounds:nil,focus:1),
+                            FocusLease(pid:43,window:9,bounds:nil,focus:1)] {
+            await #expect(throws:AgentFailure.stale) {
+                try await InstantCommand.nextTab.routeInput(allowBrowserActivation:true,repeatingTarget:nil) {
+                    try NativeShortcut.requireWindow(target,pid:replacement.pid,window:replacement.window)
+                    throw InstantCommand.Fallback.needsAgent
+                }
+            }
+        }
+    }
+
+    @MainActor @Test func unreadableTabStripCannotHideAWindowSwitch() async throws {
+        let before=try #require(BrowserTabState(pid:42,window:9,count:3,selected:0))
+        var reads=0
+        await #expect(throws:AgentFailure.stale) {
+            try await BrowserTabState.verifyForeground(.nextTab,before:before,read:{pid in
+                reads+=1
+                return reads==1 ? nil : BrowserTabState(pid:pid,window:9,count:3,selected:1)
+            },current:{
+                FocusLease(pid:42,window:reads==1 ? 10:9,bounds:nil,focus:1)
+            })
+        }
+        #expect(reads==1)
+    }
+
+    @MainActor @Test func uncheckableTabActionCannotSupplyARepeatReceipt() async throws {
+        for before in [nil,BrowserTabState(pid:42,window:9,count:3,selected:nil),
+                       BrowserTabState(pid:42,window:9,count:1,selected:0)] {
+            let confirmed=try await BrowserTabState.verifyForeground(.nextTab,before:before,read:{_ in
+                Issue.record("A later strip cannot supply the missing baseline")
+                return nil
+            },current:{FocusLease(pid:42,window:9,bounds:nil,focus:1)})
+            #expect(!confirmed)
+        }
+    }
+
+    @MainActor @Test func firstContradictoryTabChangeEndsVerification() async throws {
+        let before=try #require(BrowserTabState(pid:42,window:9,count:3,selected:0))
+        func tabs(_ count:Int,_ selected:Int?) -> BrowserTabState? {
+            BrowserTabState(pid:42,window:9,count:count,selected:selected)
+        }
+        for (action,wrong,later) in [(NativeShortcut.nextTab,tabs(3,2),tabs(3,1)),
+                                     (.previousTab,tabs(3,1),tabs(3,2)),
+                                     (.nextTab,tabs(4,1),tabs(3,1)),
+                                     (.closeTab,tabs(1,nil),tabs(2,nil))] {
+            var reads=0
+            let confirmed=try await before.verify(action,read:{_ in
+                reads+=1
+                return reads==1 ? wrong:later
+            },check:{})
+            #expect(!confirmed && reads==1)
+        }
+    }
+
+    @MainActor @Test func delayedTabSelectionCanChangeChildFocusInTheOriginalWindow() async throws {
+        let before=try #require(BrowserTabState(pid:42,window:9,count:3,selected:2))
+        var reads=0
+        let verified=try await BrowserTabState.verifyForeground(.nextTab,before:before,read:{pid in
+            reads+=1
+            if reads==1 {return before}
+            return BrowserTabState(pid:pid,window:9,count:3,selected:reads==2 ? nil:0)
+        },current:{FocusLease(pid:42,window:9,bounds:nil,focus:reads)})
+        #expect(verified && reads==3)
     }
 
     @Test func tabCountAndSelectionBelongToOneWindowAndCannotBeReplayed() throws {
