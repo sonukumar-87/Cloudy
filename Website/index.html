@@ -51,7 +51,7 @@
       <h1><img src="assets/cloudy.webp" width="1774" height="887" alt="Cloudy!" fetchpriority="high"></h1>
       <p class="byline">by Sonu Kumar</p>
       <p class="tagline">One voice. Four windows.</p>
-      <a class="primary" aria-describedby="mac-requirements preview-signing" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.3/Cloudy-0.1.0-preview.3-arm64.dmg">
+      <a class="primary" aria-describedby="mac-requirements preview-signing" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.4/Cloudy-0.1.0-preview.4-arm64.dmg">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
         Download DMG
       </a>
@@ -268,15 +268,15 @@
         </div>
         <h2 id="setup-title">Get Cloudy</h2>
         <p id="mac-requirements" class="requirements">Apple silicon · macOS 26 or later</p>
-        <a class="dmg" aria-describedby="mac-requirements preview-signing" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.3/Cloudy-0.1.0-preview.3-arm64.dmg">
+        <a class="dmg" aria-describedby="mac-requirements preview-signing" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.4/Cloudy-0.1.0-preview.4-arm64.dmg">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
           Download DMG
         </a>
         <p class="release-links">
-          <a class="release-notes" href="https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.3">Preview 3 release notes</a>
-          <a class="checksum" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.3/Cloudy-0.1.0-preview.3-arm64.dmg.sha256">SHA-256 checksum</a>
+          <a class="release-notes" href="https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.4">Preview 4 release notes</a>
+          <a class="checksum" href="https://github.com/sonukumar-87/Cloudy/releases/download/v0.1.0-preview.4/Cloudy-0.1.0-preview.4-arm64.dmg.sha256">SHA-256 checksum</a>
         </p>
-        <p id="preview-signing" class="setup-note">Apple hasn’t verified this preview. macOS blocked it in our install check. See <a href="https://support.apple.com/en-us/102445">Apple’s guidance</a> or build and sign Cloudy yourself using Developer notes.</p>
+        <p id="preview-signing" class="setup-note">Apple hasn’t verified this preview. macOS may block it on first launch. See <a href="https://support.apple.com/en-us/102445">Apple’s guidance</a> or build and sign Cloudy yourself using Developer notes.</p>
       </div>
       <div class="setup-steps">
         <h3>Install on your Mac</h3>
@@ -295,8 +295,9 @@
         <details>
           <summary>What do I need to run offline?</summary>
           <div class="step-body">
-            <p>While online, open <b>Welcome → Model → Fully local</b> and choose <b>Download Qwen and Stockfish · 1.05 GB</b>. This optional in-app download is separate from the DMG. Qwen plans tasks and Stockfish handles chess.</p>
+            <p>While online, open <b>Welcome → Model → Fully local</b> and choose <b>Download Qwen only · 967 MB</b> or <b>Download Qwen and Stockfish · 1.05 GB</b> for chess. This optional in-app download is separate from the DMG. Qwen plans tasks and Stockfish handles chess.</p>
             <p>For offline use, keep the built-in Qwen model and on-device speech selected. Other options include a compatible server, <b>ChatGPT plan</b> through Codex or a provider API key. Hosted planners can receive requests and screen context.</p>
+            <p>Want to use both? In <b>Settings → Agents → Models</b>, turn on <b>Smart routing</b>. Simple steps can run on your Mac, saving Codex usage or API tokens for harder work.</p>
           </div>
         </details>
         <details>
@@ -304,13 +305,13 @@
           <div class="step-body">
             <p>For foreground control, even when typing, open <b>Welcome → Permissions</b>. Allow <b>Screen recording</b>, <b>Accessibility</b>, <b>Control the pointer and keyboard</b> and <b>Input monitoring</b>. macOS groups pointer and keyboard control under Accessibility.</p>
             <p>For live voice, also allow <b>Microphone</b> under <b>Welcome → Voice</b>. This preview uses Apple’s on-device speech by default.</p>
-            <p>For faster starts in a quiet room, try the built-in mic and turn off <b>Speak brief replies</b>. See the <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/BENCHMARKS.md">settings and measured times</a> for our local tests.</p>
+            <p>For faster starts in a quiet room, try the built-in mic and turn off <b>Speak brief replies</b>. See the <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.4/BENCHMARKS.md">settings and measured times</a> for our local tests.</p>
           </div>
         </details>
         <details class="developer">
           <summary>Developer notes</summary>
           <div class="step-body">
-            <p>If macOS blocks the preview or you prefer a source build, follow the <a href="https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.3#build-on-your-mac">instructions on GitHub</a> to clone, build and sign Cloudy on your Mac.</p>
+            <p>If macOS blocks the preview or you prefer a source build, follow the <a href="https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.4#build-on-your-mac">instructions on GitHub</a> to clone, build and sign Cloudy on your Mac.</p>
           </div>
         </details>
       </div>
@@ -359,14 +360,14 @@
           <p>Share one window with a trusted MCP client. That client can read its contents, act on its controls and send results to its own provider. Turn sharing off when you’re finished.</p>
         </details>
         <div class="learn">
-          <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/BENCHMARKS.md">Benchmarks</a>
-          <a href="https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.3/tools/WindowMCP">MCP setup</a>
+          <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.4/BENCHMARKS.md">Benchmarks</a>
+          <a href="https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.4/tools/WindowMCP">MCP setup</a>
         </div>
       </div>
     </section>
     <footer class="footnote">
       <p><img src="assets/mark.svg" width="36" height="28" alt="">Apple silicon <span aria-hidden="true">·</span> macOS 26 or later</p>
-      <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.3/CLOUDY.md" target="_blank" rel="noopener noreferrer">User guide
+      <a href="https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.4/CLOUDY.md" target="_blank" rel="noopener noreferrer">User guide
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 4M5 4h11v11"/></svg>
         <span class="reader"> (opens in a new tab)</span>
       </a>

@@ -10,7 +10,7 @@ The three scenes start automatically in view and repeat on a ten-second cycle. *
 
 **Download DMG** gets the Mac preview for Apple silicon and macOS 26 or later. The [installation guide](index.html#get-cloudy) includes the checksum, release notes and permission checklist. Open the disk image, drag Cloudy into Applications, eject the image and open Cloudy. Keep Cloudy open for shortcuts to work.
 
-Cloudy is open source. Apple hasn’t verified this preview, and macOS blocked it in our install check. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or [build and sign Cloudy from source](https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.2#build-on-your-mac). The [user guide](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/CLOUDY.md) covers voice and model choices.
+Cloudy is open source. Apple hasn’t verified this preview. macOS may block it on first launch. If macOS blocks it, see [Apple’s guidance](https://support.apple.com/en-us/102445) or [build and sign Cloudy from source](https://github.com/sonukumar-87/Cloudy/tree/v0.1.0-preview.2#build-on-your-mac). The [user guide](https://github.com/sonukumar-87/Cloudy/blob/v0.1.0-preview.2/CLOUDY.md) covers voice and model choices.
 
 ## Four Moves
 

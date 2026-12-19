@@ -1,6 +1,19 @@
 # Cloudy releases
 
-## Unreleased · 19 December 2026
+## [0.1.0 Preview 4](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.4) · 20 December 2026
+
+**Save hosted calls with Smart routing.** In **Settings → Agents → Models**, pair built-in Qwen with your ChatGPT plan through Codex or a compatible hosted vision model. Simple actions can finish on your Mac. That can reduce subscription usage or API tokens. Harder steps and verification can still send screen context to the selected planner. For offline planning, choose **Local only**.
+
+### Fixes from the final review
+
+* Refresh the selected planner before starting work. Check Local only again at dispatch if another window changed it. Filter out OpenRouter models that cannot read a text instruction or return a text action.
+* Keep the browser named at the start of a request. Stop tab verification on a window switch or contradictory tab change. Only verified actions can become repeat shortcuts.
+* After a background window moves, recover only the original operation on the original control. Reject a replacement button, added presses or a premature success message.
+* Count model startup and completed sections as progress when finishing a held Parakeet request. Ask for a repeat if Apple Speech lost the opening of a held command.
+* Keep the permissions guide on a shared pane when another required check is still pending. Recheck the saved voice before enabling paid replies. Block a General reset when the session or destination changes.
+* Include the project licenses, third-party notices and Parakeet attribution in the portable ZIP. Verify required modules, reject empty notices and run packaging checks when the notices change.
+* Reject incomplete or duplicated benchmark runs, partial CSV files and missing comparison groups. Retain failed trials in the totals. Test that MCP reports an uncertain action on an empty reply and can still observe the next state.
+* Match the Mac app build number to the DMG filename. Update the download, checksum, tagged build instructions and model setup guide for Preview 4.
 
 ### On the Mac
 
@@ -144,9 +157,7 @@
 * Add optional local speech, local drawings and planner choices for Ollama, Codex or the OpenAI API. Visual input is opt-in.
 * Package the Python sources with the mascot, tests and license files. The preview has no native installers or background Chess agent. The existing Mac DMG is unchanged.
 
-### Previous development changes · 18 December 2026
-
-The following changes are in development. The Preview 3 download below is unchanged.
+### Follow-up fixes from the hour-long benchmark
 
 ### Typing and formatting
 
