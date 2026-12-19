@@ -53,7 +53,7 @@ private enum TourPage: Int, CaseIterable, Identifiable {
         case .mode: "Choose how to work"
         case .access: "Choose what to share"
         case .shortcuts: "Talk from any app"
-        case .voice: "Set up your microphone"
+        case .voice: "Set up voice"
         case .practice: "Give it a try"
         }
     }
@@ -61,11 +61,11 @@ private enum TourPage: Int, CaseIterable, Identifiable {
         switch self {
         case .intro: "Ask a question, get a little guidance or let me work in another window while you keep typing."
         case .model: "This model plans your tasks. You’ll choose how Cloudy hears you and speaks later."
-        case .mode: "Use Background to keep working, Guide to follow along or Private to share a single window. Your model choice still applies."
+        case .mode: "These modes apply when you send a request. Dry run in Quick Controls only previews how Cloudy would handle it."
         case .access: "Choose a permission to review it in macOS. You can come back to any of these later."
-        case .shortcuts: "Use your own shortcut to start talking. You can change it here if another app already uses it."
-        case .voice: "Pick a microphone and a way to turn speech into words. Spoken replies are optional."
-        case .practice: "These previews work without a microphone or a model. Try a question, then see how the cursor moves."
+        case .shortcuts: "Keep Cloudy open to use shortcuts from other apps. Change a shortcut here if another app uses it."
+        case .voice: "You can always type. For voice input, allow microphone access and pick a device. Spoken replies are separate."
+        case .practice: "These previews work without a microphone or model. In the offline example, click the cloud when it says “Reply ready”."
         }
     }
 }
@@ -143,6 +143,12 @@ struct Welcome: View {
     }
 
     private var moving: Bool { !reduced && preferences.enabled("motionFX") }
+    private var subtitle: String {
+        if page == .model, session.hub?.profiles.entries.contains(.onDevice) == true {
+            return "For local planning, we recommend Fully local → \(AgentProfile.onDevice.name). No account or API key needed."
+        }
+        return page.subtitle
+    }
     private var scheme: ColorScheme { preferences.scheme ?? system }
     private var accent: Color { scheme == .dark ? Color(rgb:0xb6caff) : Color(rgb:0x4259b3) }
     private var opener: Chord? { shortcuts.active ? shortcuts.plan.open : nil }
@@ -153,10 +159,8 @@ struct Welcome: View {
         return opener.display
     }
     private var stopHint: String {
-        if shortcuts.active,let stop=shortcuts.plan.stop {
-            return "Press Escape twice quickly to stop all tasks. You can also use \(stop.display)."
-        }
-        return "Press Escape twice quickly to stop all tasks, or choose Stop from the Cloudy menu."
+        let stop = shortcuts.active ? shortcuts.plan.stop.map { " or press \($0.display)" } ?? "" : ""
+        return "Choose Cloudy → Stop\(stop) to stop all tasks. With Input Monitoring, you can also press Escape twice quickly from another app."
     }
 
     private func go(_ next: TourPage) {
@@ -190,7 +194,7 @@ struct Welcome: View {
                         header(compact:compact)
                         ScrollView {
                             VStack(alignment:.leading,spacing:16) {
-                                Text(page.subtitle).font(.system(size:14))
+                                Text(subtitle).font(.system(size:14))
                                     .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                                 detail
                             }
@@ -394,7 +398,7 @@ struct Welcome: View {
                 }
                 Divider()
                 HStack {
-                    Label("Voice preview",systemImage:"waveform").font(.headline)
+                    Label("Listening sound and meter",systemImage:"waveform").font(.headline)
                     Spacer()
                     previewMeter
                     Button(voiceDemo ? "Stop preview" : "Play preview") {
@@ -413,11 +417,25 @@ struct Welcome: View {
                     available:{ _ in true }).frame(maxWidth:360).accessibilityLabel("Pointer speed")
             }
             card {
-                shortcutGuide
-                Text("Reopen this tour from Cloudy → Welcome and practice.")
+                firstRequest
+                Text("Stop tasks with Cloudy → Stop. Reopen this tour from Cloudy → Welcome and practice…")
                     .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal:false,vertical:true)
             }
         }
+    }
+
+    private var firstRequest: some View {
+        let mode = SetupModeView.Mode(rawValue:preferences.value("workMode")) ?? .foreground
+        let example = mode.practice(pinned:session.hub?.pinned != nil)
+        return VStack(alignment:.leading,spacing:6) {
+            Text("Try “\(example.request)”")
+                .font(.headline).fixedSize(horizontal:false,vertical:true)
+            Text(example.context)
+            Text("Click the menu bar cloud for **Quick Controls**. Type the request and choose **Dry run** to preview it locally without sending or acting.")
+            Text("Press **Return** in Quick Controls or the composer only when you’re ready to send.")
+        }
+        .fixedSize(horizontal:false,vertical:true)
     }
 
     private func permission(_ capability:Capability) -> some View {
@@ -449,7 +467,7 @@ struct Welcome: View {
     private var shortcutGuide: some View {
         VStack(alignment:.leading,spacing:13) {
             if let opener {
-                keyTip(opener.display,"Hold \(openerName) to talk. Release to send your request.")
+                keyTip(opener.display,"Tap \(openerName) to type. Hold it to talk, wait for the mic indicator, then speak and release to send.")
                 if opener.matches(.alternateSpace) {
                     Text("Control Shift Space is active instead of Control Space.")
                         .font(.callout).foregroundStyle(.secondary)

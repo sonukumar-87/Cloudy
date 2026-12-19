@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- First launch now explains which local planner to install, how to set up Parakeet speech recognition and how to choose spoken replies separately. The walkthrough shows what each work mode can do on your desktop, with a first request to try.
+- Windows and Linux stop showing Listening if the local microphone driver stalls. Late transcripts are discarded. A driver that never returns can require restarting Cloudy.
+- Windows rechecks the target before clicks, scrolling and background edits. If another control takes over, Cloudy stops the action.
+- Linux rechecks the editor title, text, selection and focus before appending in X11. Cancelling Wayland Guide during capture discards the frame.
+- On Mac, Cloudy flags known text-only OpenRouter models when you enable image input. Manual model IDs outside the catalog remain available.
+
 - Mac background tasks can recover from a blank planner response after an action. Cloudy rechecks the window once and stops if recovery would repeat an input on the same control.
 - Linux packages include the accessibility bindings for background editing. Package checks run against an isolated X11 session.
 - Windows and Linux X11 can stage and run up to four local background text edits, one per supported process. See each result in submission order and cancel outstanding edits with Stop.

@@ -104,10 +104,14 @@ enum ReplyActivation: Equatable {
             }
             if local.decoder == .parakeet && installed {
                 hint(local.choice == .automatic
-                     ? "Automatic is using NVIDIA Parakeet v3 on this Mac."
-                     : "NVIDIA Parakeet v3 detects the language on this Mac.")
+                     ? "Automatic uses Parakeet v3 for English and Apple Speech for other languages."
+                     : "Parakeet v3 detects the language and transcribes your speech on this Mac.")
             } else if local.choice == .automatic {
-                hint("Automatic is using Apple Speech. When Parakeet is installed, Automatic uses it for English.")
+                hint(installed
+                     ? "Automatic uses Apple Speech for this language. Choose Parakeet v3 in Listen with to use language detection."
+                     : "Automatic uses Apple Speech now and switches to Parakeet v3 for English once installed.")
+            } else if local.choice == .parakeet {
+                hint("Parakeet v3 is missing. Install it below or choose Apple Speech in Listen with.")
             }
             if !installed { localInstallation }
             else if local.choice != .automatic, local.decoder != .parakeet {
@@ -163,6 +167,10 @@ enum ReplyActivation: Equatable {
             }.toggleStyle(.switch).disabled(!idle && !spoken).accessibilityIdentifier("setup.spokenStatus")
             if !spoken && !idle {
                 hint("Stop listening before turning on spoken replies so Cloudy can prepare echo cancellation.")
+            } else if !spoken {
+                hint(session.usesReplyAPI(store)
+                     ? "A paid voice is saved. For local replies, turn this on and choose “Use system voice” when asked."
+                     : "For local text-to-speech, turn this on and choose System voice under Reply voice.")
             }
             if spoken {
                 Picker(selection:Binding(get:{session.usesReplyAPI(store) ? "Realtime API":"On this Mac"},set:{ option in
@@ -195,7 +203,7 @@ enum ReplyActivation: Equatable {
             } else if session.hub?.profiles.localOnly == true {
                 DisclosureGroup("Use GPT Live or an OpenAI voice") {
                     VStack(alignment:.leading,spacing:8) {
-                        hint("Local only is on. Turn it off to show API choices. Your planner stays the same. GPT Live and spoken replies each need your own OpenAI API key.")
+                        hint("Turn off Local only for GPT Live input. For GPT Realtime output, also turn on Speak brief replies. Both need an OpenAI API key and cost extra. Your planner stays the same.")
                         Button("Turn off Local only") {
                             guard canUnlock,let hub=session.hub else {return}
                             failed = !hub.profiles.setLocalOnly(false)
@@ -266,7 +274,9 @@ enum ReplyActivation: Equatable {
         VStack(alignment:.leading,spacing:8) {
             Label("NVIDIA Parakeet v3",systemImage:"waveform")
                 .font(.system(.body,design:.rounded,weight:.semibold))
-            hint("Recommended for local speech. The model is about 670 MB, plus its runtime. You can use Apple Speech without it.")
+            if !installation.isBusy {
+                hint("Recommended for local speech recognition. Expand “Python 3.12 and uv required” for setup links, then choose Download Parakeet (about 670 MB plus the runtime).")
+            }
             if let message=installation.message {
                 HStack {
                     if installation.isBusy {ProgressView().controlSize(.small)}
@@ -288,7 +298,7 @@ enum ReplyActivation: Equatable {
             }
             DisclosureGroup("Python 3.12 and uv required",isExpanded:$showPrerequisites) {
                 VStack(alignment:.leading,spacing:6) {
-                    hint("Install the tools first, then retry. Downloads come from the Python package index and Hugging Face.")
+                    hint("Parakeet downloads come from the Python package index and Hugging Face.")
                     HStack {
                         Link("Get Python 3.12",destination:URL(string:"https://www.python.org/downloads/macos/")!)
                         Link("Install uv",destination:URL(string:"https://docs.astral.sh/uv/getting-started/installation/")!)

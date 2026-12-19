@@ -126,6 +126,55 @@ class SetupTests(unittest.TestCase):
         tour._details(None)
         tour.apply_planner.configure.assert_called_with(text=f"Use {name}", state="normal")
 
+    def test_first_page_preview_shows_a_local_step_without_submitting_or_finishing(self):
+        self.fixture.edit_draft("unsent words")
+        tour = self.show()
+        intro = self.tabs.add.call_args_list[0].args[0]
+        labels = " ".join(c.kwargs["text"] for c in self.tk.Label.call_args_list if c.args[0] is intro)
+        for phrase in ("starts in Act", "Guide only", "Ollama", "Listening", "Set up"):
+            self.assertIn(phrase, labels)
+        tour.try_sample.invoke()
+        self.tabs.select.assert_called_once_with(welcome._TABS.index("Try it"))
+        tour.example.configure.assert_called_once_with(text="Open calculator")
+        self.assertEqual(self.ui.draft.get(), "unsent words")
+        self.assertFalse(self.ui.guide.get() or self.ui.current or self.ui.pending or self.ui.recent)
+        self.assertFalse(self.ui.desktop.mock_calls)
+        for operation in (self.finished, self.doctor, self.fixture.background, self.fixture.thread, self.planner):
+            operation.assert_not_called()
+
+    def test_platform_guidance_distinguishes_input_replies_and_available_editor_actions(self):
+        for platform, wayland, voice, editor in (("win32", False, "built-in voice", "classic Notepad"),
+                                                 ("linux", False, "espeak-ng", "Mousepad"),
+                                                 ("linux", True, "espeak-ng", None)):
+            with self.subTest(platform=platform, wayland=wayland), patch.object(sys, "platform", platform), \
+                    patch.object(sys, "frozen", True, create=True):
+                self.ui.setup = None
+                self.ui.launch_only = wayland
+                self.tabs.add.reset_mock()
+                self.tk.Label.reset_mock()
+                self.show()
+
+                def text_on(page):
+                    parent = self.tabs.add.call_args_list[welcome._TABS.index(page)].args[0]
+                    return " ".join(c.kwargs["text"] for c in self.tk.Label.call_args_list if c.args[0] is parent)
+
+                speech, modes = text_on("Listening"), text_on("Modes")
+                for phrase in ("Parakeet v3", "Download / verify Parakeet", "Voice options", "System",
+                               voice, "GPT Live", "mic audio", "status text", "OPENAI_API_KEY", "Anyone nearby"):
+                    self.assertIn(phrase, speech)
+                self.assertNotIn("espeak-ng" if platform == "win32" else "built-in voice", speech)
+                self.assertIn("Alt+G", modes)
+                self.assertIn("Alt+A", modes)
+                if wayland:
+                    self.assertIn("Background is unavailable", modes)
+                    self.assertNotIn("Find editors", modes)
+                    self.assertNotIn("Alt+B", modes)
+                else:
+                    for phrase in (editor, "Find editors", "Append", "Add edit", "one per app process"):
+                        self.assertIn(phrase, modes)
+        for operation in (self.fixture.mic, self.install, self.devices, self.fixture.background):
+            operation.assert_not_called()
+
     def test_standalone_listening_offers_only_the_in_app_model_download(self):
         with patch.object(sys, "frozen", True, create=True), patch.object(sys, "platform", "linux"):
             self.tk.ttk.Entry.reset_mock()
@@ -361,6 +410,27 @@ class SetupTests(unittest.TestCase):
         for operation in (self.fetch, self.install, self.planner, self.fixture.thread):
             operation.assert_not_called()
         self.assertFalse(ui.desktop.mock_calls)
+
+    def test_ollama_pull_is_selectable_only_while_previewing_ollama(self):
+        tour = self.show()
+        self.assertIsNone(tour.pull_command)
+        self.tk.ttk.Entry.reset_mock()
+        self.preview("Ollama")
+        entry = tour.pull_command
+        options = self.tk.ttk.Entry.call_args.kwargs
+        self.assertIs(entry, self.tk.ttk.Entry.return_value)
+        self.assertEqual(options["state"], "readonly")
+        self.assertEqual(options["textvariable"].get(), "ollama pull qwen3-vl:2b")
+        self.assertIn("qwen3-vl:2b", tour.detail.configure.call_args.kwargs["text"])
+        self.preview("Ollama")
+        self.assertEqual(self.tk.ttk.Entry.call_count, 1)
+        self.preview("OpenAI")
+        entry.destroy.assert_called_once_with()
+        self.assertIsNone(tour.pull_command)
+        self.assertEqual((self.ui.provider, self.ui.model.get()), ("native", ""))
+        self.fixture.background.assert_not_called()
+        self.fetch.assert_not_called()
+        self.install.assert_not_called()
 
     def test_ollama_docs_require_a_click_and_share_the_browser_cancel_guard(self):
         self.ui.desktop = Mock(spec_set=("open_web",))
