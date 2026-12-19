@@ -223,12 +223,19 @@ class WindowsCoordinates(unittest.TestCase):
 class Variable:
     def __init__(self, master, value=""):
         self.value = value
+        self.writers = []
 
     def get(self):
         return self.value
 
     def set(self, value):
         self.value = value
+        for callback in self.writers:
+            callback("variable", "", "write")
+
+    def trace_add(self, mode, callback):
+        if mode == "write":
+            self.writers.append(callback)
 
 
 class Preview(unittest.TestCase):
@@ -270,6 +277,18 @@ class Preview(unittest.TestCase):
 
     def finish(self, job):
         self.ui._event("done", job, gui.engine.Result("sent", 1, 0, 0, "Complete."))
+
+    def edit_draft(self, text):
+        # Emulate an Entry edit, including writes that do not generate KeyRelease.
+        self.ui.entry.get.return_value = text
+        self.tk.Entry.call_args.kwargs["textvariable"].set(text)
+
+    def cycle(self, widget, reverse=False):
+        event = Mock(widget=widget, keycode=72, state=int(reverse))
+        press = self.keys["<Shift-F6>" if reverse else "<F6>"]
+        self.assertEqual(press(event), "break")
+        self.keys["<KeyRelease>"](event)
+        self.root.after_idle.call_args.args[0]()
 
     def saved_draft(self, text):
         ui = self.ui
@@ -541,6 +560,88 @@ class Preview(unittest.TestCase):
         ui.entry.delete.assert_called_once()
         self.assertFalse(ui.current.images)
 
+    def test_live_run_state_tracks_draft_and_model_edits_without_submitting(self):
+        ui = self.ui
+        button = ui.run_button.configure
+        button.assert_called_with(text="Run  ↵", state="disabled")
+        self.edit_draft("Explain fixture-content")
+        button.assert_called_with(text="Run  ↵", state="disabled")
+        ui.provider_name.set("OpenRouter")
+        ui._provider()
+        ui.model.set("fixture/model")
+        button.assert_called_with(text="Run  ↵", state="normal")
+        ui.images.set(True)
+        ui._images_changed()
+        hint = ui.mode_hint.configure.call_args.kwargs["text"]
+        self.assertIn("Window images for OpenRouter and the model provider", hint)
+        self.assertNotIn("fixture", hint)
+        ui.model.set("invalid id")
+        button.assert_called_with(text="Run  ↵", state="disabled")
+        self.edit_draft("Open notes then save")
+        button.assert_called_with(text="Run  ↵", state="normal")
+        self.assertIn("2 local steps", ui.mode_hint.configure.call_args.kwargs["text"])
+        self.edit_draft("Type fixture-content")
+        ui._select_mode(True)
+        button.assert_called_with(text="Guide  ↵", state="normal")
+        hint = ui.mode_hint.configure.call_args.kwargs["text"]
+        self.assertIn("No actions", hint)
+        self.assertIn("Typing", hint)
+        self.assertNotIn("fixture-content", hint)
+        for invalid in ("", "   ", "x" * 4097):
+            self.edit_draft(invalid)
+            button.assert_called_with(text="Guide  ↵", state="disabled")
+        self.assertIsNone(ui.current)
+        self.assertFalse(ui.pending or ui.recent or ui.saved)
+        self.thread.assert_not_called()
+        self.background.assert_not_called()
+        self.minimize.assert_not_called()
+        self.assertFalse(ui.desktop.mock_calls)
+
+    def test_live_background_readiness_keeps_stop_available_and_rechecks_at_submit(self):
+        ui = self.ui
+        ui.one_shot = True
+        ui._select_mode(False, True)
+        self.edit_draft("Type fixture-content")
+        ui.run_button.configure.assert_called_with(text="Append  ↵", state="disabled")
+        ui._event("editors", ui.target_scan, [(object(), "Private editor")])
+        ui.editor_box.current.return_value = 0
+        select = dict(c.args for c in ui.editor_box.bind.call_args_list)["<<ComboboxSelected>>"]
+        select(None)
+        ui.run_button.configure.assert_called_with(text="Append  ↵", state="normal")
+        ui.editor_box.current.return_value = -1
+        ui._typed()
+        ui.entry.delete.assert_not_called()
+        self.assertIsNone(ui.current)
+        ui.run_button.configure.assert_called_with(text="Append  ↵", state="disabled")
+        ui.editor_box.current.return_value = 0
+        ui._submit("type first", False)
+        ui.run_button.configure.assert_called_with(text="Append  ↵", state="disabled")
+        self.edit_draft("stop")
+        ui.run_button.configure.assert_called_with(text="Stop  ↵", state="normal")
+        self.assertFalse(ui.current.cancel.is_set())
+        self.assertFalse(ui.pending)
+        self.thread.assert_not_called()
+
+    def test_live_wayland_gate_preserves_browser_and_guide_exceptions(self):
+        ui = self.ui
+        ui.launch_only = True
+        ui._settings()
+        self.edit_draft("New tab")
+        ui.run_button.configure.assert_called_with(text="Run  ↵", state="disabled")
+        self.cycle(ui.entry)
+        ui.output.focus_set.assert_called_once()
+        ui.providers.focus_set.assert_not_called()
+        self.edit_draft("Search Google for fixture-content")
+        ui.run_button.configure.assert_called_with(text="Run  ↵", state="normal")
+        self.assertIn("Google", ui.mode_hint.configure.call_args.kwargs["text"])
+        self.edit_draft("New tab")
+        ui._select_mode(True)
+        ui.run_button.configure.assert_called_with(text="Guide  ↵", state="normal")
+        self.cycle(ui.entry)
+        ui.providers.focus_set.assert_called_once()
+        self.assertIsNone(ui.current)
+        self.assertFalse(ui.desktop.mock_calls)
+
     def test_late_model_discovery_cannot_overwrite_a_result_or_new_mode(self):
         ui = self.ui
         ui.provider_name.set("Ollama")
@@ -676,6 +777,67 @@ class Preview(unittest.TestCase):
         self.ui.output.tk_focusPrev.return_value.focus_set.assert_called_once()
         self.assertIsNone(self.ui.current)
 
+    def test_f6_moves_both_ways_without_running_or_changing_setup(self):
+        ui = self.ui
+        self.edit_draft("Explain fixture-content")
+        ui.provider_name.set("OpenAI")
+        ui._provider()
+        ui.entry.focus_set.reset_mock()
+        self.cycle(ui.entry)
+        ui.model_box.focus_set.assert_called_once()
+        self.cycle(ui.model_box)
+        ui.output.focus_set.assert_called_once()
+        ui.activity.select.assert_called_with(ui.result_page)
+        self.cycle(ui.output)
+        ui.entry.focus_set.assert_called_once()
+        self.cycle(ui.entry, reverse=True)
+        self.cycle(ui.output, reverse=True)
+        self.cycle(ui.model_box, reverse=True)
+        self.assertEqual(ui.model_box.focus_set.call_count, 2)
+        self.assertEqual(ui.output.focus_set.call_count, 2)
+        self.assertEqual(ui.entry.focus_set.call_count, 2)
+        self.assertFalse(ui.images.get() or ui.guide.get() or ui.background_mode)
+        self.assertEqual(ui.entry.get(), "Explain fixture-content")
+        self.assertEqual(ui.provider, "openai")
+        self.assertIsNone(ui.current)
+        ui._message.assert_not_called()
+        self.background.assert_not_called()
+        self.thread.assert_not_called()
+        self.mic.assert_not_called()
+
+    def test_f6_skips_locked_setup_and_preserves_history_and_current_task(self):
+        ui = self.ui
+        ui._select_mode(False, True)
+        self.cycle(ui.entry)
+        ui.editor_box.focus_set.assert_not_called()
+        ui._event("editors", ui.target_scan, [(object(), "Editor")])
+        self.cycle(ui.entry)
+        ui.editor_box.focus_set.assert_called_once()
+        ui.editor_box.current.return_value = 0
+        ui._submit("type first", False)
+        ui._show_recent()
+        self.cycle(ui.history_list)
+        ui.activity.select.assert_called_with(ui.result_page)
+        self.cycle(ui.output, reverse=True)
+        ui.entry.focus_set.assert_called()
+        ui.editor_box.focus_set.assert_called_once()
+        ui.providers.focus_set.assert_not_called()
+        self.assertFalse(ui.current.cancel.is_set())
+        self.assertFalse(ui.recent or ui.pending)
+        self.background.assert_called_once()
+        self.thread.assert_not_called()
+
+    def test_f6_ignores_modifiers_and_auto_repeat_across_focus_changes(self):
+        ui = self.ui
+        press = self.keys["<F6>"]
+        self.assertIsNone(press(Mock(widget=ui.entry, keycode=72, state=4)))
+        ui.providers.focus_set.assert_not_called()
+        press(Mock(widget=ui.entry, keycode=72, state=0))
+        press(Mock(widget=ui.providers, keycode=72, state=0))
+        ui.providers.focus_set.assert_called_once()
+        ui.output.focus_set.assert_not_called()
+        self.assertIsNone(ui.current)
+
     def test_mode_switch_is_direct_and_preserves_each_accepted_job(self):
         ui = self.ui
         choices = {c.kwargs["text"]: c.kwargs for c in self.tk.Radiobutton.call_args_list}
@@ -709,7 +871,7 @@ class Preview(unittest.TestCase):
         ui = self.ui
         ui.guide.set(True)
         self.tk.Radiobutton.call_args_list[0].kwargs["command"]()
-        ui.run_button.configure.assert_called_with(text="Guide  ↵")
+        ui.run_button.configure.assert_called_with(text="Guide  ↵", state="disabled")
         ui._submit("open notes", False)
         self.assertTrue(ui.current.guide)
         self.minimize.assert_not_called()

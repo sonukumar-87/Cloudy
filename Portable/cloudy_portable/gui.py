@@ -341,7 +341,7 @@ class _Preview:
         modes = tk.Frame(task, bg=_CARD)
         modes.grid(row=0, column=0, columnspan=2, sticky="ew")
         label(modes, "Request", self.bold).pack(side="left")
-        label(modes, "Ctrl+L", self.small, _MUTED).pack(side="left", padx=6)
+        label(modes, "Ctrl+L  ·  F6 sections", self.small, _MUTED).pack(side="left", padx=6)
         for title, mode in (("Guide only", "guide"), ("Background", "background"), ("Act", "act")):
             choice = tk.Radiobutton(modes, text=title, variable=self.selected_mode, value=mode,
                                     command=lambda m=mode: self._select_mode(m == "guide", m == "background"),
@@ -351,7 +351,8 @@ class _Preview:
             choice.pack(side="right", padx=(6, 0))
         self.mode_hint = label(task, "", self.small, _MUTED, justify="left", wraplength=465)
         self.mode_hint.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 0))
-        self.entry = tk.Entry(task, font=(family, 12), fg=_INK, relief="flat",
+        self.draft = tk.StringVar(root)
+        self.entry = tk.Entry(task, textvariable=self.draft, font=(family, 12), fg=_INK, relief="flat",
                               highlightthickness=1, highlightbackground=_EDGE,
                               highlightcolor=_BLUE, insertbackground=_BLUE, exportselection=False)
         self.entry.grid(row=2, column=0, sticky="ew", ipady=7, pady=8, padx=(0, 10))
@@ -359,9 +360,6 @@ class _Preview:
         self.run_button.grid(row=2, column=1, sticky="ew")
         self.entry.bind("<Return>", self._typed)
         self.entry.bind("<KP_Enter>", self._typed)
-        self.entry.bind("<KeyRelease>", self._refresh_hint)
-        for edit in ("<<Paste>>", "<<Cut>>", "<<PasteSelection>>"):
-            self.entry.bind(edit, lambda event: root.after_idle(self._refresh_hint))
         examples = tk.Frame(task, bg=_CARD)
         examples.grid(row=3, column=0, columnspan=2, sticky="ew")
         label(examples, "Try", self.small, _MUTED).pack(side="left", padx=(0, 6))
@@ -408,8 +406,6 @@ class _Preview:
         self.providers.bind("<<ComboboxSelected>>", self._provider)
         self.model_box = ttk.Combobox(options, textvariable=self.model, font=self.normal, width=18)
         self.model_box.grid(row=1, column=1, sticky="ew", ipady=3, pady=6)
-        self.model_box.bind("<<ComboboxSelected>>", self._refresh_hint)
-        self.model_box.bind("<KeyRelease>", self._refresh_hint)
         self.scan_models = button(options, "Find models", self._models, _BG)
         self.scan_models.grid(row=1, column=2, padx=(10, 0))
         self.image_box = tk.Checkbutton(
@@ -492,12 +488,18 @@ class _Preview:
             control.bind("<KP_Enter>", handler)
         self.saved_list.bind("<Delete>", self._remove_saved)
         self._refresh_saved()
-        self._message("Ready", "Alt+A selects Act. Alt+G selects Guide only. Examples fill the request box. "
+        # Tk variables also cover menu paste, mouse edits and programmatic changes.
+        self.draft.trace_add("write", lambda *_: self._refresh_hint(draft=self.draft.get()))
+        self.model.trace_add("write", lambda *_: self._refresh_hint())
+        self._message("Ready", "F6 moves between request, setup and result. Shift+F6 goes back. "
+                      "Alt+A selects Act, Alt+G Guide only and Alt+B Background. Examples fill the request box. "
                       "Esc stops work, clears the queue and mutes the microphone.")
         self._settings()
         root.protocol("WM_DELETE_WINDOW", self._close)
         root.bind("<Escape>", self._stop)
         root.bind("<Control-l>", self._focus_request)
+        root.bind("<F6>", self._cycle_sections)
+        root.bind("<Shift-F6>", lambda event: self._cycle_sections(event, reverse=True))
         root.bind("<Alt-r>", self._show_recent)
         root.bind("<Alt-s>", self._show_saved)
         root.bind("<Alt-p>", self._pin_draft)
@@ -612,7 +614,6 @@ class _Preview:
         self.entry.insert(0, self.saved[index])
         self.entry.icursor(0)
         self.entry.xview_moveto(0)
-        self._refresh_hint()
         return self._focus_request()
 
     def _remove_saved(self, event=None):
@@ -628,6 +629,7 @@ class _Preview:
     def _forget_saved(self):
         self.saved.clear()
         try:
+            self.draft.set("")
             self.saved_list.delete(0, "end")
         except self.tk.TclError:
             pass  # The window may already have been destroyed by the host.
@@ -637,10 +639,26 @@ class _Preview:
         self.entry.focus_set()
         return "break"
 
+    def _cycle_sections(self, event, reverse=False):
+        # Move focus only. Leave modified shortcuts and the current task alone.
+        if event.state & (0x0004 | 0x0008 | 0x0040 | 0x0080 | 0x20000):
+            return
+        if self.closed or not self._first_press(event):
+            return "break"
+        if event.widget is self.entry or event.widget is self.run_button:
+            target = self.output if reverse else self._setup_target or self.output
+        elif event.widget is self.output:
+            target = (self._setup_target or self.entry) if reverse else self.entry
+        else:
+            target = self.entry if reverse else self.output
+        if target is self.output:
+            self.activity.select(self.result_page)
+        target.focus_set()
+        return "break"
+
     def _example(self, text):
         self.entry.delete(0, "end")
         self.entry.insert(0, text)
-        self._refresh_hint()
         self._focus_request()
 
     def _scan_editors(self):
@@ -901,25 +919,33 @@ class _Preview:
         self.providers.configure(state="disabled" if locked else "readonly")
         self.model_box.configure(state="disabled" if locked or local else "normal")
         self.image_box.configure(state="disabled" if locked or local else "normal")
+        self._setup_target = None
+        if self.background_mode and not editor_locked:
+            self._setup_target = self.editor_box
+        elif not locked:
+            self._setup_target = self.providers if local else self.model_box
         can_scan = self.provider in ("ollama", "openrouter") and self.model_scan is None
         self.scan_models.configure(state="normal" if not locked and can_scan else "disabled")
-        self.run_button.configure(text="Append  ↵" if self.background_mode else "Guide  ↵" if guide else "Run  ↵")
         self._refresh_hint()
         self.queue_size.set(f"{len(self.pending)} queued" if self.pending else "")
         self._notice()
         self._update_tray()
 
-    def _refresh_hint(self, event=None):
+    def _refresh_hint(self, event=None, *, draft=None):
         if self.closed:
             return
-        text = self.entry.get().lstrip()
+        text = (self.entry.get() if draft is None else draft).lstrip()
         guide = self.guide.get()
+        ready = False
+        label = "Append" if self.background_mode else "Guide" if guide else "Run"
         if text:
             plan, problem = self._assess(text, guide)
+            ready = problem is None
             if problem:
                 hint = problem[1]
             elif plan and plan[0].kind == "stop":
                 hint = "Stop work, clear the queue and mute the microphone."
+                label = "Stop"
             elif self.background_mode:
                 hint = "Append to the selected editor without switching apps."
             elif plan and plan[0].kind == "web":
@@ -927,10 +953,11 @@ class _Preview:
             elif not plan:
                 sharing = "Window images" if self.images.get() else "Text"
                 hint = f"{'Guide only' if guide else 'Act'} · {sharing} for {_RECIPIENTS[self.provider]}."
-            elif guide:
-                hint = "Show local instructions without acting or sharing images."
             else:
-                hint = "Run the command without a planner or images."
+                category = (_CATEGORIES.get(plan[0].kind, "Local command") if len(plan) == 1
+                            else f"{len(plan)} local steps")
+                route = "Guide only · No actions" if guide else "Act"
+                hint = f"{route} · {category} · No planner or images."
         elif self.background_mode:
             hint = ("Looking for an editor…" if self.target_scan is not None else
                     "Open a supported editor and choose Find editors." if not self.editors else
@@ -944,6 +971,7 @@ class _Preview:
         if self.current or self.pending:
             hint += " Mode changes apply to new requests."
         self.mode_hint.configure(text=hint)
+        self.run_button.configure(text=f"{label}  ↵", state="normal" if ready else "disabled")
 
     def _models(self):
         if (self.provider not in ("ollama", "openrouter") or self.current or self.pending or self.mic
@@ -1052,6 +1080,8 @@ class _Preview:
         self.activity.select(self.result_page)
         if self._submit(self.entry.get(), False):
             self.entry.delete(0, "end")
+        else:
+            # The selection may have changed since the last draft edit.
             self._refresh_hint()
         return "break"
 

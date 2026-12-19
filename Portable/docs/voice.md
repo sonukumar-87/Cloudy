@@ -50,7 +50,7 @@ The installer skips verified files and checks each temporary download before ato
 - `start()` returns immediately. `is_running` includes model preparation and waiting for input. Repeated starts while running do nothing. Reuse the instance to keep the model warm between turns and restarts.
 - In continuous mode the optional `text_callback_for_turn` factory runs on the capture thread at the first voiced frame. For push-to-talk it runs synchronously on the caller's thread at press time. Return a function that accepts the joined text and uses the selected mode. Read thread-safe state without calling Tk. This callback replaces `on_text` for that turn, including across multiple decode jobs.
 - Callbacks are serialized on background workers. Return quickly and dispatch UI updates on the UI thread. `on_level` receives a float from 0 to 1 about 20 times a second. `on_text` receives one nonempty final per recognized turn, including repeated identical requests. Check `is_running` to distinguish a recoverable warning from a stopped session.
-- `stop()` cancels unfinished work, drops queued input and waits up to 500 ms total for the workers. It emits no final text or stop event. Reset the meter in the caller. An existing native call or callback can finish later. Old workers cannot dispatch further events. Discard previously queued UI updates when switching sessions. A restart waits up to five seconds for a previous worker to release the model, then reports a busy session if necessary.
+- `stop()` cancels unfinished work, drops queued input and waits up to 500 ms total for the workers. It emits no final text or stop event. Reset the meter in the caller. An existing native call or callback can finish later. Old workers cannot dispatch further events. Discard previously queued UI updates when switching sessions.
 
 ## Optional local push-to-talk
 
@@ -70,6 +70,10 @@ Queue events in order with a caller-owned session identifier. A successful final
 
 In continuous mode the model loads before capture starts. **Listening** appears after the first complete, finite input frame with a nonzero signal. That frame also goes through speech detection. A noise gate can hold the signal at exactly zero until you speak. After two seconds of digital silence Cloudy displays a warning and keeps the stream open. Check the mute switch and selected input. A returning signal restores **Listening** automatically.
 
+Continuous mode allows 60 seconds for local model verification and loading. Each piece has 15 seconds from submission, including time in the queue, for recognition. Idle listening has no recognition deadline. A timeout stops capture, clears the queue and reports **Local recognition timed out.** Cloudy checks the deadline again before delivering text, drops late results and discards the stalled model when the native call returns.
+
+Continuous input and push-to-talk share one recognition worker at a time across microphone instances. A native operation can outlive cancellation. One restart can wait up to five seconds for it to return. Further attempts report a busy session. Once it returns, choose **Listen** or start a fresh hold. Cloudy never replays discarded audio. If a native call never returns, restart the app.
+
 If an active continuous stream delivers no frames for two seconds at startup or while idle, Cloudy can reconnect **once per listening session**. It shows **No microphone signal. Reconnecting to the same input.** while it closes the old stream. It checks the original input index, name, host API, channel capacity and default rate again, then tries only the previously working format. Even a system default stays pinned to the original index. The new stream starts with empty audio buffers and must deliver a valid nonzero frame before **Listening** returns.
 
 Stopping cancels recovery. Cloudy stops without retrying if the input is unknown or changed, if a phrase may have started, or if recognition is unfinished. An inactive stream, partial or malformed input, overflow, failed reconnect or second stall also stops capture and discards pending recognition. Check the app for any action already sent, then choose **Listen** to restart. Cloudy never replays an interrupted phrase. A new capture waits up to five seconds for the prior input to close, including after a device change.
@@ -77,6 +81,8 @@ Stopping cancels recovery. Cloudy stops without retrying if the input is unknown
 Capture tries 16 kHz, the reported input rate, 48 kHz and 44.1 kHz on the same device. The opened stream's actual supported rate goes to onnx-asr for local resampling. Cloudy tries up to eight input channels, then stereo and mono where available. Each frame uses the strongest channel so an unused first port or opposite channel polarities cannot silence a working input.
 
 ## Continuous speech boundaries
+
+Both modes can learn a quiet background from 120 ms of steady input. This lets a soft first command and repeated commands stand out even when they are only twice as loud as the room. A flat low signal at startup becomes the baseline. The minimum energy and duration requirements still apply. Energy alone cannot distinguish speech from all music or changing background noise. Wait for a brief quiet interval before speaking in a new session.
 
 The adaptive energy gate keeps up to 180 ms of pre-roll. Six voiced windows in 80 ms establish onset, allowing brief gaps between fast syllables. A turn still needs 120 ms of voiced input. Short turns end after 300 ms of quiet (the Mac's 295 ms rounded up). After 2.5 seconds of voiced input, a 1.25 second pause allows for a breath. Requests separated by shorter pauses can be grouped together. This policy uses acoustic timing only. It has no Mac caption previews or language-specific command parser.
 
@@ -86,4 +92,4 @@ An empty multipart segment, a full queue, an overlong turn or a transient decode
 
 ## Offline checks
 
-From `Portable`, run `python3.12 -IB -m unittest discover -s tests -p test_voice.py` for this module or omit the pattern for the whole suite. The voice tests use scalar levels, counts and mocked states. They never generate audio, open a device, load weights or download files. Hardware latency and transcription accuracy require separate validation on Windows and Linux.
+From `Portable`, run `python3.12 -IB -m unittest discover -s tests -p 'test_voice*.py'` for the voice and headless session tests. They use scalar levels, counts and mocked states. They never generate audio, open a device, load weights or download files. Hardware latency and transcription accuracy require separate validation on Windows and Linux.

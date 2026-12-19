@@ -290,8 +290,63 @@ class VoiceSessionTests(unittest.TestCase):
         self.assertTrue(current.is_running and self.ui.listening)
         self.assertEqual(self.sd.InputStream.call_count, 2)
         self.planner.assert_called_once_with("ollama", "fixture")
-        planner.next.assert_called_once_with("Explain the draft", "editor", (), None, job.cancel)
+        budget = planner.next.call_args.args[-1]
+        self.assertIs(budget.event, job.cancel)
+        self.assertTrue(budget.is_set())
+        planner.next.assert_called_once_with("Explain the draft", "editor", (), None, budget)
         planner.close.assert_called_once()
+
+    def test_continuous_timeout_clears_listening_blocks_f8_then_restarts_cleanly(self):
+        entered, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def stuck(*args, **kwargs):
+            entered.set()
+            release.wait(6)
+            return "type stale"
+
+        self.model.recognize.side_effect = stuck
+        turn = [.02] * 20 + [.0001] * 30
+        with patch.object(gui.voice, "_DECODE_SECONDS", .3), patch.object(gui.voice, "_STOP_SECONDS", .01):
+            old = self.start()
+            run = old._run
+            self.driver.feed(turn * 3)
+            self.assertTrue(entered.wait(1))
+            self.pump(lambda: self.ui.listening)
+            self.assertEqual(run.jobs.qsize(), 2)
+            self.pump(lambda: self.ui.mic is None and not self.ui.stopping_mic)
+        self.assertFalse(old.is_running or self.ui.listening)
+        self.assertIn("timed out", self.ui.voice_state.get())
+        self.assertTrue(run.worker.is_alive())
+        self.assertTrue(run.jobs.empty())
+        run.capture.join(1)
+        self.driver.close.assert_called_once()
+
+        # The GUI constructs a new microphone. Neither mode may bypass
+        # the outstanding native call, open the input or replay a turn.
+        with patch.object(gui.voice, "_RESTART_SECONDS", .02):
+            for hold in (False, True):
+                other = self.start(hold=hold)
+                self.pump(lambda: self.ui.mic is None and not self.ui.stopping_mic)
+                self.assertFalse(other.is_running)
+                self.assertIn("still stopping", self.ui.voice_state.get())
+                if hold:
+                    self.keys["<KeyRelease>"](self.f8)
+                    self.pump(lambda: True)
+        self.sd.InputStream.assert_called_once()
+        self.model.recognize.assert_called_once()
+        release.set()
+        run.worker.join(1)
+        self.assertFalse(run.worker.is_alive())
+        self.assertIsNone(old._model)
+        self.assertEqual(self.ui.events.finals, 0)
+        self.model.recognize.side_effect = ["type first", "type second", "type third"]
+        current = self.start()
+        self.driver.feed([.001] * 18 + ([.002] * 20 + [.001] * 30) * 3)
+        self.finish_tasks(3)
+        self.assertTrue(current.is_running and self.ui.listening)
+        self.assertEqual(self.ui.events.finals, 3)
+        self.assertEqual(self.editor.text, "firstsecondthird")
 
     def test_escape_and_restart_drop_inflight_and_queued_recognition(self):
         entered, release = Event(), Event()
@@ -320,11 +375,12 @@ class VoiceSessionTests(unittest.TestCase):
         replacement.recognize.side_effect = ["type new", "type again"]
         with patch.object(gui.voice, "_load_model", return_value=replacement):
             current = self.start()
-            self.driver.feed(turn)
-            self.finish_tasks(1)
+            self.assertFalse(self.driver.active)
             release.set()
             old_worker.join(2)
             self.assertFalse(old_worker.is_alive())
+            self.driver.feed(turn)
+            self.finish_tasks(1)
             self.driver.feed(turn)
             self.finish_tasks(2)
         self.model.recognize.assert_called_once()

@@ -28,6 +28,10 @@ _FILES = {
 }
 _STOP_SECONDS = 0.5
 _RESTART_SECONDS = 5.0
+_LOAD_SECONDS = 60.0
+_DECODE_SECONDS = 15.0
+_DECODE_TIMEOUT = "Local recognition timed out. Voice input stopped. Try again."
+_BUSY = "Previous speech session is still stopping. Try again."
 _INPUT_TIMEOUT = 2.0
 _HOLD_SECONDS = 120
 _RELEASE_SECONDS = 30
@@ -35,6 +39,8 @@ _RELEASE_TIMEOUT = "Push-to-talk timed out. Hold again to retry."
 _EMPTY_HOLD = "No audio captured. Hold until the microphone is ready, then speak."
 _NO_SPEECH = "No speech heard. Hold and speak again."
 _INPUT = threading.Lock()  # A new picker selection can create a new Microphone.
+_ENGINE = threading.Lock()
+_ENGINE_WAITER = threading.Lock()
 _INPUT_RATES = (8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000)
 
 
@@ -251,14 +257,23 @@ class _Endpoint:
                 self.sustained = max(self.sustained, min(sustained, 0.25))
         else:
             self.floor += (rms - self.floor) * (0.18 if rms < self.floor else 0.045)
-            # Reset only where changing the multiplier cannot raise the
-            # onset threshold as the room gets quieter.
+            # At the absolute minimum the two onset rules are equivalent.
+            # Recheck the background if input returns after silence.
             if self.floor * self._ONSET_FACTOR <= self._MINIMUM:
                 self.calibrated = False
             if not confirmed:
                 self.voiced = 0
                 self.foreground = 0.0
                 del self.levels[:-18]  # 180 ms pre-roll
+                # Learn a quiet room even before the first loud command.
+                # Keep the conservative onset until 120 ms of steady input.
+                # A flat signal becomes the baseline, never its own onset.
+                if (not self.calibrated and not self.onset and len(self.levels) >= 12
+                        and self.floor * self._ONSET_FACTOR > self._MINIMUM):
+                    room = self.levels[-12:]
+                    if max(room) <= min(0.002, min(room) * 1.25):
+                        self.floor = sum(room) / len(room)
+                        self.calibrated = True
                 return 0, False
             self.quiet += 1
             # Round the Mac's 295 ms up to a whole window. Longer speech
@@ -297,7 +312,10 @@ def _spoken_text(transcript: str) -> str:
         return ""
     tags = {"[blank_audio]", "[silence]", "[noise]", "[music]", "[inaudible]",
             "[laughter]", "(music)", "(cough)", "(coughing)", "(silence)", "(noise)"}
-    if all(part.casefold() in tags for part in words.split()):
+    annotation = words.casefold().strip(" ♪♫.,!?")
+    if annotation in {"[music playing]", "(music playing)", "[background music]", "(background music)"}:
+        return ""
+    if all(part in tags for part in annotation.split()):
         return ""
     return words
 
@@ -404,7 +422,11 @@ class _Run:
         self.hold = hold
         self.cancel = threading.Event()
         self.events = threading.Lock()
-        self._state = threading.Lock()
+        self._state = threading.Condition()
+        # One deadline for each queued or running piece, in decoder order.
+        # A long multipart turn can pause between pieces with no deadline.
+        self._deadlines = deque()
+        self.timed_out = False
         self.jobs = Queue(maxsize=12)
         self._turn = 0
         self._pending_turn = None
@@ -429,11 +451,55 @@ class _Run:
             except Full:
                 self._dropping = not final
                 return False
+            if not self.hold:
+                self._deadlines.append(time.monotonic() + _DECODE_SECONDS)
+                self._state.notify()
             return True
 
-    def finish_turn(self, turn):
+    def start_watchdog(self, status, loading):
         with self._state:
-            if self._pending_turn == turn:
+            if self.cancel.is_set():
+                return
+            if loading:
+                self._deadlines.append(time.monotonic() + _LOAD_SECONDS)
+        threading.Thread(target=self._watch, args=(status,), daemon=True).start()
+
+    def _watch(self, status):
+        # One sleeping watchdog for the entire continuous session. Never
+        # detach inference into a new worker that could outlive its owner.
+        with self._state:
+            while not self.cancel.is_set():
+                if not self._deadlines:
+                    self._state.wait()
+                    continue
+                remaining = self._deadlines[0] - time.monotonic()
+                if remaining <= 0:
+                    self.timed_out = True
+                    break
+                self._state.wait(remaining)
+            else:
+                return
+        self.fail(status, _DECODE_TIMEOUT)
+
+    def expired(self):
+        # Native code may return before a delayed watchdog can run.
+        with self._state:
+            if self._deadlines and time.monotonic() >= self._deadlines[0]:
+                self.timed_out = True
+            return self.timed_out
+
+    def ready(self, status):
+        if self.expired():
+            self.fail(status, _DECODE_TIMEOUT)
+            return False
+        return not self.cancel.is_set()
+
+    def finish_piece(self, turn=None, final=False):
+        with self._state:
+            if self._deadlines:
+                self._deadlines.popleft()
+                self._state.notify()
+            if final and self._pending_turn == turn:
                 self._pending_turn = None
 
     def idle(self):
@@ -447,17 +513,20 @@ class _Run:
                 return False
             hold.deadline = time.monotonic() + _RELEASE_SECONDS
             hold.released.set()
-            hold.watchdog = threading.Timer(_RELEASE_SECONDS, self.fail, (status, _RELEASE_TIMEOUT))
+            hold.watchdog = threading.Timer(_RELEASE_SECONDS, self.fail, (status, _RELEASE_TIMEOUT, True))
             hold.watchdog.daemon = True
             hold.watchdog.start()
             return True
 
-    def close(self) -> bool:
+    def close(self, *, timed_out=False) -> bool:
         # Never wait for a callback or native inference to drop queued input.
         with self._state:
             if self.cancel.is_set():
                 return False
+            self.timed_out |= timed_out
             self.cancel.set()
+            self._deadlines.clear()
+            self._state.notify()
             if self.hold:
                 self.hold.released.set()
                 self.hold.callback = None
@@ -475,6 +544,14 @@ class _Run:
             if not self.cancel.is_set():
                 callback(value)
 
+    def deliver(self, callback, words, status):
+        with self.events:
+            if not self.expired():
+                if not self.cancel.is_set():
+                    callback(words)
+                return
+        self.fail(status, _DECODE_TIMEOUT)
+
     def deliver_hold(self, callback, words, status):
         # A late timer cannot turn an already delivered final into a failure.
         with self.events:
@@ -483,16 +560,16 @@ class _Run:
             # Native inference can keep the watchdog thread from running.
             # Check the deadline at delivery too, before exposing any text.
             if self.hold.deadline is None or time.monotonic() >= self.hold.deadline:
-                if self.close():
+                if self.close(timed_out=True):
                     status(_RELEASE_TIMEOUT)
                 return
             callback(words)
             if self.close():
                 status("Push-to-talk finished.")
 
-    def fail(self, callback, message):
+    def fail(self, callback, message, timed_out=False):
         with self.events:
-            if not self.close():
+            if not self.close(timed_out=timed_out):
                 return
             try:
                 callback(message)
@@ -517,7 +594,7 @@ class Microphone:
         self._on_level = on_level
         self._device = device
         self._state = threading.Lock()
-        self._engine = threading.Lock()
+        self._engine = _ENGINE
         self._input = _INPUT
         self._model = None
         self._run: _Run | None = None
@@ -587,29 +664,42 @@ class Microphone:
             import numpy as np
             import sounddevice as sd
 
-            # A cold model must not cost the first words of an explicit hold.
-            # Continuous capture still waits for a verified, loaded model.
-            run.capture = threading.Thread(target=self._capture, args=(run, sd, np), daemon=True)
-            if run.hold:
-                run.capture.start()
-
-            # An old native inference may be winding down after a bounded stop.
-            # A restart cannot use that model concurrently or open a second mic.
-            deadline = time.monotonic() + _RESTART_SECONDS
-            while not run.cancel.is_set():
-                if self._engine.acquire(timeout=0.05):
-                    break
-                if time.monotonic() >= deadline:
-                    run.fail(self._on_status, "Previous speech session is still stopping. Try again.")
-                    return
-            else:
+            # Stop cannot interrupt a native call. Bound restart waiters even
+            # when the caller constructs a fresh Microphone for every press.
+            if not _ENGINE_WAITER.acquire(blocking=False):
+                run.fail(self._on_status, _BUSY)
                 return
+            try:
+                deadline = time.monotonic() + _RESTART_SECONDS
+                while not run.cancel.is_set():
+                    if self._engine.acquire(timeout=0.05):
+                        break
+                    if time.monotonic() >= deadline:
+                        run.fail(self._on_status, _BUSY)
+                        return
+                else:
+                    return
+            finally:
+                _ENGINE_WAITER.release()
             try:
                 if run.cancel.is_set():
                     return
+                run.capture = threading.Thread(target=self._capture, args=(run, sd, np), daemon=True)
+                if run.hold:
+                    if run.hold.released.is_set():
+                        run.fail(self._on_status, _EMPTY_HOLD)
+                        return
+                    # Preserve the first words during cold model preparation.
+                    run.capture.start()
+                else:
+                    run.start_watchdog(self._on_status, self._model is None)
                 if self._model is None:
                     problem = "Local speech unavailable. Check onnx-asr and onnxruntime."
                     self._model = _load_model(run.cancel)
+                    if not run.ready(self._on_status):
+                        return
+                    if not run.hold:
+                        run.finish_piece()
                 if run.cancel.is_set():
                     return
                 problem = "Local recognition failed. Restart voice input."
@@ -617,6 +707,8 @@ class Microphone:
                     run.capture.start()
                 self._decode(run, np)
             finally:
+                if run.timed_out:
+                    self._model = None
                 self._engine.release()
         except _ModelUnavailable:
             run.fail(self._on_status, "Check model files or run python -m cloudy_portable.voice --install-model")
@@ -803,18 +895,17 @@ class Microphone:
             # Release the previous callback before waiting, including after a skipped turn.
             on_text = None
             if completed is not None:
-                run.finish_turn(completed)
+                run.finish_piece(*completed)
                 completed = None
             try:
                 turn, frames, rate, final, on_text = run.jobs.get(timeout=0.05)
             except Empty:
                 continue
-            if run.cancel.is_set():
+            if not run.ready(self._on_status):
                 return
             # A queue can be empty during inference. Acknowledge the final
             # only after its recognition and callback have both returned.
-            if final:
-                completed = turn
+            completed = turn, final
             if turn != current:
                 # A full queue may have dropped the previous final. Never
                 # attach an incomplete prefix to a later request.
@@ -826,12 +917,12 @@ class Microphone:
                 continue
             signal = np.concatenate(frames)
             del frames
-            if run.cancel.is_set():
+            if not run.ready(self._on_status):
                 return
             try:
                 words = _spoken_text(self._model.recognize(signal, sample_rate=rate))
             except Exception:
-                if run.cancel.is_set():
+                if not run.ready(self._on_status):
                     return
                 if run.hold:
                     self._model = None
@@ -848,7 +939,7 @@ class Microphone:
             finally:
                 del signal
             errors = 0
-            if run.cancel.is_set():
+            if not run.ready(self._on_status):
                 return
             if run.hold:
                 if not words:
@@ -866,7 +957,7 @@ class Microphone:
                 parts.append(words)
             del words
             if final and parts:
-                run.emit(self._on_text if on_text is None else on_text, " ".join(parts))
+                run.deliver(self._on_text if on_text is None else on_text, " ".join(parts), self._on_status)
                 parts.clear()
 
 
