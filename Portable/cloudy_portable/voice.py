@@ -32,6 +32,7 @@ _READ_SIZE = 256 * 1024
 _STOP_SECONDS = 0.5
 _RESTART_SECONDS = 5.0
 _LOAD_SECONDS = 60.0
+_MODEL_IDLE_SECONDS = 120.0
 _DECODE_SECONDS = 15.0
 _DECODE_TIMEOUT = "Local recognition timed out. Voice input stopped. Try again."
 _BUSY = "Previous speech session is still stopping. Try again."
@@ -524,12 +525,75 @@ def _input_frame(data, size, np):
     return (frame.copy() if data.shape[1] > 1 else frame), math.sqrt(best / size)
 
 
+def _model_identity():
+    # Only reuse an already verified, in-memory model. Any doubt about the
+    # installation takes the normal full verification and load path.
+    try:
+        folder = _model_dir()
+        files = _model_snapshot(folder)
+        if files is not None and files.keys() == _FILES.keys():
+            return folder, _REVISION, tuple((name, pin, files[name]) for name, pin in _FILES.items())
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+class LocalRecognizer:
+    """One GUI session's idle decoder. Never owns a microphone or turn."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._ticket = object()
+        self._idle = None
+        self._timer = None
+
+    def _reset(self):
+        self._ticket = object()
+        self._idle = None
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def clear(self, ticket=None):
+        with self._lock:
+            if ticket is None or ticket is self._ticket:
+                self._reset()
+
+    def _take(self):
+        # Only the worker holding _ENGINE can take or return a decoder.
+        with self._lock:
+            idle = self._idle
+            self._reset()
+            ticket = self._ticket
+        # An invalidation during filesystem I/O must retire this ticket too.
+        identity = _model_identity()
+        if idle is not None:
+            previous, deadline, decoder = idle
+            if previous == identity and time.monotonic() < deadline:
+                return ticket, identity, decoder
+        return ticket, identity, None
+
+    def _keep(self, ticket, identity, model):
+        with self._lock:
+            # A late worker or timer cannot repopulate or evict a newer session.
+            if ticket is not self._ticket or identity is None or model is None:
+                return
+            self._idle = identity, time.monotonic() + _MODEL_IDLE_SECONDS, model
+            self._timer = threading.Timer(_MODEL_IDLE_SECONDS, self.clear, (ticket,))
+            self._timer.daemon = True
+            try:
+                self._timer.start()
+            except RuntimeError:
+                self._reset()
+
+
 class _Hold:
     """One physical press. Its public token never owns the mic or any audio."""
 
     def __init__(self):
         self.token = object()
         self.released = threading.Event()
+        self.delivered = False
         self.callback = None
         self.watchdog = None
         self.deadline = None
@@ -688,6 +752,7 @@ class _Run:
                     status(_RELEASE_TIMEOUT)
                 return
             callback(words)
+            self.hold.delivered = True
             if self.close():
                 status("Push-to-talk finished.")
 
@@ -707,11 +772,14 @@ class Microphone:
     text_callback_for_turn runs on the capture thread at speech onset in
     continuous mode, or synchronously at the explicit press for a hold. Its
     returned callback receives the joined final text instead of on_text.
+    A session recognizer can supply a warm decoder to a fresh capture. Only
+    a successfully delivered hold returns it for another start.
     """
 
     def __init__(self, on_text: Callable[[str], None], on_status: Callable[[str], None],
                  on_level: Callable[[float], None], device: int | None = None, *,
-                 text_callback_for_turn: Callable[[], Callable[[str], None]] | None = None):
+                 text_callback_for_turn: Callable[[], Callable[[str], None]] | None = None,
+                 recognizer: LocalRecognizer | None = None):
         self._on_text = on_text
         self._text_callback_for_turn = text_callback_for_turn
         self._on_status = on_status
@@ -720,6 +788,7 @@ class Microphone:
         self._state = threading.Lock()
         self._engine = _ENGINE
         self._input = _INPUT
+        self._recognizer = recognizer
         self._model = None
         self._run: _Run | None = None
 
@@ -817,21 +886,27 @@ class Microphone:
                     run.capture.start()
                 else:
                     run.start_watchdog(self._on_status, self._model is None)
+                if self._recognizer is not None:
+                    ticket, identity, self._model = self._recognizer._take()
+                    if not run.ready(self._on_status):
+                        return
                 if self._model is None:
                     problem = "Local speech unavailable. Check onnx-asr and onnxruntime."
                     self._model = _load_model(run.cancel)
                     if not run.ready(self._on_status):
                         return
-                    if not run.hold:
-                        run.finish_piece()
+                if not run.hold:
+                    run.finish_piece()  # Finish the startup watchdog, including a cache hit.
                 if run.cancel.is_set():
                     return
                 problem = "Local recognition failed. Restart voice input."
                 if not run.hold:
                     run.capture.start()
                 self._decode(run, np)
+                if self._recognizer is not None and run.hold and run.hold.delivered and not run.timed_out:
+                    self._recognizer._keep(ticket, identity, self._model)
             finally:
-                if run.timed_out:
+                if self._recognizer is not None or run.timed_out:
                     self._model = None
                 self._engine.release()
         except _ModelUnavailable:

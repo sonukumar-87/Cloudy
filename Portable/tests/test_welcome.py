@@ -363,10 +363,14 @@ class SetupTests(unittest.TestCase):
         ui._settings()
         tour = self.show()
         self.preview("Ollama")
+        self.assertRegex(tour.planner_note.configure.call_args.kwargs["text"],
+                         r"Guide only.*Set up.*Planner.*Use Ollama")
         tour.apply_planner.invoke()
         ui.guide_choice.focus_set.assert_called_once()
+        self.assertFalse(ui.guide.get())
         self.assertEqual(ui.provider, "native")
         ui._select_mode(True)
+        self.assertEqual(ui.provider, "native")
         self.show()
         self.assertIn("Find models", tour.planner_note.configure.call_args.kwargs["text"])
         tour.apply_planner.invoke()
@@ -459,6 +463,38 @@ class SetupTests(unittest.TestCase):
         tour.hide()
         tour.window.withdraw.assert_called_once()
         self.assertEqual(self.finished.call_count, 3)
+
+    def test_voice_options_explains_install_conflict_and_keeps_draft_until_retry(self):
+        tour = self.show()
+        self.page(2)
+        ui = self.ui
+        ui.spoken_replies = Mock()
+        ui.root.winfo_screenheight.return_value = 800
+        ui.root.winfo_pixels.side_effect = tour.window.winfo_pixels.side_effect
+        self.tk.Toplevel.return_value = MagicMock()
+        tour.start()  # The worker is held by the fixture.
+        with patch("cloudy_portable.speech_options._setup_needed", return_value=""):
+            ui._open_voice_options()  # Main window remains usable during setup.
+            panel = ui.voice_options
+            panel.reply.set(gui.MODELS[0])
+            panel.apply_button.configure.assert_called_with(text="Apply paid API", state="disabled")
+            self.assertIn("Parakeet", panel.notice.configure.call_args.kwargs["text"])
+            panel.apply_button.invoke()
+            self.assertEqual(ui.speech_choice, gui.SpeechChoice())
+            tour.cancel()
+            panel.apply_button.configure.assert_called_with(text="Apply paid API", state="disabled")
+            ui._event("setup", tour.token, "cancelled")
+            panel.notice.configure.assert_called_with(text="")
+            panel.apply_button.configure.assert_called_with(text="Apply paid API", state="normal")
+            tour.start()  # An already-open panel must follow a new install too.
+            panel.apply_button.configure.assert_called_with(text="Apply paid API", state="disabled")
+            ui._event("setup", tour.token, "failed")
+            self.assertEqual(ui.speech_choice, gui.SpeechChoice())
+            panel.apply_button.invoke()
+            self.assertEqual(ui.speech_choice, gui.SpeechChoice(reply=gui.MODELS[0]))
+        self.install.assert_not_called()
+        self.fixture.mic.assert_not_called()
+        ui.spoken_replies.play.assert_not_called()
 
     def test_explicit_worker_progress_and_success_only_on_return(self):
         tour = self.show()

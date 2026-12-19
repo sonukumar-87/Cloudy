@@ -888,6 +888,39 @@ class Preview(unittest.TestCase):
         self.assertIn("Typing  ·  Stopped  ·  ", ui.recent[0])
         self.assertNotIn("private-", str(ui.recent))
 
+    def test_partial_edit_survives_a_later_success_and_never_enters_tray(self):
+        ui = self.ui
+        ui._submit("type private-request", False)
+        first = ui.current
+        ui._submit("open calculator", False)
+        first.cancel.set()
+        ui._event("done", first, gui.engine.Result("sent", 1, 0, 0, "private-body", typing_started=True))
+        self.assertIsNotNone(ui.current)
+        self.finish(ui.current)
+        self.assertTrue(ui._review_edit)
+        ui.edit_notice.grid.assert_called()
+        self.assertEqual(ui.tray.update.call_args.kwargs["attention"], "edit")
+        self.assertNotIn("private-", repr(ui.tray.mock_calls))
+        ui._acknowledge_edit()
+        self.assertFalse(ui._review_edit)
+        ui.edit_notice.grid_remove.assert_called_once()
+        self.assertNotIn("attention", ui.tray.update.call_args.kwargs)
+
+    def test_hidden_speech_failure_has_anonymous_tray_status_until_retry(self):
+        ui = self.ui
+        self.root.state.return_value = "iconic"
+        self.assertFalse(ui._submit("explain private-voice", True))
+        self.assertEqual(ui.tray.update.call_args.kwargs["attention"], "request")
+        self.assertTrue(ui._submit("open calculator", True))
+        self.finish(ui.current)
+        self.assertNotIn("attention", ui.tray.update.call_args.kwargs)
+        ui._mic_off("private-failure")
+        self.assertEqual(ui.tray.update.call_args.kwargs["attention"], "voice")
+        self.assertNotIn("private-", repr(ui.tray.mock_calls))
+        self.root.deiconify.assert_not_called()
+        ui._toggle_mic()
+        self.assertNotIn("attention", ui.tray.update.call_args.kwargs)
+
     def test_unverified_outcome_is_visible_in_history(self):
         ui = self.ui
         ui._submit("new tab", False)
@@ -1164,6 +1197,37 @@ class Preview(unittest.TestCase):
         self.assertFalse(ui._apply_speech_choice(gui.SpeechChoice(reply="unknown")))
         self.assertFalse(ui._apply_speech_choice(gui.SpeechChoice(voice="unknown")))
         self.assertEqual(ui.speech_choice.reply, "system")
+
+    def test_only_matching_reply_success_clears_a_displayed_failure(self):
+        ui = self.ui
+        replies = ui.spoken_replies = Mock()
+        self.assertTrue(ui._apply_speech_choice(gui.SpeechChoice(True, gui.MODELS[0])))
+
+        def start_reply():
+            ui._speak_status("guide")
+            return replies.play.call_args.args[3]
+
+        delayed = start_reply()
+        failed = start_reply()
+        failed("Audio output unavailable.")
+        ui._poll()
+        retry = start_reply()
+        delayed("Spoken reply finished.")
+        ui._poll()
+        self.assertEqual(ui.voice_state.get(), "Audio output unavailable.")
+        retry("Spoken reply finished.")
+        ui._poll()
+        self.assertEqual(ui.voice_state.get(), "GPT Live · OpenAI API · Microphone off")
+
+        failed = start_reply()
+        failed("Could not play the spoken reply.")
+        ui._poll()
+        retry = start_reply()
+        ui._devices()
+        ui._event("devices", ui.device_scan, [])
+        retry("Spoken reply finished.")
+        ui._poll()
+        self.assertEqual(ui.voice_state.get(), "No extra inputs found.")
 
     def test_spoken_status_does_not_read_app_text_or_user_content_to_a_provider(self):
         ui = self.ui

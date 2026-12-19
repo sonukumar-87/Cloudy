@@ -15,11 +15,11 @@ from urllib.parse import urlsplit
 from . import engine, voice
 from .openai_speech import MODELS, VOICES
 from .replies import Replies
-from .speech_options import SpeechChoice, VoiceOptions
+from .speech_options import VOICE_SETUP_PENDING as _VOICE_SETUP_PENDING, SpeechChoice, VoiceOptions
 from .commands import SHAPES, local_plan, request_shape
 from .planners import _valid_model, codex_models, installed_models, openrouter_catalog, planner_for
 from .tray import (IMAGE_RECIPIENTS as _RECIPIENTS, TASK_CATEGORIES as _CATEGORIES,
-                   TASK_OUTCOMES as _OUTCOMES, QuickTray, RecentTask)
+                   TASK_OUTCOMES as _OUTCOMES, PACE_LABEL, QuickTray, RecentTask)
 
 
 _PROVIDERS = {"Native": "native", "Ollama": "ollama", "Codex": "codex", "OpenAI": "openai",
@@ -29,9 +29,9 @@ _BLUE, _TINT, _EDGE, _GREEN = "#2855cf", "#eaf0ff", "#d9e0ed", "#087862"
 # Match both "mic" and "microphone", including progress text after the name.
 _MIC_STARTING = ("Preparing local speech", "Starting mic", "Reconnecting mic")
 _SAVED_LIMIT = 6
-_VOICE_SETUP_PENDING = "Finish or cancel the Parakeet download in Set up first."
 _MINIMIZE_TIMEOUT = 1.6
 _MINIMIZE_POLL_MS = 40
+_SLOW_SETTLE = 0.46
 # No model text, user words or window titles in a spoken status.
 _SPOKEN_STATUS = {
     "guide": "The next step is on screen.", "sent": "Sent.", "answer": "Your answer is ready.",
@@ -78,6 +78,7 @@ class _Job:
     in_window: bool = False
     minimize_deadline: float | None = None
     dispatched: bool = False
+    slow: bool = False
 
     def needs_minimize(self, launch_only):
         # Local instructions and the Wayland chooser don't need foreground context.
@@ -218,6 +219,7 @@ def _execute(desktop, job, events):
             runner = engine.Engine(
                 desktop, planner=planner, visual=visual, guide=job.guide, grab=_capture,
                 draw=lambda shape: post("draw", shape), status=lambda text: post("status", text),
+                **({"settle": _SLOW_SETTLE} if job.slow else {}),
             )
             result = runner.run(job.text, job.cancel)
     except Exception:
@@ -263,21 +265,28 @@ class _Preview:
         self.root, self.desktop, self.tk = root, desktop, tk
         self.setup = self.voice_options = None
         self.speech_choice = SpeechChoice()
+        self._local_recognizer = voice.LocalRecognizer()
         self.spoken_replies = Replies()
         self.reply_epoch = None
+        self._reply_error = None
         self.events, self.pending = queue.SimpleQueue(), deque()
         events = self.events
-        self.tray_epoch = {"session": object(), "mic": object()}
+        self.launch_only = getattr(desktop, "launch_only", lambda: False)() is True
+        self.slow_next = False
+        self.tray_epoch = {"session": object(), "mic": object(), "pace": object()}
         epoch = self.tray_epoch
 
-        def bind_mic(name):
+        def bind_action(name):
             owner = epoch.get(name, epoch["session"])
             return owner, lambda: events.put(("tray", owner, name))
 
         self.tray = QuickTray(lambda name: events.put(("tray", epoch.get(name, epoch["session"]), name)),
-                              foreground=True, bind_mic=bind_mic)
+                              foreground=True, allow_background=not self.launch_only, bind_mic=bind_action,
+                              bind_pace=None if self.launch_only else bind_action)
         self.tray_active = True
         self._tray_installing = False
+        self._review_edit = False
+        self._attention = ""
         self.pressed = {}
         self.background_mode = False
         self.selected_mode = tk.StringVar(root, "act")
@@ -286,7 +295,6 @@ class _Preview:
         self.one_shot = sys.platform == "linux"
         self._history: deque[tuple[str, RecentTask]] = deque(maxlen=10)
         self.saved: list[str] = []  # Explicit drafts only. Never copy jobs, targets or voice turns.
-        self.launch_only = getattr(desktop, "launch_only", lambda: False)() is True
         self.current = self.mic = self.voice_token = self.overlay = None
         self.listening = False
         self.no_signal = False
@@ -369,6 +377,8 @@ class _Preview:
         label(modes, "Request", self.bold).pack(side="left")
         label(modes, "Ctrl+L  ·  F6 sections", self.small, _MUTED).pack(side="left", padx=6)
         for title, mode in (("Guide only", "guide"), ("Background", "background"), ("Act", "act")):
+            if mode == "background" and self.launch_only:
+                continue
             choice = tk.Radiobutton(modes, text=title, variable=self.selected_mode, value=mode,
                                     command=lambda m=mode: self._select_mode(m == "guide", m == "background"),
                                     bg=_CARD, activebackground=_CARD,
@@ -395,6 +405,15 @@ class _Preview:
             chip = button(examples, example, lambda text=example: self._example(text), _BG)
             chip.configure(font=self.small, pady=2, padx=6)
             chip.pack(side="left", padx=(0, 6))
+
+        if not self.launch_only:
+            self.pace_choice = tk.BooleanVar(root)
+            self.pace_button = tk.Checkbutton(
+                examples, text=PACE_LABEL, variable=self.pace_choice, command=self._toggle_pace,
+                font=self.small, bg=_CARD, activebackground=_CARD, fg=_INK,
+                takefocus=True, highlightcolor=_INK, bd=0, pady=0,
+            )
+            self.pace_button.pack(side="right")
 
         self.examples = examples
         self.editor_row = tk.Frame(task, bg=_CARD)
@@ -463,6 +482,11 @@ class _Preview:
         scroll = ttk.Scrollbar(activity, command=self.output.yview)
         scroll.grid(row=1, column=1, sticky="ns")
         self.output.configure(yscrollcommand=scroll.set)
+        # Keep an uncertain edit visible even when a queued success replaces
+        # the result. This notice holds no transcript, app or editor details.
+        self.edit_notice = button(activity, "Check for partial text before retrying   ·   Dismiss",
+                                  self._acknowledge_edit, "#fff3da", "#684004")
+
         # Tk Text normally consumes Tab even when it is read-only.
         self.output.bind("<Tab>", self._leave_output)
         self.output.bind("<Shift-Tab>", lambda event: self._leave_output(event, reverse=True))
@@ -519,8 +543,10 @@ class _Preview:
         # Tk variables also cover menu paste, mouse edits and programmatic changes.
         self.draft.trace_add("write", lambda *_: self._refresh_hint(draft=self.draft.get()))
         self.model.trace_add("write", self._model_changed)
+        shortcuts = ("Alt+A selects Act and Alt+G Guide only." if self.launch_only else
+                     "Alt+A selects Act, Alt+G Guide only and Alt+B Background.")
         self._message("Ready", "F6 moves between request, setup and result. Shift+F6 goes back. "
-                      "Alt+A selects Act, Alt+G Guide only and Alt+B Background. Examples fill the request box. "
+                      f"{shortcuts} Examples fill the request box. "
                       "Esc stops work, clears the queue and mutes the microphone.")
         self._settings()
         root.protocol("WM_DELETE_WINDOW", self._close)
@@ -538,7 +564,8 @@ class _Preview:
         root.bind("<KeyRelease>", self._release_key)
         root.bind("<FocusOut>", self._lost_focus)
         root.bind("<Unmap>", self._lost_focus)
-        root.bind("<Alt-b>", lambda event: self._select_mode(False, True))
+        if not self.launch_only:
+            root.bind("<Alt-b>", lambda event: self._select_mode(False, True))
         root.update_idletasks()
         root.minsize(max(root.winfo_reqwidth(), 520), root.winfo_reqheight())
         self.entry.focus_set()
@@ -571,6 +598,8 @@ class _Preview:
 
     def _choose_voice(self, choice):
         self._stop_reply()
+        if choice.live:
+            self._local_recognizer.clear()
         self.speech_choice = choice
         # An old tray Listen click must never start a new paid route.
         self.tray_epoch.update(mic=object(), mute=object())
@@ -598,6 +627,11 @@ class _Preview:
         events = self.events
         self.spoken_replies.play(_SPOKEN_STATUS[outcome], choice.reply, choice.voice,
                                  lambda message: events.put(("reply", epoch, message)))
+
+    def _acknowledge_edit(self):
+        self._review_edit = False
+        self.edit_notice.grid_remove()
+        self._update_tray()
 
     def _message(self, status, text):
         self.state.set(status)
@@ -771,14 +805,19 @@ class _Preview:
             return self.editors[index][0]
         return None
 
-    def _select_mode(self, guide, background=False):
+    def _select_mode(self, guide, background=False, *, from_tray=False):
         previous = "background" if self.background_mode else "guide" if self.displayed_guide else "act"
+        if background and self.launch_only:
+            self.selected_mode.set(previous)
+            return "break"
         if self.background_mode != background and (self.mic or self.stopping_mic):
             self.selected_mode.set(previous)
             self._message("Mute first", "Mute the microphone before changing the destination editor.")
             return "break"
-        # Even reselecting the current mode supersedes older queued tray choices.
-        self.tray_epoch.update(foreground=object(), guide=object(), background=object())
+        # Window selections supersede queued clicks. Tray clicks already arrive in order.
+        if not from_tray:
+            self.tray_epoch.update(foreground=object(), guide=object(), background=object())
+        self.tray_epoch["pace"] = object()
         self.selected_mode.set("background" if background else "guide" if guide else "act")
         if self.background_mode != background or guide != self.displayed_guide:
             self.guide.set(guide)
@@ -800,6 +839,8 @@ class _Preview:
                 self.examples.grid()
             self._settings()
             self._mic_title()
+        else:
+            self._update_tray()
         return "break"
 
     def _first_press(self, event):
@@ -896,6 +937,17 @@ class _Preview:
             status += " · GPT Live (OpenAI)"
         self.root.title("Cloudy · " + status)
 
+    def _can_set_pace(self):
+        return not (self.closed or self.launch_only or self.guide.get() or self.background_mode
+                    or self.current or self.pending)
+
+    def _toggle_pace(self):
+        if self._can_set_pace():
+            self.tray_epoch["pace"] = object()
+            self.slow_next = not self.slow_next
+            self.pace_choice.set(self.slow_next)
+            self._update_tray()
+
     def _update_tray(self):
         if not self.closed and self.tray_active:
             installing = self.setup is not None and self.setup.installing
@@ -903,6 +955,10 @@ class _Preview:
                 self._tray_installing = installing
                 self.tray_epoch["mic"] = object()
             flags = {}
+            if self._review_edit or self._attention:
+                flags["attention"] = "edit" if self._review_edit else self._attention
+            if self.slow_next:
+                flags["slow_next"] = True
             if self.speech_choice.live:
                 flags["live"] = True
             if self.stopping_mic:
@@ -936,9 +992,11 @@ class _Preview:
     def _tray_action(self, name):
         # Tray callbacks enqueue only. All window and input changes belong to Tk.
         if name == "foreground":
-            self._select_mode(False)
+            self._select_mode(False, from_tray=True)
+        elif name == "pace":
+            self._toggle_pace()
         elif name == "background":
-            self._select_mode(False, not self.background_mode)
+            self._select_mode(False, not self.background_mode, from_tray=True)
             if self.background_mode:
                 self._tray_action("show")
         elif name in ("show", "recent"):
@@ -960,7 +1018,7 @@ class _Preview:
                 # A second Listen arrived before the worker reported startup.
                 self._tray_action("show")
         elif name == "guide":
-            self._select_mode(not self.guide.get())
+            self._select_mode(not self.guide.get(), from_tray=True)
         elif name == "stop":
             self._stop()
         elif name == "quit":
@@ -1103,6 +1161,9 @@ class _Preview:
         guide = self.displayed_guide = self.guide.get()
         locked = locked or self.background_mode or (self.launch_only and not guide)
         editor_locked = self.mic or self.current or self.pending or self.target_scan is not None
+        if not self.launch_only:
+            self.pace_choice.set(self.slow_next)
+            self.pace_button.configure(state="normal" if self._can_set_pace() else "disabled")
         self.editor_box.configure(state="disabled" if editor_locked else "readonly")
         self.scan_editors.configure(state="disabled" if editor_locked else "normal")
         local = self.provider == "native"
@@ -1251,6 +1312,8 @@ class _Preview:
         token = self.voice_token = _VoiceToken(self.guide.get(), hold=hold, waiting_for_signal=hold is not None)
         events = self.events
         self._stop_reply()
+        if self._attention == "voice":
+            self._attention = ""
         self.voice_state.set("Starting GPT Live · OpenAI API" if self.speech_choice.live else "Preparing local speech")
         self.listen.configure(text="Cancel  Alt+M" if hold is not None else "Mute  Alt+M", fg=_GREEN)
         if hold is not None:
@@ -1283,6 +1346,8 @@ class _Preview:
                 from .live_input import Microphone
                 source = Microphone
                 options["on_partial"] = lambda text: events.put(("partial", token, (token.preview_turn, text)))
+            else:
+                options["recognizer"] = self._local_recognizer
             self.mic = source(
                 on_text=lambda text: for_turn(onset=False)(text),
                 text_callback_for_turn=for_turn,
@@ -1304,8 +1369,10 @@ class _Preview:
         self._mic_title()
         self._settings()
 
-    def _mic_off(self, reason=None):
+    def _mic_off(self, reason=None, *, keep_recognizer=False):
         mic, self.mic = self.mic, None
+        if not keep_recognizer:
+            self._local_recognizer.clear()
         self.tray_epoch.update(mic=object(), mute=object())
         self.device_scan = None
         self.voice_token = None
@@ -1322,6 +1389,8 @@ class _Preview:
             self.listen.configure(text="Listen  Alt+M", fg=_BLUE)
             self.device.configure(state="readonly")
             self.scan.configure(state="normal")
+        if reason:
+            self._attention = "voice"
         self.voice_state.set(reason or ("Muting microphone…" if self.stopping_mic else
                                        self._mic_idle()))
         self._mic_title()
@@ -1384,7 +1453,12 @@ class _Preview:
         plan, problem = self._assess(text, guide)
         if problem:
             self._message(*problem)
+            if spoken:
+                self._attention = "request"
+                self._update_tray()
             return False
+        if self._attention == "request":
+            self._attention = ""
         if plan and plan[0].kind == "stop":
             self._stop()
             return True
@@ -1396,11 +1470,18 @@ class _Preview:
         else:
             job = _Job(text, spoken, self.provider, self.model.get().strip(),
                        not plan and self.images.get(), guide, in_window=in_window)
+            # Reserve at acceptance. Planners can iterate, while a single local
+            # action has no between-step wait and leaves the choice armed.
+            if self.slow_next and not guide and not self.launch_only and (not plan or len(plan) > 1):
+                job.slow = True
+                self.slow_next = False
         self.pending.append(job)
         self._next()
         return True
 
     def _next(self):
+        # Both admission and completion retire menu clicks from the prior queue.
+        self.tray_epoch["pace"] = object()
         self._settings()
         if self.current:
             return
@@ -1410,6 +1491,8 @@ class _Preview:
         job = self.current = self.pending.popleft()
         self._settings()
         status = "Voice request" if job.spoken else "Starting"
+        if job.slow:
+            status += " · Slower steps"
         if job.images:
             status += f" · Images on for {_RECIPIENTS[job.provider]}"
         plan = local_plan(job.text)
@@ -1492,7 +1575,9 @@ class _Preview:
     def _stop(self, event=None):
         if self.setup is not None:
             self.setup.cancel()
-        self.tray_epoch.update(session=object(), foreground=object(), guide=object(), background=object())
+        self.tray_epoch.update(session=object(), foreground=object(), guide=object(), background=object(),
+                               pace=object())
+        self.slow_next = False
         self._cancel_editor_scan()
         self._stop_reply()
         if self.current:
@@ -1522,6 +1607,7 @@ class _Preview:
 
     def _end_timers(self):
         self.closed = True
+        self._local_recognizer.clear()
         self._cancel_scan()
         self._cancel_editor_scan()
         self._stop_reply()
@@ -1577,13 +1663,22 @@ class _Preview:
         if kind == "reply":
             if owner is self.reply_epoch and owner is not None:
                 self.reply_epoch = None
-                if not self.mic and not self.stopping_mic and value != "Spoken reply finished.":
+                if self.mic is not None or self.stopping_mic:
+                    return
+                if value == "Spoken reply finished.":
+                    # A device or setup notice may have replaced the earlier error.
+                    if self.voice_state.get() == self._reply_error:
+                        self.voice_state.set(self._mic_idle())
+                    self._reply_error = None
+                else:
+                    self._reply_error = value
                     self.voice_state.set(value)
         elif kind == "setup":
             if self.setup is not None:
                 installing = self.setup.installing
                 self.setup.receive(owner, value)
                 if installing != self.setup.installing:
+                    self._local_recognizer.clear()
                     self._update_tray()
                 if not self.setup.installing and self.voice_state.get() == _VOICE_SETUP_PENDING:
                     self.voice_state.set(self._mic_idle())
@@ -1618,7 +1713,7 @@ class _Preview:
                 # release may commit a final, once, even if the worker has exited.
                 if kind in ("speech", "guide_speech"):
                     if owner.released:
-                        self._mic_off()
+                        self._mic_off(keep_recognizer=not self.speech_choice.live)
                         self._submit(value, True, guide_only=owner.guide or kind == "guide_speech",
                                      in_window=True)
                     return
@@ -1743,8 +1838,15 @@ class _Preview:
                 elif isinstance(value, engine.Result):
                     outcome = value.outcome if type(value.outcome) is str and value.outcome in _OUTCOMES else "finished"
                     text = value.text
+                    # A planner can answer without taking a step. Keep the
+                    # unused choice for a future submission, never a queued job.
+                    if owner.slow and not value.actions and outcome in ("answer", "ask"):
+                        self.slow_next = True
                 else:
                     outcome, text = "failed", value or "Couldn’t finish the request."
+                if text == engine.EDIT_WARNING:
+                    self._review_edit = True
+                    self.edit_notice.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
                 status = _OUTCOMES[outcome]
                 seconds = max(0.0, time.monotonic() - owner.started)
                 category, summary = owner.summary(local_plan(owner.text))

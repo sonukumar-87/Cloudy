@@ -240,8 +240,9 @@ class Welcome:
         line(modes, "Act   ·   Alt+A", app.bold, _BLUE)
         line(modes, "Run real commands. Keep the intended app just behind Cloudy. "
                     "Your browser contacts websites and sends searches to Google or YouTube.")
-        line(modes, "Background   ·   Alt+B", app.bold, _BLUE)
-        line(modes, "Append a single “Type …” request to a supported editor you pick. No planner or images.")
+        if not app.launch_only:
+            line(modes, "Background   ·   Alt+B", app.bold, _BLUE)
+            line(modes, "Append a single “Type …” request to a supported editor you pick. No planner or images.")
         line(modes, "Wayland supports launches, web requests and drawing in Act. Background is unavailable."
              if app.launch_only else "Stop or Esc in Cloudy clears the queue and mutes the mic.", app.small, _MUTED)
 
@@ -318,7 +319,7 @@ class Welcome:
 
     def _hint(self, name):
         if self.app.launch_only and not self.app.guide.get():
-            return "On Wayland, select Guide only before applying a planner."
+            return f"On Wayland, select Guide only in Cloudy, then reopen Set up → Planner and click Use {name}."
         if name == "Ollama":
             return _OLLAMA_HINT
         return "Choose a model in the main window if needed. Use Set up to return."
@@ -430,6 +431,12 @@ class Welcome:
     def installing(self):
         return self.token is not None
 
+    def _sync_voice_options(self):
+        self.voice_options.configure(state="disabled" if self.installing else "normal")
+        # The main window can open Voice options independently of this tour.
+        if self.app.voice_options is not None:
+            self.app.voice_options._refresh()
+
     def start(self):
         if self.installing or self.app.closed:
             return
@@ -439,7 +446,7 @@ class Welcome:
         self.token = threading.Event()
         self.download.configure(state="disabled")
         self.choose_input.configure(state="disabled")
-        self.voice_options.configure(state="disabled")
+        self._sync_voice_options()
         self.skip.configure(text="Cancel download", command=self._cancel_download)
         self.note.configure(text="Checking Parakeet files… Closing setup cancels the download.")
         self.progress.configure(maximum=1, value=0)
@@ -486,7 +493,7 @@ class Welcome:
         self.token = None
         self.download.configure(state="normal")
         self.choose_input.configure(state="normal")
-        self.voice_options.configure(state="normal")
+        self._sync_voice_options()
         self.skip.configure(text="Skip", command=self.finish, state="normal")
         self._page()
         self.health.configure(text=_speech_check(verified=value == "verified"))

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import DEFAULT, Mock, patch
@@ -117,6 +118,18 @@ class FirstRunSmoke(unittest.TestCase):
 
         errors = []
         finished = False
+        background = gui._background
+        fixture_models = ("fixture-small", "fixture-large")
+        release_catalog = threading.Event()
+
+        def list_models(cancel):
+            # Hold the response until Tk has checked the in-flight controls.
+            # Never block the event loop if discovery moves onto the UI thread.
+            if threading.current_thread() is threading.main_thread():
+                raise AssertionError("Model discovery ran on the Tk thread")
+            if not release_catalog.wait(5) or cancel.is_set():
+                raise AssertionError("Model discovery stopped early")
+            return fixture_models
 
         class Root(tk.Tk):
             destroyed = False
@@ -138,6 +151,55 @@ class FirstRunSmoke(unittest.TestCase):
             def report_callback_exception(self, exc_type, exc, tb):
                 errors.append(exc)
                 self.quit()
+
+        def codex_picker(app):
+            providers, box, find = app.providers, app.model_box, app.scan_models
+            yield lambda: all(_ready(w) for w in (providers, box, find, app.run_button))
+            _check_box(providers, providers.master)
+            self.assertTrue(providers.instate(("readonly", "!disabled")))
+            providers.current(providers.tk.splitlist(providers["values"]).index("Codex"))
+            providers.event_generate("<<ComboboxSelected>>")
+            yield lambda: app.provider == "codex" and _ready(find)
+            _check_box(box, box.master)
+            self.assertTrue(box.instate(("!readonly", "!disabled")))
+            self.assertEqual(find["text"], "Find models")
+            self.assertNotEqual(str(find["state"]), "disabled")
+            self.assertEqual(box.tk.splitlist(box["values"]), ())
+            self.assertEqual((box.get(), app.model.get()), ("", ""))
+            self.assertIn("Codex", app.mode_hint["text"])
+            self.assertNotEqual(str(app.run_button["state"]), "disabled")
+            catalog.assert_not_called()
+
+            # Keep the tour's no-background-work guard everywhere except this
+            # click. Exercise the real worker, event queue and Tk polling loop.
+            try:
+                with patch.object(gui, "_background", background):
+                    _click(find)
+                cancel = app._codex_scan
+                self.assertIsNotNone(cancel)
+                self.assertEqual(str(find["state"]), "disabled")
+            finally:
+                release_catalog.set()
+            yield lambda: app.model_scan is None
+            catalog.assert_called_once_with(cancel)
+            self.assertFalse(cancel.is_set())
+            self.assertIsNone(app._codex_scan)
+            self.assertNotEqual(str(find["state"]), "disabled")
+            self.assertEqual(box.tk.splitlist(box["values"]), fixture_models)
+            self.assertIn("Codex default", app.notice.get())
+            self.assertEqual((box.current(), box.get(), app.model.get()), (-1, "", ""))
+            self.assertNotEqual(str(app.run_button["state"]), "disabled")
+
+            # A listed choice must update the bound model and restore readiness
+            # after an invalid edit. Never press Run or submit the draft.
+            box.insert(0, "invalid id")
+            self.assertEqual(str(app.run_button["state"]), "disabled")
+            box.current(1)
+            box.event_generate("<<ComboboxSelected>>")
+            self.assertEqual((box.get(), app.model.get()), (fixture_models[1], fixture_models[1]))
+            self.assertNotEqual(str(app.run_button["state"]), "disabled")
+            self.assertEqual(app.entry.get(), "unsent draft")
+            self.assertFalse(app.images.get() or app.current or app.pending or app.recent)
 
         def tour(app):
             yield lambda: app.setup is not None and _ready(app.setup.next)
@@ -228,6 +290,7 @@ class FirstRunSmoke(unittest.TestCase):
             yield lambda: _ready(setup.skip)
             _click(setup.skip)
             yield lambda: not setup.window.winfo_viewable()
+            yield from codex_picker(app)
 
         class Preview(gui._Preview):
             def __init__(self, root, desktop):
@@ -269,6 +332,7 @@ class FirstRunSmoke(unittest.TestCase):
                 patch.object(gui, "_Preview", Preview),
                 patch.object(cli, "desktop", return_value=desktop),
                 patch.object(gui, "QuickTray"),
+                patch.object(gui, "codex_models", side_effect=list_models) as catalog,
                 patch.multiple(gui, _background=DEFAULT, _execute=DEFAULT, planner_for=DEFAULT,
                                _capture=DEFAULT, installed_models=DEFAULT, openrouter_catalog=DEFAULT) as services,
                 patch.multiple(gui.voice, Microphone=DEFAULT, install_model=DEFAULT, devices=DEFAULT) as audio,
@@ -282,6 +346,7 @@ class FirstRunSmoke(unittest.TestCase):
                 self.assertEqual(status, 0)
                 self.assertTrue(finished)
                 doctor.assert_called_once_with()
+                catalog.assert_called_once()
                 for effect in (*services.values(), *audio.values()):
                     effect.assert_not_called()
                 self.assertFalse(desktop.mock_calls)

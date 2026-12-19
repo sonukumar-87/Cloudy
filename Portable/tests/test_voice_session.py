@@ -85,7 +85,11 @@ class VoiceSessionTests(unittest.TestCase):
         np = SimpleNamespace(dot=lambda a, b: a * b * 160, concatenate=len)
         use(patch.dict(sys.modules, {"tkinter": tk, "numpy": np, "sounddevice": self.sd,
                                      "onnx_asr": None, "onnxruntime": None}))
-        self.model = use(patch.object(gui.voice, "_load_model")).return_value
+        use(patch.object(gui.voice, "_model_dir", return_value=Path("fixture")))
+        self.snapshot = use(patch.object(gui.voice, "_model_snapshot",
+                                         return_value=dict.fromkeys(gui.voice._FILES, (1, 2, 3, 4))))
+        self.load = use(patch.object(gui.voice, "_load_model"))
+        self.model = self.load.return_value
         use(patch.object(gui, "QuickTray"))
         use(patch.object(gui, "_mark", return_value=None))
         self.minimize = use(patch.object(gui, "_minimize"))
@@ -124,6 +128,7 @@ class VoiceSessionTests(unittest.TestCase):
             self.ui.current.cancel.set()
         for mic in self.mics:
             mic.stop()
+        self.ui._local_recognizer.clear()
         self.grab.assert_not_called()
 
     def schedule(self, delay, callback):
@@ -213,6 +218,133 @@ class VoiceSessionTests(unittest.TestCase):
         self.assertEqual(self.model.recognize.call_args_list, [call(70, sample_rate=16000)] * 3)
         self.assertEqual(self.minimize.call_count, 2)
         self.assertEqual(self.sd.InputStream.call_count, 3)
+        self.assertEqual(len(set(self.mics)), 3)
+        self.assertTrue(all(mic._model is None for mic in self.mics))
+        self.assertEqual(self.load.call_count, 1)
+
+    def release_f8(self):
+        mic = self.start(hold=True)
+        worker = mic._run.worker
+        self.driver.feed([.02] * 20)
+        self.keys["<KeyRelease>"](self.f8)
+        self.pump(lambda: True)  # Run the deferred release, without waiting for recognition.
+        return worker
+
+    def test_f8_changed_or_unreadable_files_and_finished_setup_force_reverification(self):
+        self.ui._select_mode(True)
+        self.model.recognize.return_value = "type fixture"
+        self.release_f8()
+        self.finish_tasks(1)
+        files = self.snapshot.return_value
+        self.snapshot.return_value = {**files, "config.json": (1, 2, 3, 5)}
+        self.release_f8()
+        self.finish_tasks(2)
+        self.assertEqual(self.load.call_count, 2)
+
+        # Even verification of an unchanged installation retires the old decoder.
+        setup = self.ui.setup = Mock(installing=True)
+        setup.receive.side_effect = lambda *_: setattr(setup, "installing", False)
+        self.ui._event("setup", object(), "verified")
+        self.ui.setup = None
+        self.release_f8()
+        self.finish_tasks(3)
+        self.assertEqual(self.load.call_count, 3)
+
+        # No reliable snapshot means no cache hit and no reusable result.
+        self.snapshot.side_effect = OSError("unavailable")
+        self.release_f8()
+        self.finish_tasks(4)
+        self.snapshot.side_effect = None
+        self.release_f8()
+        self.finish_tasks(5)
+        self.assertEqual(self.load.call_count, 5)
+
+    def test_f8_old_idle_timer_cannot_drop_newer_model_and_shutdown_clears_it(self):
+        self.ui._select_mode(True)
+        self.model.recognize.return_value = "type fixture"
+        cache = self.ui._local_recognizer
+        self.release_f8()
+        self.finish_tasks(1)
+        old = cache._timer
+        self.release_f8()
+        self.finish_tasks(2)
+        old.function(*old.args)  # A cancelled timer was already waking up.
+        self.assertIsNotNone(cache._idle)
+        self.assertEqual(self.load.call_count, 1)
+        timer = cache._timer
+        timer.function(*timer.args)
+        self.assertIsNone(cache._idle)
+        self.release_f8()
+        self.finish_tasks(3)
+        self.assertEqual(self.load.call_count, 2)
+        self.ui._end_timers()
+        self.assertIsNone(cache._idle)
+        self.assertIsNone(cache._timer)
+
+    def test_f8_cancel_inflight_warm_decode_then_failure_both_force_fresh_loads(self):
+        self.ui._select_mode(True)
+        self.model.recognize.return_value = "type first"
+        self.release_f8()
+        self.finish_tasks(1)
+        entered, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return "type stale"
+
+        self.model.recognize.side_effect = delayed
+        worker = self.release_f8()
+        self.assertTrue(entered.wait(2))
+        self.assertEqual(self.load.call_count, 1)
+        self.driver.close.assert_called_once()
+        with patch.object(gui.voice, "_STOP_SECONDS", .01):
+            self.keys["<Escape>"](None)
+            self.pump(lambda: not self.ui.stopping_mic)
+        release.set()
+        worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(self.ui._local_recognizer._idle)
+
+        broken, fresh = Mock(), Mock()
+        broken.recognize.side_effect = RuntimeError("fixture")
+        fresh.recognize.return_value = "type fresh"
+        self.load.side_effect = [broken, fresh]
+        self.release_f8()
+        self.pump(lambda: self.ui.mic is None and not self.ui.stopping_mic)
+        self.assertIn("Could not recognize", self.ui.voice_state.get())
+        self.release_f8()
+        self.finish_tasks(2)
+        self.assertEqual(self.load.call_count, 3)
+        self.assertEqual(self.ui.events.finals, 2)
+        self.assertEqual(self.model.recognize.call_count, 2)
+        fresh.recognize.assert_called_once_with(20, sample_rate=16000)
+        self.assertFalse(self.editor.actions)
+
+    def test_f8_warm_release_timeout_discards_decoder_and_late_text(self):
+        self.ui._select_mode(True)
+        self.model.recognize.return_value = "type first"
+        self.release_f8()
+        self.finish_tasks(1)
+
+        def expire_during_decode(*args, **kwargs):
+            timer = self.mics[-1]._run.hold.watchdog
+            timer.function(*timer.args)
+            return "type stale"
+
+        self.model.recognize.side_effect = expire_during_decode
+        self.release_f8()
+        self.pump(lambda: self.ui.mic is None and not self.ui.stopping_mic)
+        self.assertIn("timed out", self.ui.voice_state.get())
+        self.assertEqual(self.load.call_count, 1)
+        self.assertIsNone(self.ui._local_recognizer._idle)
+        self.load.return_value = Mock()
+        self.load.return_value.recognize.return_value = "type fresh"
+        self.release_f8()
+        self.finish_tasks(2)
+        self.assertEqual(self.load.call_count, 2)
+        self.assertEqual(self.ui.events.finals, 2)
 
     def test_chrome_turns_keep_onset_mode_and_recover_from_blank_and_error(self):
         desktop = self.ui.desktop = Mock(spec_set=["active", "launch", "shortcut"])
@@ -421,5 +553,6 @@ class VoiceSessionTests(unittest.TestCase):
         self.finish_tasks(1)
         self.assertEqual(self.editor.actions, [("editor", "type", "safe")])
         self.assertEqual(self.model.recognize.call_count, 2)
+        self.assertEqual(self.load.call_count, 2)
         self.assertEqual(self.results[0].outcome, "sent")
         self.assertIsNone(self.ui.mic)

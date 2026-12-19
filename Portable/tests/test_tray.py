@@ -14,6 +14,25 @@ finally:
     sys.path.pop(0)
 
 
+class TrayAttention(unittest.TestCase):
+    def test_attention_uses_only_fixed_statuses_and_preserves_active_mic_action(self):
+        quick = tray.QuickTray(lambda _: None)
+        for code, label in (("edit", "Check for partial text"), ("voice", "Check voice input"),
+                            ("request", "Check request")):
+            quick.update(False, False, False, (), attention=code)
+            self.assertIn(label, quick._state.status)
+            self.assertNotIn("Ready", quick._state.status)
+            self.assertEqual(quick._state.mic_action, "mic")
+            quick.update(True, True, True, (), attention=code)
+            self.assertIn(label, quick._state.status)
+            self.assertIn("Working", quick._state.status)
+            self.assertEqual(quick._state.mic_action, "mute")
+        for invalid in ("private-failure", ["edit"], {"voice": "private"}):
+            quick.update(False, False, False, (), attention=invalid)
+            self.assertEqual(quick._state.status, "Ready")
+            self.assertNotIn("private", repr(quick._state))
+
+
 class Item:
     def __init__(self, text, action, *, checked=None, default=False, enabled=True):
         self.text, self.action = text, action

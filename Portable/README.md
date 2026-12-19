@@ -65,6 +65,8 @@ The **Try** buttons fill the request box. As you edit, the hint shows the recogn
 
 Mode changes apply to new requests. Queued tasks keep the mode, planner and image choice they had when accepted. Changing mode or planner turns off image sharing for new requests. Switching to a different planner also turns off paid speech. Changing mode alone leaves voice choices in place. Mute before entering or leaving Background.
 
+On Windows and X11, select **Slow next task** beside **Try** or in the tray while **Act** is idle. For one local sequence or planner task, Cloudy waits 460 ms instead of 160 ms between steps. Single local actions, planner answers without actions, Guide and Background leave the choice available. Running and queued tasks keep their pace and the three-minute limit stays the same. **Stop** or quitting clears the choice.
+
 ### Keyboard and tray menu
 
 These shortcuts work inside Cloudy. Use the optional tray menu when the window is minimized.
@@ -80,7 +82,7 @@ These shortcuts work inside Cloudy. Use the optional tray menu when the window i
 | **Alt+P** / **Alt+S** | Pin the typed draft or open **Saved**. |
 | **Esc** | Stop work, clear the queue, cancel a hold and mute the mic. A step already in progress may finish. |
 
-The [optional tray menu](docs/tray.md) offers **Show Cloudy**, **Listen** or **Mute**, **Act (foreground)**, **Guide only**, **Background**, **Stop**, **Recent tasks** and **Quit Cloudy**. Choosing Background brings up the editor picker. See up to three recent action categories and outcomes in the tray. **Recent tasks** opens the full in-memory list in the window. The tray shows a count and status without request text. If the desktop has no compatible tray, use the window. Closing the window quits Cloudy.
+The [optional tray menu](docs/tray.md) offers **Show Cloudy**, **Listen** or **Mute**, **Act (foreground)**, **Guide only**, **Background**, **Slow next task** (Windows and X11), **Stop**, **Recent tasks** and **Quit Cloudy**. Choosing Background brings up the editor picker. See up to three recent action categories and outcomes in the tray. **Recent tasks** opens the full in-memory list in the window. The tray shows a count and status without request text. If the desktop has no compatible tray, use the window. Closing the window quits Cloudy.
 
 ### Saved drafts and recent tasks
 

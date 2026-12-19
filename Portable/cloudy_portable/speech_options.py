@@ -6,7 +6,10 @@ from dataclasses import dataclass
 import importlib.util
 import os
 
-from .openai_speech import MODELS, VOICES
+from .openai_speech import MODELS, VOICES, valid_key_format
+
+
+VOICE_SETUP_PENDING = "Finish or cancel the Parakeet download in Set up first."
 
 
 @dataclass(frozen=True)
@@ -43,8 +46,10 @@ def _has_transport() -> bool:
 
 def _setup_needed(*, live: bool) -> str:
     steps = []
-    if not os.getenv("OPENAI_API_KEY", "").strip():
-        steps.append("Set OPENAI_API_KEY and restart Cloudy.")
+    key = os.getenv("OPENAI_API_KEY", "")
+    if not valid_key_format(key):
+        steps.append("Set OPENAI_API_KEY and restart Cloudy." if not key.strip() else
+                     "Fix OPENAI_API_KEY and restart Cloudy. Use 1–4096 printable ASCII characters without spaces.")
     # GPT replies use a raw output stream. Only Live also needs NumPy.
     required = ("sounddevice", "numpy") if live else ("sounddevice",)
     missing = [name for name in required if not _has_module(name)]
@@ -220,7 +225,9 @@ class VoiceOptions:
         else:
             summary = "Speech stays local. Your planner may still receive transcribed words."
         self.disclosure.configure(text=summary, fg=_AMBER if paid else _INK)
-        if reply not in ("off", "system", *MODELS) or voice not in VOICES:
+        if self.app.setup is not None and self.app.setup.installing:
+            issue = VOICE_SETUP_PENDING
+        elif reply not in ("off", "system", *MODELS) or voice not in VOICES:
             issue = "Choose a listed reply and voice."
         else:
             issue = _setup_needed(live=live) if paid else ""

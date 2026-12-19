@@ -56,9 +56,13 @@ class RecentTask:
 
 
 @dataclass(frozen=True, slots=True)
-class _MicBinding:
+class _Binding:
     owner: object
     send: Callable[[], None] | None = field(default=None, compare=False, repr=False)
+
+
+_BindAction = Callable[[str], tuple[object, Callable[[], None]]]
+PACE_LABEL = "Slow next task"
 
 
 class _State(NamedTuple):
@@ -71,7 +75,14 @@ class _State(NamedTuple):
     image_provider: str = ""
     recent: tuple[RecentTask, ...] = ()
     live: bool = False
-    binding: _MicBinding = _MicBinding(None)
+    binding: _Binding = _Binding(None)
+    pace: _Binding | None = None
+    slow_next: bool = False
+    attention: str = ""
+
+    @property
+    def pace_enabled(self):
+        return self.pace is not None and not (self.busy or self.guide or self.background)
 
     @property
     def mic_action(self):
@@ -94,6 +105,10 @@ class _State(NamedTuple):
     @property
     def status(self):
         parts = ["Working" if self.busy or self.mic_status == "installing" else "Ready"]
+        if self.attention:
+            if parts[0] == "Ready":
+                parts.clear()
+            parts.append(self.attention)
         if self.live:
             parts.append("GPT Live · OpenAI")
         if self.listening:
@@ -131,15 +146,15 @@ def _make_icon(session):
     if session.foreground:
         modes.append(item("Act (foreground)", session.action("foreground"),
                           checked=lambda _: not (session.state.guide or session.state.background)))
+    modes.append(item("Guide only", session.action("guide"), checked=lambda _: session.state.guide))
+    if session.allow_background:
+        modes.append(item("Background", session.action("background"), checked=lambda _: session.state.background))
     header = (
         item("Show Cloudy", session.action("show"), default=True),
         item(lambda _: session.state.status, None, enabled=False),
         pystray.Menu.SEPARATOR,
     )
     controls = (
-        *modes,
-        item("Guide only", session.action("guide"), checked=lambda _: session.state.guide),
-        item("Background", session.action("background"), checked=lambda _: session.state.background),
         item("Stop", session.action("stop")),
         pystray.Menu.SEPARATOR,
         item("Recent tasks", session.action("recent")),
@@ -153,6 +168,10 @@ def _make_icon(session):
         yield from header
         yield item(lambda _: session.state.mic_label, session.action("mic", state.binding),
                    enabled=lambda _: session.state.mic_action is not None)
+        yield from modes
+        if state.pace is not None:
+            yield item(PACE_LABEL, session.action("pace", state.pace),
+                       checked=lambda _: state.slow_next, enabled=lambda _: state.pace_enabled)
         yield from controls
         for task in state.recent:
             yield item(task.label, None, enabled=False)
@@ -165,25 +184,31 @@ def _make_icon(session):
 class _Session:
     """One backend lifetime. Old callbacks stay retired across restarts."""
 
-    def __init__(self, emit, state, foreground=False):
+    def __init__(self, emit, state, foreground=False, *, allow_background=True):
         self.emit = emit
         self.state = state
         self.foreground = foreground
+        self.allow_background = allow_background
         self.ready = threading.Event()
         self.closed = threading.Event()
         self.changed = threading.Event()
 
-    def action(self, name: str, binding: _MicBinding | None = None):
+    def action(self, name: str, binding: _Binding | None = None):
         if name == "mic" and binding is None:
             binding = self.state.binding
+        if name == "pace" and binding is None:
+            binding = self.state.pace
 
         def clicked(icon, item):
             if self.closed.is_set() or not self.ready.is_set():
                 return
             state = self.state
+            if name == "pace" and (binding is None or not state.pace_enabled):
+                return
             if binding is not None:
-                # A native menu may outlive the capture or speech route it showed.
-                if binding.owner is not state.binding.owner:
+                # The host may retain a menu across mode, job or capture changes.
+                current = state.pace if name == "pace" else state.binding
+                if current is None or binding.owner is not current.owner:
                     return
                 if binding.send is not None:
                     binding.send()
@@ -239,14 +264,18 @@ class QuickTray:
 
     Optional bind_mic returns the current action's identity and a queue-only
     callback bound to it. Keep the same Mute identity across signal recovery.
+    Supply bind_pace on desktops with foreground actions to opt into the pace item.
     """
 
-    def __init__(self, emit: Callable[[str], None], *, foreground: bool = False,
-                 bind_mic: Callable[[str], tuple[object, Callable[[], None]]] | None = None):
+    def __init__(self, emit: Callable[[str], None], *, foreground: bool = False, allow_background: bool = True,
+                 bind_mic: _BindAction | None = None, bind_pace: _BindAction | None = None):
         self._emit = emit
         self._bind_mic = bind_mic
+        self._bind_pace = bind_pace
         self._foreground = foreground
-        self._state = _State(binding=_MicBinding(*bind_mic("mic"))) if bind_mic else _State()
+        self._allow_background = allow_background
+        self._state = _State(binding=_Binding(*bind_mic("mic")) if bind_mic else _Binding(None),
+                             pace=_Binding(*bind_pace("pace")) if bind_pace else None)
         self._session: _Session | None = None
 
     def start(self) -> bool:
@@ -257,7 +286,7 @@ class QuickTray:
         if sys.platform == "linux" and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
             return False
 
-        session = _Session(self._emit, self._state, self._foreground)
+        session = _Session(self._emit, self._state, self._foreground, allow_background=self._allow_background)
         self._session = session
         try:
             threading.Thread(target=session.run, name="CloudyTray", daemon=True).start()
@@ -270,27 +299,32 @@ class QuickTray:
 
     def update(self, listening: bool, guide: bool, busy: bool, recent: tuple[RecentTask | str, ...],
                *, background: bool = False, mic_status: str = "", image_provider: str = "",
-               live: bool = False) -> None:
+               live: bool = False, slow_next: bool = False, attention: str = "") -> None:
         # Legacy strings contribute only to the count. Never parse or keep them.
         rows = tuple(task for task in recent[:3] if type(task) is RecentTask)
         state = _State(bool(listening), bool(guide), bool(busy), len(recent), bool(background),
                        mic_status if not listening and type(mic_status) is str and mic_status in _INPUT_STATUS else "",
                        image_provider if type(image_provider) is str and image_provider in IMAGE_RECIPIENTS else "",
                        rows, live is True)
+        # Keep user words, raw provider errors and paths out of the OS menu.
+        hints = {"voice": "Check voice input", "request": "Check request", "edit": "Check for partial text"}
+        if type(attention) is str:
+            state = state._replace(attention=hints.get(attention, ""))
         previous = self._state
         if self._bind_mic and state.mic_action is not None:
             # Bind on the owner thread. Even a transition between checking the
             # menu and enqueuing the event cannot stamp it with the new owner.
-            binding = _MicBinding(*self._bind_mic(state.mic_action))
+            binding = _Binding(*self._bind_mic(state.mic_action))
         elif (state.live != previous.live or
               (state.mic_action != previous.mic_action and
                (previous.mic_action, state.mic_action) != ("mic", "mute"))):
             # Legacy emit-only menus may follow Listen into Mute for one
             # capture. Never carry a callback back into Listen or across setup.
-            binding = _MicBinding(object())
+            binding = _Binding(object())
         else:
             binding = previous.binding
-        state = state._replace(binding=binding)
+        pace = _Binding(*self._bind_pace("pace")) if self._bind_pace else None
+        state = state._replace(binding=binding, pace=pace, slow_next=slow_next is True)
         if state == self._state:
             return
         self._state = state

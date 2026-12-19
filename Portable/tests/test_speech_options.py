@@ -54,7 +54,7 @@ class OptionsTests(unittest.TestCase):
         root.winfo_screenheight.return_value = 800
         root.winfo_pixels.side_effect = lambda value: round(int(value[:-1]) * 96 / 72)
         self.app = SimpleNamespace(root=root, tk=tk, bold=("Test", 10, "bold"), normal=("Test", 10),
-                                   small=("Test", 9), speech_choice=SpeechChoice(),
+                                   small=("Test", 9), speech_choice=SpeechChoice(), setup=None,
                                    _apply_speech_choice=Mock(return_value=True))
         self.apply = self.app._apply_speech_choice
         self.env = Mock(return_value="fixture-only-secret")
@@ -164,6 +164,28 @@ class OptionsTests(unittest.TestCase):
         self.assertEqual(p.notice.configure.call_args.kwargs["text"], "")
         p.apply_button.invoke()
         self.apply.assert_called_once_with(SpeechChoice())
+
+    def test_malformed_key_blocks_paid_choices_before_any_connection(self):
+        p = self.panel
+        for live, reply in ((True, "off"), (False, options.MODELS[0])):
+            p.show()
+            for value in ("fixture ", "a b", "fixture\n", "fixture\x00", "fixturé", "x" * 4097):
+                with self.subTest(live=live, length=len(value)):
+                    self.env.return_value = value
+                    p.live.set(live)
+                    p.reply.set(reply)
+                    p.apply_button.configure.assert_called_with(text="Apply paid API", state="disabled")
+                    p.apply_button.invoke()
+                    self.apply.assert_not_called()
+                    notice = p.notice.configure.call_args.kwargs["text"]
+                    self.assertIn("OPENAI_API_KEY", notice)
+                    self.assertNotIn(value, notice)
+        self.env.return_value = "x" * 4096
+        p.show()
+        p.reply.set(options.MODELS[0])
+        p.apply_button.configure.assert_called_with(text="Apply paid API", state="normal")
+        p.apply_button.invoke()
+        self.apply.assert_called_once_with(SpeechChoice(reply=options.MODELS[0]))
 
     def test_missing_sounddevice_blocks_each_paid_route_but_local_remains_available(self):
         p = self.panel

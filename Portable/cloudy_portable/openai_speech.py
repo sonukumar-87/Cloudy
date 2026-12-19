@@ -65,9 +65,14 @@ def _item(value):
     return value
 
 
+def valid_key_format(key: str) -> bool:
+    """Local format check only. API access is unknown until a request."""
+    return 1 <= len(key) <= 4096 and key.isascii() and key.isprintable() and " " not in key
+
+
 def _connect(query, check):
     key = os.environ.get("OPENAI_API_KEY", "")
-    if not 1 <= len(key) <= 4096 or not key.isascii() or not key.isprintable() or " " in key:
+    if not valid_key_format(key):
         raise SpeechError("Set a valid OPENAI_API_KEY to use OpenAI speech.")
     try:
         import websocket

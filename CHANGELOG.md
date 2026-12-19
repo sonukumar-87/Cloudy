@@ -63,6 +63,12 @@
 
 ### Windows and Linux source preview
 
+* Reuse the verified local Parakeet decoder for up to two idle minutes between F8 presses. Each press opens a fresh microphone stream. Mute, model changes and failed sessions release the decoder.
+* Choose **Slow next task** for one multi-step Act request on Windows or X11. Keep the usual pace for work in progress. Honor the most recent tray mode choice even when several arrive together.
+* Keep a warning on screen after a partial text edit until you dismiss it, even when the next request succeeds.
+* Explain how to select Ollama on Wayland. Show when local speech setup is blocking a change. Check the API key format before enabling paid speech and clear an old playback error after a successful retry.
+* Exercise the Codex model picker in the Windows and Linux first-run tests, including the CLI default and a saved choice.
+
 * Select **Codex → Find models** to check your ChatGPT sign-in and choose from the CLI’s model list without sending a task or screenshot. Keep the model field empty for the CLI default. A late result cannot overwrite a different provider.
 * Distinguish an offline Ollama server from an empty model library and preserve the last successful list if refresh fails.
 * Reveal a spoken request’s feedback when Recent or Saved is open. Keep minimized windows in the background. Guide labels questions **Your turn** and explanations **Answer**.
