@@ -13,6 +13,11 @@ on:
     paths:
       - '.github/scripts/**'
       - '.github/workflows/desktop-packages.yml'
+      - 'App/**/*.swift'
+      - 'Helper/**/*.swift'
+      - 'Tests/**/*.swift'
+      - 'tools/generate_project.py'
+      - 'DesktopAssistant.xcodeproj/**'
   push:
     branches: [main, 'codex/cloudy-desktop-preview-*']
     tags: ['v*-preview.*']
@@ -23,6 +28,8 @@ on:
       - 'Packages/**'
       - 'Configuration/**'
       - 'tools/package-preview'
+      - 'tools/generate_project.py'
+      - 'DesktopAssistant.xcodeproj/**'
       - 'Package.swift'
       - 'LICENSE*'
       - 'THIRD_PARTY.md'
@@ -41,6 +48,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the Xcode project includes all Swift sources and tests
+        run: python3 -IB tools/generate_project.py --check
       - run: python3 -IB -m unittest discover -s .github/scripts -v
 
   desktop:
