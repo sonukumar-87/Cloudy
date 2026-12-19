@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Mac background tasks can recover from a blank planner response after an action. Cloudy rechecks the window once and stops if recovery would repeat an input on the same control.
+- Linux packages include the accessibility bindings for background editing. Package checks run against an isolated X11 session.
+
 - Windows and Linux X11 can stage and run up to four local background text edits, one per supported process. See each result in submission order and cancel outstanding edits with Stop.
 - Cloudy verifies a new window before treating its shortcut as successful. If a switch fails or typing may be partial, affected queued requests wait for review.
 - A visual retry now catches coordinates that map to the same screen pixel, even when the planner changed the numbers slightly.
