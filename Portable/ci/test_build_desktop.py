@@ -169,9 +169,12 @@ class DesktopBuildTests(unittest.TestCase):
         for name in ("gi", "pyatspi", "dbus", "cairo", "unrelated"):
             (packages / name).mkdir()
         (packages / "_dbus_bindings.cpython-312-x86_64-linux-gnu.so").touch()
+        (packages / "PyGObject-3.48.2.egg-info").mkdir()
+        (packages / "unrelated-1.0.dist-info").mkdir()
         build._linux_inputs(self.root, packages)
         self.assertEqual({p.name for p in (self.root / "bindings").iterdir()},
-                         {"gi", "pyatspi", "dbus", "cairo", "_dbus_bindings.cpython-312-x86_64-linux-gnu.so"})
+                         {"gi", "pyatspi", "dbus", "cairo", "PyGObject-3.48.2.egg-info",
+                          "_dbus_bindings.cpython-312-x86_64-linux-gnu.so"})
         script = self.root / "linux_entry.py"
         compile(script.read_bytes(), str(script), "exec")
 

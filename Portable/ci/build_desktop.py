@@ -68,6 +68,14 @@ def _linux_inputs(work, packages=Path("/usr/lib/python3/dist-packages")):
         if not source.is_dir():
             raise RuntimeError(f"Missing Ubuntu Python package {name}")
         (bindings / name).symlink_to(source, target_is_directory=True)
+    # PyInstaller's GI hook asks importlib.metadata for the PyGObject
+    # version. Ubuntu installs that record beside gi, outside its folder.
+    records = [p for p in packages.iterdir() if p.name.lower().startswith("pygobject-")
+               and p.suffix in (".egg-info", ".dist-info")]
+    if len(records) != 1:
+        raise RuntimeError("Expected one Ubuntu PyGObject metadata record")
+    record = records[0]
+    (bindings / record.name).symlink_to(record, target_is_directory=record.is_dir())
     for extension in packages.glob("_dbus*_bindings*.so"):
         (bindings / extension.name).symlink_to(extension)
 
