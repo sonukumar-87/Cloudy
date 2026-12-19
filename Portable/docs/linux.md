@@ -109,6 +109,12 @@ does not replay requests or try to recover by operating a different window.
 
 ## Optional background append on X11
 
+**Preview 5** supports [one append at a time](../README.md#try-background).
+The [group controls in source after Preview 5](../README.md#run-several-edits-together)
+let you prepare up to four typed edits, one per editor process. For example,
+try one document in gedit and another in Mousepad. Keep both windows visible
+behind Cloudy with no text selected. Background editing is unavailable on Wayland.
+
 Use `cloudy_portable.linux_background` only after the user explicitly opens
 the background editor picker. The foreground adapter and Wayland launch and
 Guide paths do not invoke it. It needs the system **pyatspi** module
@@ -117,15 +123,20 @@ a running accessibility bus and an editor exposing AT-SPI Text and EditableText.
 Use an interpreter that can import those system bindings. The module never
 enables accessibility, starts an editor or requests a permission change.
 
-1. Call `targets()` to populate the local picker. Keep each opaque token paired
-   with its display label. Titles belong in that picker only. Never send them
-   to a model, log them or store them in history. Discard rows on dismissal.
-2. Pass the explicitly chosen token to `append(token, text)` once. A successful
-   call returns `None`. A new edit requires a fresh selection. Keep both calls
-   in the same process with the same accessibility proxies.
-3. On `RuntimeError`, stop. In particular, `background-unverified` means the
-   document may already have changed. Have the user inspect it before any
-   further action. There is no retry, rollback, save or foreground fallback.
+In the current source, keep each opaque token from `targets()` paired with
+its display label for local selection and review. Keep titles out of model
+requests, logs and history. `process_key(token)` returns the pinned positive
+process ID without querying the desktop and raises `ValueError` for an
+invalid token. Pass the chosen token to `append(token, text)` once in the
+same Cloudy process. Success returns `None`. Choose **Find editors** and
+select the document again for the next edit.
+
+Jobs can overlap, but Cloudy serializes access to the shared AT-SPI bus and
+proxies. A second job for a busy process or a fifth concurrent job is refused.
+Stop calls `cancel_pending(token)` to revoke the selection. An insert already
+sent can still take effect. On `RuntimeError`, especially `background-unverified`,
+inspect the document before trying again. There is no automatic retry,
+rollback, save or foreground fallback.
 
 The picker recognizes gedit, Xed and Mousepad by their accessibility application
 names. It requires a single top-level frame in the editor, one showing,
@@ -135,10 +146,12 @@ terminal controls, ambiguous labels and selections can exclude a document.
 The picker can wait three times for 100 ms each for late registration.
 Native calls add their own latency. Multiple active windows always fail.
 
-When available, process IDs must agree across the pinned editor, frame and
-document and stay unchanged. If AT-SPI reports no active window, Cloudy
-requires a focused X11 client reporting Cloudy's own process ID and a known,
-different editor process ID. This covers some Tk pickers absent from AT-SPI.
+The current source requires matching positive process IDs for the pinned
+editor, frame and document. They must stay unchanged. If AT-SPI reports an
+active window, its process must also be known and different from the editor’s.
+If AT-SPI reports no active window, Cloudy requires a focused X11 client
+reporting Cloudy’s own process ID and a different editor process ID.
+This covers some Tk pickers absent from AT-SPI.
 Missing evidence can leave the picker unavailable. Application-supplied names,
 states and process IDs only help on a trusted, unlocked desktop.
 
@@ -155,8 +168,6 @@ is no selection replacement, clipboard access, simulated input or focus request.
 
 AT-SPI checks and insertion are separate requests. Concurrent edits or focus
 changes can race the last check. Avoid editing the document concurrently.
-The fake-API tests cover the protocol and failure handling. Native editor
-compatibility requires separate validation on a disposable Linux desktop.
 
 ## Known limitations
 
@@ -322,8 +333,11 @@ the same window and focus IDs. This checks cancellation between actions.
 It does not test interruption halfway through a single typing action.
 The fixture blocks app launches, uses no clipboard and opens no other window.
 
-Normal offline discovery skips native tests without opt-in. In hosted
-`ci/native.py`, both `LinuxSmoke` and `GuiLifecycleSmoke` must each discover
-and pass exactly one test. Any skip fails the job. The lifecycle test uses
-a memory-only editor with real Tk controls. Neither check covers other
-applications, a Wayland compositor or a native AT-SPI editor.
+Normal offline discovery skips native tests without opt-in. The hosted
+`ci/native.py` checks include `LinuxSmoke` and `GuiLifecycleSmoke`. The
+lifecycle test uses a memory-only editor with real Tk controls.
+`LinuxParallelBackground` uses two disposable GTK editor processes on a
+private D-Bus session. It checks that both jobs reserve distinct processes
+at the same time, each document gets its own text and a separate foreground
+window keeps focus. The fixture substitutes the editor name. It does not
+verify installed gedit, Xed or Mousepad versions or a Wayland compositor.

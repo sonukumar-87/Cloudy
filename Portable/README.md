@@ -52,13 +52,13 @@ Each session starts in **Act** with **Native** as the planner and **Parakeet v3*
 
 With **Native** selected, choose **Guide only**, type **Open calculator** and press **Enter**. To launch it, choose **Act** and submit the request again. Switching modes alone never runs a request.
 
-The **Try** buttons fill the request box. As you edit, the hint shows the recognized action, planner destination or missing setup. **Run**, **Guide** or **Append** stays disabled for an empty draft or a request that fails these local checks. Cloudy checks again on submission. A ready button does not verify credentials or access to the target app.
+The **Try** buttons fill the request box. As you edit, the hint shows the recognized action, planner destination or missing setup. For individual requests, **Run**, **Guide** or **Append** stays disabled for an empty draft or a request that fails these local checks. Cloudy checks again on submission. A ready button does not verify credentials or access to the target app.
 
 | Mode | What happens when you submit |
 | --- | --- |
 | **Act** · **Alt+A** | Cloudy can take real actions. For foreground commands, put the target app just behind Cloudy. Cloudy minimizes for typed and hold-to-talk foreground requests. Continuous listening leaves focus where it is. |
 | **Guide only** · **Alt+G** | Cloudy previews recognized commands without performing them. For other requests, the selected planner can receive the request, app context and any enabled images to suggest a next step. |
-| **Background** · **Alt+B** | Windows and X11 only. Append text to one selected, supported document without switching apps. Only a single **Type …** request is accepted for editing. No planner or screenshots are used. |
+| **Background** · **Alt+B** | Windows and X11 only. Each edit appends one **Type …** request to a selected document without switching apps. No planner or screenshots are used. [Try Background](#try-background) |
 
 Mode changes apply to new requests. Queued tasks keep the mode, planner and image choice they had when accepted. Changing mode or planner turns off image sharing for new requests. Switching to a different planner also turns off paid speech. Changing mode alone leaves voice choices in place. Mute before entering or leaving Background.
 
@@ -85,6 +85,8 @@ The [optional tray menu](docs/tray.md) offers **Show Cloudy**, **Listen** or **M
 
 **Saved** holds up to six distinct drafts in memory until quit. Press **Alt+P** to pin the text in the request box. To reuse it, empty the box, press **Alt+S**, choose a draft with the arrow keys and press **Enter** or **Load**. Review the text before submitting separately. Loading never runs a command or restores a previous mode, document, model or image setting. **Delete** or **Remove** unpins the selected draft.
 
+**In source after Preview 5**, if a window switch fails or an edit may be partial, Cloudy holds queued requests that could act on the wrong window. Once idle, mute the mic, leave Background and clear the draft. Choose **Review next request** to load one request, then check the target, mode and planner before sending it. Stop clears held requests. Guide previews, independent app launches and pinned background edits keep their own destinations.
+
 **Recent tasks** keeps the last ten task summaries for this session, newest first. Each shows the input method, mode, category, outcome and elapsed time including queueing. It omits requests, transcripts, document names, URLs, search terms and replies. **Clear recent** leaves saved drafts and running work alone. Quitting clears both lists.
 
 | Outcome | What to check |
@@ -98,10 +100,21 @@ The [optional tray menu](docs/tray.md) offers **Show Cloudy**, **Listen** or **M
 
 ### Try Background
 
-Use a practice document. Put the caret at the end, leave the editor visible behind Cloudy, select **Background** and choose the document. Use **Find editors** to refresh the list. Enter **Type buy coffee** and choose **Append**. Check your document before retrying a failed edit.
+**Preview 5 supports one edit at a time.** Try a practice document. Put the caret at the end with no text selected and leave the window visible behind Cloudy. Choose **Background → Find editors**, select the document, enter **Type buy coffee** and choose **Append**. This sends the edit immediately. Check the document before retrying.
 
-- Windows supports classic Notepad with a standard multiline EDIT control. Modern tabbed Notepad often uses a different control.
-- Linux needs X11, the AT-SPI accessibility bus and a runtime with `pyatspi` and PyGObject. For this optional feature, use a [source environment](#set-up-python-312) that can import the system bindings. Eligible documents include gedit, Xed and Mousepad. Each edit needs a fresh selection. Cloudy reads the candidate documents locally to detect changes. [Linux setup](docs/linux.md)
+- [Windows](docs/windows.md#optional-background-append) supports classic Notepad with a standard multiline EDIT control. Modern tabbed Notepad with RichEdit is unsupported.
+- [Linux X11](docs/linux.md#optional-background-append-on-x11) supports eligible gedit, Xed and Mousepad documents. Use a [source environment](#set-up-python-312) with the AT-SPI accessibility bus, `pyatspi` and PyGObject. Cloudy reads candidate documents locally to detect changes. Each edit needs a fresh selection. Background is unavailable on Wayland.
+
+#### Run several edits together
+
+**Available only when [running source](#set-up-python-312) newer than Preview 5.** The Preview 5 downloads do not include these controls. You can prepare up to four typed edits, one per app process. Choose only one document from each process, even if it has multiple windows or tabs. Give the documents distinct titles so you can tell them apart.
+
+1. Leave the editors visible and inactive. With Cloudy idle and the mic off, choose **Background → Find editors**.
+2. Select an editor, enter **Type buy coffee**, then choose **Add edit**. This clears the request box without sending anything. For the first edit, **Append** or **Enter** would send it immediately.
+3. Repeat for each additional editor. **Undo add** removes the most recent addition. Review the numbered list before running.
+4. Leave the request box empty and choose **Run 2** for two edits, **Run 3** for three or **Run 4** for four. Pressing **Enter** with an empty box also runs the group. Results use the same numbering, even if the edits finish in a different order.
+
+**Stop** clears staged and queued edits and requests cancellation of running ones. Leaving Background also discards unsent additions. Each edit can succeed or fail independently. Cloudy cannot undo an edit already sent. Check each document before retrying and use **Find editors** for the next group.
 
 ## Move a window without a model
 

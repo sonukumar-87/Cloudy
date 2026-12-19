@@ -1,5 +1,11 @@
 # Cloudy releases
 
+## Unreleased
+
+- Windows and Linux X11 can stage and run up to four local background text edits, one per supported process. See each result in submission order and cancel outstanding edits with Stop.
+- Cloudy verifies a new window before treating its shortcut as successful. If a switch fails or typing may be partial, affected queued requests wait for review.
+- A visual retry now catches coordinates that map to the same screen pixel, even when the planner changed the numbers slightly.
+
 ## [0.1.0 Preview 5](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.5) · 20 December 2026
 
 Cloudy now has downloadable previews for **Mac, Windows and Linux**. Try typing **Open calculator** first. For a walkthrough on Windows or Linux, pick **Guide only** to preview a step, then **Act** to run it.
