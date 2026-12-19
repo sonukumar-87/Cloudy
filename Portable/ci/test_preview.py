@@ -107,6 +107,20 @@ class FirstRunLayoutTests(unittest.TestCase):
             with self.subTest(**change), self.assertRaises(AssertionError):
                 check(**change)
 
+    def test_first_run_waits_for_the_button_to_map_after_reopen(self):
+        from unittest.mock import Mock
+        button = Mock()
+        button.winfo_viewable.return_value = 0
+        button.winfo_width.return_value = 100
+        button.winfo_height.return_value = 28
+        ready = self.smoke["_ready"]
+        self.assertFalse(ready(button))
+        button.winfo_viewable.return_value = 1
+        button.winfo_height.return_value = 1
+        self.assertFalse(ready(button))
+        button.winfo_height.return_value = 28
+        self.assertTrue(ready(button))
+
     def test_tab_click_targets_reject_missing_truncated_or_split_titles(self):
         centers = self.smoke["_tab_centers"]
         first = [None, 0, 0, 0, None]

@@ -9,6 +9,12 @@ import unittest
 from unittest.mock import DEFAULT, Mock, patch
 
 
+def _ready(widget):
+    # On Windows the Toplevel maps before the selected Notebook page and
+    # its controls. Wait for the next click target, not just the window.
+    return widget.winfo_viewable() and min(widget.winfo_width(), widget.winfo_height()) > 1
+
+
 def _click(widget, point=None):
     """Run Tk's class bindings without warping the pointer or sending OS input."""
     _check_box(widget, widget.master)
@@ -134,7 +140,7 @@ class FirstRunSmoke(unittest.TestCase):
                 self.quit()
 
         def tour(app):
-            yield lambda: app.setup is not None and app.setup.window.winfo_viewable()
+            yield lambda: app.setup is not None and _ready(app.setup.next)
             setup = app.setup
             self.assertEqual(setup.tabs.index("current"), 0)
             self.assertEqual(str(setup.back["state"]), "disabled")
@@ -142,7 +148,7 @@ class FirstRunSmoke(unittest.TestCase):
             app.entry.insert(0, "unsent draft")
             self._layout(setup)
             _click(setup.next)
-            yield lambda: setup.index == 1
+            yield lambda: setup.index == 1 and _ready(setup.apply_planner)
             self._layout(setup)
             options = setup.provider.tk.splitlist(setup.provider["values"])
             for name in ("Codex", "OpenAI", "Ollama", "OpenRouter"):
@@ -159,7 +165,8 @@ class FirstRunSmoke(unittest.TestCase):
             yield lambda: not setup.window.winfo_viewable()
             self.assertTrue(welcome.should_show())
             _click(app.setup_button)
-            yield lambda: setup.window.winfo_viewable()
+            yield lambda: _ready(setup.apply_planner)
+            self._layout(setup)
             self.assertIs(app.setup, setup)
             self.assertEqual(setup.index, 1)
             self.assertEqual(setup.apply_planner["text"], "Use OpenRouter")
@@ -171,7 +178,7 @@ class FirstRunSmoke(unittest.TestCase):
             self.assertFalse(app.model_box.instate(("disabled",)))
             self.assertTrue(welcome.should_show())
             _click(app.setup_button)
-            yield lambda: setup.window.winfo_viewable()
+            yield lambda: _ready(setup.next)
             _click(setup.next)
             yield lambda: setup.index == 2 and "missing" in setup.health["text"].lower()
             self._layout(setup)
@@ -196,7 +203,8 @@ class FirstRunSmoke(unittest.TestCase):
             points = self._layout(setup, compact=True)
             for index in range(5):
                 _click(setup.tabs, points[index])
-                yield lambda: setup.index == index and setup.tabs.index("current") == index
+                yield lambda: (setup.index == index and setup.tabs.index("current") == index and
+                               _ready(setup.tabs.nametowidget(str(setup.tabs.select()))))
                 if index == 1:
                     setup.provider.current(options.index("Ollama"))
                     setup.provider.event_generate("<<ComboboxSelected>>")
@@ -217,7 +225,7 @@ class FirstRunSmoke(unittest.TestCase):
             self.assertFalse(welcome.should_show())
             self.assertEqual(welcome._flag().read_bytes(), b"")
             _click(app.setup_button)
-            yield lambda: setup.window.winfo_viewable()
+            yield lambda: _ready(setup.skip)
             _click(setup.skip)
             yield lambda: not setup.window.winfo_viewable()
 
