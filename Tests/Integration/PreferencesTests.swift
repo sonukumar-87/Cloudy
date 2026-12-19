@@ -85,6 +85,15 @@ struct PreferencesTests {
         }
     }
 
+    @Test func taskHistoryIsOptOutAndRejectsUnknownStorageModes() {
+        isolated { store, _ in
+            #expect(store.enabled("saveHistory"))
+            #expect(store.set("saveHistory","0"))
+            #expect(!store.enabled("saveHistory"))
+            #expect(!store.set("saveHistory","other"))
+        }
+    }
+
     @Test func modelChangesRevalidateEffort() {
         isolated { store, _ in
             #expect(!store.value("agent").isEmpty)
@@ -262,6 +271,25 @@ extension PreferencesTests {
 }
 
 extension PreferencesTests {
+    @Test func discoverySeparatesSpeechEndpointsFromDesktopPlanning() {
+        let models=ModelCatalog(ids:["gpt-4o-mini-transcribe","gpt-realtime","gpt-realtime-whisper","whisper-1",
+            "gpt-4o-mini-tts","tts-1","gpt-audio","gpt-image-1","dall-e-3","text-embedding-3-small",
+            "gpt-4o","ft:my-model:v2","ft:gpt-4o-mini-transcribe:team:id"],access:.available)
+        #expect(models.choices(for:"agent") == ["gpt-4o","ft:my-model:v2"])
+        #expect(models.choices(for:"voice") == ["gpt-realtime"])
+        #expect(Set(models.choices(for:"transcribe")) ==
+                ["whisper-1","gpt-4o-mini-transcribe","ft:gpt-4o-mini-transcribe:team:id"])
+        #expect(models.choices(for:"transcribe",search:"GPT 4o mini tts").isEmpty)
+        #expect(ModelCatalog.presets.choices(for:"agent",search:ModelDefaults.current.transcription).isEmpty)
+        #expect(ModelCatalog.presets.choices(for:"transcribe",search:ModelDefaults.current.agent).isEmpty)
+        isolated { store,_ in
+            #expect(!store.set("transcribe",ModelDefaults.current.agent))
+            #expect(!store.set("agent",ModelDefaults.current.transcription))
+            #expect(!store.set("voice","gpt-audio"))
+            #expect(store.set("transcribe","whisper-1"))
+        }
+    }
+
     @Test func discoverySupportsSearchAndKeepsUnknownModels() {
         let data = Data(#"{"data":[{"id":"gpt-realtime"},{"id":"gpt-6.3-astra"},{"id":"ft:my-model:v2"},{"id":"gpt-6.3-astra"},{"id":"gpt-transcribe"},{"id":"  invalid "},{"id":"sk-rejected"}]}"#.utf8)
         let catalog = ModelProbe.catalog(200,body:data,model:"gpt-6.3-astra")

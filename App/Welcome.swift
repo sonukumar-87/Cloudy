@@ -60,11 +60,11 @@ private enum TourPage: Int, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .intro: "Ask a question, get a little guidance or let me work in another window while you keep typing."
-        case .model: "Choose who plans the steps. You can change this later in Agents & MCP."
+        case .model: "This model plans your tasks. You’ll choose how Cloudy hears you and speaks later."
         case .mode: "Use Background to keep working, Guide to follow along or Private to share a single window. Your model choice still applies."
         case .access: "Choose a permission to review it in macOS. You can come back to any of these later."
         case .shortcuts: "Use your own shortcut to start talking. You can change it here if another app already uses it."
-        case .voice: "Allow microphone access, then choose your voice settings. You can always type instead."
+        case .voice: "Pick a microphone and a way to turn speech into words. Spoken replies are optional."
         case .practice: "These previews work without a microphone or a model. Try a question, then see how the cursor moves."
         }
     }
@@ -219,8 +219,14 @@ struct Welcome: View {
                 .background(CloudBackdrop().ignoresSafeArea())
                 .environment(\.colorScheme,.dark)
         }
+        .onReceive(NotificationCenter.default.publisher(for:.restartCloudyWelcome)) { notice in
+            guard notice.object as? UUID == preferences.profile else {return}
+            sample=false
+            voiceDemo=false
+            go(.intro)
+        }
         .onChange(of:page) { _,next in
-            UserDefaults.standard.set(next.rawValue,forKey:"tour.cloud.page.v3." + preferences.profile.uuidString)
+            UserDefaults.standard.set(next.rawValue,forKey:WelcomeProgress.key(for:preferences.profile))
         }
     }
 

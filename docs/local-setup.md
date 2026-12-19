@@ -1,5 +1,7 @@
 # Cloudy local setup
 
+In the Mac development build, choose **Welcome → Model → Fully local → Download Qwen only** for a 967 MB download. Add Stockfish later for chess. **Download Qwen and Stockfish** installs both together. Choose speech input separately in **Welcome → Voice**. For on-device recognition, click **Download Parakeet**. The model is about 670 MB plus its runtime. The installer checks the files locally before the model becomes available. Use the Python 3.12 and uv links in the panel if either tool is missing.
+
 ## Using the Mac preview
 
 In the [DMG preview](https://github.com/sonukumar-87/Cloudy/releases/tag/v0.1.0-preview.3), go to **Welcome → Model → Fully local**. Select **Download Qwen and Stockfish · 1.05 GB**. The exact button depends on what’s already present. The installer verifies the downloaded files and stores them under `~/Library/Application Support/Cloudy/LocalModels`. You can move Cloudy from the disk image into Applications without keeping a project folder. The two downloads use a little over 1 GB and need extra room during installation. Leave Cloudy open until the download finishes.

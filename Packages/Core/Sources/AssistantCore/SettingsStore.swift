@@ -19,6 +19,7 @@ public final class SettingsStore {
     public var page: SettingsPage {
         get { pages.first { $0.rawValue == snapshot.page } ?? .general }
         set {
+            reload()
             guard pages.contains(newValue), page != newValue else { return }
             snapshot.page = newValue.rawValue
             persist()
@@ -68,6 +69,7 @@ public final class SettingsStore {
     public func allowed(_ option: String, for id: String) -> Bool {
         let defaults = ModelDefaults.current
         switch id {
+        case "agent", "voice", "transcribe": return ModelCatalog.matches(option,role:id)
         case "effort":
             if option == "Automatic" { return true }
             guard value("agent") == defaults.agent else { return false }
@@ -141,6 +143,7 @@ public final class SettingsStore {
         guard url.isFileURL, (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
               FileManager.default.isWritableFile(atPath: url.path),
               LogRedactor.clean(url.path) == url.path else { return false }
+        reload()
         snapshot.directory = url.standardizedFileURL
         persist()
         return true
