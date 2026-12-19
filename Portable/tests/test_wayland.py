@@ -4,6 +4,7 @@ import ctypes as ct
 import importlib.util
 import os
 from pathlib import Path
+import stat
 import struct
 import subprocess
 import sys
@@ -18,6 +19,9 @@ wl = importlib.util.module_from_spec(_spec)
 with patch.object(ct, "CDLL", side_effect=AssertionError("native I/O on import")), \
         patch.object(subprocess, "run", side_effect=AssertionError("helper on import")):
     _spec.loader.exec_module(wl)
+
+with patch.object(sys, "path", [str(_path.parents[1]), *sys.path]):
+    from cloudy_portable import __main__ as cli, wayland as packaged
 
 
 def _chunk(tag, data):
@@ -61,6 +65,81 @@ class PublicTests(unittest.TestCase):
             self.run.return_value = subprocess.CompletedProcess([], 0, invalid)
             with self.assertRaisesRegex(RuntimeError, "portal-frame-unavailable"):
                 wl.capture_window()
+
+    def test_frozen_helper_reenters_only_this_bundle_and_checks_the_same_frame(self):
+        with patch.object(sys, "frozen", True, create=True), \
+                patch.object(sys, "_MEIPASS", str(_path.parent), create=True), \
+                patch.object(os.path, "isfile", side_effect=AssertionError("no loose source")), \
+                patch.dict(os.environ, LD_LIBRARY_PATH="bundle"):
+            self.run.return_value = subprocess.CompletedProcess([], 0, _PNG)
+            self.assertEqual(wl.capture_window(), _PNG)
+            self.run.assert_called_once_with(
+                [sys.executable, "--cloudy-wayland-one-window"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False, timeout=90,
+                check=False, env={**os.environ, wl._WORKER_ENV: "1"})
+            self.assertNotIn(wl._WORKER_ENV, os.environ)
+            for code, data, reason in ((23, _PNG, "single-window-required"),
+                                       (0, _PNG + _PNG, "portal-frame-unavailable")):
+                self.run.reset_mock()
+                self.run.return_value = subprocess.CompletedProcess([], code, data)
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    wl.capture_window()
+                self.run.assert_called_once()
+            with patch.object(sys, "executable", "cloudy"):
+                self.run.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, "portal-helper-unavailable"):
+                    wl.capture_window()
+                self.run.assert_not_called()
+
+    def test_frozen_entry_requires_exact_arguments_wayland_marker_and_pipe(self):
+        with patch.object(sys, "frozen", True, create=True), \
+                patch.object(sys, "_MEIPASS", str(_path.parent), create=True), \
+                patch.object(sys, "argv", [sys.executable, wl._FROZEN_ARG]), \
+                patch.object(cli, "desktop", side_effect=AssertionError("started desktop")), \
+                patch.object(packaged, "_capture", return_value=_PNG) as capture, \
+                patch.object(os, "fstat") as info, patch.object(os, "dup", return_value=12), \
+                patch.object(os, "dup2") as redirect, patch.object(os, "fdopen") as output:
+            self.assertEqual(cli.main(), 21)  # no worker marker
+            with patch.dict(os.environ, {wl._WORKER_ENV: "1", "XDG_SESSION_TYPE": "x11"}):
+                self.assertEqual(cli.main(), 21)
+            with patch.dict(os.environ, {wl._WORKER_ENV: "1"}), patch.object(sys, "stderr"):
+                with self.assertRaises(SystemExit):
+                    cli.main([wl._FROZEN_ARG, "--doctor"])
+            info.return_value.st_mode = stat.S_IFREG
+            with patch.dict(os.environ, {wl._WORKER_ENV: "1"}):
+                self.assertEqual(cli.main(), 21)
+            capture.assert_not_called()
+            redirect.assert_not_called()
+            info.return_value.st_mode = stat.S_IFIFO
+            with patch.dict(os.environ, {wl._WORKER_ENV: "1"}):
+                self.assertEqual(cli.main(), 0)
+                self.assertNotIn(wl._WORKER_ENV, os.environ)
+            redirect.assert_called_once_with(2, 1)
+            capture.assert_called_once_with()
+            output.return_value.__enter__.return_value.write.assert_called_once_with(_PNG)
+            self.run.assert_not_called()
+
+    def test_frozen_request_honors_deadline_before_picker_and_after_read(self):
+        token = Mock(deadline=5)
+        token.is_set.return_value = False
+        with patch.object(sys, "frozen", True, create=True), \
+                patch.object(sys, "_MEIPASS", str(_path.parent), create=True), \
+                patch.object(subprocess, "Popen") as spawn:
+            with patch.object(wl.time, "monotonic", return_value=5), \
+                    self.assertRaisesRegex(RuntimeError, "portal-timeout"):
+                wl.capture_window(token)
+            spawn.assert_not_called()
+            task = spawn.return_value
+            task.returncode = task.poll.return_value = 0
+            task.communicate.return_value = (_PNG, None)
+            with patch.object(wl.time, "monotonic", side_effect=[1, 1, 2, 5]), \
+                    self.assertRaisesRegex(RuntimeError, "portal-timeout"):
+                wl.capture_window(token)
+            spawn.assert_called_once_with([sys.executable, wl._FROZEN_ARG],
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                          stderr=subprocess.DEVNULL, shell=False,
+                                          env={**os.environ, wl._WORKER_ENV: "1"})
+            self.run.assert_not_called()
 
     def test_incomplete_or_corrupt_first_frame_does_not_count_as_capture(self):
         for png in (_PNG[:33] + _PNG[-12:], _PNG[:-13] + b"x" + _PNG[-12:], _PNG + _PNG):

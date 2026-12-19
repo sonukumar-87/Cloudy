@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes as ct
 from contextlib import ExitStack
 import os
+import stat
 import struct
 import subprocess
 import sys
@@ -16,6 +17,8 @@ _MAX_BYTES = 32 * 1024 * 1024
 _MAX_EDGE = 4096
 _WINDOW = 2
 _ACTIVE = 1
+_FROZEN_ARG = "--cloudy-wayland-one-window"
+_WORKER_ENV = "_CLOUDY_WAYLAND_WORKER"
 _ERRORS = {
     20: "portal-dependencies-unavailable",
     21: "portal-unavailable",
@@ -64,13 +67,15 @@ def _wayland():
     return sys.platform == "linux" and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
 
 
-def _one_window(command, cancel):
+def _one_window(command, cancel, **options):
     """Reap our own portal helper promptly when Stop is pressed, even inside the picker."""
     if cancel.is_set():
         raise RuntimeError("portal-cancelled-or-denied")
     until = min(time.monotonic() + 90, cancel.deadline)
+    if time.monotonic() >= until:
+        raise RuntimeError("portal-timeout")
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, shell=False)
+                               stderr=subprocess.DEVNULL, shell=False, **options)
     try:
         while True:
             if cancel.is_set():
@@ -84,6 +89,8 @@ def _one_window(command, cancel):
                 continue
             if cancel.is_set():
                 raise RuntimeError("portal-cancelled-or-denied")
+            if time.monotonic() >= until:
+                raise RuntimeError("portal-timeout")
             return subprocess.CompletedProcess(command, process.returncode, data)
     finally:
         if process.poll() is None:
@@ -95,17 +102,28 @@ def capture_window(cancel=None) -> bytes:
     """Call only on a user's explicit Guide request. Returns one PNG or raises RuntimeError."""
     if not _wayland():
         raise RuntimeError("wayland-required")
-    if getattr(sys, "frozen", False) or not sys.executable or not os.path.isfile(__file__):
+    if not sys.executable:
         raise RuntimeError("portal-helper-unavailable")
     # A separate process owns the GLib event loop, bus connection and plugin
     # state. A timeout also ends the bus client's lifetime and its portal grant.
-    command = [sys.executable, "-ISB", os.path.abspath(__file__), "--one-window"]
+    options = {}
+    if getattr(sys, "frozen", False):
+        # A PyInstaller executable has no interpreter CLI or loose module file.
+        # Re-enter this bundle with its loader environment intact, once.
+        if not getattr(sys, "_MEIPASS", None) or not os.path.isabs(sys.executable):
+            raise RuntimeError("portal-helper-unavailable")
+        command = [sys.executable, _FROZEN_ARG]
+        options["env"] = {**os.environ, _WORKER_ENV: "1"}
+    else:
+        if not os.path.isfile(__file__):
+            raise RuntimeError("portal-helper-unavailable")
+        command = [sys.executable, "-ISB", os.path.abspath(__file__), "--one-window"]
     try:
         if cancel is not None:
-            result = _one_window(command, cancel)
+            result = _one_window(command, cancel, **options)
         else:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, timeout=90, check=False, shell=False)
+                                    stderr=subprocess.DEVNULL, timeout=90, check=False, shell=False, **options)
     except subprocess.TimeoutExpired:
         raise RuntimeError("portal-timeout") from None
     except OSError:
@@ -340,6 +358,15 @@ def _capture():
 def _worker():
     if not _wayland():
         return 21
+    if getattr(sys, "frozen", False):
+        # The private entry point only writes to the parent's capture pipe.
+        if not getattr(sys, "_MEIPASS", None) or os.environ.pop(_WORKER_ENV, None) != "1":
+            return 21
+        try:
+            if not stat.S_ISFIFO(os.fstat(1).st_mode):
+                return 21
+        except OSError:
+            return 21
     # Isolate binary output from any native diagnostics. The parent has
     # redirected stderr to /dev/null. No image files or persisted tokens.
     with os.fdopen(os.dup(1), "wb") as output:

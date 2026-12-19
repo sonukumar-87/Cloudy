@@ -188,10 +188,11 @@ Requires a session bus, a ScreenCast backend supporting window selection,
 PipeWire, libportal.so.1 with
 [`xdp_portal_initable_new`](https://libportal.org/ctor.Portal.initable_new.html)
 (0.7+), libgstapp-1.0.so.0 and GStreamer elements `pipewiresrc`, `capsfilter`,
-`videoconvert`, `pngenc` and `appsink`. The helper runs this same Python
-source file under the current isolated interpreter. Frozen executables and
-zip-only imports are unsupported. No Python bindings or external command-line
-media utilities are required.
+`videoconvert`, `pngenc` and `appsink`. The standalone Linux download starts a
+one-shot helper in the same executable and reads the result from its pipe.
+Source builds run the helper file with the current isolated Python interpreter.
+Zip-only imports are unsupported. Neither path needs Python bindings or
+external command-line media utilities.
 
 The helper requires one stream with `source_type=2` and rejects monitor position
 metadata. Missing metadata, monitor-only backends and multiple streams fail
