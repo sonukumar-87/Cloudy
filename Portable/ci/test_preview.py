@@ -18,8 +18,12 @@ native = runpy.run_path(str(CI / "native.py"))
 
 
 class ArchiveTests(unittest.TestCase):
+    notices = ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY.md",
+               "tools/local-speech/NOTICE.md")
+
     def setUp(self):
         self.files = dict.fromkeys(build["_REQUIRED"], b"")
+        self.files.update(dict.fromkeys(self.notices, b"fixture notice"))
         self.files["cloudy_portable/__main__.py"] = b'print("synthetic")\n'
         self.files["cloudy_portable/CloudMark.png"] = b"synthetic-icon"
 
@@ -48,12 +52,40 @@ class ArchiveTests(unittest.TestCase):
                 gui.run.assert_called_once_with(backend.Desktop.return_value)
 
     def test_build_requires_entry_point_and_setup(self):
-        for name in ("cloudy_portable/__main__.py", "cloudy_portable/welcome.py", "tests/test_welcome.py"):
+        for name in ("cloudy_portable/__main__.py", "cloudy_portable/welcome.py", "tests/test_welcome.py",
+                     "cloudy_portable/engine.py", "cloudy_portable/planners.py", "cloudy_portable/commands.py",
+                     "cloudy_portable/windows_background.py", "cloudy_portable/linux_background.py"):
             with self.subTest(name=name):
                 files = self.files.copy()
                 del files[name]
                 with self.assertRaisesRegex(ValueError, name):
                     build["archive"](files)
+
+    def test_source_zip_includes_exact_repository_licenses_and_credits(self):
+        files = build["collect"]()
+        with zipfile.ZipFile(io.BytesIO(build["archive"](files))) as package:
+            for name in self.notices:
+                with self.subTest(name=name):
+                    self.assertEqual(package.read("Cloudy-Portable/" + name),
+                                     (CI.parent.parent / name).read_bytes())
+            start = package.read("Cloudy-Portable/START-HERE.md")
+            self.assertIn(b"](THIRD_PARTY.md)", start)
+            self.assertIn(b"](tools/local-speech/NOTICE.md)", start)
+            self.assertIn(b"](docs/voice.md", start)
+            self.assertEqual([p for p in package.namelist() if p.startswith("Cloudy-Portable/tools/")],
+                             ["Cloudy-Portable/tools/local-speech/NOTICE.md"])
+
+    def test_missing_or_blank_notice_cannot_ship(self):
+        for name in self.notices:
+            for content in (None, b"  \r\n"):
+                with self.subTest(name=name, content=content):
+                    files = self.files.copy()
+                    if content is None:
+                        del files[name]
+                    else:
+                        files[name] = content
+                    with self.assertRaisesRegex(ValueError, name):
+                        build["archive"](files)
 
     def test_invalid_syntax_and_syntax_warnings(self):
         for source in (b"if (:", b"if x is 123: pass"):

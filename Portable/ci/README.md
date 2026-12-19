@@ -21,13 +21,17 @@ packager uses standard-library modules only. It never imports the app.
 The output is `Portable/ci/dist/Cloudy-Portable-preview.zip`. Extract the full
 archive and open a terminal inside `Cloudy-Portable` to run
 `python -m cloudy_portable`. The preview includes the Python package, tests,
-Markdown docs, a quick start, the app mark and any available recognized root
-license or notice texts. The mark goes to `cloudy_portable/CloudMark.png`.
+Markdown docs, a quick start and the app mark at `cloudy_portable/CloudMark.png`.
+The build requires nonempty copies of `LICENSE`, `LICENSE-MIT`, `LICENSE-APACHE`
+and `THIRD_PARTY.md` from the repository root. It includes the Parakeet
+attribution at `tools/local-speech/NOTICE.md` without bundling the installer.
+The quick start links to the online credits for files outside the preview.
 Python, models, settings and installed environments stay outside the archive.
 If the application has no `__main__.py` yet, the archive alone gets a small
 launcher for `gui.run(Desktop())`. A source entry point always wins.
 
-The build requires both `cloudy_portable/welcome.py` and `tests/test_welcome.py`.
+The build checks the runtime modules for both platforms, including setup,
+background editing, the desktop engine and its planners.
 It checks required files, Windows path compatibility, syntax, entry
 order, CRCs and extracted bytes before replacing the output. The timestamp and
 file modes are fixed. `--check` regenerates the bytes in memory on the same

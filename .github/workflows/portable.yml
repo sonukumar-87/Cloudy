@@ -9,6 +9,8 @@ on:
       - '.github/workflows/portable.yml'
       - 'LICENSE*'
       - 'LICENSES/**'
+      - 'THIRD_PARTY.md'
+      - 'tools/local-speech/NOTICE.md'
       - 'NOTICE*'
       - 'COPYING*'
   pull_request:
@@ -18,6 +20,8 @@ on:
       - '.github/workflows/portable.yml'
       - 'LICENSE*'
       - 'LICENSES/**'
+      - 'THIRD_PARTY.md'
+      - 'tools/local-speech/NOTICE.md'
       - 'NOTICE*'
       - 'COPYING*'
 
