@@ -51,7 +51,7 @@ and runs one input probe followed by one Cloudy window test.
 - Guide's interactive portal chooser stays off. The Wayland tests use mocks.
 
 After a successful probe, `GuiLifecycleSmoke` opens Cloudy on the same
-disposable desktop. It invokes Run and Stop inside Tk, with an in-memory editor
+disposable desktop. It clicks Guide, Background and Act. It verifies the result and recent labels against a simulated background editor. It then invokes Run and Stop inside Tk, with an in-memory editor
 in place of the desktop adapter. Three tasks must minimize and restore the
 window. During a fourth task the test reopens Cloudy, queues another request
 and presses Stop. Only the first edit of the interrupted task may land. A

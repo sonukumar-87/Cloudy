@@ -132,7 +132,7 @@ import AssistantShortcutKit
         .frame(width:374,height:height)
         .background(alignment:.top) {
             LinearGradient(colors:[tint.opacity(0.22),Color.cyan.opacity(0.07),.clear],
-                           startPoint:.topLeading,endPoint:.bottomTrailing).frame(height:170)
+                           startPoint:.top,endPoint:.bottom).frame(height:202)
         }
         .tint(tint)
         .onChange(of:session.draft.isEmpty) { _,empty in if empty {preview=false} }
@@ -214,7 +214,7 @@ import AssistantShortcutKit
         Button {if controls.canToggle {send(.voice)}} label:{
             HStack(spacing:5) {
                 Image(systemName:controls.voiceOn ? "waveform":"mic.fill")
-                if session.autoAsk {InlineMicMeter(level:session.meter,motion:!reduce)}
+                if session.autoAsk {InlineMicMeter(level:session.meter,motion:!reduce && store.enabled("motionFX"))}
                 else {Text(controls.voiceOn ? "On":"Talk").font(.callout.weight(.semibold))}
             }
             .padding(.horizontal,12).frame(height:32)
@@ -260,7 +260,10 @@ import AssistantShortcutKit
                     }.buttonStyle(.plain)
                         .accessibilityLabel(name).accessibilityAddTraits(active ? .isSelected:[])
                         .accessibilityIdentifier("quick.mode."+item.rawValue)
-                        .onHover { over in hover=over ? item.rawValue:(hot ? nil:hover) }
+                        .onHover { over in
+                            if over {hover=item.rawValue}
+                            else if hover==item.rawValue {hover=nil}
+                        }
                         .help(item.detail)
                 }
             }.disabled(!controls.available)
@@ -351,6 +354,14 @@ import AssistantShortcutKit
                 }
             }
         }
+    }
+    /// Pick a size only when opening. A new caption or a changing timer should
+    /// never move the controls underneath the pointer.
+    static func panelHeight(screen:CGFloat,recent:Int,running:Int,pinned:Bool)->CGFloat {
+        let history = CGFloat(min(2,max(0,recent-1))) * 25
+        let activity = CGFloat(min(2,max(0,running))) * 46
+        let content:CGFloat = 400 + history + activity + (pinned ? 32:0)
+        return min(532,content,max(260,screen-58))
     }
     static func age(_ date:Date,now:Date)->String {
         let seconds=max(0,Int(now.timeIntervalSince(date)))

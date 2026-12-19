@@ -139,6 +139,34 @@ class GuiLifecycleSmoke(unittest.TestCase):
                 run.invoke()
                 self.assertEqual(entry.get(), "", "Run did not accept the task")
 
+            # Exercise the actual Tk controls, including a mode transition while
+            # a guide is in flight. Never enumerate a runner's real documents.
+            selectors = {w.cget("text"): w for w in widgets if isinstance(w, tk.Radiobutton)}
+            history, = [w for w in widgets if isinstance(w, tk.Listbox)]
+            selectors["Guide only"].invoke()
+            self.assertTrue(run.cget("text").startswith("Guide"))
+            submit("new tab")
+            selectors["Act"].invoke()
+            yield "guide result", lambda: "Step shown" in history.get(0)
+            self.assertTrue(visible())
+            self.assertEqual(editor.actions, [])
+            selectors["Background"].invoke()
+            yield "editor picker", lambda: len([w for w in widgets if w.winfo_class() == "TCombobox"
+                                                 and "Practice window" in str(w.cget("values"))]) == 1
+            picker, = [w for w in widgets if w.winfo_class() == "TCombobox"
+                       and "Practice window" in str(w.cget("values"))]
+            self.assertTrue(picker.winfo_viewable())
+            picker.current(0)
+            submit("type sample")
+            yield "background result", lambda: "Background" in history.get(0)
+            self.assertTrue(visible())
+            self.assertNotIn("sample", history.get(0))
+            self.assertNotIn("Practice window", history.get(0))
+            self.assertIn("Sent", history.get(0))
+            api.return_value.append.assert_called_once_with(document, "sample")
+            self.assertEqual(editor.actions, [])
+            selectors["Act"].invoke()
+            self.assertTrue(run.cget("text").startswith("Run"))
             for index, task in enumerate((*TASKS, INTERRUPT, FOLLOW_UP), 1):
                 submit(task)
                 yield f"dispatch {index}", arrived.is_set
@@ -209,8 +237,11 @@ class GuiLifecycleSmoke(unittest.TestCase):
                     if not self.destroyed:
                         self.destroy()
 
+        document = object()
         with patch.object(tk, "Tk", Fixture), patch.object(gui, "planner_for") as planner, \
-                patch.object(gui.voice, "Microphone") as mic, patch.object(engine, "capture") as capture:
+                patch.object(gui.voice, "Microphone") as mic, patch.object(engine, "capture") as capture, \
+                patch.object(gui, "_editor_api") as api:
+            api.return_value.targets.return_value = [(document, "Practice window")]
             gui.run(editor)
         if errors:
             raise errors[0]

@@ -52,6 +52,13 @@ import AssistantCore
         #expect(QuickDestination.preview(" ",mode:"Guide").contains("Type"))
     }
 
+    @Test func panelIsCompactWhenEmptyAndBoundedOnSmallDisplays() {
+        #expect(QuickControls.panelHeight(screen:850,recent:0,running:0,pinned:false)==400)
+        #expect(QuickControls.panelHeight(screen:850,recent:10,running:0,pinned:false)==450)
+        #expect(QuickControls.panelHeight(screen:850,recent:10,running:5,pinned:true)==532)
+        #expect(QuickControls.panelHeight(screen:440,recent:2,running:1,pinned:false)==382)
+    }
+
     @Test func recentAgeKeepsBoundariesAndClockSkewReadable() {
         let now=Date()
         for (seconds,label) in [(-7,"now"),(59,"now"),(60,"1m"),(3599,"59m"),(3600,"1h"),(86400,"1d")] {

@@ -83,11 +83,14 @@ def openrouter_models(visual: bool = False) -> list[str]:
     for model in payload["data"]:
         if not isinstance(model, dict) or not _valid_model(model.get("id")):
             continue
-        if visual:
-            architecture = model.get("architecture")
-            inputs = architecture.get("input_modalities") if isinstance(architecture, dict) else None
-            if not isinstance(inputs, list) or "image" not in inputs:
-                continue
+        architecture = model.get("architecture")
+        if not isinstance(architecture, dict):
+            continue
+        inputs, outputs = architecture.get("input_modalities"), architecture.get("output_modalities")
+        if not isinstance(outputs, list) or "text" not in outputs:
+            continue
+        if not isinstance(inputs, list) or ("image" if visual else "text") not in inputs:
+            continue
         ids[model["id"]] = None
     return list(ids)
 

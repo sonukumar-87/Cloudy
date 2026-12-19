@@ -577,7 +577,9 @@ final class DesktopAssistantApp: NSObject, NSApplicationDelegate, NSWindowDelega
         guard let button=statusItem.button,!quickPopover.isShown else {return}
         rememberForeground()
         preferences.reload()
-        let height=min(512,max(260,(button.window?.screen?.visibleFrame.height ?? 660)-58))
+        let height=QuickControls.panelHeight(screen:button.window?.screen?.visibleFrame.height ?? 660,
+                                            recent:session.activity.entries.count,running:session.hub?.running ?? 0,
+                                            pinned:session.hub?.pinned != nil || preferences.value("workMode")=="Private")
         let key=shortcuts.active ? shortcuts.plan[.reveal]?.display:nil
         let view=QuickControls(session:session,store:preferences,shortcut:key,height:height) { [weak self] in
             self?.quickAction($0)

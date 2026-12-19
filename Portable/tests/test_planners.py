@@ -210,9 +210,11 @@ class EngineProviderTests(OfflineCase):
 class OpenRouterTests(OfflineCase):
     def test_catalog_is_public_bounded_and_filters_image_inputs_only_when_requested(self):
         self.env["OPENROUTER_API_KEY"] = "unused"
-        visual = {"id": "vendor/vision:free", "architecture": {"input_modalities": ["text", "image"]}}
+        visual = {"id": "vendor/vision:free", "architecture": {"input_modalities": ["text", "image"],
+                                                              "output_modalities": ["text"]}}
         catalog = {"data": [
-            {"id": "vendor/text", "architecture": {"input_modalities": ["text"],
+            {"id": "vendor/text", "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}},
+            {"id": "vendor/image-only", "architecture": {"input_modalities": ["text"],
                                                     "output_modalities": ["image"]}},
             visual, None, {}, {"id": ""}, {"id": 1}, {"id": "bad id"},
             {"id": "vendor/unknown"}, {"id": "vendor/string", "architecture": {"input_modalities": "image"}},
@@ -221,8 +223,7 @@ class OpenRouterTests(OfflineCase):
         raw = json.dumps(catalog).encode().ljust(5 * 1024 * 1024)
         response = connection(raw)
         self.https.return_value = response
-        self.assertEqual(planners.openrouter_models(), ["vendor/text", "vendor/vision:free",
-                                                      "vendor/unknown", "vendor/string"])
+        self.assertEqual(planners.openrouter_models(), ["vendor/text", "vendor/vision:free"])
         self.env.clear()
         self.assertEqual(planners.openrouter_models(visual=True), ["vendor/vision:free"])
         self.assertEqual(self.https.call_args_list, [call("openrouter.ai", timeout=15)] * 2)
