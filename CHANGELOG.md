@@ -7,7 +7,8 @@
 * Choose Qwen alone (967 MB) or add Stockfish for chess (1.05 GB together) from the first-run model picker. Open the Ollama, LM Studio or Codex setup instructions from the same flow.
 * Set up NVIDIA Parakeet v3 from Welcome or Voice settings. Cancel a download, retry a failed check or switch to Apple Speech. Keep an incomplete model unavailable while the installer verifies it, including when the terminal installer is running.
 * Select a microphone, check local input and set spoken replies separately. Choose System voice or an optional GPT Realtime model and voice. Test now checks the selected speech models instead of the task planner.
-* Keep a disconnected microphone from silently switching devices. Start a new listening session before enabling spoken replies so echo cancellation can be prepared. Confirm paid speech when restoring a saved API voice.
+* Keep a disconnected microphone from silently switching devices. Stop listening, enable spoken replies, then restart listening so Cloudy can prepare echo cancellation. Confirm paid speech when restoring a saved API voice.
+* Clear the wake-name reminder immediately when you turn it off during a voice check. Keep the earlier skip in the totals and accept the next command without a name.
 * Show when the microphone has no signal. Release a held key after “Can you hear me?” without losing the local spoken answer. Retry a blank Parakeet result once on sustained speech without delaying normal recognition.
 
 * Mute without cancelling work already in progress. If an input disappears, keep the active task, paused state and accepted follow-ups.

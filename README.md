@@ -48,13 +48,13 @@ Open the [source preview](Portable/README.md) and choose **Set up**. It works wi
 
 ## In the Mac development build
 
-**Stay in your app.** Click the Cloudy menu bar icon or choose **Cloudy → Quick Controls**. Type a request or press **Talk**. Choose Auto, Background, Guide or Private. **Dry run** previews the route locally without sending the draft or running anything. The recent list shows action categories, times and status. Choose **Pin draft** to keep up to six requests until you quit. Pick one to edit before sending. Right-click the icon for the classic menu.
+**Stay in your app.** Click the Cloudy menu bar icon or choose **Cloudy → Quick Controls**. Type a request or press **Talk**. Choose Auto, Background, Guide or Private. **Dry run** previews the route locally without sending the draft or running anything. The recent list shows action categories, times and status. Open the bookmark icon and choose **Pin draft** to keep up to six requests until you quit. Pick one to edit before sending. Right-click the icon for the classic menu.
 
-**Adjust a running task.** When one window task is eligible, set its action pace in Quick Controls. Mute stops listening while the task keeps going. Use Stop to cancel work.
+**Adjust a running task.** When one window task is eligible, set its action pace in Quick Controls. Click the active microphone meter to mute it while the task keeps going. Use Stop to cancel work.
 
-**Use OpenRouter.** Open **Agents & MCP → Models → Other providers → Add OpenRouter**. Fetch models, choose one and enter its OpenRouter API key. The main bar needs image support. Text-only models can use supported window controls. The public model list needs no key. Requests can go to OpenRouter and the selected model provider, who may charge for use. Fully local mode blocks this option.
+**Use OpenRouter.** Open **Agents & MCP → Models → Other providers**. If **Local only** is on, choose **Allow hosted providers** first. Click **Add OpenRouter…**. Fetch models, choose one and enter its OpenRouter API key. The main bar needs image support. Text-only models can use supported window controls. The public model list needs no key. Requests can go to OpenRouter and the selected model provider, who may charge for use. Fully local mode blocks this option.
 
-**Try it on a line of code.** Select a formula or an error, or point to a single line. Use Foreground mode with drawing on and ask “Can you explain this line?” Cloudy can mark it on screen while the answer appears. If an app hides the selection or there isn’t room for a mark, you may get text alone. The selected planner can receive the current screen and window text. Choose Local only to keep that step on this Mac.
+**Try it on a line of code.** Select a formula or an error, or point to a single line. Select **Auto** in Quick Controls with drawing on and ask “Can you explain this line?” Cloudy can mark it on screen while the answer appears. If an app hides the selection or there isn’t room for a mark, you may get text alone. The selected planner can receive the current screen and window text. Choose Local only to keep that step on this Mac.
 
 **Check the microphone mid-task.** Say “Can you hear me?” while listening. Cloudy writes back on screen without calling the planner. To stop just one game, say “Cancel Chess.”
 
@@ -137,9 +137,9 @@ In **Welcome → Model**, check **Main bar** to see which planner will handle re
 | Option | How to start |
 | --- | --- |
 | **Fully local** | Download **Qwen only** (967 MB) or [Qwen and Stockfish][local] (1.05 GB) for chess. Preview 3 offers the combined download. No subscription or key needed. |
-| **ChatGPT plan** | Sign in to the [Codex CLI](https://developers.openai.com/codex/cli/) with ChatGPT. Click **Check again**, choose **ChatGPT plan** and look for **Codex in use**. Plan limits apply. |
+| **ChatGPT plan** | Sign in to the [Codex CLI](https://developers.openai.com/codex/cli/) with ChatGPT. Choose **ChatGPT plan**. If prompted, finish signing in and click **Check again**. Look for **Codex in use**. Plan limits apply. |
 | **Existing local server** | Start Ollama, LM Studio or llama.cpp. Choose **Fully local → Add a local model…**. Use **Fetch models** and [check image support](Website/assets/add-model.png). |
-| **API key** | Choose **OpenAI API key → Use for main bar** or **Other providers → Add model…**. Check the [provider][providers] before entering a key. Charges can apply. |
+| **API key** | Choose **OpenAI API key → Use for main bar** or **Other providers → Allow hosted providers** (if prompted) **→ Add model…**. Check the [provider][providers] before entering a key. Charges can apply. |
 
 **Smart routing** pairs installed Qwen with Codex or your chosen hosted vision model. Verified shortcuts and simple field edits can skip both models. Qwen gets short requests or matching button labels. Your hosted planner handles other work and may see the current screen for verification, even after a local action. [Setup and privacy](CLOUDY.md#smart-routing)
 
@@ -150,9 +150,9 @@ In the Mac development build, open **Welcome → Voice** or **Settings → Voice
 | What you want | Choose |
 | --- | --- |
 | Local speech input | **Download Parakeet** for NVIDIA Parakeet v3, our recommended local recognizer. Allow about 670 MB for the model plus its runtime. Expand **Python 3.12 and uv required** for installation links. With **Automatic**, English uses Parakeet when installed and Apple Speech otherwise. [Manual setup][speech] |
-| Check the mic | Pick a microphone and use **Check this microphone** before giving Cloudy control. Automatic prefers the built-in input. If you choose a specific device, reconnect it or change the selection if it disappears. |
+| Check the mic | With local input selected, pick a microphone and choose **Check this microphone**. The level check works without Parakeet. The recognition checks need it installed. Automatic prefers the built-in input. If you choose a specific device, reconnect it or change the selection if it disappears. |
 | Read short replies aloud | Stop listening, enable **Speak brief replies** and choose **System voice**. For a hosted voice, select **GPT Realtime · API**, a reply model and a voice. |
-| Stream speech to OpenAI | Turn off **Local only**, choose **GPT Live** under **Listen with** and confirm the paid option. To send a clip only when you finish recording, use the recorded option instead. |
+| Stream speech to OpenAI | Turn off **Local only**, choose **GPT Live** under **Listen with** and confirm the paid option. For individual recordings, use **Recorded clip · API**. This option requires a planner other than Codex. |
 
 **API speech costs extra**, including with a ChatGPT plan. Both input and replies need your explicit choice and an OpenAI API key. **Test** checks whether the selected models are listed for that key. It sends no speech and does not confirm that a live session will work.
 
@@ -197,6 +197,7 @@ Based on OpenAI’s [Mac guide][skydive-guide] and [launch article][skydive]. Cl
 | Harder tasks on test controls | Local Qwen finished 3/11. Codex with Terra finished 10/11. Smart routing finished 10/11 with Terra and 8/11 with Luna. Both hosted models missed the calculator. |
 | Windows | All 12 two-display moves and resizes passed. One background menu check failed at minute 75 and passed on repeat. |
 | Recorded voices (earlier build) | 312/320 clips produced a caption in separate sessions per reader. With speaker focus on, only 21/320 did when readers alternated. The development build removes speaker matching. These figures describe the older filter. |
+| Continuous captions (development build) | Parakeet v3 delivered a caption for 320/320 LibriSpeech clips over 55 minutes, up from 318/320 before the empty-result retry. We alternated 40 readers and included three one-minute breaks. This checks caption delivery from recorded audio. It does not measure microphone pickup, word accuracy or task completion. |
 | Release checks | 1,244 passed, one skipped. All 22 MCP checks passed. Three speech tests failed during builds and passed when repeated separately. |
 
 These results come from one M4 Pro. Microphone startup ends at first audio. Task times exclude speech. The hosted comparison was shorter than the continuous local run. Fast failures count toward the median.

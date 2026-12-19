@@ -11,7 +11,7 @@ Open **Cloudy → Welcome and practice…**. To preview the interface without a 
 | Choice | What happens |
 | --- | --- |
 | ChatGPT plan | When **ChatGPT signed in** appears, click **ChatGPT plan** and look for **Codex in use**. Requests and applicable screen context go to OpenAI under your plan limits. There is no API fallback for planning. |
-| Fully local | Open **Fully local** and click **Download Qwen and Stockfish · 1.05 GB** on a fresh setup. For offline use, check that the main bar names the built-in Qwen model. A custom server on this Mac can forward requests. |
+| Fully local | Open **Fully local**. Choose **Download Qwen only · 967 MB** in the development build, or **Download Qwen and Stockfish · 1.05 GB** for chess. For offline use, check that the main bar names the built-in Qwen model. A custom server on this Mac can forward requests. |
 | OpenAI API key | From a local setup, choose **OpenAI API key → Use for main bar**. This turns off **Local only**. Enter your key, click **Test**, then **Save** after the test passes. The test contacts OpenAI to check model access. Cloudy saves the key in Keychain. |
 | Other providers | Connect a [compatible server](#other-providers). Fetch the model list or enter an exact model ID. The main bar requires a model that accepts images. |
 
@@ -70,7 +70,9 @@ Open **Settings → Voice → Listen with** while the mic is off. Voice recognit
 * **GPT Live · API** streams detected speech, potentially including other people, to OpenAI. It requires confirmation and a separately billed OpenAI API key. Private mode limits screen sharing only. **Local only** disables hosted speech.
 * **Recorded clip · API** switches the mic to individual recordings. It is available when hosted access is enabled and the main bar uses a planner other than Codex. Tapping the mic again or releasing the held shortcut sends the recording to OpenAI for billed transcription and can submit the task. Press Escape to discard the recording.
 
-**Optional local transcription.** You can skip this if you use Apple Speech. To add [Parakeet](tools/local-speech/NOTICE.md) to the DMG copy, install Python 3.12 and `uv` first. Run these commands after moving Cloudy to Applications. The first downloads the runtime and model to `~/Library/Application Support/Cloudy/LocalSpeech`. The second checks the installation. Reopen Cloudy after it passes.
+**Optional local transcription.** You can skip this if you use Apple Speech. In the Mac development build, choose **Settings → Voice → Download Parakeet**. The panel links to Python 3.12 and uv. It checks the installed model before making it available. You can cancel or retry at any time.
+
+**Terminal setup for Preview 3.** To add [Parakeet](tools/local-speech/NOTICE.md) to the DMG copy, install Python 3.12 and `uv` first. Run these commands after moving Cloudy to Applications. The first downloads the runtime and model to `~/Library/Application Support/Cloudy/LocalSpeech`. The second checks the installation. Reopen Cloudy after it passes.
 
 ```sh
 python3 -IB /Applications/Cloudy.app/Contents/Resources/setup-local-speech --download
@@ -106,19 +108,19 @@ If a typed task fails, its draft comes back. An independent spoken request can s
 
 ### Hearing Cloudy’s replies
 
-Spoken replies are off by default. In **Settings → Voice**, turn on **Speak brief replies** and choose **System voice** under **Reply voice**. Cloudy prepares the Mac voice in the background when live listening begins. The first reply can still take a moment. With hosted access enabled, **GPT Realtime · API** sends brief reply text to OpenAI and is billed separately. If it is unavailable, Cloudy can use **System voice**.
+Spoken replies are off by default. Stop listening. In **Settings → Voice**, turn on **Speak brief replies** and choose **System voice** under **Reply voice**. Cloudy prepares the Mac voice in the background when live listening begins. The first reply can still take a moment. With hosted access enabled, **GPT Realtime · API** sends brief reply text to OpenAI and is billed separately. If it is unavailable, Cloudy can use **System voice**.
 
-For either **GPT Live · API** or **GPT Realtime · API**, confirm **Use paid API**. If there is no saved OpenAI key, choose **Add key** in Voice, enter the key, click **Test**, then **Save**. You can do this with **ChatGPT plan** selected.
+For either **GPT Live · API** or **GPT Realtime · API**, confirm **Use paid API**. If there is no saved OpenAI key, choose **Add key** in Voice, enter the key, click **Test**, then **Save**. You can do this with **ChatGPT plan** selected. In the development build, choose **GPT Realtime 2.1 mini** or **GPT Realtime 2.1**, then a voice. The key test checks that the selected recognition and reply models are listed. It does not send a test recording or synthesize speech.
 
 ## In a shared office
 
 Cloudy can hear anyone nearby while listening. It no longer learns a voice from the first command, compares voices, or loads a saved voice. For shared spaces, use push-to-talk or enable **Require “Cloudy” before requests** in Voice. Anyone can say that name. A local language check tries to ignore reported speech and conversation, and can still make mistakes.
 
-**Assistant → Voice check** offers two separate tests. **Test voice commands** counts recognized and ignored requests without doing anything on the desktop. **Play 6 requests** plays two system voices through your speakers. The selected mic must hear the requests. Only the expected Calculator or Chess launch can run. Cloudy checks the foreground app after each launch. Use speakers instead of headphones for this test. Echo cancellation may suppress playback.
+**Assistant → Voice check** has a level check that works without a model. Both recognition tests require local Parakeet. **Test voice commands** counts recognized and ignored requests without doing anything on the desktop. **Play 6 requests** plays two system voices through your speakers. The selected mic must hear the requests. Only the expected Calculator or Chess launch can run. Cloudy checks the foreground app after each launch. Use speakers instead of headphones for this test. Echo cancellation may suppress playback.
 
 An earlier version may have stored a reference in Keychain. **Remove an old saved voice** lets you delete it for this profile. The update leaves it untouched unless you choose to delete it.
 
-**No mic signal** means Cloudy is receiving little or no audio. Check mute, then click the cloud and choose **Retry mic**. This reopens the same device without changing the Mac’s default. Pick a different input there if needed. **Assistant → Voice check → Check input level** checks the chosen input locally for five seconds. **Assistant → Show microphone log in Finder** reveals the local event log. The log contains timings, numeric levels, device class and ID, echo status, caption length, task transitions, pause reasons, command kinds, and reasons a turn was ignored. It omits audio, the words you say, typed text, pointer coordinates, window titles, voice references and screenshots.
+**No mic signal** means Cloudy is receiving little or no audio. Check mute, then click the cloud and choose **Retry mic**. This reopens the same device without changing the Mac’s default. Pick a different input there if needed. **Assistant → Voice check → Check level for 5s** checks the chosen input locally for five seconds. **Assistant → Show microphone log in Finder** reveals the local event log. The log contains timings, numeric levels, device class and ID, echo status, caption length, task transitions, pause reasons, command kinds, and reasons a turn was ignored. It omits audio, the words you say, typed text, pointer coordinates, window titles, voice references and screenshots.
 
 **Assistant → Dictate into draft** records one clip even if you normally use local recognition. The command is hidden with **Local only** or **ChatGPT plan** selected. Both **Edit** and **Ask** send the recording to OpenAI for billed transcription using your OpenAI API key. **Edit** puts the transcript in the bar for review. **Ask**, when available, submits it as a task. Choose **Discard** to cancel without uploading.
 
@@ -143,7 +145,7 @@ The screen agent can request a new menu search if a command is missing. Search o
 
 Open **Settings → Agents → Models → Fully local**. Expand **Advanced model settings** on the Models tab to see the **Local only** switch and **Main bar** picker. Cloudy starts the selected built-in model automatically. A missing or stalled local model produces a setup message or error. There is no paid fallback.
 
-1. Click **Download Qwen and Stockfish · 1.05 GB** on a fresh setup. If one component is already installed, the button offers only the missing one. The download requires internet access. The DMG copy keeps the files in `~/Library/Application Support/Cloudy/LocalModels`. For the Terminal build, keep `Build/LocalModels` beside the app. The [local setup guide](docs/local-setup.md) also covers verification and the optional second model.
+1. For a new setup, choose **Download Qwen only · 967 MB** or **Download Qwen and Stockfish · 1.05 GB**. Preview 3 has the combined option. If one component is already installed, the button offers only the missing one. The download requires internet access. The DMG copy keeps the files in `~/Library/Application Support/Cloudy/LocalModels`. For the Terminal build, keep `Build/LocalModels` beside the app. The [local setup guide](docs/local-setup.md) also covers verification and the optional second model.
 2. Stop listening and finish running tasks before switching **Main bar**. **Qwen3.5 0.8B · On this Mac** is the default. The optional **Qwen3.5 0.8B · Uncensored** community model has a separate installer for developer builds. Both take text and images and use 8-bit weights. The switch changes planning. Parakeet or Apple Speech handles local voice recognition. Stockfish handles supported Apple Chess games.
 3. To try the built-in model offline, confirm **Qwen3.5 0.8B · On this Mac** and **Local only**. In **Guide**, open a sample document and type “Where do I change the font?” Check the answer against the app. A menu shortcut alone can succeed without calling the model. Websites and connected apps may still need internet access. See [measured results and limits](BENCHMARKS.md).
 4. Turning off **Local only** allows hosted providers and keeps the current local planner selected. Choose the planner you want and confirm the **Main bar** line before sending a request.
