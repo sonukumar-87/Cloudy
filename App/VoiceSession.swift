@@ -51,6 +51,53 @@ enum SpeechPhrase {
             content.last == "quote" {return true}
         return content.isEmpty && tail.body.last != "now" && tail.body.first != "no"
     }
+    // A quote may span multiple final segments. Treat an apostrophe inside
+    // a word as a letter separator, not as the beginning of another turn.
+    private enum QuoteEnd {case open,closed,other}
+    static func quotedRanges(_ text:String)->RangeSet<String.Index> {
+        var quoted=RangeSet<String.Index>()
+        _=quoteEnd(text) {quoted.insert(contentsOf:$0)}
+        return quoted
+    }
+    private static func quoteEnd(_ text:String,onQuote:((Range<String.Index>)->Void)?=nil)->QuoteEnd {
+        var opening=text.startIndex
+        var closing:Character?
+        var previous:Character?
+        var closed=false
+        for i in text.indices {
+            let ch=text[i]
+            defer {previous=ch}
+            let wordBefore=previous?.isLetter==true || previous?.isNumber==true
+            if let match=closing {
+                guard ch==match else {continue}
+                if (ch=="'" || ch=="’"),wordBefore {
+                    let j=text.index(after:i)
+                    if j != text.endIndex && text[j].isLetter {continue}
+                }
+                onQuote?(opening..<text.index(after:i))
+                closing=nil;closed=true
+            } else if !wordBefore && (ch=="“" || ch=="‘" || ch=="\"" || ch=="'") {
+                if ch=="'" {
+                    // Decades such as '90s use an apostrophe, not a quotation.
+                    let suffix=text[text.index(after:i)...].prefix(3)
+                    if suffix.count==3 && suffix.prefix(2).allSatisfy(\.isNumber) && suffix.last?.lowercased()=="s" {
+                        closed=false
+                        continue
+                    }
+                }
+                opening=i
+                closing=ch=="“" ? "”" : ch=="‘" ? "’" : ch
+                closed=false
+            } else if !ch.isWhitespace && !".,!?…。！？".contains(ch) {
+                closed=false
+            }
+        }
+        if closing != nil {
+            onQuote?(opening..<text.endIndex)
+            return .open
+        }
+        return closed ? .closed:.other
+    }
     static func unfinished(_ text:String)->Bool {
         let tokens = terms(text)
         guard let end = tokens.last else {return false}

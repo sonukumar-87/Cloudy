@@ -11,6 +11,25 @@ import QuartzCore
     private let target:WindowWorkspace.Choice
     private let driver:WindowWorkspace
     private var offered:[LiveMenu.Item]=[]
+    private(set) var verifiedMenu:Int?
+    private var preparedMenu:(goal:String,plan:String)?
+    func menuPlan(for request:String)->String? {
+        guard !windowOnly,!playing,preparedMenu?.goal==request else {return nil}
+        return preparedMenu?.plan
+    }
+
+    // Reuse the foreground vocabulary but resolve the *observed* menu path
+    // for this window. Never synthesize foreground input in this driver.
+    static func menuPlan(goal:String,target:WindowWorkspace.Choice,
+                         catalog:[LiveMenu.Item],offered:[LiveMenu.Item])->String? {
+        guard let request=WindowDispatch.shortcut(goal),
+              let action=request.plan(for:target.shortcutHost),!action.needsObservation,
+              let match=LiveMenu.index(of:action,in:catalog,pid:target.pid),
+              catalog[match].backgroundEligible,!catalog[match].checked,
+              action != .newTab || LiveMenu.isNewTabCommand(catalog[match],pid:target.pid),
+              let slot=offered.firstIndex(of:catalog[match]) else {return nil}
+        return #"{"actions":[{"type":"press","index":\#(menuStart+slot)}]}"#
+    }
     private var goal=""
     static let menuStart=4001
     init(_ target:WindowWorkspace.Choice) {
@@ -18,7 +37,15 @@ import QuartzCore
         self.driver=WindowWorkspace(target,gesture:WindowGesture())
     }
     private var firstRead=true
-    func focusSearch(_ request:String) {goal=request}
+    private var nextButton:String?
+    private(set) var usedNativeLookup=false
+    var isNewTab:Bool {WindowDispatch.shortcut(goal)?.action == .newTab}
+    func focusSearch(_ request:String) {
+        if request != goal {offered=[];preparedMenu=nil}
+        goal=request
+        nextButton=nil
+    }
+    func lookForButton(_ title:String?) {nextButton=title}
     func computerThinking() async throws ->Bool {try await driver.computerThinking()}
     var usesCompactPictures:Bool {driver.compactPicture}
     func compactPictures() {driver.compactPicture=true}
@@ -36,35 +63,189 @@ import QuartzCore
         return Array(valid.filter{$0.binding != nil}.prefix(16))
     }
     func readWindow() async throws -> WindowSample {
-        offered=[]
-        if playing || windowOnly {return try await driver.readWindow()}
-        let terms=goal
-        let native=firstRead && driver.compactPicture && !target.appleChess && LocalWindowPlanner.canLookUpButton(terms)
-        firstRead=false
-        if native {
-            let lookup=try await read(terms:terms,native:true)
-            if terms==goal,lookup.squares.isEmpty,
-               LocalWindowPlanner.hasUniqueButton(goal:terms,rows:lookup.text) {return lookup}
-            offered=[]
-        }
-        return try await read(terms:goal,native:false)
+        try await readWindow(using: read(terms:purpose:))
     }
-    private func read(terms:String,native:Bool) async throws ->WindowSample {
-        async let inventory=LiveMenu.read(pid:target.pid,goal:terms)
-        let frame=try await driver.snapshot(nativeLookup:native)
-        let snapshot=WindowSample(image:frame.image,text:frame.text,size:frame.size,squares:frame.squares,chessTurn:frame.chessTurn)
-        let menu=await inventory
+
+    // Each read pairs the window rows with menus from that same recipient.
+    func readWindow(using fetch: @MainActor (String, WindowWorkspace.ReadPurpose) async throws
+                    -> (WindowSample, [LiveMenu.Item])) async throws -> WindowSample {
+        @MainActor func observe(_ purpose:WindowWorkspace.ReadPurpose) async throws -> WindowSample {
+            let terms=goal
+            let (snapshot,menu)=try await fetch(terms,purpose)
+            try Task.checkCancellation()
+            if purpose == .observation && snapshot.image.isEmpty {throw WindowWorkspace.Failure.capture}
+            guard purpose.needsMenuRecipient else {return snapshot}
+            return attach(menu,to:snapshot,terms:terms)
+        }
+        offered=[]
+        preparedMenu=nil
+        verifiedMenu=nil
+        usedNativeLookup=false
+        let title=nextButton
+        nextButton=nil
+        let terms=goal
+        if isNewTab {
+            firstRead=false
+            guard !playing,!windowOnly,WindowDispatch.shortcut(terms)?.plan(for:target.shortcutHost) == .newTab else {
+                ShortcutTrace.mark(.noMenu)
+                throw WindowWorkspace.Failure.unsupported
+            }
+            let (snapshot,menu)=try await fetch(terms,.newTabLookup)
+            try Task.checkCancellation()
+            guard goal==terms,!windowOnly,!playing else {throw WindowPlanError.revised}
+            // Publish only the browser's own File menu command, even if a
+            // page supplies a control with the same name. Never fall through
+            // to a page observation on a subsequent read or a failed lookup.
+            guard snapshot.readback.complete,snapshot.squares.isEmpty,snapshot.chessTurn==nil,
+                  let item=LiveMenu.directTab(.newTab,items:menu,pid:target.pid),
+                  let plan=Self.menuPlan(goal:terms,target:target,catalog:menu,offered:[item]) else {
+                ShortcutTrace.mark(.noMenu)
+                throw WindowWorkspace.Failure.unsupported
+            }
+            let row=Self.menuStart
+            offered=[item]
+            preparedMenu=(terms,plan)
+            let evidence=WindowReadback(complete:true,menus:[row:item.route],newTabMenu:row)
+            let label="[#\(row)] Menu "+WindowWorkspacePolicy.quoted(item.route)+" (press)"
+            return WindowSample(image:Data(),text:label,size:snapshot.size,readback:evidence)
+        }
+        if playing || windowOnly {return try await observe(.windowOnly)}
+        let lookupGoal=title.map {"Press "+$0} ?? terms
+        let button = !target.appleChess && (title != nil ||
+            (firstRead && driver.compactPicture && LocalWindowPlanner.canLookUpButton(terms)))
+        firstRead=false
+        if button {
+            var lookup=try await observe(.buttonLookup)
+            guard goal==terms else {throw WindowPlanError.revised}
+            if lookup.squares.isEmpty,
+               lookup.readback.complete,lookup.chessTurn==nil,
+               lookup.confirmButton(lookupGoal) {
+                usedNativeLookup=true
+                return lookup
+            }
+            offered=[]
+            preparedMenu=nil
+        }
+        return try await observe(.observation)
+    }
+
+    func readPressEvidence() async throws -> WindowSample? {
+        guard !firstRead,!playing,!windowOnly,!target.appleChess,!isNewTab else {return nil}
+        offered=[]
+        preparedMenu=nil
+        return try await driver.readWindow(.pressVerification)
+    }
+
+    // Compare handles on the main actor while the menu scan overlaps the
+    // snapshot. Both ends of the scan must agree with the selected window.
+    @MainActor final class MenuInventory<Recipient: Equatable> {
+        private let owner: Recipient?
+        private let catalog: LiveMenu.Catalog?
+
+        private static func checkedRecipient(_ read: @MainActor () async throws -> Recipient?) async throws -> Recipient? {
+            try Task.checkCancellation()
+            let recipient = try await read()
+            try Task.checkCancellation()
+            return recipient
+        }
+
+        // A nil inventory means a definitive failure, including a document
+        // switch. A nil catalog inside a valid inventory means a timed-out
+        // owner check. Keep the first handle if one was already observed.
+        init?(recipient: @MainActor () async throws -> Recipient?,
+              read: @MainActor () async -> LiveMenu.Catalog) async {
+            var initial: Recipient?
+            do {
+                guard let before = try await Self.checkedRecipient(recipient) else { return nil }
+                initial = before
+                let result = await read()
+                guard try await Self.checkedRecipient(recipient) == before else { return nil }
+                owner = before
+                catalog = result
+            } catch is WindowWorkspaceAX.MenuReadTimeout {
+                guard !Task.isCancelled else { return nil }
+                owner = initial
+                catalog = nil
+            } catch { return nil }
+        }
+
+        func menu(for observed: Recipient?, matches: ([LiveMenu.Item]) -> Bool,
+                  recipient: @MainActor () async throws -> Recipient?,
+                  read: @MainActor () async -> LiveMenu.Catalog) async -> [LiveMenu.Item] {
+            guard !Task.isCancelled, let observed, owner == nil || owner == observed else { return [] }
+            if let catalog {
+                guard !catalog.complete, catalog.timedOut, !matches(catalog.items) else { return catalog.items }
+            }
+            // Discovery overlapped the native snapshot. Retry once after it
+            // settles and bracket the entire replacement with the pinned
+            // recipient. Never combine rows from two different observations.
+            guard (try? await Self.checkedRecipient(recipient)) == observed else { return [] }
+            let fresh = await read()
+            guard (try? await Self.checkedRecipient(recipient)) == observed else { return [] }
+            return fresh.items
+        }
+    }
+
+    private func read(terms:String,purpose:WindowWorkspace.ReadPurpose) async throws -> (WindowSample,[LiveMenu.Item]) {
+        guard purpose.needsMenuRecipient else {return (try await driver.readWindow(purpose),[])}
+        let pid=target.pid
+        if purpose == .newTabLookup {
+            let snapshot=try await driver.readWindow(purpose)
+            guard let owner=driver.menuRecipient else {throw WindowWorkspace.Failure.stale}
+            // Narrow discovery requires a complete File menu. Bracket the
+            // scan with the same inactive main window.
+            ShortcutTrace.mark(.menu)
+            let before=try await WindowWorkspaceAX.probeMenuRecipient(pid:pid,recovering:true)
+            try WindowWorkspaceAX.requireRecipient(before,expected:owner)
+            let item=await LiveMenu.tabCommand(.newTab,pid:pid)
+            let after=try await WindowWorkspaceAX.probeMenuRecipient(pid:pid,recovering:true)
+            try WindowWorkspaceAX.requireRecipient(after,expected:owner)
+            return (snapshot,item.map{[$0]} ?? [])
+        }
+        async let inventory = MenuInventory<WindowWorkspaceAX.Handle>(recipient: {
+            try await WindowWorkspaceAX.probeMenuRecipient(pid: pid)
+        }, read: {
+            await LiveMenu.scan(pid: pid, goal: terms)
+        })
+        let snapshot=try await driver.readWindow(purpose)
+        let lookup = await inventory
         try Task.checkCancellation()
-        guard driver.hasMainMenu else {return snapshot}
+        let menu = await lookup?.menu(for: driver.menuRecipient, matches: { items in
+            if let request = WindowDispatch.shortcut(terms), let action = request.plan(for: target.shortcutHost) {
+                return LiveMenu.index(of: action, in: items, pid: pid) != nil
+            }
+            if terms.isEmpty { return !items.isEmpty }
+            return !LiveMenu.choices(items.filter(\.backgroundEligible), pid: pid, goal: terms).isEmpty
+        }, recipient: {
+            try await WindowWorkspaceAX.probeMenuRecipient(pid: pid, recovering: true)
+        }, read: {
+            await LiveMenu.scan(pid: pid, budget: .milliseconds(240), goal: terms)
+        }) ?? []
+        return (snapshot,menu)
+    }
+    private func attach(_ menu:[LiveMenu.Item],to snapshot:WindowSample,terms:String)->WindowSample {
+        guard !menu.isEmpty, terms == goal else {return snapshot}
         offered=Self.options(menu,pid:target.pid,goal:goal)
         guard !offered.isEmpty else {return snapshot}
+        if terms==goal,let plan=Self.menuPlan(goal:terms,target:target,catalog:menu,offered:offered) {
+            preparedMenu=(terms,plan)
+        }
+        var evidence=snapshot.readback
         let labels=offered.enumerated().map { i,item in
-            "[#\(Self.menuStart+i)] Menu "+WindowWorkspacePolicy.quoted(item.route)+(item.checked ? " checked":"")+" (press)"
+            evidence.menus[Self.menuStart+i]=item.route
+            if item.checked {evidence.checked.insert(item.route)}
+            return "[#\(Self.menuStart+i)] Menu "+WindowWorkspacePolicy.quoted(item.route)+(item.checked ? " checked":"")+" (press)"
         }.joined(separator:"\n")
         let text = snapshot.squares.isEmpty ? labels+"\n"+snapshot.text : snapshot.text+"\n"+labels
-        return .init(image:snapshot.image,text:text,size:snapshot.size,squares:snapshot.squares,chessTurn:snapshot.chessTurn)
+        return .init(image:snapshot.image,text:text,size:snapshot.size,squares:snapshot.squares,chessTurn:snapshot.chessTurn,readback:evidence)
     }
     func press(_ index:Int) async throws {
+        verifiedMenu=nil
+        if isNewTab {
+            guard !windowOnly,!playing,index==Self.menuStart,menuPlan(for:goal) != nil else {
+                throw WindowPlanError.unsupported
+            }
+        }
         if index<Self.menuStart {
             try await driver.press(index)
             #if DEBUG
@@ -75,20 +256,28 @@ import QuartzCore
         let num=index-Self.menuStart
         guard offered.indices.contains(num) else {throw WindowPlanError.expired}
         let item=offered[num]
-        try await driver.performMainWindowMenu {
-            try LiveMenu.pressBehind(item,for:self.target)
-        }
+        // A planner may choose a different menu. Only verify a shortcut
+        // against the exact offered action that was actually delivered.
+        let exact=preparedMenu.flatMap {try? WindowPlan.parse($0.plan)}?.actions == [.press(index)]
+        let action=exact ? preparedMenu.flatMap {WindowDispatch.shortcut($0.goal)?.action} : nil
+        if isNewTab && action != .newTab {throw WindowPlanError.unsupported}
         offered=[]
+        preparedMenu=nil
+        let verified=try await driver.performMainWindowMenu(shortcut:action) { expected in
+            try LiveMenu.pressBehind(item,for:self.target,expected:expected)
+        }
+        if action == .newTab && !verified {throw WindowWorkspace.Failure.uncertain}
+        if verified {verifiedMenu=index}
     }
     func set(_ index:Int,value:String) async throws {
-        guard index<Self.menuStart else {throw WindowPlanError.invalid}
+        guard !isNewTab,index<Self.menuStart else {throw WindowPlanError.invalid}
         try await driver.set(index,value:value)
     }
     func scroll(_ index:Int,down:Bool) async throws {
-        guard index<Self.menuStart else {throw WindowPlanError.invalid}
+        guard !isNewTab,index<Self.menuStart else {throw WindowPlanError.invalid}
         try await driver.scroll(index,down:down)
     }
-    func close() {offered=[];goal="";driver.close()}
+    func close() {offered=[];preparedMenu=nil;verifiedMenu=nil;goal="";driver.close()}
 }
 
 /// Presentation only. A job owns its mark until WindowBatch.close(), including

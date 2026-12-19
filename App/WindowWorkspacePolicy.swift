@@ -95,7 +95,10 @@ enum WindowWorkspacePolicy {
     static func privateText(_ raw: String) -> Bool {
         if raw.isEmpty { return false }
         guard raw.utf8.count <= 4096 else { return true }
-        let compact = key(raw)
+        return privateText(raw, compact: key(raw))
+    }
+
+    private static func privateText(_ raw: String, compact: String) -> Bool {
         return credentials.contains(where: compact.contains) ||
             !Set(raw.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init))
                 .isDisjoint(with: ["pin","otp","totp","mfa","cvc","ssn","token","secret","authorization"]) ||
@@ -103,8 +106,16 @@ enum WindowWorkspacePolicy {
             (raw.contains("-") || compact.contains("bearer")) && LogRedactor.clean(raw) != raw
     }
 
-    static func privateField(_ text: String) -> Bool {
+    static func privateField(_ text: String, spreadsheetCell:Bool = false) -> Bool {
         if privateText(text) { return true }
+        // key() strips punctuation. In a sheet that made even the literal
+        // price 24.00 indistinguishable from a four-digit verification code.
+        if spreadsheetCell {
+            let amount = text.first.map({ "$€£¥₹".contains($0) }) == true ? text.dropFirst() : text[...]
+            let parts=amount.split(separator:".",omittingEmptySubsequences:false)
+            if parts.count==2,(1...6).contains(parts[0].count),parts[1].count==2,
+               parts.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }) {return false}
+        }
         let digits = text.filter(\.isNumber)
         return digits.count >= 12 || (4...8).contains(digits.count) && digits.count == key(text).count
     }
@@ -120,15 +131,30 @@ enum WindowWorkspacePolicy {
     static func restrictedControl(_ text: String) -> Bool {
         // Check identifiers as well as visible titles, including camelCase and
         // split or decorated button names. Never truncate before this check.
+        // Most controls have a title and four empty metadata fields. Fold
+        // each nonempty field once for both checks, within this read only.
+        if text.isEmpty { return false }
+        guard text.utf8.count <= 4096 else { return true }
         let compact = key(text)
-        return privateText(text) || restricted.contains(where: compact.contains)
+        return privateText(text, compact: compact) || restricted.contains(where: compact.contains)
     }
 
-    static func checkValue(_ text: String) throws {
+    static func checkValue(_ text: String,spreadsheetCell:Bool=false) throws {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 2048,
               !text.contains(where: \.isNewline), text.rangeOfCharacter(from: .controlCharacters) == nil,
               !text.unicodeScalars.contains(where: { $0.properties.generalCategory == .format }),
-              !privateField(text), LogRedactor.clean(text) == text else { throw Failure.blocked }
+              !privateField(text,spreadsheetCell:spreadsheetCell), LogRedactor.clean(text) == text else { throw Failure.blocked }
+    }
+
+    /// AXValue writes the document directly. A newline here does not
+    /// synthesize Return. Only a fresh, empty multiline editor can take
+    /// paragraphs. Inspect the whole value as well as its individual lines.
+    static func checkDraft(_ text:String) throws {
+        guard text.utf8.count<=2048,LogRedactor.clean(text)==text else {throw Failure.blocked}
+        try checkValue(text.replacingOccurrences(of:"\n",with:" "))
+        for line in text.split(separator:"\n") where !line.allSatisfy(\.isWhitespace) {
+            try checkValue(String(line))
+        }
     }
 
     // Chess can report a minimized document as a nonmodal AXDialog with
@@ -187,6 +213,13 @@ enum WindowWorkspacePolicy {
             (role == kAXTextFieldRole || role == kAXTextAreaRole) &&
                 (subrole.isEmpty || subrole == kAXSearchFieldSubrole)
         }
+        private var spreadsheetCell:Bool {
+            guard role==kAXTextFieldRole,subrole.isEmpty else {return false}
+            let bytes=label.utf8, letters=bytes.prefix { (65...90).contains($0) }
+            let digits=bytes.dropFirst(letters.count)
+            return (1...3).contains(letters.count) && (1...7).contains(digits.count) &&
+                digits.first != 48 && digits.allSatisfy { (48...57).contains($0) }
+        }
         var restricted: Bool { restrictedAncestor || metadata.contains(where: restrictedControl) }
         var state: String {
             if restricted { return "blocked" }
@@ -194,7 +227,7 @@ enum WindowWorkspacePolicy {
             // AXValue replaces the entire field. Never offer a replacement
             // when the observation only shows a clipped or flattened excerpt.
             if editable, writable, let value, value.count <= 180,
-               !value.contains(where: \.isNewline), !privateField(value) { return "set" }
+               !value.contains(where: \.isNewline), !privateField(value,spreadsheetCell:spreadsheetCell) { return "set" }
             if role == kAXScrollBarRole && vertical {
                 var names: [String] = []
                 if actions.contains(kAXDecrementAction) { names.append("scrollUp") }
@@ -209,12 +242,16 @@ enum WindowWorkspacePolicy {
 
         func authorize(_ operation: Operation) throws {
             try checkNode(role: role, subrole: subrole, protected: false, modal: false, labels: metadata)
-            if restricted || value.map(privateField) == true { throw Failure.blocked }
+            if restricted || value.map({privateField($0,spreadsheetCell:spreadsheetCell)}) == true { throw Failure.blocked }
             let required: String
             switch operation {
             case .press: required = "press"
             case .set(let string):
-                try checkValue(string)
+                if role==kAXTextAreaRole,subrole.isEmpty,value=="",string.contains("\n") {
+                    try checkDraft(string)
+                } else {
+                    try checkValue(string,spreadsheetCell:spreadsheetCell)
+                }
                 required = "set"
             case .scroll(let down): required = down ? "scrollDown" : "scrollUp"
             }
@@ -287,6 +324,7 @@ struct WindowWorkspaceRows<Identity: Hashable> {
 
     private(set) var squares: [Int: String] = [:]
     private var rows: [Int: Entry] = [:]
+    private(set) var readback = WindowReadback()
     private var ambiguousPressNames = Set<String>()
     // AX position and size are already global Quartz points. Derive these
     // from the retained rows, after numbering, retirement and text clipping.
@@ -344,9 +382,40 @@ struct WindowWorkspaceRows<Identity: Hashable> {
         ambiguousPressNames = duplicates
         // Clear retired controls even for a read-only canvas.
         next = available
+        // Track identity separately from action authorization. A label or
+        // value change retires an action index but can still verify its effect.
+        var nextReadback=WindowReadback(complete: refs.count==entries.count)
+        var groups=[Identity:Int]()
+        for (index,entry) in refs where !entry.control.restricted && board==nil {
+            let c=entry.control
+            let old=previous[entry.identity].flatMap { key in
+                rows[key]?.parent==entry.parent && rows[key]?.control.role==c.role ? readback.controls[key] : nil
+            }
+            let group=entry.parent.map { parent in
+                if let known=groups[parent] {return known}
+                groups[parent]=index
+                return index
+            }
+            nextReadback.controls[index] = .init(id:old?.id ?? index,role:c.role,label:c.label,
+                                                  enabled:c.enabled,value:c.value,group:group,bounds:c.bounds,
+                                                  buttonHash:c.role==kAXButtonRole ? entry.identity.hashValue:nil)
+        }
+        readback=nextReadback
         rows = refs
         squares = offered.count == 64 ? offered : [:]
         remaining = 8
+        return result
+    }
+
+    // Numeric state is read only for visible, permitted controls, after
+    // both privacy scans. It never changes what an action index authorizes.
+    func withLevels(_ read:(Identity) throws -> Double?) rethrows -> WindowReadback {
+        var result=readback
+        for (index,item) in readback.controls {
+            guard [kAXCheckBoxRole,kAXRadioButtonRole,kAXScrollBarRole].contains(item.role),
+                  let entry=rows[index],let level=try read(entry.identity),level.isFinite else {continue}
+            result.controls[index]?.number=level
+        }
         return result
     }
 

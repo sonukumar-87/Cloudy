@@ -2,13 +2,47 @@
 import Foundation
 import Testing
 import AssistantControl
+import AssistantScreenText
 @testable import DesktopAssistant
 @testable import AssistantCore
 
 @MainActor struct ShortcutDiscoveryTests {
-    private func item(_ path:[String],_ raw:String="p",mods:Int=8,row:Int=1,checked:Bool=false)->LiveMenu.Item {
-        LiveMenu.Item(pid:89,indices:Array(repeating:3,count:path.count-1)+[row],path:path,
-                      binding:.init(raw,modifiers:mods),checked:checked,identity:row,enabled:true,
+    /// Counts menu reads separately from full observations and input.
+    @MainActor private final class MenuProbe:ShortcutMenuWorld {
+        let desktop=SimulatedDesktop()
+        var owner=FocusLease(pid:89,window:1,bounds:CGRect(x:-1000,y:0,width:1000,height:800),focus:2)
+        var inventory=LiveMenu.Catalog(items:[],complete:true,bindings:[])
+        var duringScan:(()->Void)?
+        var failure:AgentFailure?
+        var owners=0
+        var scans=0
+        var interrupted:Bool {desktop.interrupted}
+        func shortcutOwner() async throws -> (app:String,lease:FocusLease) {
+            owners+=1
+            if let failure {throw failure}
+            return (desktop.app,owner)
+        }
+        func shortcutCatalog(pid:pid_t,goal:String) async -> LiveMenu.Catalog {
+            #expect(pid==owner.pid)
+            scans+=1
+            duringScan?()
+            return inventory
+        }
+        func observe() async throws -> AgentFrame {try await desktop.observe()}
+        func validate(_ frame:AgentFrame) throws {try desktop.validate(frame)}
+        func execute(_ command:DesktopCommand,on frame:AgentFrame) async throws -> String {
+            try await desktop.execute(command,on:frame)
+        }
+        func review(_ commands:[DesktopCommand],on frame:AgentFrame) async throws {
+            try await desktop.review(commands,on:frame)
+        }
+        func release() {desktop.release()}
+    }
+
+    private func item(_ path:[String],_ raw:String="p",mods:Int=8,row:Int=1,checked:Bool=false,
+                      pid:pid_t=89,enabled:Bool=true)->LiveMenu.Item {
+        LiveMenu.Item(pid:pid,indices:Array(repeating:3,count:path.count-1)+[row],path:path,
+                      binding:.init(raw,modifiers:mods),checked:checked,identity:row,enabled:enabled,
                       toolKey:LiveMenu.Binding.toolHint(raw,modifiers:mods))
     }
     @Test func aLastRowOutsideTheMenuBudgetCannotProveUniqueness() {
@@ -55,7 +89,94 @@ import AssistantControl
             let loop=AgentLoop(world:world,store:store){_,_,_ in throw CredentialIssue.missing}
             let result=try await loop.run("What is the keyboard shortcut for Orbit?",spoken:true)
             #expect(result.answer.contains("Tools › Orbit  O") && result.calls==0)
+            #expect(result.outcome == .answer && world.frames==1) // Adapter without the menu-only capability.
             #expect(world.performed.isEmpty)
+        }
+    }
+    @Test func shortcutAnswerNeedsOnlyTheLiveMenu() async throws {
+        try await AgentLoopTests().usingStore {store in
+            let world=MenuProbe()
+            world.desktop.missing=true
+            world.inventory = .init(items:[item(["Tools","Orbit"],"o",checked:true)],complete:true,bindings:[])
+            let loop=AgentLoop(world:world,store:store){_,_,_ in throw CredentialIssue.missing}
+            let result=try await loop.run("What is the keyboard shortcut for Orbit?",spoken:true)
+            #expect(result.outcome == .answer && result.answer=="Tools › Orbit  O")
+            #expect(result.steps==1 && result.calls==0 && result.verification==nil)
+            #expect(result.operations.isEmpty && !result.drew)
+            #expect(loop.firstRecipient==world.owner && loop.checkpoint.lastApplication=="Example")
+            #expect(world.scans==1 && world.owners==2 && world.desktop.frames==0)
+            #expect(world.desktop.performed.isEmpty && world.desktop.reviewed==0)
+        }
+    }
+    @Test func uncertainShortcutReadsFallBackToAFreshObservation() async throws {
+        try await AgentLoopTests().usingStore {store in
+            let old=item(["Tools","Orbit"],"o")
+            let other=item(["View","Orbit"],"v",row:2)
+            for catalog in [LiveMenu.Catalog(items:[old],complete:false,bindings:[]),
+                            .init(items:[old],complete:true,bindings:[],timedOut:true),
+                            .init(items:[old,other],complete:true,bindings:[]),
+                            .init(items:[item(["Tools","Orbit"],"o",pid:90)],complete:true,bindings:[]),
+                            .init(items:[item(["Tools","Orbit"],"o",enabled:false)],complete:true,bindings:[]),
+                            .init(items:[item(["Tools","Orbit"],"")],complete:true,bindings:[]),
+                            .init(items:[],complete:true,bindings:[])] {
+                let world=MenuProbe()
+                world.inventory=catalog
+                world.desktop.catalog=[other]
+                let loop=AgentLoop(world:world,store:store){_,_,_ in throw CredentialIssue.missing}
+                let result=try await loop.run("Shortcut for Orbit",spoken:false)
+                #expect(result.answer=="View › Orbit  V" && result.calls==0)
+                #expect(world.scans==1 && world.desktop.frames==1 && world.desktop.performed.isEmpty)
+            }
+        }
+    }
+    @Test func menuAnswerCannotSurviveAChangedRecipientOrLostAccess() async {
+        await AgentLoopTests().usingStore {store in
+            for failure in [AgentFailure.stale,.permissions,.privateInput,.interrupted] {
+                let world=MenuProbe()
+                world.inventory = .init(items:[item(["Tools","Orbit"],"o")],complete:true,bindings:[])
+                world.duringScan={ [unowned world] in
+                    switch failure {
+                    case .stale:
+                        world.owner=FocusLease(pid:89,window:1,bounds:world.owner.bounds,focus:3)
+                    case .interrupted:world.desktop.interrupted=true
+                    default:world.failure=failure
+                    }
+                }
+                let loop=AgentLoop(world:world,store:store){_,_,_ in throw CredentialIssue.missing}
+                await #expect(throws:failure) {try await loop.run("Shortcut for Orbit",spoken:false)}
+                #expect(loop.firstRecipient==nil && loop.callCount==0)
+                #expect(world.scans==1 && world.desktop.frames==0 && world.desktop.performed.isEmpty)
+            }
+        }
+    }
+    @Test func clarificationDuringMenuReadDiscardsTheOriginalAnswer() async throws {
+        try await AgentLoopTests().usingStore {store in
+            let world=MenuProbe()
+            world.inventory = .init(items:[item(["Tools","Orbit"],"o")],complete:true,bindings:[])
+            let loop=AgentLoop(world:world,store:store){_,input,emit in
+                #expect(input.text.contains("describe the label"))
+                emit("finish [answer] Sample 1.",0)
+                return nil
+            }
+            world.duringScan={ [unowned loop] in loop.clarify("instead describe the label") }
+            let result=try await loop.run("Shortcut for Orbit",spoken:true)
+            #expect(result.answer=="Sample 1." && result.calls==1)
+            #expect(world.scans==1 && world.desktop.frames==1 && world.desktop.performed.isEmpty)
+        }
+    }
+    @Test func repeatsAndRequestsForActionUseNormalObservation() async throws {
+        try await AgentLoopTests().usingStore {store in
+            for repeatQuestion in [false,true] {
+                let world=MenuProbe()
+                world.inventory = .init(items:[item(["Tools","Orbit"],"o")],complete:true,bindings:[])
+                world.desktop.catalog=world.inventory.items
+                let loop=AgentLoop(world:world,store:store,preferLocal:true){_,_,_ in throw CredentialIssue.missing}
+                world.desktop.afterCommand={_,w in w.catalog=[item(["Tools","Orbit"],"o",checked:true)]}
+                let result=try await loop.run(repeatQuestion ? "Shortcut for Orbit":"Choose Orbit",spoken:false,
+                                              repeatingTarget:repeatQuestion ? world.owner:nil)
+                #expect(result.calls==0 && world.scans==0 && world.desktop.frames>0)
+                #expect(world.desktop.performed.map(\.name)==(repeatQuestion ? []:["menu"]))
+            }
         }
     }
     @Test func anUnseenCompetitorCannotOwnTheSameChord() {

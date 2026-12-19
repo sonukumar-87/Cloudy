@@ -23,7 +23,7 @@ struct WindowPlacementTests {
             ("fill", area),
             ("center", CGRect(x: -1220, y: 125, width: 1000, height: 650))
         ]
-        #expect(WindowPlacement.allCases.map(\.rawValue) == expected.map { $0.0 })
+        #expect(WindowPlacement.layouts.map(\.rawValue) == expected.map { $0.0 })
         for (name, box) in expected {
             let placement = try #require(WindowPlacement(rawValue: name))
             #expect(WindowPlacement.target(placement, in: area, current: start) == box)
@@ -95,8 +95,8 @@ struct WindowPlacementTests {
         }
     }
 
-    @MainActor @Test func everyPlacementConvergesWithoutReplayingWrites() async throws {
-        for placement in WindowPlacement.allCases {
+    @MainActor @Test func fixedLayoutsConvergeWithoutReplayingWrites() async throws {
+        for placement in WindowPlacement.layouts {
             var box = CGRect(x: -1090, y: 225, width: 1000, height: 610)
             var changes: [WindowPlacement.Change] = []
             let requested = try #require(WindowPlacement.target(placement, in: area, current: box))

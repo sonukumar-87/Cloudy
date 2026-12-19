@@ -26,7 +26,44 @@ struct ProfileChoiceTests {
         }
     }
 
-    @Test(arguments:["Use my River account.", "Can you use my River profile?", "Switch to the River profile","Select River"])
+    @Test(arguments:[
+        "Open Chrome and switch to next tab",
+        "Open Chrome and switch to the next tab",
+        "Launch Google Chrome, and then switch to the previous tab",
+        "Start Chrome and select the Gmail tab"
+    ], [false, true])
+    func launchWithTabNavigationDefersToBrowser(_ text:String, recentChrome:Bool) {
+        #expect(LocalRequest.parse(text,recentChrome:recentChrome) == nil)
+    }
+
+    @Test(arguments:[
+        "Switch to tab 3", "Switch to the next tab", "Select the previous tab in Chrome",
+        "Choose the Gmail tab", "Pick tab 2", "Select all TABS"
+    ])
+    func recentChromeDoesNotTurnTabTargetsIntoProfiles(_ text:String) {
+        #expect(LocalRequest.parse(text,recentChrome:true) == nil)
+    }
+
+    @Test func tabWordsInExplicitProfileNamesRemainAvailable() {
+        guard case let .chromeProfile(launch) = LocalRequest.parse("Open Chrome and switch to the Next Tab profile"),
+              case let .chromeProfile(recent) = LocalRequest.parse("Switch to account named Tab 3",recentChrome:true),
+              case let .chromeProfile(front) = LocalRequest.parse("Use the Chrome profile called Tabs") else {
+            Issue.record("Expected explicit profile names"); return
+        }
+        #expect(launch.scope == .launch && launch.name == "Next Tab")
+        #expect(recent.scope == .recent && recent.name == "Tab 3")
+        #expect(front.scope == .frontmost && front.name == "Tabs")
+    }
+
+    @Test func ambiguousAccountAndTabRequestCannotSelectOrLeaveTheLocalPath() {
+        guard case let .chromeProfile(request) = LocalRequest.parse("Open Chrome and use my River account then switch to the next tab") else {
+            Issue.record("Expected local handling of an ambiguous account request"); return
+        }
+        #expect(request.name.isEmpty)
+    }
+
+    @Test(arguments:["Use my River account.", "Can you use my River profile?", "Switch to the River profile",
+                     "Select River", "Switch to River", "Choose River", "Pick River"])
     func followup(_ text:String) throws {
         guard case let .chromeProfile(request) = LocalRequest.parse(text,recentChrome:true) else {
             Issue.record("Wrong route"); return
@@ -34,7 +71,8 @@ struct ProfileChoiceTests {
         #expect(request.scope == .recent && request.name == "River")
     }
     @Test func commandScopeAndBoundaries() {
-        for text in ["Open Chrome and use my River profile","Open Google Chrome with my River account"] {
+        for text in ["Open Chrome and use my River profile","Open Google Chrome with my River account",
+                     "Open Chrome and switch to my River profile","Open Chrome and switch to River"] {
             guard case let .chromeProfile(request) = LocalRequest.parse(text) else { Issue.record("Expected launch"); continue }
             #expect(request.scope == .launch && request.name == "River")
         }

@@ -66,6 +66,31 @@ struct AgentProfileTests {
         return profiles
     }
 
+    @Test func smartRouteKeepsTheSelectedPlannerForVisualWorkAndChecksLocalPolicy() async throws {
+        let settings=SettingsStore(defaults:defaults)
+        let profiles=bundled(settings)
+        for entry in [AgentProfile.codex, nil] {
+            try #require(profiles.choose(entry,localOnly:false))
+            profiles.setSmartRouting(true)
+            let route=AgentRoute(store:settings,profiles:profiles,custom:entry)
+            #expect(route.smartHelper == .onDevice && route.localHelper==nil)
+            try route.checkDispatch()
+            let world=SimulatedDesktop()
+            let loop=AgentLoop(world:world,store:settings,limit:3,route:route) {_,trial,emit in
+                #expect(trial.model==route.model)
+                #expect(trial.image != nil)
+                #expect(trial.text.contains("Which item is highlighted"))
+                emit("finish [answer] Indigo\n",0)
+                return nil
+            }
+            let response=try await loop.run("Which item is highlighted?",spoken:false)
+            #expect(response.answer=="Indigo" && response.calls==1 && world.performed.isEmpty)
+            try #require(profiles.setLocalOnly(true))
+            #expect(throws:WindowPlanError.self) {try route.checkDispatch()}
+            #expect(profiles.smartHelper(owner:settings.profile,primary:entry)==nil)
+        }
+    }
+
     @Test func smartRoutingRequiresOptInEvenWithAnExistingHelper() async throws {
         let settings = SettingsStore(defaults: defaults)
         let id = settings.profile

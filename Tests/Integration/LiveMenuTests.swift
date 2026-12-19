@@ -13,6 +13,51 @@ struct LiveMenuTests {
               binding:.init(key,modifiers:mods),checked:checked,identity:identity,enabled:enabled)
     }
 
+    @Test func commandMenuMarksTheCorrectActionAfterReordering() {
+        let zoom=option("Zoom In",["View"],key:"=")
+        let other=option("Zoom Out",["View"],key:"-",index:3)
+        #expect(LiveMenu.render([zoom]).contains("⌘"))
+        let prompt=LiveMenu.render([other,zoom],actionsOnly:true,lastDelivered:zoom)
+        #expect(!prompt.contains("⌘"))
+        #expect(prompt.contains("menu #2 \"View › Zoom In\" [last action sent, check result]"))
+        let different=option("Zoom In",["View"],key:"=",pid:456)
+        #expect(!LiveMenu.render([different],actionsOnly:true,lastDelivered:zoom).contains("last action"))
+    }
+
+    @Test func tabMenuUsesOnlyTheNamedEnabledItemInTheLiveBranch() {
+        let tab=option("New Tab",["File"],key:"t")
+        let previous=option("Select Previous Tab",["Tab"])
+        let next=option("Show Next Tab",["Window"])
+        let list=[tab,previous,next]
+        #expect(LiveMenu.directTab(.newTab,items:list,pid:89)==tab)
+        #expect(LiveMenu.directTab(.previousTab,items:list,pid:89)==previous)
+        #expect(LiveMenu.directTab(.nextTab,items:list,pid:89)==next)
+        #expect(LiveMenu.directTab(.newTab,items:list,pid:2)==nil)
+        #expect(LiveMenu.directTab(.newTab,items:list+[tab],pid:89)==nil)
+        #expect(LiveMenu.directTab(.closeTab,items:[option("Close Tab",["File"])],pid:89)==nil)
+        for item in [option("New Tab",["History"]),option("New Tab",["File","Other"]),
+                     option("New Tab",["File"],enabled:false),option("New Tab",["File"],checked:true)] {
+            #expect(LiveMenu.directTab(.newTab,items:[item],pid:89)==nil)
+        }
+    }
+
+    @MainActor @Test func windowShortcutRequiresAUniqueEligibleMenuInThatBrowser() throws {
+        let target=WindowWorkspace.Choice(id:19,pid:89,name:"Google Chrome",bundle:"com.google.Chrome")
+        let tab=option("New Tab",["File"],key:"t")
+        let other=option("New Tab",["File"],key:"t",index:4)
+        func direct(_ goal:String,_ items:[LiveMenu.Item])->String? {
+            WindowMenuSurface.menuPlan(goal:goal,target:target,catalog:items,offered:[tab])
+        }
+        let goal="Open a new tab in Chrome in the background"
+        let plan=try #require(direct(goal,[tab]))
+        #expect(try WindowPlan.parse(plan).actions == [.press(4001)])
+        #expect(direct(goal,[tab,other])==nil)
+        #expect(direct("Open a new tab in Safari",[tab])==nil)
+        #expect(direct("Open a tab and search",[tab])==nil)
+        #expect(direct(goal,[option("New Tab",key:"t",enabled:false)])==nil)
+        #expect(direct(goal,[option("New Tab",key:"t",pid:77)])==nil)
+    }
+
     @Test func localizedSaveAndPasteStayOffBackgroundMenus() {
         for title in ["すべてを保存","変更を保存"] {
             #expect(!option(title,key:"s").offered)
