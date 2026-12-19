@@ -99,16 +99,32 @@ public struct ModelCatalog: Sendable {
         return ModelCatalog(ids:[defaults.agent,defaults.voice,defaults.transcription] + defaults.fastModels + defaults.ultraModels,
                             access:.offline)
     }
+    /// /models lists identifiers without supported endpoints. Keep unfamiliar
+    /// planner IDs available and remove only identifiable non-planner families.
+    /// For fine-tunes only the base model identifies the endpoint, never a
+    /// user-assigned suffix (e.g. an agent named "whisper").
+    public static func matches(_ id:String, role:String) -> Bool {
+        let parts = id.lowercased().split(separator:":", omittingEmptySubsequences:false)
+        let base = parts.first == "ft" && parts.count > 1 ? String(parts[1]) : String(parts.first ?? "")
+        let words = base.split(separator:"-")
+        let live = words.contains("realtime")
+        let transcript = words.contains("whisper") || words.contains("transcribe") || words.contains("transcription")
+        switch role {
+        case "voice": return live && !transcript
+        case "transcribe": return transcript && !live
+        case "agent":
+            return !live && !transcript && !base.hasPrefix("dall-e") &&
+                words.allSatisfy { !["audio","image","tts","embedding","moderation","sora"].contains($0) }
+        default: return true
+        }
+    }
+
     public func choices(for role:String, search:String = "") -> [String] {
         let query = search.trimmingCharacters(in:.whitespacesAndNewlines)
-        let filtered = ids.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) ||
-            Self.name($0).localizedCaseInsensitiveContains(query) }
-        func prefers(_ id:String) -> Bool {
-            if role == "voice" { return id.contains("realtime") }
-            if role == "transcribe" { return id.contains("transcrib") || id.contains("whisper") }
-            return (id.hasPrefix("gpt-") || id.hasPrefix("o")) &&
-                !["image","realtime","tts","transcrib","audio","embedding"].contains(where:id.contains)
-        }
+        let filtered = ids.filter { Self.matches($0,role:role) && (query.isEmpty ||
+            $0.localizedCaseInsensitiveContains(query) || Self.name($0).localizedCaseInsensitiveContains(query)) }
+        guard role == "agent" else { return filtered }
+        func prefers(_ id:String) -> Bool { id.hasPrefix("gpt-") || id.hasPrefix("o") }
         return filtered.filter(prefers) + filtered.filter { !prefers($0) }
     }
     public static func name(_ id:String) -> String {
@@ -121,6 +137,10 @@ public struct ModelCatalog: Sendable {
 
 extension CredentialVault {
     public func models() async throws -> ModelCatalog {
-        try await ModelProbe.fetch(load(),model:"")
+        try await models(candidate:nil)
+    }
+    public func models(candidate:String?) async throws -> ModelCatalog {
+        let key = try candidate ?? load()
+        return try await ModelProbe.fetch(key,model:"")
     }
 }

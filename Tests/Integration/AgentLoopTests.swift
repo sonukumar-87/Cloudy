@@ -6,6 +6,12 @@ import AssistantScreenText
 @testable import AssistantCore
 @testable import DesktopAssistant
 
+final class PlannerMemoryDefaults: UserDefaults {
+    private var values = [String:Data]()
+    override func data(forKey key:String) -> Data? { values[key] }
+    override func set(_ value:Any?,forKey key:String) { values[key] = value as? Data }
+}
+
 @MainActor final class SimulatedDesktop:AgentWorld {
     var performed:[DesktopCommand] = []
     var afterCommand:((DesktopCommand,SimulatedDesktop)->Void)?

@@ -13,7 +13,9 @@ import Accelerate
     let custom:AgentProfile?
     let localHelper:AgentProfile?
     let model:String
+    private let eligibleModel:Bool
     let speed:String
+    let reasoning:String?
     let id:UUID=UUID()
     var context:UUID {
         guard let entry=custom else {return owner}
@@ -36,8 +38,17 @@ import Accelerate
     // Keep the task's original endpoint, but consult the live policy at each
     // dispatch and again after any suspension for credential retrieval.
     func checkDispatch() throws {
+        profiles.reloadIfChanged()
         try Self.requireProvider(custom,localOnly:profiles.localOnly)
         if let custom, !profiles.entries.contains(custom) {throw WindowPlanError.missing}
+        guard eligibleModel else {throw ComposerFailure.model}
+    }
+
+    // Refresh before capturing the main destination. A later helper lookup
+    // cannot fix a stale nil selection, which would route to the OpenAI API.
+    init(store:SettingsStore,profiles:AgentProfiles) {
+        profiles.reloadIfChanged()
+        self.init(store:store,profiles:profiles,custom:profiles.selected)
     }
 
     init(store:SettingsStore,profiles:AgentProfiles,custom:AgentProfile?) {
@@ -45,8 +56,12 @@ import Accelerate
         self.profiles=profiles
         self.custom=custom
         localHelper=profiles.helper(owner:store.profile,primary:custom)
-        model=custom?.model ?? store.value("agent")
+        let selected=custom?.model ?? store.value("agent")
+        model=selected
+        // Restored IDs can predate role checks. Custom servers own their model names.
+        eligibleModel=custom != nil || ModelCatalog.matches(selected,role:"agent")
         speed=custom == nil ? store.value("speed") : "Standard"
+        reasoning=custom == nil ? store.reasoning : nil
     }
 
     nonisolated static let helperInstructions = """
@@ -91,7 +106,7 @@ import Accelerate
         return answer
     }
 
-    func compatible(_ trial:TextTrial,localThinking:Bool=false,delta:@escaping ComposerSession.Delta) async throws -> String {
+    func compatible(_ trial:TextTrial,localThinking:Bool=false,delta:ComposerSession.Delta?) async throws -> String {
         try checkDispatch()
         guard let entry=custom,let instructions=trial.agentInstructions else {throw WindowPlanError.missing}
         if entry == .codex {
@@ -118,16 +133,23 @@ import Accelerate
                                       images:entry.vision ? trial.orderedImages : [],
                                       localThinking:entry.managedQwen ? localThinking:nil) { part in
             try Task.checkCancellation()
+            guard let delta else {return}
             await delta(part,Int((DispatchTime.now().uptimeNanoseconds-start)/1_000_000))
         }
+    }
+
+    var windowEffort:String {
+        if let reasoning {return reasoning}
+        if custom != nil {return AgentLoop.ordinaryEffort(model:model)}
+        return AgentLoop.automaticEffort(profile:owner,model:model,speed:speed)
     }
 
     func runWindow(_ request:String,instructions:String,image:Data) async throws -> String {
         try checkDispatch()
         if custom?.managedQwen == true {return try await LocalWindowPlanner.run(request,image:image,route:self)}
-        let trial=TextTrial(model:model,text:request,speed:speed,effort:AgentLoop.ordinaryEffort(model:model),
+        let trial=TextTrial(model:model,text:request,speed:speed,effort:windowEffort,
                             image:vision && !image.isEmpty ? image:nil,agentInstructions:instructions)
-        if custom != nil {return try await compatible(trial) { _,_ in }}
+        if custom != nil {return try await compatible(trial,delta:nil)}
         let availability=await CredentialVault(profile:owner).state()
         try Task.checkCancellation()
         try checkDispatch()

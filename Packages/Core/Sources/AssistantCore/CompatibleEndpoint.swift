@@ -12,6 +12,10 @@ public struct CompatibleEndpoint: Hashable, Sendable {
     public let baseURL: String
     /// True only for the loopback connection. The server can itself forward data.
     public let isLocal: Bool
+    public static let openRouterBaseURL = "https://openrouter.ai/api/v1"
+    public var isOpenRouter: Bool {
+        baseURL == Self.openRouterBaseURL || baseURL == "https://openrouter.ai:443/api/v1"
+    }
 
     /// A labeling hint for Ollama's explicit :cloud and :<size>-cloud tags.
     /// Aliases and arbitrary proxies can still route an unmarked model remotely.
@@ -90,10 +94,20 @@ public struct CompatibleEndpoint: Hashable, Sendable {
         (1...512).contains(id.utf8.count) && id.utf8.allSatisfy { (33...126).contains($0) }
     }
 
-    /// IDs are native to the server. Discovery alone does not establish vision support.
-    public func models(key: String?) async throws -> [String] {
+    public struct Catalog: Sendable {
+        public let text: [String]
+        public let images: [String]
+    }
+
+    public func models(key: String?, requiresImages: Bool = false) async throws -> [String] {
+        let choices = try await catalog(key: key)
+        return requiresImages ? choices.images : choices.text
+    }
+
+    /// One public listing supports both picker modes without a second request.
+    public func catalog(key: String?) async throws -> Catalog {
         try Task.checkCancellation()
-        let request = try request(key: key, streaming: false)
+        let request = try request(key: isOpenRouter ? nil : key, streaming: false)
         return try await perform(request) { bytes in
             var data = Data()
             for try await byte in bytes {
@@ -103,9 +117,21 @@ public struct CompatibleEndpoint: Hashable, Sendable {
             }
             guard let list = try? JSONDecoder().decode(CompatibleModels.self, from: data),
                   list.error == nil else { throw Failure.malformed }
-            let ids = Set(list.data.map(\.id).filter(Self.validModel))
-            guard !ids.isEmpty || list.data.isEmpty else { throw Failure.malformed }
-            return ids.sorted()
+            let valid = list.data.filter { Self.validModel($0.id) }
+            guard !valid.isEmpty || list.data.isEmpty else { throw Failure.malformed }
+            guard isOpenRouter else {
+                let ids = Set(valid.map(\.id)).sorted()
+                return Catalog(text: ids, images: ids)
+            }
+            var text = Set<String>(), images = Set<String>()
+            for model in valid {
+                // Even a visual step includes a text request and needs a text action.
+                guard let spec = model.architecture, spec.input_modalities.contains("text"),
+                      spec.output_modalities.contains("text") else { continue }
+                text.insert(model.id)
+                if spec.input_modalities.contains("image") { images.insert(model.id) }
+            }
+            return Catalog(text: text.sorted(), images: images.sorted())
         }
     }
 
@@ -116,6 +142,7 @@ public struct CompatibleEndpoint: Hashable, Sendable {
                        images: [Data], localThinking:Bool? = nil,
                        onDelta: @escaping @Sendable (String) async throws -> Void) async throws -> String {
         try Task.checkCancellation()
+        if isOpenRouter && (key ?? "").isEmpty { throw Failure.access }
         var request = try request(key: key, streaming: true)
         guard input.utf8.count <= 128_000, instructions.utf8.count <= 128_000, images.count <= 16
         else { throw Failure.tooLarge }
@@ -245,7 +272,22 @@ public struct CompatibleEndpoint: Hashable, Sendable {
 }
 
 private struct CompatibleModels: Decodable {
-    struct Model: Decodable { let id: String }
+    struct Architecture: Decodable {
+        let input_modalities: [String]
+        let output_modalities: [String]
+    }
+    struct Model: Decodable {
+        let id: String
+        let architecture: Architecture?
+        private enum CodingKeys: CodingKey { case id, architecture }
+
+        init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            id = try values.decode(String.self, forKey: .id)
+            // Other compatible servers may use this field for unrelated metadata.
+            architecture = try? values.decode(Architecture.self, forKey: .architecture)
+        }
+    }
     let data: [Model]
     let error: CompatibleErrorMarker?
 }
