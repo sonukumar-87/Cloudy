@@ -67,7 +67,13 @@ class VoiceOptionsSmoke(unittest.TestCase):
 
         def reveal(widget, canvas):
             # Exercise the actual focus binding without injecting desktop input.
-            widget.focus_set()
+            # Windows may map our transient while the hosted runner still
+            # owns foreground focus. No physical click activated it. Activate
+            # only this disposable test window and require real FocusIn events.
+            if sys.platform == "win32" and widget.focus_get() is None:
+                widget.focus_force()
+            else:
+                widget.focus_set()
             yield lambda: widget.focus_get() is widget
             canvas.update_idletasks()
             _check_box(widget, widget.master)
