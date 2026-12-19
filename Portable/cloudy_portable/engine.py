@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import io
+from collections import deque
 import threading
 import time
 from dataclasses import dataclass
 from typing import Callable
 
-from .commands import APPS, BROWSERS, TAB_KEYS, Action, decode_action, local_plan, request_shape
+from .planners import PlannerSetupError
+from .commands import APPS, BROWSERS, LAYOUTS, TAB_KEYS, Action, decode_action, local_plan, request_shape
 
 
 class Stopped(RuntimeError):
@@ -153,6 +155,11 @@ class Engine:
                 if action.value in TAB_KEYS and current not in BROWSERS:
                     raise Changed("Select the requested browser first.")
                 self.desktop.shortcut(action.value, expected=current)
+            elif action.kind == "window":
+                try:
+                    self.desktop.arrange(action.value, expected=current)
+                except (OSError, RuntimeError, ValueError) as err:
+                    raise Changed("Couldn’t verify the placement. Check the active window and displays.") from err
             elif action.kind == "scroll":
                 self.desktop.scroll(int(action.value), expected=current)
             elif action.kind == "type":
@@ -192,9 +199,20 @@ class Engine:
                 return result("sent", "Local action sent." if steps == 1 else f"{steps} local actions sent.")
             if not self.planner:
                 return result("ask", "Choose a planner for this request. Nothing was shared.")
-            if getattr(self.desktop, "launch_only", lambda: False)() is True:
-                if not self.guide:
-                    return result("changed", "On Wayland select Guide or ask to open one app.")
+            portal = getattr(self.desktop, "launch_only", lambda: False)() is True
+            if portal and not self.guide:
+                return result("changed", "On Wayland select Guide or ask to open one app.")
+            prepare = getattr(self.planner, "prepare", None)
+            initial_surface = None
+            if prepare:
+                # A CLI handshake can take seconds. Pin the requested window
+                # without reading pixels, then recheck before the first frame.
+                if self.visual and not portal:
+                    initial_surface = Surface.read(self.desktop)
+                self.status("Checking planner setup")
+                prepare(cancel)
+                check()
+            if portal:
                 image = None
                 if self.visual:
                     self.status("Choose one window to share with the planner")
@@ -207,23 +225,51 @@ class Engine:
                 hint = decode_action(reply, bool(image))
                 return result("guide", hint.value if hint.kind in ("done", "ask") else describe(hint))
             previous = None
+            prior_scroll = None
+            # Remember only a short, in-memory observation history for this run.
+            recent = deque(maxlen=4)
+            pinned_window = None
             while steps < self.max_steps:
                 check()
                 self.status("Checking the active window" if self.visual else "Planning with text")
-                surface = Surface.read(self.desktop) if self.visual else None
-                if surface and expected and surface.app != expected:
+                if initial_surface:
+                    surface, initial_surface = initial_surface, None
+                    surface.validate(self.desktop)
+                else:
+                    surface = Surface.read(self.desktop) if self.visual else None
+                app = surface.app if surface else self.desktop.active()
+                if expected and app != expected:
                     raise Changed("The foreground application changed.")
+                token = surface.identity if surface else self.desktop.identity() if app else None
+                # The first pair is HWND/PID on Windows and app/XID on X11.
+                # A new child control within the same window may take focus.
+                window = (app, token[:2]) if token else None
+                if pinned_window and pinned_window != window:
+                    raise Changed("The active window changed. Switch back and ask again.")
                 image = None
                 if surface:
+                    if prior_scroll is not None and prior_scroll[0].identity != surface.identity:
+                        raise Changed("The scrolling window changed.")
+                    check()
                     image = self.grab(surface)
                     captures += 1
                     surface.validate(self.desktop)
                     if not isinstance(image, bytes) or not image:
                         raise ValueError("The screenshot was unavailable.")
-                app = surface.app if surface else self.desktop.active()
-                if expected and app != expected:
-                    raise Changed("The foreground application changed.")
-                token = self.desktop.identity() if not surface and app else None
+                    if prior_scroll is not None:
+                        _, frame = prior_scroll
+                        prior_scroll = None
+                        # Reuse the next planned observation, checking one more
+                        # time locally only if the app has yet to repaint.
+                        if image == frame:
+                            check(0.14)
+                            surface.validate(self.desktop)
+                            image = self.grab(surface)
+                            captures += 1
+                            surface.validate(self.desktop)
+                            check()
+                            if not isinstance(image, bytes) or not image or image == frame:
+                                raise Changed("No visible change after scrolling. Check the page or scroll area.")
                 check()
                 calls += 1
                 reply = self.planner.next(goal, app, tuple(history), image, cancel)
@@ -235,8 +281,11 @@ class Engine:
                     return result("answer" if action.kind == "done" else "ask", action.value)
                 if self.guide:
                     return result("guide", describe(action))
-                if action == previous:
+                # A second scroll is useful only after observing fresh pixels.
+                if action == previous and not (surface and action.kind == "scroll"):
                     return result("ask", "The planner repeated its last step. Check the app before continuing.")
+                if surface and (action, window, image) in recent:
+                    return result("ask", "The same step came back on an unchanged screen. Check the app.")
                 if not surface and action.kind not in ("launch", "draw"):
                     if not token or app != self.desktop.active() or token != self.desktop.identity():
                         raise Changed("Switch back to the original window.")
@@ -246,6 +295,13 @@ class Engine:
                 self.status("Working")
                 perform(action, surface)
                 steps += 1
+                retarget = (action.kind == "launch" or (action.kind == "key"
+                            and (action.value == "new_window" or expected != app)))
+                pinned_window = None if retarget else window
+                if surface:
+                    recent.append((action, window, image))
+                    if action.kind == "scroll":
+                        prior_scroll = (surface, image)
                 previous = action
                 history.append(describe(action))
                 check(self.settle)
@@ -254,6 +310,10 @@ class Engine:
             return result("stopped", "Task stopped.")
         except Changed as exc:
             return result("changed", str(exc))
+        except PlannerSetupError as exc:
+            if cancel.is_set():
+                return result("stopped", "Task stopped.")
+            return result("failed", str(exc))
         except (RuntimeError, ValueError, OSError, ImportError, TimeoutError) as exc:
             if cancel.is_set():
                 return result("stopped", "Task stopped.")
@@ -264,6 +324,9 @@ class Engine:
 
 
 def describe(a: Action) -> str:
+    if a.kind == "window":
+        label = LAYOUTS[a.value]
+        return label.replace("the window", f"the {a.target} window") if a.target else label
     if a.kind == "click":
         return f"Click at {a.x/10:g}% from the left, {a.y/10:g}% from the top"
     if a.kind == "type":

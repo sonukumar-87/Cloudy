@@ -252,6 +252,7 @@ struct MicrophoneStatus: View {
     private var signal: String {
         if session.switchingInput { return "Switching input" }
         if !session.autoAsk { return "Recording" }
+        if session.listeningStatus == "Starting mic" { return "Starting mic" }
         if session.listeningStatus.hasPrefix("No mic signal") { return "No mic signal" }
         return session.speaking ? "Hearing you" : "Listening"
     }

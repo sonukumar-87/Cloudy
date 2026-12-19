@@ -16,7 +16,7 @@ AT-SPI bindings. Import and construction do no desktop work.
 ## Planner contract
 
 - `doctor()` returns fixed keys for `session`, `active`, `identity`, `bounds`, `launch`,
-  `shortcut`, `type_text`, `click` and `scroll`. Values are `ok` or a fixed reason
+  `shortcut`, `type_text`, `click`, `scroll` and `arrange`. Values are `ok` or a fixed reason
   such as `wayland`, `no-local-display`, `no-ewmh`, `missing-libxcb.so.1` or
   `keyboard-busy`. It probes backend availability, including the active-window
   atom. It makes no claim that a particular app is installed, focused or receptive.
@@ -51,6 +51,44 @@ AT-SPI bindings. Import and construction do no desktop work.
   changed focus and failed requests raise `RuntimeError` with fixed reasons.
   `active()` returns the empty string on an unavailable target. No titles,
   window contents, keyboard text or raw library diagnostics appear in results.
+
+## Window arrangement on X11
+
+Call `Desktop.arrange(layout, expected="editor")` with the expected foreground
+app slug. The keyword is required and must be nonempty. The existing browser
+matching rules apply. The adapter pins the visible active client and its
+keyboard focus. It sends only checked EWMH window-manager requests, without
+activation, key presses, mouse input or shell commands. Wayland reports
+`wayland` even if XWayland is present.
+
+| Layout | Result requested |
+| --- | --- |
+| `left`, `right` | Fit the decorated window into half the usable width. The right half gets any odd pixel. |
+| `center` | Center the restored window, shrinking it only if needed to fit. |
+| `maximize`, `restore` | Add or remove both maximization flags. The window manager owns the restored size. |
+| `next_display`, `previous_display` | Move to the next or previous monitor ordered by root x then y, wrapping at the ends. |
+| `main_display` | Move to the explicitly designated RandR primary monitor. |
+
+Monitor moves center the window in the destination work area and reapply full
+maximization if present. The current monitor is the one with the largest
+client overlap. A tie, missing destination or missing primary fails closed.
+The optional `libxcb-randr.so.0` and RandR 1.5 supply active monitor bounds.
+Without them half layouts and centering use the root work area, which can span
+screens. Display transfers are unavailable in that case.
+
+The adapter clips the current desktop's `_NET_WORKAREA` to the monitor and
+accounts for `_NET_FRAME_EXTENTS`. Desktop-wide panel reservations can differ
+from per-monitor usable space. The `arrange` doctor entry probes advertised
+EWMH support. Individual operations still require valid properties and a
+cooperating window manager. Hidden, shaded, fullscreen and override-redirect
+windows are rejected.
+
+Each request checks the pinned target again and polls for matching client
+geometry or maximization flags for up to one second, subject to X server
+response time. Size increments, minimum sizes and window-manager policies can
+prevent an exact match. On `arrange-unverified` or a focus change, inspect the
+window before continuing. A prior step may already have taken effect. Cloudy
+does not replay requests or try to recover by operating a different window.
 
 ## Optional background append on X11
 
@@ -189,6 +227,12 @@ No agent, executable or third-party source from these repositories is bundled.
 | [agent-sh computer-use-linux, 3359c4d](https://github.com/agent-sh/computer-use-linux/blob/3359c4d05e2282074320ea994c2bee7cc5a7af3f/src/x11_display.rs) | Its native X11 session check considers DISPLAY and session markers. The [input notes](https://github.com/agent-sh/computer-use-linux/blob/3359c4d05e2282074320ea994c2bee7cc5a7af3f/README.md) describe layout drift, keyboard grabs and PointerRoot ambiguity. | [MIT](https://github.com/agent-sh/computer-use-linux/blob/3359c4d05e2282074320ea994c2bee7cc5a7af3f/LICENSE) |
 | [xdotool, d37c161](https://github.com/jordansissel/xdotool/blob/d37c16111dbe38ea29194f20ac9de03cff8dfc1c/xdo.c) | Its [manual](https://github.com/jordansissel/xdotool/blob/d37c16111dbe38ea29194f20ac9de03cff8dfc1c/xdotool.pod) distinguishes directed SendEvent from global XTEST and explains synthetic-event rejection. Cloudy chooses checked, creator-only SendEvent requests through XCB. | [BSD-3-Clause](https://github.com/jordansissel/xdotool/blob/d37c16111dbe38ea29194f20ac9de03cff8dfc1c/COPYRIGHT) |
 
+The local Freefall v0.3.0 client study (`clients/Cargo.toml`, MIT) informed
+the choice of RandR and checks for hidden windows. See `clients/linux/src/x11.rs`
+and `clients/linux/src/windows.rs`. Cloudy's arrangement code uses the
+[EWMH moveresize request](https://specifications.freedesktop.org/wm/latest/ar01s04.html)
+and [window state and frame properties](https://specifications.freedesktop.org/wm/latest/ar01s05.html).
+
 The [EWMH active-window specification](https://specifications.freedesktop.org/wm/latest/ar01s03.html)
 and [ICCCM WM_CLASS definition](https://www.x.org/releases/current/doc/xorg-docs/icccm/icccm.html)
 describe the properties read. The [X11 protocol](https://www.x.org/releases/X11R7.7/doc/xproto/x11protocol.html)
@@ -227,5 +271,8 @@ and a layout with a plain lowercase “a”, run the optional check with
 `CLOUDY_PORT_SMOKE=1 python3 -IB -m unittest discover -s tests -p test_linux.py -k LinuxSmoke`.
 It creates one temporary Tk entry, limits recognition to its random class,
 checks destination IDs against its own windows and verifies click, repeated
-typing and two separate Backspace requests before closing. It fails if the fixture does not gain focus naturally.
+typing and two separate Backspace requests. It also requests a left-half
+resize, checks the resulting X11 and Tk dimensions and verifies the pinned
+identity. It fails if the fixture does not gain focus naturally or the window
+manager does not perform the resize.
 It launches no other app. The mock suite does not establish real app compatibility.

@@ -150,7 +150,7 @@ class DispatchTests(unittest.TestCase):
         clock.start()
         self.addCleanup(clock.stop)
         self.desktop = Mock(spec_set=["launch_only", "active", "identity", "bounds", "launch",
-                                     "shortcut", "scroll", "type_text", "click"])
+                                     "shortcut", "scroll", "type_text", "click", "arrange"])
         self.desktop.launch_only.return_value = False
         self.desktop.active.return_value = "chrome"
         self.desktop.identity.return_value = (11, 12)
@@ -171,7 +171,114 @@ class DispatchTests(unittest.TestCase):
 
     def effects(self):
         return [c for c in self.desktop.method_calls
-                if c[0] in {"launch", "shortcut", "type_text", "scroll", "click"}]
+                if c[0] in {"launch", "shortcut", "type_text", "scroll", "click", "arrange"}]
+
+    def test_placement_is_local_and_never_needs_a_screenshot(self):
+        result = self.dispatch("Move Chrome to the left half of the screen then move it to the next display",
+                               visual=True)
+        self.check_result(result, "sent", actions=2)
+        self.assertEqual(self.effects(), [call.arrange("left", expected="chrome"),
+                                          call.arrange("next_display", expected="chrome")])
+        self.grab.assert_not_called()
+        self.planner.next.assert_not_called()
+
+    def test_window_grammar_requires_an_explicit_subject_and_layout(self):
+        for phrase, layout in (("put it on the right", "right"), ("center this window", "center"),
+                               ("maximise the window", "maximize"), ("restore it", "restore"),
+                               ("move it to the previous monitor", "previous_display"),
+                               ("move this window to the primary display", "main_display")):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(local_plan(phrase), (Action("window", layout),))
+                self.assertEqual(decode_action(reply("window", layout), False), Action("window", layout))
+        for bad in ("move left", "move the caret to the left", "do not restore it",
+                    "move the window to the next page", "move Chrome to the left after quitting"):
+            self.assertIsNone(local_plan(bad))
+        for bad in ("left screen", "monitor:1", "/bin/app", "LEFT"):
+            with self.assertRaises(ValueError):
+                decode_action(reply("window", bad), True)
+
+    def test_layout_checks_focus_guide_wayland_and_unconfirmed_geometry(self):
+        self.check_result(self.dispatch("center Firefox"), "changed")
+        guide = self.dispatch("move the window to the next monitor", guide=True)
+        self.check_result(guide, "guide")
+        self.assertIn("next display", guide.text)
+        self.desktop.launch_only.return_value = True
+        self.check_result(self.dispatch("center the window"), "changed")
+        self.assertFalse(self.effects())
+        self.desktop.launch_only.return_value = False
+        self.desktop.arrange.side_effect = RuntimeError("private geometry")
+        failure = self.dispatch("center the window")
+        self.check_result(failure, "changed")
+        self.assertNotIn("private", failure.text)
+
+    def test_planner_setup_failure_happens_before_capture_or_portal(self):
+        for portal in (True, False):
+            self.desktop.launch_only.return_value = portal
+            planner = Mock(spec_set=["prepare", "next"])
+            planner.prepare.side_effect = engine.PlannerSetupError("Check Codex sign-in.")
+            with patch.object(engine, "portal_frame") as portal_frame:
+                result = self.dispatch(visual=True, guide=portal, planner=planner)
+                self.check_result(result, "failed")
+                self.assertIn("Codex", result.text)
+                portal_frame.assert_not_called()
+                planner.next.assert_not_called()
+                self.grab.assert_not_called()
+                self.check_result(self.dispatch("draw a star", planner=planner), "sent", actions=1)
+                planner.prepare.assert_called_once()
+
+    def test_swapping_windows_while_codex_starts_does_not_grab_the_replacement(self):
+        planner = Mock(spec_set=["prepare", "next"])
+        planner.prepare.side_effect = lambda cancel: setattr(self.desktop.identity, "return_value", (55, 77))
+        self.check_result(self.dispatch(visual=True, planner=planner), "changed")
+        planner.next.assert_not_called()
+        self.grab.assert_not_called()
+
+    def test_same_app_other_window_stops_before_another_capture(self):
+        def switch(*args, **kw):
+            self.desktop.identity.return_value = (44, 15)
+        self.desktop.shortcut.side_effect = switch
+        self.planner.next.side_effect = [reply("key", "find"), DONE]
+        self.check_result(self.dispatch(visual=True), "changed", actions=1, calls=1, captures=1)
+        self.grab.assert_called_once()
+
+    def test_new_window_requested_may_acquire_its_own_identity(self):
+        def switch(*args, **kw):
+            self.desktop.identity.return_value = (44, 15)
+        self.desktop.shortcut.side_effect = switch
+        self.planner.next.side_effect = [reply("key", "new_window"), DONE]
+        self.check_result(self.dispatch(visual=True), "answer", actions=1, calls=2, captures=2)
+
+    def test_focus_within_the_same_window_can_change_between_steps(self):
+        self.desktop.identity.return_value = ("chrome", 42, 123)
+        def focus_child(*args, **kw):
+            self.desktop.identity.return_value = ("chrome", 42, 456)
+        self.desktop.shortcut.side_effect = focus_child
+        self.planner.next.side_effect = [reply("key", "find"), DONE]
+        self.check_result(self.dispatch(visual=True), "answer", actions=1, calls=2, captures=2)
+
+    def test_unchanged_visual_scroll_does_not_resubmit(self):
+        self.planner.next.side_effect = [reply("scroll", "-4"), DONE]
+        result = self.dispatch(visual=True)
+        self.check_result(result, "changed", actions=1, calls=1, captures=3)
+        self.assertIn("scroll", result.text)
+        self.desktop.scroll.assert_called_once()
+
+    def test_delayed_repaint_is_rechecked_locally(self):
+        self.planner.next.side_effect = [reply("scroll", "4"), DONE]
+        self.grab.side_effect = [b"old", b"old", b"new"]
+        self.check_result(self.dispatch(visual=True), "answer", actions=1, calls=2, captures=3)
+        self.assertEqual(self.planner.next.call_args.args[3], b"new")
+
+    def test_repeated_scroll_can_continue_when_content_advances(self):
+        self.planner.next.side_effect = [reply("scroll", "4"), reply("scroll", "4"), DONE]
+        self.grab.side_effect = [b"one", b"two", b"three"]
+        self.check_result(self.dispatch(visual=True), "answer", actions=2, calls=3, captures=3)
+
+    def test_alternating_steps_on_static_content_stop_before_retyping(self):
+        self.desktop.active.return_value = "editor"
+        self.planner.next.side_effect = [reply("type", "a"), reply("key", "left"), reply("type", "a")]
+        self.check_result(self.dispatch(visual=True), "ask", actions=2, calls=3, captures=3)
+        self.desktop.type_text.assert_called_once()
 
     def test_native_chain_bypasses_selected_visual_planner(self):
         result = self.dispatch("Open a new tab then scroll down and draw a star then press escape",

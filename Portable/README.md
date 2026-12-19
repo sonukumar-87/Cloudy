@@ -51,6 +51,20 @@ The window starts with the mic off. **Alt+M** toggles listening, **Alt+A** selec
 - Linux supports eligible gedit, Xed and Mousepad documents on X11 with pyatspi. Each edit needs a fresh selection. Cloudy reads the candidate documents locally to detect changes. [Linux setup](docs/linux.md)
 - Background is limited to appending text. Choose Act for general desktop work. The full Mac window agent, private mode and global shortcuts are unavailable in these previews.
 
+## Move a window without a model
+
+On Windows or X11, put the target window in front, then open Cloudy. Start with Guide to preview a command or Act to run it.
+
+| Say or type | Result |
+| --- | --- |
+| Move Chrome to the left half of the screen | Tile Chrome if it is already the active app. |
+| Put this window on the right | Use the right half of the working area. |
+| Center it | Center the active window. |
+| Maximize the window, then restore it | Request two native changes in sequence. |
+| Move it to the next display | Use the next monitor. Previous and main display also work. |
+
+These commands run locally, even with a visual planner selected. If the app changes, the layout is unsupported or the desktop cannot confirm the new position, Cloudy stops. Check the position before retrying. Wayland supports a preview in Guide only.
+
 ## Run a request
 
 Open the window with `python -m cloudy_portable`. Select **Guide only**, type **Open calculator** and press **Guide**. Select **Act** to request a real launch. The equivalent one-shot command is `python -m cloudy_portable --run "Open calculator"`.
@@ -92,6 +106,10 @@ Codex, OpenAI and OpenRouter can send request data off the device. In the CLI, `
 Speech recognition runs locally on the CPU. Cloudy’s speech module does not save recordings or transcript logs. Shell history can retain typed CLI requests.
 
 Enabling images requires Pillow from the optional packages. On Windows and X11, each visual planning step can share visible pixels, including overlapping windows. On Wayland, visual Guide asks for one window. Close sensitive content before sharing.
+
+### What happens before the next screenshot
+
+Before requesting the first frame, Cloudy checks Codex sign-in or the presence of the selected API key. Ollama checks its local model list before sending a prompt. Codex needs a signed-in CLI. When you enable images, check the named recipient beside that option. Cloudy keeps the task on the same window between steps unless it requests a new target. An unchanged visual scroll gets one local repaint check. If the pixels are still identical, Cloudy stops without sending that frame again. A short history also catches alternating actions on the same image. A visual change alone cannot prove that the intended action succeeded.
 
 ## Offline checks
 

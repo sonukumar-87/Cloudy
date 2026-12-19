@@ -1239,6 +1239,18 @@ import AssistantControl
         #expect(commits == 720)
     }
 
+    @Test func microphoneStartupNeedsFramesEvenWhenStopWakesTheReader() async {
+        let empty=VoiceSample(rate:16000)
+        let timedOut=await empty.waitForFrames(timeout:.zero)
+        #expect(!timedOut)
+        let stopped=VoiceSample(rate:16000)
+        let opening=Task {await stopped.waitForFrames()}
+        await Task.yield()
+        stopped.finishInput()
+        let ready=await opening.value
+        #expect(!ready)
+    }
+
     @Test @concurrent nonisolated func silentFirstChannelAndContinuousInput() async throws {
         let sample = VoiceSample(rate:24000)
         sample.useRollingBuffer()
@@ -1251,6 +1263,11 @@ import AssistantControl
         for i in 0..<1200 {
             block.floatChannelData?[1].update(repeating:(4..<12).contains(i%24) ? 0.004 : 0,count:1200)
             sample.append(block)
+            if i==0 {
+                // Both channels are silent, but the device has delivered PCM.
+                let ready=await sample.waitForFrames(timeout:.zero)
+                #expect(ready && sample.level==0)
+            }
             let pair = try #require(sample.nextBlock())
             for event in try gate.feed(pair.0,rate:pair.1) {
                 if case .begin = event { starts += 1 }
@@ -1259,7 +1276,7 @@ import AssistantControl
         }
         #expect(starts == 50 && ends == 50 && !sample.lostAudio)
     }
-    @Test func slowHandsFreeStartupDoesNotOverflowOrReconnectAndHeldAudioSurvives() throws {
+    @Test func slowHandsFreeStartupDoesNotOverflowOrReconnectAndHeldAudioSurvives() async throws {
         let format=try #require(AVAudioFormat(standardFormatWithSampleRate:16000,channels:1))
         let frame=try #require(AVAudioPCMBuffer(pcmFormat:format,frameCapacity:4000))
         frame.frameLength=4000
@@ -1268,6 +1285,8 @@ import AssistantControl
         channel.update(repeating:0.125,count:4000)
         // The device has started, but model setup hasn't reached the listening cue.
         for _ in 0..<32 {sample.append(frame)}
+        let ready=await sample.waitForFrames()
+        #expect(ready)
         #expect(sample.beginListening()==8000)
         let packets=VoicePacketBuffer(sample)
         defer {packets.stop()}
@@ -1277,9 +1296,13 @@ import AssistantControl
         #expect(sample.beginListening()==0)
         #expect(packets.take()?.map{$0.0} == [level(4000,16383)])
         let held=VoiceSample(rate:16000)
+        let opening=Task {await held.waitForFrames()}
+        await Task.yield()
+        held.append(frame)
+        let heldReady=await opening.value
+        #expect(heldReady)
         let buffered=VoicePacketBuffer(held)
         defer {buffered.stop()}
-        held.append(frame)
         #expect(held.beginListening()==0)
         #expect(buffered.take()?.map{$0.0} == [level(4000,16383)])
     }

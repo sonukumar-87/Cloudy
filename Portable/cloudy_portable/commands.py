@@ -33,6 +33,23 @@ KEYS = {
 BY_WORDS = {s: k for k, forms in KEYS.items() for s in forms}
 TAB_KEYS = {"new_tab", "next_tab", "previous_tab", "close_tab", "location", "back", "forward"}
 SHAPES = ("star", "circle", "arrow", "check", "clear")
+LAYOUTS = {
+    "left": "Tile the window on the left half",
+    "right": "Tile the window on the right half",
+    "maximize": "Maximize the window",
+    "restore": "Restore the window",
+    "center": "Center the window",
+    "main_display": "Move the window to the main display",
+    "next_display": "Move the window to the next display",
+    "previous_display": "Move the window to the previous display",
+}
+_PLACEMENT_VERBS = {"snap", "move", "put", "place", "tile", "send", "resize"}
+_DIRECT_LAYOUT = {"center": "center", "centre": "center", "maximize": "maximize",
+                  "maximise": "maximize", "restore": "restore"}
+_DISPLAY = {"main": "main_display", "primary": "main_display", "next": "next_display",
+            "other": "next_display", "previous": "previous_display"}
+_WINDOW = {"it", "this", "window", "this window", "the window", "current window",
+           "active window", "the current window", "the active window"}
 
 
 @dataclass(frozen=True)
@@ -64,9 +81,49 @@ def phrase(text: str) -> str:
     return " ".join(words)
 
 
+def _window_action(s: str) -> Action | None:
+    """Parse verb, exact foreground recipient and placement as separate fields."""
+    verb, _, rest = s.partition(" ")
+    if verb not in _DIRECT_LAYOUT and verb not in _PLACEMENT_VERBS:
+        return None
+    # Longest recipient wins. "Move left" alone could mean the caret or a game.
+    words = rest.split()
+    for n in range(min(len(words), 4), 0, -1):
+        subject = " ".join(words[:n])
+        named = subject.removeprefix("the ").removesuffix(" window")
+        if subject in _WINDOW:
+            target = ""
+        elif named in NAMES and NAMES[named] != "terminal":
+            target = NAMES[named]
+        else:
+            continue
+        tail = " ".join(words[n:])
+        if verb in _DIRECT_LAYOUT:
+            return Action("window", _DIRECT_LAYOUT[verb], target) if not tail else None
+        for prefix in ("to ", "onto ", "on ", "in "):
+            if tail.startswith(prefix):
+                tail = tail[len(prefix):]
+                break
+        tail = tail.removeprefix("the ")
+        direction, _, suffix = tail.partition(" ")
+        if direction in {"left", "right"} and suffix in {
+            "", "half", "side", "half of the screen", "side of the screen",
+            "half of the display", "side of the display",
+        }:
+            return Action("window", direction, target)
+        if direction in _DISPLAY and suffix in {"display", "monitor", "screen"}:
+            return Action("window", _DISPLAY[direction], target)
+        if tail in ("center", "centre", "middle", "center of the screen", "centre of the screen"):
+            return Action("window", "center", target)
+        return None
+    return None
+
+
 def _one(s: str) -> Action | None:
     if s in BY_WORDS:
         return Action("key", BY_WORDS[s])
+    if placement := _window_action(s):
+        return placement
     if s in ("scroll up", "scroll down"):
         return Action("scroll", "4" if s == "scroll up" else "-4")
     if s in ("clear annotations", "clear drawings", "clear the drawing"):
@@ -152,6 +209,8 @@ def decode_action(reply: str, visual: bool) -> Action:
         if kind == "key" and value in KEYS and value not in {"paste", "copy", "delete", "backspace", "close_tab"}:
             return Action(kind, value)
         if kind == "scroll" and value in {"1", "-1", "4", "-4"}:
+            return Action(kind, value)
+        if kind == "window" and value in LAYOUTS:
             return Action(kind, value)
         if kind == "draw" and value in SHAPES:
             return Action(kind, value)

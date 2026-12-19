@@ -860,6 +860,10 @@ import Testing
         let session=VoiceSession()
         defer {session.stop()}
         var errors=0,stalls=0,words=[String]()
+        var statuses=[String]()
+        session.onDisplay={status,_,_ in
+            if statuses.last != status {statuses.append(status)}
+        }
         session.onError={_ in errors+=1}
         session.onCaptureStall={stalls+=1;return true}
         session.personalSpeech={_ in false}
@@ -876,6 +880,8 @@ import Testing
             try await Task.sleep(for:.milliseconds(25))
         }
         try #require(stalls==1 && errors==0)
+        #expect(statuses.first=="Starting mic")
+        #expect(statuses.contains("No mic signal") && !statuses.contains("Listening"))
         // Both weak references can now be nil. That must not make an old
         // decoder callback valid while the replacement is being prepared.
         oldCallback("Stale request",true,nil,nil)
@@ -883,6 +889,7 @@ import Testing
         #expect(words.isEmpty)
         let next=prepared()
         session.replaceInput(VoiceSample(rate:16000),prepared:next)
+        #expect(statuses.last=="Starting mic")
         next.update("Fresh request",true,nil,nil)
         await session.waitForCaptions()
         #expect(words==["Fresh request"])

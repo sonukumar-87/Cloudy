@@ -35,7 +35,7 @@
   <a href="https://cloudy-for-mac.netlify.app/#four-moves"><img src="Website/assets/cloudy-guide.webp" width="850" alt="Choose a model, say “Play chess while I work,” then keep editing a poster while Cloudy plays in Apple Chess."></a>
 </p>
 
-**Trying Cloudy on Windows or Linux?** The [portable source preview](Portable/README.md) has a Python window, optional local voice and tray controls. Switch between Act, Guide and a limited Background mode for text editors. OpenRouter joins Ollama, Codex and OpenAI in the planner menu. Start with a local command. Set up a planner only if you need one. The Mac installer and benchmarks below cover macOS only.
+**Trying Cloudy on Windows or Linux?** The [portable source preview](Portable/README.md) has a Python window, optional local voice and tray controls. Switch between Act, Guide and a limited Background mode for text editors. Try **Move this window to the next display** or **Put Chrome on the left** on Windows or X11. Both work without screenshots or a model. OpenRouter joins Ollama, Codex and OpenAI in the planner menu. Start with a local command. Set up a planner only if you need one. The Mac installer and benchmarks below cover macOS only.
 
 ## In the Mac development build
 
@@ -215,7 +215,7 @@ Finish running tasks and stop listening. Open **Settings → Agents → Models**
 <details>
 <summary><b>The level bars move. Why didn’t Cloudy act?</b></summary>
 
-Stop listening, wait for the bar to be idle and open **Cloudy → Recent Activity…**. Check your input device and preferred language. Hold the shortcut through the whole request. The [development build][office] accepts any speaker. A wake name is optional. In **Assistant → Voice check**, test captions without actions or play six requests to check real launches of Calculator and Chess.
+In the development build, **Starting mic** means the first audio buffer is still pending. If the stream stalls, **No mic signal** replaces the last reading. For a missed command, stop listening, wait for the bar to be idle and open **Cloudy → Recent Activity…**. Check your input device and preferred language. Hold the shortcut through the whole request. The [development build][office] accepts any speaker. A wake name is optional. In **Assistant → Voice check**, test captions without actions or play six requests to check real launches of Calculator and Chess.
 
 </details>
 

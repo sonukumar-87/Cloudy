@@ -49,6 +49,24 @@ Microsoft's [interface ID](https://github.com/microsoft/win32metadata/blob/f1ccb
 | blender | Highest numeric version under Program Files / Blender Foundation |
 | chess | Legacy Microsoft Games / Chess / Chess.exe if present. Usually unavailable on modern Windows. |
 
+## Foreground window arrangement
+
+Call `desktop.arrange("left", expected="notes")` with a nonempty expected app slug. The method returns `None` on success. An invalid layout or target argument raises `ValueError`. An unavailable or unverified operation raises `RuntimeError`. The adapter only arranges the current focused, visible, resizable top-level app window. Cloudy, Terminal, owned dialogs, tool windows, cloaked windows, active drags and ambiguous display overlaps are excluded. It checks the existing foreground identity, including the focused control, before each change. It sends no keys, moves no pointer and never requests foreground activation.
+
+| Layout | Result |
+| --- | --- |
+| `left`, `right` | Fill one half of the current work area. The right half gets the extra pixel for odd widths. |
+| `center` | Center the current normal size, shrinking it only as needed to fit. |
+| `maximize`, `restore` | Request the corresponding native window state. Restoring an already normal window is a no-op. There is no history of earlier tile positions. |
+| `next_display`, `previous_display` | Cycle by monitor left edge, then top edge, wrapping at either end. A second monitor is required. |
+| `main_display` | Move to the primary monitor. Leave the window untouched if already there. |
+
+The display with the largest visible frame overlap determines the source. A transfer centers the window on the destination and clamps its size to fit. A maximized window is restored before placement and maximized again after a display transfer. Tiling and centering leave it in the normal state.
+
+The adapter refreshes `EnumDisplayMonitors` and `GetMonitorInfoW` under per-monitor DPI awareness. It uses `rcWork` to respect taskbars and negative origins, then accounts for invisible resize borders by comparing `GetWindowRect` with the DWM visible frame. `SetWindowPos` preserves activation and Z order. Native maximize and restore use targeted `WM_SYSCOMMAND` requests with a timeout. The adapter checks the resulting visible rectangle for moves and the native zoom state for window commands. It never retries an unconfirmed request. A delayed move, a display change, app size constraints or a mixed-DPI adjustment can leave the window partially rearranged after an error. Recheck the window before another action.
+
+The local references were Cloudy’s `App/WindowPlacement.swift` and the MIT-licensed Freefall study checkout under `.build/FreefallStudy/freefall`. Freefall’s `docs/release-notes/v0.3.0.md` describes refreshing Windows monitor layouts. Its `clients/windows/src/win/capture.rs` enumerates display rectangles and `clients/windows/src/win/input.rs` checks foreground changes. Cloudy implements its own work-area and placement logic. No Freefall package is required.
+
 ## Windows integration checks
 
 **Browser launches.** Keep launch, foreground polling and the first input on one worker, as the synchronous engine does. For up to five seconds after a successful browser launch request, that worker reports an empty active slug until the exact requested executable has keyboard focus. This covers the engine's four-second poll. An existing Firefox window cannot satisfy a Chrome launch, and a second Chrome installation cannot satisfy the first one's launch. Once confirmed, a change in window, process or focus blocks the first action. The guard ends on successful input, another launch or expiry. The next action can then use the new focus created by a tab shortcut. No foreground activation or automatic input replay occurs.
@@ -73,6 +91,8 @@ From Portable, run `python -IB -m unittest discover -s tests -p '*windows*.py'` 
 
 The interactive smoke test stays skipped unless Windows and `CLOUDY_PORT_SMOKE=1` are both present. To opt in on a disposable Windows desktop, set that variable for the test process only. The child creates its own Win32 window and EDIT control, admits only its own PID, exact window and focused control, and destroys the window afterward. It checks both content and caret after typing Unicode, pressing Left twice, inserting a character, pressing Backspace and pressing Delete. It waits for each result without replaying input, and fails if it cannot acquire or keep focus. It never launches an installed app or opens a user document. Leave the desktop idle during that test.
 
+
+The same `NativeSmoke` child also tiles its own top-level window to the left before typing. It compares physical bounds against half of the actual monitor work area, requires a size change and verifies that the same EDIT control retained focus. This check covers a real resize on one monitor. Multi-display transfers and maximized state transitions have mock coverage.
 
 ### GitHub Actions
 

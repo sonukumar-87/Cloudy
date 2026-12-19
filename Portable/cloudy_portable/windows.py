@@ -26,6 +26,23 @@ class _Point(C.Structure):
 class _Rect(C.Structure):
     _fields_ = [(k, _I) for k in ("left", "top", "right", "bottom")]
 
+    def box(self):
+        return self.left, self.top, self.right - self.left, self.bottom - self.top
+
+
+class _MonitorInfo(C.Structure):
+    _fields_ = [("size", _D), ("screen", _Rect), ("work", _Rect), ("flags", _D)]
+
+
+_MonitorProc = getattr(C, "WINFUNCTYPE", C.CFUNCTYPE)(_I, _P, _P, C.POINTER(_Rect), C.c_ssize_t)
+
+
+class _Display(NamedTuple):
+    handle: int
+    screen: tuple
+    work: tuple
+    primary: bool
+
 
 class _GUI(C.Structure):
     _fields_ = [
@@ -129,7 +146,9 @@ _PACKAGES = {
     # excludes Terminal, even for an empty expected slug.
     "terminal": ("Microsoft.WindowsTerminal", ("windowsterminal.exe",)),
 }
-_CAPABILITIES = ("active", "launch", "shortcut", "type_text", "click", "scroll", "bounds")
+_CAPABILITIES = ("active", "launch", "shortcut", "type_text", "click", "scroll", "bounds", "arrange")
+_LAYOUTS = ("left", "right", "maximize", "restore", "center",
+            "next_display", "previous_display", "main_display")
 _LOCK = threading.RLock()
 
 
@@ -151,6 +170,31 @@ class _BrowserLaunch(NamedTuple):
 def _require(ok, reason="Windows operation unavailable"):
     if not ok:
         raise RuntimeError(reason)
+
+
+def _overlap(a, b):
+    x, y, w, h = a
+    u, v, width, height = b
+    return (max(0, min(x + w, u + width) - max(x, u)) *
+            max(0, min(y + h, v + height) - max(y, v)))
+
+
+def _source(displays, frame):
+    areas = [_overlap(d.screen, frame) for d in displays]
+    largest = max(areas)
+    _require(largest and areas.count(largest) == 1, "ambiguous window display")
+    return displays[areas.index(largest)]
+
+
+def _placement(layout, work, frame):
+    x, y, width, height = work
+    cut = width // 2
+    if layout == "left":
+        return x, y, cut, height
+    if layout == "right":
+        return x + cut, y, width - cut, height
+    w, h = min(width, frame[2]), min(height, frame[3])
+    return x + (width - w) // 2, y + (height - h) // 2, w, h
 
 
 def _dll(name: str):
@@ -268,6 +312,10 @@ class _NoConsole(RuntimeError):
     """The current Windows session cannot host the interactive smoke test."""
 
 
+class _FrameUnavailable(RuntimeError):
+    """DWM has not supplied a usable visible rectangle."""
+
+
 class _Win32:
     def __init__(self):
         u, k = _dll("user32"), _dll("kernel32")
@@ -293,6 +341,14 @@ class _Win32:
         self.class_name = _bind(u, "GetClassNameW", _I, _P, _S, _I)
         self.dpi = _bind(u, "SetThreadDpiAwarenessContext", _P, _P)
         self.frame = _bind(_dll("dwmapi"), "DwmGetWindowAttribute", _I, _P, _D, _P, _D)
+        self.enumerate_monitors = _bind(u, "EnumDisplayMonitors", _I, _P, _P, _MonitorProc, C.c_ssize_t)
+        self.monitor_info = _bind(u, "GetMonitorInfoW", _I, _P, _P)
+        self.window_rect = _bind(u, "GetWindowRect", _I, _P, _P)
+        self.style = _bind(u, "GetWindowLongW", _I, _P, _I)
+        self.zoomed = _bind(u, "IsZoomed", _I, _P)
+        self.position_window = _bind(u, "SetWindowPos", _I, _P, _P, _I, _I, _I, _I, _D)
+        self.system_command = _bind(u, "SendMessageTimeoutW", C.c_ssize_t, _P, _D,
+                                    C.c_size_t, C.c_ssize_t, _D, _D, _P)
         self.hit = _bind(u, "WindowFromPhysicalPoint", _P, _Point)
         self.move = _bind(u, "SetPhysicalCursorPos", _I, _I, _I)
         self.cursor = _bind(u, "GetPhysicalCursorPos", _I, _P)
@@ -302,14 +358,15 @@ class _Win32:
         self.assoc = _bind(_dll("shlwapi"), "AssocQueryStringW", _I, _D, _I, _S, _S, _S, _P)
 
     def session(self):
-        sid, current = _D(), _I()
+        sid, current = _D(0xFFFFFFFF), _I()
         name = C.create_unicode_buffer(64)
-        _require(self.session_id(self.process(), C.byref(sid)), "session query failed")
-        if sid.value in (0, 0xFFFFFFFF) or self.console() != sid.value:
+        _require(self.session_id(self.process(), C.byref(sid)) and sid.value != 0xFFFFFFFF,
+                 "session query failed")
+        if sid.value == 0 or self.console() != sid.value:
             raise _NoConsole("interactive console required")
         desktop = self.desktop(self.thread())
         _require(desktop and self.object_info(desktop, 6, C.byref(current), C.sizeof(current), None)
-                 and self.object_info(desktop, 2, name, C.sizeof(name), None),
+                 and self.object_info(desktop, 2, name, C.sizeof(name), None) and name.value,
                  "desktop query failed")
         if not current.value or name.value.casefold() != "default":
             raise _NoConsole("interactive console required")
@@ -486,9 +543,127 @@ class _Win32:
 
     def bounds(self, target):
         r = _Rect()
-        _require(self.frame(target.window, 9, C.byref(r), C.sizeof(r)) == 0
-                 and r.right > r.left and r.bottom > r.top, "window bounds unavailable")
-        return r.left, r.top, r.right - r.left, r.bottom - r.top
+        if (self.frame(target.window, 9, C.byref(r), C.sizeof(r)) != 0
+                or r.right <= r.left or r.bottom <= r.top):
+            raise _FrameUnavailable("window bounds unavailable")
+        return r.box()
+
+    def outer_bounds(self, hwnd):
+        r = _Rect()
+        _require(self.window_rect(hwnd, C.byref(r)) and r.right > r.left and r.bottom > r.top,
+                 "window rectangle unavailable")
+        return r.box()
+
+    def displays(self):
+        handles = []
+
+        @_MonitorProc
+        def collect(handle, dc, rect, data):
+            handles.append(handle)
+            return 1
+
+        _require(self.enumerate_monitors(None, None, collect, 0) and handles
+                 and len(set(handles)) == len(handles), "display enumeration failed")
+        result = []
+        for handle in handles:
+            info = _MonitorInfo(C.sizeof(_MonitorInfo))
+            _require(handle and self.monitor_info(handle, C.byref(info)), "display unavailable")
+            screen, work = info.screen.box(), info.work.box()
+            _require(work[2] >= 2 and work[3] > 0 and _overlap(screen, work) == work[2] * work[3]
+                     and not any(_overlap(screen, d.screen) for d in result), "invalid display layout")
+            result.append(_Display(handle, screen, work, bool(info.flags & 1)))
+        _require(sum(d.primary for d in result) == 1, "primary display unavailable")
+        return sorted(result, key=lambda d: d.screen[:2])
+
+    def _arrange_guard(self, target, displays, frame=None):
+        hwnd = target.window
+        cloaked = _D()
+        style = self.style(hwnd, -16)
+        _require(self.root(hwnd, 3) == hwnd and style & 0x40000 and not style & 0x40000000
+                 and not self.style(hwnd, -20) & 0x80
+                 and self.frame(hwnd, 14, C.byref(cloaked), C.sizeof(cloaked)) == 0
+                 and not cloaked.value, "unsupported window")
+        _require(self.displays() == displays, "display layout changed")
+        _require(frame is None or self.bounds(target) == frame, "window changed")
+        self.guard(target)
+
+    def _set_zoom(self, target, displays, maximize, frame):
+        hwnd = target.window
+        _require(not maximize or self.style(hwnd, -16) & 0x10000, "maximize unavailable")
+        self._arrange_guard(target, displays, frame)
+        if bool(self.zoomed(hwnd)) == maximize:
+            return
+        # WM_SYSCOMMAND, SC_MAXIMIZE or SC_RESTORE. Never activate via ShowWindow.
+        result = C.c_size_t()
+        _require(self.system_command(hwnd, 0x112, 0xF030 if maximize else 0xF120,
+                                     0, 0x23, 750, C.byref(result)), "window command failed")
+        self._arrange_guard(target, displays)
+        _require(bool(self.zoomed(hwnd)) == maximize, "window state unchanged")
+
+    def _wait_frame(self, target, desired=None):
+        # USER32 can commit a resize before DWM publishes the new frame.
+        # Only poll observations, and stop immediately on lost ownership.
+        deadline = time.monotonic() + 0.75
+        while True:
+            self.guard(target)
+            try:
+                frame = self.bounds(target)
+            except _FrameUnavailable:
+                if time.monotonic() >= deadline:
+                    raise
+            else:
+                if desired is not None:
+                    if frame == desired:
+                        return frame
+                elif _overlap(self.outer_bounds(target.window), frame) == frame[2] * frame[3]:
+                    return frame
+                _require(time.monotonic() < deadline, "window placement unconfirmed")
+            time.sleep(0.01)
+
+    def arrange(self, target, layout):
+        hwnd = target.window
+        displays = self.displays()
+        frame = self.bounds(target)
+        source = destination = _source(displays, frame)
+        if layout in ("maximize", "restore"):
+            self._set_zoom(target, displays, layout == "maximize", frame)
+            return
+        if layout == "main_display":
+            destination = next(d for d in displays if d.primary)
+            if source == destination:
+                self._arrange_guard(target, displays, frame)
+                return
+        elif layout in ("next_display", "previous_display"):
+            _require(len(displays) > 1, "another display required")
+            step = 1 if layout == "next_display" else -1
+            destination = displays[(displays.index(source) + step) % len(displays)]
+
+        # Resolve the destination only once, before restoring a maximized window.
+        maximized = bool(self.zoomed(hwnd))
+        if maximized:
+            self._set_zoom(target, displays, False, frame)
+            frame = self._wait_frame(target)
+        desired = _placement(layout, destination.work, frame)
+        # GetWindowRect includes invisible resize borders. SetWindowPos expects
+        # those same outer coordinates, while placement uses the visible frame.
+        raw = self.outer_bounds(hwnd)
+        _require(_overlap(raw, frame) == frame[2] * frame[3], "inconsistent window frame")
+        rect = tuple(n + r - f for n, r, f in zip(desired, raw, frame))
+        _require(all(-2**31 <= v < 2**31 for v in rect), "invalid window rectangle")
+        _require(not self.zoomed(hwnd), "window changed")
+        self._arrange_guard(target, displays, frame)
+        if desired != frame:
+            # NOZORDER | NOACTIVATE | NOOWNERZORDER | ASYNCWINDOWPOS. Bound
+            # the wait for a foreign queue and never reissue a delayed move.
+            _require(self.position_window(hwnd, None, *rect, 0x4214), "window move failed")
+            self._wait_frame(target, desired)
+            self._arrange_guard(target, displays)
+            _require(not self.zoomed(hwnd) and self.bounds(target) == desired,
+                     "window placement changed")
+        if maximized and destination != source:
+            self._set_zoom(target, displays, True, desired)
+            _require(_source(displays, self.bounds(target)) == destination,
+                     "maximized display changed")
 
     def pointer(self):
         pos = _Point()
@@ -572,7 +747,8 @@ class Desktop:
                 with api.pixels():
                     pass
             except (OSError, RuntimeError):
-                result["bounds"] = result["click"] = result["scroll"] = "dpi-unavailable"
+                for name in ("bounds", "click", "scroll", "arrange"):
+                    result[name] = "dpi-unavailable"
             return result
 
     def active(self) -> str:
@@ -675,6 +851,16 @@ class Desktop:
         with self._input() as api, api.pixels():
             target = self._target(api, expected)
             api.send(target, [_mouse(_WHEEL, amount * 120)], api.pointer())
+
+    def arrange(self, layout: str, *, expected: str) -> None:
+        """Arrange only the verified foreground window in physical desktop pixels."""
+        if type(layout) is not str or layout not in _LAYOUTS:
+            raise ValueError("unsupported window layout")
+        if type(expected) is not str or not expected:
+            raise ValueError("expected app required")
+        with self._input() as api, api.pixels():
+            target = self._target(api, expected, keyboard=True)
+            api.arrange(target, layout)
 
     def bounds(self) -> tuple[int, int, int, int]:
         with _LOCK, self._native().operation() as api, api.pixels():

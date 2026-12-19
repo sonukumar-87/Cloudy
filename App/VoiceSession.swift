@@ -1084,7 +1084,7 @@ struct SpeechLevels {
         return true
     }
     private func startPump(_ sample:VoiceSample,packets:VoicePacketBuffer,decoder:VoiceCaption) {
-        onDisplay("Listening","",false)
+        onDisplay("Starting mic","",false)
         pump = Task { [weak self] in
             var lastPacket = ContinuousClock.now, lastSignal = lastPacket
             var nextLevel = lastPacket, peak = 0.0, packetCount = 0
@@ -1120,8 +1120,11 @@ struct SpeechLevels {
                     decoder.recoverFinal(signalEnd:activity.signalEnd)
                     guard !done,caption === decoder else {return}
                 }
-                let level = sample.level
-                if level > 0.0005 {lastSignal = .now}
+                // The tap retains its last level when callbacks stop. Never
+                // count a cached peak as new input during the reconnect grace.
+                let stalled = lastPacket.duration(to:.now) >= .seconds(1)
+                let level = stalled ? 0 : sample.level
+                if !batch.isEmpty,level > 0.0005 {lastSignal = .now}
                 if ContinuousClock.now >= nextLevel {
                     // The UI level is amplified and clipped. Log peak RMS
                     // from the actual input blocks, independent of that view.
@@ -1147,8 +1150,8 @@ struct SpeechLevels {
                     guard !done,caption === decoder else {return}
                 }
                 recoverPreview()
-                let state = lastSignal.duration(to:.now) > .seconds(4) ? "No mic signal" :
-                    hearing ? "Hearing you" : "Listening"
+                let state = stalled || lastSignal.duration(to:.now) > .seconds(4) ? "No mic signal" :
+                    firstInput ? "Starting mic" : hearing ? "Hearing you" : "Listening"
                 onDisplay(state,preview,hearing)
             }
         }

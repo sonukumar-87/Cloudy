@@ -93,6 +93,27 @@ class EnvelopeTests(unittest.TestCase):
             self.assertEqual(self.observe(0.008, 30), [(9 + 20 + 21, True)])
         self.assertFalse(self.observe(0.008, 200))
 
+    def test_moderate_room_drop_needs_a_long_stable_tail(self):
+        self.observe(.02, 35)
+        self.assertFalse(self.observe(.008, 59))
+        self.assertEqual(self.observe(.008, 1), [(35 + 21, True)])
+        self.observe(.016, 25)
+        self.assertEqual(self.observe(.008, 30), [(18 + 25 + 21, True)])
+
+    def test_falling_room_level_does_not_raise_onset_for_soft_followup(self):
+        self.observe(.05, 45)
+        self.assertEqual(self.observe(.008, 30), [(45 + 21, True)])
+        for room in (.003, .0012):
+            self.assertFalse(self.observe(room, 24))
+            self.assertFalse(self.observe(2 * room, 22))
+            self.assertEqual(self.observe(room, 30), [(18 + 22 + 21, True)])
+
+    def test_single_peak_cannot_turn_sustained_speech_into_room_tone(self):
+        self.observe(.008, 35)
+        self.observe(.20, 1)
+        self.assertFalse(self.observe(.008, 100))
+        self.assertEqual(self.observe(0, 30), [(136 + 21, True)])
+
     def test_long_turn_splits_at_low_energy_without_early_final(self):
         self.observe(0.02, 805)
         self.observe(0.005, 1)
@@ -184,6 +205,185 @@ class DependencyTests(unittest.TestCase):
             asr.load_model.assert_not_called()
 
 
+class InputTests(unittest.TestCase):
+    """Drive the actual stream loop with scalar channel levels and frame counts."""
+
+    class Level(float):
+        def copy(self):
+            return self
+
+    class Block:
+        def __init__(self, size, levels):
+            self.shape = (size, len(levels))
+            self.levels = levels
+
+        def __getitem__(self, index):
+            return InputTests.Level(self.levels[index[1]])
+
+    def setUp(self):
+        self.status = Mock()
+        self.text = Mock()
+        self.mic = voice.Microphone(self.text, self.status, Mock(), device=7)
+        self.run = voice._Run()
+        self.addCleanup(self.run.close)
+        self.sd = Mock(PortAudioError=OSError)
+        self.sd.query_devices.return_value = dict(index=7, default_samplerate=48000, max_input_channels=2)
+        self.stream = self.sd.InputStream.return_value
+        self.stream.samplerate = 16000
+        self.stream.active = True
+        self.stream.read_available = 160
+        self.np = SimpleNamespace(dot=lambda a, b: a * b * 160, concatenate=len)
+
+    def statuses(self):
+        return [c.args[0] for c in self.status.call_args_list]
+
+    def capture(self):
+        self.mic._capture(self.run, self.sd, self.np)
+
+    def test_repeated_identical_commands_survive_rising_room_noise_on_one_stream(self):
+        delivered, finished = Event(), Event()
+        self.text.side_effect = lambda _: delivered.set()
+
+        # Pace the fake driver by delivery, avoiding an artificial queue overflow.
+        def reads():
+            for room in [.0001] * 3 + [.006] * 40:
+                for rms in [.02] * 35 + [room] * 30:
+                    yield self.Block(160, (0, rms)), False
+                if not delivered.wait(1):
+                    return
+                delivered.clear()
+            self.stream.read_available = 0
+            finished.set()
+            yield self.Block(160, (0, .006)), False
+
+        self.stream.read.side_effect = reads()
+        with patch.dict(sys.modules, {"numpy": self.np, "sounddevice": self.sd}), \
+             patch.object(voice, "_load_model") as load:
+            load.return_value.recognize.return_value = "1"
+            try:
+                self.mic.start()
+                self.assertTrue(finished.wait(2), self.text.call_count)
+                self.assertTrue(self.mic.is_running)
+                self.assertEqual(self.statuses(), ["Preparing local speech", "Listening"])
+                self.assertEqual(self.text.call_count, 43)
+                self.assertEqual(load.return_value.recognize.call_count, 43)
+                self.sd.InputStream.assert_called_once()
+                self.stream.close.assert_not_called()
+            finally:
+                self.mic.stop()
+        self.stream.close.assert_called_once()
+
+    def test_first_live_frame_counts_toward_minimum_and_status(self):
+        def reads():
+            self.assertNotIn("Listening", self.statuses())
+            yield self.Block(160, (0, .02)), False
+            self.assertEqual(self.statuses(), ["Listening"])
+            yield from [(self.Block(160, (.02, -.02)), False)] * 11
+            yield from [(self.Block(160, (0, 0)), False)] * 30
+
+        self.stream.read.side_effect = reads()
+        with self.assertRaises(StopIteration):
+            self.mic._read(self.run, self.stream, 16000, self.np)
+        self.assertEqual(self.statuses(), ["Listening"])
+        _, frames, rate, final, _ = self.run.jobs.get_nowait()
+        self.assertEqual((len(frames), rate, final), (33, 16000, True))
+        self.assertEqual(frames[:12], [.02] * 12)
+
+    def test_digital_zero_warns_once_and_recovers_without_reopening(self):
+        quiet = [(self.Block(160, (0,)), False)] * 250
+        live = [(self.Block(160, (.00001,)), False)] * 4
+        self.stream.read.side_effect = quiet + live + quiet + live
+        with self.assertRaises(StopIteration):
+            self.mic._read(self.run, self.stream, 16000, self.np)
+        messages = self.statuses()
+        self.assertEqual(len(messages), 4)
+        self.assertIn("mute", messages[0])
+        self.assertEqual(messages, [messages[0], "Listening"] * 2)
+        self.assertTrue(self.run.jobs.empty())
+
+    def test_no_frames_times_out_without_listening_and_restarts_cleanly(self):
+        self.stream.read_available = 0
+        with patch.object(voice, "_INPUT_TIMEOUT", 0):
+            self.capture()
+        self.assertTrue(self.run.cancel.is_set())
+        self.assertNotIn("Listening", self.statuses())
+        self.assertIn("No microphone frames", self.statuses()[-1])
+        self.stream.read.assert_not_called()
+        self.stream.close.assert_called_once()
+        self.run = voice._Run()
+        self.stream.read_available = 160
+        self.stream.read.return_value = self.Block(160, (.001,)), False
+        self.status.side_effect = lambda _: self.run.close()
+        self.capture()
+        self.assertEqual(self.statuses()[-1], "Listening")
+        self.assertEqual(self.stream.close.call_count, 2)
+        self.assertTrue(self.run.jobs.empty())
+
+    def test_bad_first_read_cannot_advertise_listening(self):
+        for result in (OSError("hidden"), (self.Block(160, (.02,)), True),
+                       (self.Block(159, (.02,)), False), (self.Block(160, ()), False),
+                       (self.Block(160, (float("nan"),)), False)):
+            with self.subTest(result=result):
+                self.status.reset_mock()
+                self.run = voice._Run()
+                self.stream.read.side_effect = [result]
+                self.capture()
+                self.assertTrue(self.run.cancel.is_set())
+                self.assertNotIn("Listening", self.statuses())
+                self.assertNotIn("hidden", str(self.statuses()))
+                self.assertTrue(self.run.jobs.empty())
+        self.assertEqual(self.stream.close.call_count, 5)
+
+    def test_overflow_cancels_partial_turn_before_device_cleanup(self):
+        block = self.Block(160, (.02,))
+        self.stream.read.side_effect = [(block, False)] * 1050 + [(block, True)]
+        at_abort = []
+        self.stream.abort.side_effect = lambda: at_abort.append((self.run.cancel.is_set(), self.run.jobs.qsize()))
+        self.capture()
+        self.assertEqual(at_abort, [(True, 0)])
+        self.assertEqual(self.statuses()[0], "Listening")
+        self.assertIn("lost", self.statuses()[-1])
+        self.text.assert_not_called()
+
+    def test_inactive_stream_rejects_even_buffered_input(self):
+        self.stream.active = False
+        self.capture()
+        self.assertTrue(self.run.cancel.is_set())
+        self.assertNotIn("Listening", self.statuses())
+        self.stream.read.assert_not_called()
+
+    def test_replacement_mic_waits_for_old_input_and_can_retry(self):
+        other = voice.Microphone(self.text, self.status, Mock(), device=7)
+        with self.mic._input, patch.object(voice, "_RESTART_SECONDS", .01):
+            other._capture(self.run, self.sd, self.np)
+        self.assertTrue(self.run.cancel.is_set())
+        self.assertIn("closing", self.statuses()[-1])
+        self.sd.InputStream.assert_not_called()
+        fresh = voice._Run()
+        self.stream.samplerate = 44100.0
+        self.stream.read_available = 441
+        self.stream.read.return_value = self.Block(441, (0, 0, 0, .02)), False
+        self.status.side_effect = lambda _: fresh.close()
+        other._capture(fresh, self.sd, self.np)
+        self.stream.read.assert_called_once_with(441)
+        self.assertEqual(self.statuses()[-1], "Listening")
+        self.stream.close.assert_called_once()
+
+    def test_start_failure_closes_before_same_device_format_retry(self):
+        failed = Mock(samplerate=16000)
+        failed.start.side_effect = OSError("hidden")
+        selected = Mock(samplerate=44100.0)
+        self.sd.InputStream.side_effect = [failed, OSError(), selected]
+        stream, rate = voice._open_input(self.sd, 7)
+        self.assertIs(stream, selected)
+        self.assertEqual(rate, 44100)
+        failed.close.assert_called_once()
+        selected.start.assert_called_once()
+        self.assertEqual([(c.kwargs["device"], c.kwargs["samplerate"], c.kwargs["channels"])
+                          for c in self.sd.InputStream.call_args_list],
+                         [(7, 16000, 2), (7, 16000, 1), (7, 48000, 2)])
+
+
 class TurnCallbackTests(unittest.TestCase):
     def setUp(self):
         self.mode = "Guide"
@@ -208,6 +408,7 @@ class TurnCallbackTests(unittest.TestCase):
         ticks = iter(levels)
 
         class Stream:
+            active = True
             read_available = 160
             shape = (160, 1)
 
@@ -285,6 +486,19 @@ class TurnCallbackTests(unittest.TestCase):
         self.assertEqual(self.delivered, [("Act", 1)])
         self.default.assert_not_called()
 
+    def test_sparse_bursts_cannot_pin_act_for_a_later_guide_request(self):
+        def levels():
+            self.mode = "Act"
+            yield from ([.02] * 4 + [0] * 3) * 6
+            self.mode = "Guide"
+            yield from [.02] * 20 + [0] * 30
+
+        self.observe(levels())
+        self.run.submit([1], 16000, True, lambda _: self.run.close())
+        self.mic._decode(self.run, self.np)
+        self.assertEqual(self.delivered, [("Guide", 1)])
+        self.default.assert_not_called()
+
     def test_stop_discards_queued_turn_and_its_callback(self):
         self.observe([.02] * 20 + [0] * 30)
         self.assertEqual(self.snapshots, ["Guide"])
@@ -330,7 +544,7 @@ class StateTests(unittest.TestCase):
         self.sd.query_devices.return_value = {
             "index": 4, "default_samplerate": 48000, "max_input_channels": 1,
         }
-        self.sd.InputStream.side_effect = [OSError(), object()]
+        self.sd.InputStream.side_effect = [OSError(), Mock(samplerate=48000)]
         self.assertEqual(voice._open_input(self.sd, 4)[1], 48000)
         self.assertEqual([c.kwargs["device"] for c in self.sd.InputStream.call_args_list], [4, 4])
         self.sd.query_devices.assert_called_once_with(4, "input")

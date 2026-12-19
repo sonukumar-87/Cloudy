@@ -60,6 +60,7 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(set(status.values()), {"wayland"})
                 self.assertEqual(desktop.active(), "")
                 for op in (desktop.identity, desktop.bounds, lambda: desktop.type_text("a"),
+                           lambda: desktop.arrange("left", expected="editor"),
                            lambda: desktop.click(1, 1), lambda: desktop.scroll(-1),
                            lambda: desktop.shortcut("enter")):
                     with self.assertRaisesRegex(RuntimeError, "wayland"):
@@ -143,6 +144,8 @@ class FakeX(linux._X11):
 
     def _reply(self, name, *args):
         self.calls.append((name, args))
+        if name == "intern_atom":
+            return bytes(32)
         if name == "get_property":
             _, xid, atom, kind, _, _ = args
             if (xid, atom, kind) == (self.root, self.active_atom, 33):
@@ -350,6 +353,237 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(len(self.x.events()), 3)
 
 
+class ManagedX(FakeX):
+    """Minimal asynchronous WM protocol simulated over the existing X fixture."""
+
+    def __init__(self):
+        super().__init__()
+        names = ("SUPPORTED", "WM_STATE", "WM_STATE_MAXIMIZED_HORZ", "WM_STATE_MAXIMIZED_VERT",
+                 "WM_STATE_FULLSCREEN", "WM_STATE_HIDDEN", "WM_STATE_SHADED", "CURRENT_DESKTOP",
+                 "WORKAREA", "FRAME_EXTENTS", "MOVERESIZE_WINDOW")
+        self.atoms = {"_NET_" + key: i for i, key in enumerate(names, 200)}
+        self.props = {200: list(self.atoms.values()), 201: [], 207: [1],
+                      208: [0, 0, 1920, 1080, 0, 30, 1920, 1050], 209: [3, 4, 22, 3]}
+        self.rect = (140, 110, 500, 400)
+        self.rows = [((901, 0, 1019, 1080), True), ((0, 0, 901, 1080), False)]
+        self.send.side_effect = self.accept
+
+    def _reply(self, name, *args):
+        if name == "intern_atom":
+            assert args[0] == 1
+            return struct.pack("=8xI20x", self.atoms[args[2].decode()])
+        if name == "get_property" and args[2] in self.props:
+            _, xid, atom, kind, _, _ = args
+            assert xid == (self.window if atom in (201, 209) else self.root)
+            assert kind == (4 if atom in (200, 201) else 6)
+            values = self.props[atom]
+            if not values:
+                return bytes(32)
+            return _property(struct.pack("=" + "I" * len(values), *values), kind, 32)
+        return super()._reply(name, *args)
+
+    def monitors(self):
+        return self.rows
+
+    def bounds(self, window):
+        assert window == self.window
+        return self.rect
+
+    def accept(self, conn, propagate, destination, mask, data):
+        assert (conn, propagate, destination, mask) == (self.conn, 0, self.root, 0x180000)
+        kind, fmt, seq, window, atom, *fields = struct.unpack("=BBHII5I", data)
+        assert (kind, fmt, seq, window) == (33, 32, 0, self.window)
+        if atom == 201:
+            assert fields[1:] == [202, 203, 1, 0] and fields[0] in (0, 1)
+            self.props[201] = [202, 203] if fields[0] else []
+        else:
+            assert atom == 210 and fields[0] == 0x1F01
+            _, x, y, width, height = fields
+            left, _, top, _ = self.props[209]
+            self.rect = (x + left, y + top, width, height)
+        return 17
+
+
+class ArrangeTests(unittest.TestCase):
+    def setUp(self):
+        self.x = ManagedX()
+        self.desktop = linux.Desktop()
+        for item in (patch.object(linux, "_display", return_value=b":0"),
+                     patch.object(linux, "_X11", return_value=self.x),
+                     patch.object(ManagedX, "pair", side_effect=AssertionError("input"))):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def arrange(self, layout):
+        self.desktop.arrange(layout, expected="browser")
+
+    def test_hosted_single_screen_split_includes_openbox_frame(self):
+        # The workflow starts one 1280x900 Xvfb screen without a panel.
+        # Exercise both RandR's automatic monitor and the root-only fallback.
+        self.x.size = (1280, 900)
+        self.x.props.update({207: [0], 208: [0, 0, 1280, 900] * 4, 209: [1, 1, 20, 5]})
+        for monitors in ([((0, 0, 1280, 900), False)], []):
+            with self.subTest(monitors=monitors):
+                self.x.rows = monitors
+                self.x.rect = (470, 405, 340, 90)
+                self.arrange("left")
+                self.assertEqual(self.x.rect, (1, 20, 638, 875))
+                self.arrange("right")
+                self.assertEqual(self.x.rect, (641, 20, 638, 875))
+
+    def test_already_placed_window_moving_during_monitor_query_is_not_success(self):
+        self.x.rect = (3, 52, 443, 1025)
+
+        def moved():
+            self.x.rect = (10, 52, 443, 1025)
+            return self.x.rows
+
+        with patch.object(self.x, "monitors", side_effect=moved), self.assertRaisesRegex(
+                RuntimeError, "arrange-unverified"):
+            self.arrange("left")
+        self.x.send.assert_not_called()
+
+    def test_client_size_alone_cannot_verify_changed_frame(self):
+        def redecorate(*args):
+            self.x.accept(*args)
+            self.x.props[209] = [3, 4, 22, 7]
+            return 17
+
+        self.x.send.side_effect = redecorate
+        with patch.object(linux.time, "monotonic", side_effect=[0, 2]), self.assertRaisesRegex(
+                RuntimeError, "arrange-unverified"):
+            self.arrange("left")
+        self.x.send.assert_called_once()
+
+    def test_split_odd_width_accounts_for_panel_and_decoration(self):
+        self.arrange("left")
+        self.assertEqual(self.x.rect, (3, 52, 443, 1025))
+        self.arrange("right")
+        self.assertEqual(self.x.rect, (453, 52, 444, 1025))
+        self.assertEqual(self.x.send.call_count, 2)
+
+    def test_maximize_restore_idempotent_and_center_from_maximized(self):
+        self.arrange("maximize")
+        self.arrange("maximize")
+        self.assertEqual(self.x.props[201], [202, 203])
+        self.arrange("restore")
+        self.arrange("restore")
+        self.assertEqual(self.x.props[201], [])
+        self.assertEqual(self.x.send.call_count, 2)
+        self.arrange("maximize")
+        self.arrange("center")
+        self.assertEqual(self.x.props[201], [])
+        self.assertEqual(self.x.rect, (200, 364, 500, 400))
+
+    def test_display_order_primary_and_wrap(self):
+        self.x.rows = [((1200, 0, 720, 1080), True), ((0, 0, 600, 1080), False),
+                       ((600, 0, 600, 1080), False)]
+        self.arrange("next_display")
+        self.assertEqual(self.x.rect[0], 649)
+        self.arrange("previous_display")
+        self.assertEqual(self.x.rect[0], 49)
+        self.arrange("previous_display")
+        self.assertEqual(self.x.rect[0], 1309)
+        self.arrange("next_display")
+        self.assertEqual(self.x.rect[0], 49)
+        self.arrange("main_display")
+        self.arrange("main_display")
+        self.assertEqual(self.x.rect[0], 1309)
+        self.assertEqual(self.x.send.call_count, 5)
+
+    def test_unsupported_or_unpinned_never_sent(self):
+        for layout, expected in (("left", ""), ("left", "terminal"), ("custom", "editor"), (None, "browser")):
+            with self.assertRaises(ValueError):
+                self.desktop.arrange(layout, expected=expected)
+        with self.assertRaisesRegex(RuntimeError, "wrong-app"):
+            self.desktop.arrange("left", expected="editor")
+        for flag in (204, 205, 206):
+            with patch.dict(self.x.props, {201: [flag]}), self.assertRaisesRegex(RuntimeError, "window-state"):
+                self.arrange("maximize")
+        for key, bad in ((200, [201, 202, 203]), (207, [5]), (208, [1]), (209, [0])):
+            with patch.dict(self.x.props, {key: bad}), self.assertRaises(RuntimeError):
+                self.arrange("right")
+        with patch.object(self.x, "viewable", False), self.assertRaises(RuntimeError):
+            self.arrange("restore")
+        self.x.send.assert_not_called()
+
+    def test_missing_or_ambiguous_displays(self):
+        self.x.rows = []
+        with self.assertRaisesRegex(RuntimeError, "monitors-unavailable"):
+            self.arrange("main_display")
+        self.x.rows = [((0, 0, 1920, 1080), False)]
+        for layout in ("next_display", "previous_display", "main_display"):
+            with self.assertRaises(RuntimeError):
+                self.arrange(layout)
+        self.x.rows *= 2
+        with self.assertRaisesRegex(RuntimeError, "ambiguous-display"):
+            self.arrange("left")
+        self.x.send.assert_not_called()
+        self.x.rows = []
+        self.arrange("left")
+        self.assertEqual(self.x.rect, (3, 52, 953, 1025))
+
+    def test_focus_loss_before_send_or_after_restore_stops_sequence(self):
+        def change():
+            self.x.focus += 1
+            return self.x.rows
+
+        with patch.object(self.x, "monitors", side_effect=change), self.assertRaisesRegex(RuntimeError, "target-changed"):
+            self.arrange("left")
+        self.x.send.assert_not_called()
+        self.x.props[201] = [202, 203]
+
+        def lose_focus(*args):
+            self.x.accept(*args)
+            self.x.focus += 1
+            return 17
+
+        self.x.send.side_effect = lose_focus
+        with self.assertRaisesRegex(RuntimeError, "target-changed"):
+            self.arrange("left")
+        self.x.send.assert_called_once()
+
+    def test_transfer_restores_maximization_after_move(self):
+        self.x.props[201] = [202, 203]
+        self.arrange("main_display")
+        self.assertEqual(self.x.props[201], [202, 203])
+        self.assertGreater(self.x.rect[0], 901)
+        self.assertEqual(self.x.send.call_count, 3)
+
+    def test_doctor_probes_wm_without_dispatch(self):
+        with patch.object(linux, "_keyboard", return_value=nullcontext()), patch.object(linux, "_Launcher"):
+            self.assertEqual(self.desktop.doctor()["arrange"], "ok")
+            self.x.props[200].remove(210)
+            self.assertEqual(self.desktop.doctor()["arrange"], "unsupported-window-manager")
+        self.x.send.assert_not_called()
+
+    def test_delayed_resize_polls_without_resending(self):
+        self.x.send.side_effect = None
+
+        def deliver(_):
+            self.x.accept(*self.x.send.call_args.args)
+
+        with patch.object(linux.time, "sleep", side_effect=deliver) as wait:
+            self.arrange("left")
+            wait.assert_called_once()
+        self.x.send.assert_called_once()
+
+    def test_ignored_request_never_reissued(self):
+        self.x.send.side_effect = None
+        with patch.object(linux.time, "monotonic", side_effect=[0, 2]), self.assertRaisesRegex(
+                RuntimeError, "arrange-unverified"):
+            self.arrange("right")
+        self.x.send.assert_called_once()
+
+    def test_randr_variable_output_records_and_invalid_sizes(self):
+        raw = struct.pack("=12xII12x", 2, 3)
+        raw += struct.pack("=IBBHhhHHII2I", 1, 0, 1, 2, 0, 0, 900, 800, 0, 0, 10, 11)
+        raw += struct.pack("=IBBHhhHHIII", 2, 1, 0, 1, 900, 40, 800, 600, 0, 0, 12)
+        self.assertEqual(linux._monitor_rows(raw), [((0, 0, 900, 800), False), ((900, 40, 800, 600), True)])
+        with self.assertRaisesRegex(RuntimeError, "invalid-monitors"):
+            linux._monitor_rows(raw[:-4])
+
+
 class LibraryTests(unittest.TestCase):
     def test_launcher_uses_default_or_fixed_ids_and_no_files(self):
         gio = Mock()
@@ -479,6 +713,22 @@ class LibraryTests(unittest.TestCase):
         for kind in ("state", "keymap", "context"):
             self.assertEqual(getattr(lib, "xkb_" + kind + "_unref").call_count, 2)
 
+    def test_randr_reads_active_monitor_and_frees_native_replies(self):
+        x = object.__new__(linux._X11)
+        x.root, x.conn, x.free = 42, 11, Mock()
+        extension = ct.create_string_buffer(struct.pack("=8xB23x", 1))
+        version = ct.create_string_buffer(struct.pack("=8xII16x", 1, 5))
+        monitors = ct.create_string_buffer(struct.pack("=4xI4xII12xIBBHhhHHIII",
+                                                       7, 1, 1, 100, 1, 0, 1, 0, 0, 1920, 1080, 0, 0, 9))
+        x.requests = {"query_extension": (Mock(), Mock(return_value=ct.addressof(extension)))}
+        lib = Mock()
+        lib.xcb_randr_query_version_reply.return_value = ct.addressof(version)
+        lib.xcb_randr_get_monitors_reply.return_value = ct.addressof(monitors)
+        with patch.object(linux, "_library", return_value=lib):
+            self.assertEqual(x.monitors(), [((0, 0, 1920, 1080), True)])
+        lib.xcb_randr_get_monitors.assert_called_once_with(11, 42, 1)
+        self.assertEqual(x.free.call_args_list, [call(ct.addressof(buf)) for buf in (extension, version, monitors)])
+
     def test_server_side_xwayland_detection_closes_connection(self):
         lib = Mock()
         lib.xcb_connection_has_error.return_value = 0
@@ -499,6 +749,7 @@ class LibraryTests(unittest.TestCase):
                      "requires explicit opt-in on a disposable native X11 desktop")
 class LinuxSmoke(unittest.TestCase):
     def test_only_this_tk_window_receives_events(self):
+        from concurrent.futures import ThreadPoolExecutor
         import secrets
         import time
         import tkinter as tk
@@ -509,6 +760,7 @@ class LinuxSmoke(unittest.TestCase):
 
         with linux._connect() as x:
             self.assertTrue(x.active_atom, "Smoke test requires an EWMH window manager")
+            screen = x.size
         name = "CloudySmoke" + secrets.token_hex(12)
         root = Fixture(className=name)
         self.addCleanup(root.destroy)
@@ -526,18 +778,31 @@ class LinuxSmoke(unittest.TestCase):
             wrapper = struct.unpack_from("=I", tree, 12)[0]
         own_ids.add(wrapper)
         original = linux._X11.pair
+        original_wm = linux._X11.wm_message
+
+        def only_fixture_wm(connection, destination, *args):
+            self.assertEqual(destination, wrapper)
+            return original_wm(connection, destination, *args)
 
         def only_fixture(connection, destination, *args):
             self.assertIn(destination, own_ids)
             return original(connection, destination, *args)
 
-        with patch.dict(linux._CLASSES, {name.lower().encode(): "editor"}, clear=True), \
-                patch.object(linux._X11, "pair", only_fixture):
+        def wait_for(predicate, message):
             deadline = time.monotonic() + 3
-            while desktop.active() != "editor" and time.monotonic() < deadline:
+            while True:
                 root.update()
+                if predicate():
+                    return
+                if time.monotonic() >= deadline:
+                    self.fail(message)
                 time.sleep(0.02)
-            self.assertEqual(desktop.active(), "editor", "Disposable window did not gain focus")
+
+        with patch.dict(linux._CLASSES, {name.lower().encode(): "editor"}, clear=True), \
+                patch.object(linux._X11, "wm_message", only_fixture_wm), \
+                patch.object(linux._X11, "pair", only_fixture):
+            wait_for(lambda: desktop.active() == "editor" and entry.focus_get() == entry,
+                     "Disposable entry did not gain focus")
             _, window, focus = desktop.identity()
             self.assertIn(window, own_ids)
             self.assertIn(focus, own_ids)
@@ -552,3 +817,27 @@ class LinuxSmoke(unittest.TestCase):
                 desktop.shortcut("backspace", "editor")
                 root.update()
                 self.assertEqual(entry.get(), remaining)
+            before = desktop.bounds()
+            pinned = desktop.identity()
+            self.assertEqual(pinned[1], wrapper)
+            # Keep Tk processing ConfigureNotify while the adapter waits for
+            # the WM. Only the test thread touches Tk, and dispatch occurs once.
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                resize = worker.submit(desktop.arrange, "left", expected="editor")
+                wait_for(resize.done, "Window manager did not finish arranging the fixture")
+                resize.result()
+            after = desktop.bounds()
+            self.assertNotEqual(before[2:], after[2:])
+            wait_for(lambda: (root.winfo_rootx(), root.winfo_rooty(),
+                              root.winfo_width(), root.winfo_height()) == after,
+                     "Tk did not observe the verified X11 client geometry")
+            self.assertEqual(desktop.bounds(), after)
+            self.assertEqual(desktop.identity(), pinned)
+            if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+                # ci/native.py starts Openbox without a panel on one Xvfb
+                # screen. Check the decorated half independently of arrange().
+                self.assertEqual(screen, (root.winfo_screenwidth(), root.winfo_screenheight()))
+                with linux._connect() as x:
+                    left, right, top, bottom = linux._WindowManager(x).extents(wrapper)
+                self.assertEqual(after, (left, top, screen[0] // 2 - left - right,
+                                         screen[1] - top - bottom))

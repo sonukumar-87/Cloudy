@@ -450,9 +450,16 @@ import Observation
                     _ = next.finish(keep:false)
                     return
                 }
-                guard let sample=next.liveSample else {
+                openingMic=next
+                defer {if openingMic===next {openingMic=nil}}
+                guard let sample=next.liveSample,await sample.waitForFrames() else {
                     _ = next.finish(keep:false)
-                    throw ComposerFailure.paused
+                    throw VoiceFlowIssue.input
+                }
+                guard !Task.isCancelled,handsFree === input,autoAsk,canRecord(),
+                      AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {
+                    _ = next.finish(keep:false)
+                    throw VoiceFlowIssue.input
                 }
                 recording = next
                 inputTitle = next.inputTitle
@@ -2034,6 +2041,7 @@ import Observation
         autoAsk=false
     }
     @discardableResult private func openHandsFree(_ sample:VoiceSample,store:SettingsStore,prepared:VoiceCaption? = nil,buffered:VoicePacketBuffer? = nil,generated:Bool = false,
+            initialRecovery:InputRecovery = .init(),
             expected:@escaping (String)->Bool = {_ in true},allowed:@escaping (String)->Bool = {_ in true}) -> VoiceSession {
         let profile = store.profile
         let input = VoiceSession()
@@ -2046,7 +2054,7 @@ import Observation
         }
         // A dropped input tap must not end a long desktop task. Reopen only
         // this same mic once per outage and retire its old decoder first.
-        var recovery=InputRecovery()
+        var recovery=initialRecovery
         input.onCaptureStall = { [weak self,weak input] in
             guard let self,let input,handsFree === input,!generated,autoAsk,
                   !switchingInput,heldKey==nil,heldRelease==nil,
@@ -3686,14 +3694,47 @@ import Observation
                 defer {releaseOpeningCaption(preparingCaption)}
                 let uid = UserDefaults.standard.string(forKey:MicrophoneRoute.preference) ?? ""
                 let direct=Self.permitsDirectStart(clip:clip,hosted:liveAPI,spokenReplies:preferences.enabled("spokenStatus"))
-                let recorder = try await VoiceRecorder.open(live:!clip,preferred:uid,allowDirect:direct)
-                let liveSample=recorder.liveSample
+                let noAudio="No microphone audio. Check the input in Sound settings."
+                var recovery=InputRecovery()
+                var recorder = try await VoiceRecorder.open(live:!clip,preferred:uid,allowDirect:direct)
                 guard generation==id,!Task.isCancelled,canRecord(),profile==preferences.profile else {
                     _=recorder.finish(keep:false)
                     return
                 }
-                if heldKey==id,!clip {openingMic=recorder}
+                // Stop must retire the tap synchronously, even during the wait.
+                openingMic=recorder
                 defer {if openingMic===recorder {openingMic=nil}}
+                var liveSample=recorder.liveSample
+                // Keep Starting visible until this input actually delivers PCM.
+                // A held key or an explicit clip must never span two recorders.
+                if await liveSample?.waitForFrames() != true {
+                    let device=recorder.selectedDevice
+                    _=recorder.finish(keep:false)
+                    guard generation==id,!Task.isCancelled else {return}
+                    guard !clip,heldKey==nil,let device,!device.isEmpty,canRecord(),profile==preferences.profile,
+                          AVCaptureDevice.authorizationStatus(for:.audio) == .authorized,
+                          recovery.retry() else {
+                        voiceFailure(noAudio)
+                        return
+                    }
+                    MicTrace.shared.event("input_retry")
+                    recorder=try await VoiceRecorder.open(live:true,preferred:device,reconnecting:true,allowDirect:direct)
+                    guard generation==id,!Task.isCancelled else {_=recorder.finish(keep:false);return}
+                    openingMic=recorder
+                    liveSample=recorder.liveSample
+                    guard await liveSample?.waitForFrames() == true else {
+                        _=recorder.finish(keep:false)
+                        if generation==id,!Task.isCancelled {voiceFailure(noAudio)}
+                        return
+                    }
+                }
+                guard generation==id,!Task.isCancelled,canRecord(),profile==preferences.profile,
+                      !(clip && releasedWhileOpening),
+                      AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {
+                    _=recorder.finish(keep:false)
+                    if generation==id {stop()}
+                    return
+                }
                 var buffered:VoicePacketBuffer?
                 if waiting,let liveSample {
                     // Stage only this press's packets in the usual bounded
@@ -3702,7 +3743,7 @@ import Observation
                     buffered=VoicePacketBuffer(liveSample)
                     // Signal the actual capture boundary, even if the
                     // previous decoder is still finishing mid-utterance.
-                    LocalMedia.shared.cue(starting:true)
+                    if !releasedWhileOpening {LocalMedia.shared.cue(starting:true)}
                     preparingVoice=false
                     mode = .recording
                     await awaitTurn()
@@ -3742,6 +3783,7 @@ import Observation
                     MicTrace.shared.event("input_setup_discard_ms",liveSample.beginListening())
                 }
                 if !waiting && !releasedWhileOpening {LocalMedia.shared.cue(starting:true)}
+                openingMic=nil
                 recording = recorder
                 voiceTask = true
                 actionSummary = ""
@@ -3755,7 +3797,7 @@ import Observation
                 if autoAsk {
                     guard let sample=liveSample else {stop();return}
                     releaseOpeningCaption(preparingCaption,attached:true)
-                    openHandsFree(sample,store:preferences,prepared:preparingCaption,buffered:buffered)
+                    openHandsFree(sample,store:preferences,prepared:preparingCaption,buffered:buffered,initialRecovery:recovery)
                     // The preceding capture already started reply preparation.
                     // A staged child must not start a second warm-up timer.
                     if !waiting {replyPreparation.prepare(replyRoute(preferences))}

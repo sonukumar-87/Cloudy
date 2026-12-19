@@ -28,6 +28,9 @@ _FILES = {
 }
 _STOP_SECONDS = 0.5
 _RESTART_SECONDS = 5.0
+_INPUT_TIMEOUT = 2.0
+_INPUT = threading.Lock()  # A new picker selection can create a new Microphone.
+_INPUT_RATES = (8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000)
 
 
 def _model_dir() -> Path:
@@ -172,29 +175,51 @@ def _load_model(cancel: threading.Event):
 class _Endpoint:
     """One observation per 10 ms. Return (frames to decode, end of turn)."""
 
+    _MINIMUM = 0.001
+    _ONSET_FACTOR = 2.65
+
     def __init__(self):
         self.levels: list[float] = []
         self.onset = deque(maxlen=8)
         self.voiced = self.quiet = 0
         self.floor = 0.0013
-        self.room = 0.0
+        self.calibrated = False
         self.foreground = 0.0
+
+    def _room_tail(self) -> int:
+        # Like the Mac gate, compare a steady return to room noise with
+        # sustained speech *before* the drop. The live envelope decays into
+        # the pause and can otherwise keep the turn open indefinitely.
+        for length, ratio, spread in ((25, 0.32, 1.6), (60, 0.45, 1.3)):
+            if self.voiced < 12 + length - 1:
+                continue
+            tail = self.levels[-length:]
+            if max(tail) > min(tail) * spread:
+                continue
+            # Require nine of twelve preceding windows, so a click cannot
+            # establish the reference. A smaller drop needs a longer pause.
+            reference = sorted(self.levels[-length - 12:-length])[3]
+            typical = sum(tail) / length
+            if typical <= min(reference, 0.25) * ratio:
+                self.floor = typical
+                self.calibrated = True
+                return length
+        return 0
 
     def push(self, rms: float) -> tuple[int, bool]:
         self.levels.append(rms)
         confirmed = self.voiced >= 6
         # After identifying a steady room, a softer follow-up may only be
         # twice as loud. The initial threshold would absorb it into the floor.
-        threshold = max(0.001, self.floor * (1.65 if confirmed or self.room else 2.65),
-                        self.foreground * 0.08)
+        factor = 1.65 if confirmed or self.calibrated else self._ONSET_FACTOR
+        threshold = max(self._MINIMUM, self.floor * factor, self.foreground * 0.08)
         # A fan that was already running at onset can be above the idle
         # threshold. Only learn a stable, substantially quieter trailing band.
-        if confirmed and self.quiet == 0 and rms < self.foreground * 0.32 and rms >= threshold:
-            tail = self.levels[-25:]
-            if self.voiced >= 36 and max(tail) <= min(tail) * 1.6:
-                self.room = self.floor = sum(tail) / len(tail)
+        if confirmed and self.quiet == 0 and rms >= threshold:
+            tail = self._room_tail()
+            if tail:
                 threshold = self.floor * 1.65
-                self.quiet = len(tail) - 1
+                self.quiet = tail - 1
                 self.voiced -= self.quiet
 
         signal = rms >= threshold
@@ -202,6 +227,10 @@ class _Endpoint:
             # Brief unvoiced consonants can interrupt a fast onset. Require
             # six voiced windows in the last eight, counting no gaps as speech.
             self.onset.append(signal)
+            # No earlier hit can contribute after three silent windows.
+            # Release its mode snapshot even if more clicks follow.
+            if not signal and not any(list(self.onset)[-3:]):
+                self.onset.clear()
         if signal:
             self.voiced = self.voiced + 1 if confirmed else sum(self.onset)
             self.quiet = 0
@@ -209,8 +238,10 @@ class _Endpoint:
             self.foreground += (level - self.foreground) * (0.28 if level > self.foreground else 0.01)
         else:
             self.floor += (rms - self.floor) * (0.18 if rms < self.floor else 0.045)
-            if self.floor < self.room * 0.5:
-                self.room = 0.0
+            # Reset only where changing the multiplier cannot raise the
+            # onset threshold as the room gets quieter.
+            if self.floor * self._ONSET_FACTOR <= self._MINIMUM:
+                self.calibrated = False
             if not confirmed:
                 self.voiced = 0
                 self.foreground = 0.0
@@ -242,29 +273,65 @@ def _meter(rms: float) -> float:
     return min(1.0, max(0.0, rms * 12.0))
 
 
+class _InputIssue(RuntimeError):
+    """Only fixed, safe messages from the capture loop reach the status line."""
+
+
 def _open_input(sd, device, cancel=None):
+    """Open and start a format on the selected input. Never consume a probe frame."""
     if device is not None and (type(device) is not int or device < 0):
         raise ValueError("Invalid input index")
     info = sd.query_devices(device, "input")
-    if device is not None and info["index"] != device:
+    index = info["index"]
+    if type(index) is not int or index < 0 or (device is not None and index != device):
         raise ValueError("Selected input unavailable")
-    native = int(info["default_samplerate"])
+    native = info.get("default_samplerate")
+    maximum = int(info["max_input_channels"])
+    if maximum <= 0:
+        raise ValueError("No input channels")
     # Keep the same input. Let onnx-asr's local resampler handle devices
     # that reject 16 kHz, notably Windows shared-mode endpoints.
     rates = dict.fromkeys((16000, native, 48000, 44100))
     for rate in rates:
-        if rate not in (8000, 16000, 24000, 32000, 44100, 48000):
+        if rate not in _INPUT_RATES:
             continue
-        for channels in range(1, min(2, info["max_input_channels"]) + 1):
+        # A mono request can succeed but silently expose only an unused first port.
+        for channels in dict.fromkeys((min(maximum, 8), min(maximum, 2), 1)):
             if cancel is not None and cancel.is_set():
                 raise RuntimeError("Cancelled")
+            stream = None
             try:
-                stream = sd.InputStream(device=info["index"], samplerate=rate,
+                stream = sd.InputStream(device=index, samplerate=int(rate),
                                         channels=channels, dtype="float32")
-                return stream, rate
-            except sd.PortAudioError:
+                actual = getattr(stream, "samplerate", None)
+                if actual not in _INPUT_RATES:
+                    raise ValueError("Unsupported stream rate")
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError("Cancelled")
+                stream.start()
+                return stream, int(actual)
+            except (sd.PortAudioError, OSError, ValueError, RuntimeError):
+                if stream is not None:
+                    stream.close()
                 continue
     raise ValueError("Unsupported input")
+
+
+def _input_frame(data, size, np):
+    # Use one physical channel. Averaging can cancel opposite polarities
+    # or bury a single live port under several disconnected ones.
+    if len(data.shape) != 2 or data.shape[0] != size or not 1 <= data.shape[1] <= 8:
+        raise _InputIssue("Incomplete microphone input. Check the device and try again.")
+    best = -1.0
+    for channel in range(data.shape[1]):
+        samples = data[:, channel]
+        energy = float(np.dot(samples, samples))
+        if not math.isfinite(energy) or energy < 0:
+            raise _InputIssue("Invalid microphone input. Select another input or try again.")
+        if energy > best:
+            frame, best = samples, energy
+    # Don't retain all the unused channels via a NumPy slice.
+    return (frame.copy() if data.shape[1] > 1 else frame), math.sqrt(best / size)
 
 
 class _Run:
@@ -342,7 +409,7 @@ class Microphone:
         self._device = device
         self._state = threading.Lock()
         self._engine = threading.Lock()
-        self._input = threading.Lock()
+        self._input = _INPUT
         self._model = None
         self._run: _Run | None = None
 
@@ -414,18 +481,26 @@ class Microphone:
 
     def _capture(self, run, sd, np):
         try:
-            if not self._input.acquire(timeout=_STOP_SECONDS):
-                raise RuntimeError
+            deadline = time.monotonic() + _RESTART_SECONDS
+            while not run.cancel.is_set():
+                if self._input.acquire(timeout=0.05):
+                    break
+                if time.monotonic() >= deadline:
+                    run.fail(self._on_status, "Previous input is still closing. Try again.")
+                    return
+            else:
+                return
             try:
                 if run.cancel.is_set():
                     return
                 stream, rate = _open_input(sd, self._device, run.cancel)
                 try:
-                    if run.cancel.is_set():
-                        return
-                    stream.start()
-                    run.emit(self._on_status, "Listening")
                     self._read(run, stream, rate, np)
+                except _InputIssue as problem:
+                    run.fail(self._on_status, str(problem))
+                except Exception:
+                    # Retire pending recognition before potentially slow driver cleanup.
+                    run.fail(self._on_status, "Microphone interrupted. Check the device and try again.")
                 finally:
                     try:
                         stream.abort()
@@ -434,7 +509,7 @@ class Microphone:
             finally:
                 self._input.release()
         except Exception:
-            run.fail(self._on_status, "Microphone interrupted. Check input selection and permissions.")
+            run.fail(self._on_status, "Could not start the microphone. Check input selection and permissions.")
 
     def _read(self, run, stream, rate, np):
         gate = _Endpoint()
@@ -444,20 +519,25 @@ class Microphone:
         ticks = 0
         size = rate // 100
         last = time.monotonic()
+        listening = False
+        silent = 0
         while not run.cancel.is_set():
-            if stream.read_available < size:
-                if not stream.active or time.monotonic() - last > 3:
-                    raise RuntimeError("Stalled input")
+            available = stream.read_available
+            if not stream.active or available < 0:
+                raise _InputIssue("Microphone stopped. Reconnect it or select another input.")
+            if time.monotonic() - last >= _INPUT_TIMEOUT:
+                raise _InputIssue("No microphone frames arrived. Check the device and try again.")
+            if available < size:
                 run.cancel.wait(0.005)
                 continue
             data, overflow = stream.read(size)
-            last = time.monotonic()
-            if overflow or len(data) != size:
-                raise RuntimeError("Lost audio")
-            frame = data[:, 0] if data.shape[1] == 1 else data.mean(axis=1)
-            rms = math.sqrt(float(np.dot(frame, frame)) / size)
-            if not math.isfinite(rms):
-                raise ValueError("Invalid level")
+            now = time.monotonic()
+            if run.cancel.is_set():
+                return
+            if overflow or not stream.active or now - last >= _INPUT_TIMEOUT:
+                raise _InputIssue("Microphone input was lost. Check the app before repeating your request.")
+            last = now
+            frame, rms = _input_frame(data, size, np)
             frames.append(frame)
             count, final = gate.push(rms)
             # Freeze the destination on the first voiced window, even if
@@ -466,6 +546,20 @@ class Microphone:
                 turn_callback = self._text_callback_for_turn()
                 if not callable(turn_callback):
                     raise TypeError("Expected a text callback")
+            # An open handle is not evidence of a signal. Keep digital silence
+            # in the endpoint so gated microphones can still finish a phrase.
+            if rms > 0:
+                silent = 0
+                if not listening:
+                    listening = True
+                    run.emit(self._on_status, "Listening")
+            else:
+                silent += size
+                if silent - size < rate * _INPUT_TIMEOUT <= silent:
+                    listening = False
+                    run.emit(self._on_status, "No microphone signal. Speak or check mute and input selection.")
+            if run.cancel.is_set():
+                return
             peak = max(peak, rms)
             ticks += 1
             if ticks == 5:

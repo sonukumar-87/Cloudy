@@ -4,6 +4,8 @@
 
 ### On the Mac
 
+* Wait for incoming audio before showing Listening. When a hands-free start gets no frames, retry the same input once if available. Report a stalled stream and clear stale meter levels. Push-to-talk preserves the beginning of a short phrase.
+
 * Open Quick Controls from the Cloudy menu bar icon. Type a request, start voice, preview the route locally or select Automatic, Background, Guide or Private. Right-click the icon for the classic commands.
 * See recent action categories, elapsed time and status without saving your requests. Pause internal window jobs or stop an active window session, including MCP.
 * Show the active speech service, hosted replies and the pinned destination. Keep typed drafts when switching modes.
@@ -27,6 +29,11 @@
 * Update the Parakeet installer to an available upstream revision. The four model file hashes are unchanged.
 
 ### Windows and Linux source preview
+
+* Tile, center, maximize, restore and move the foreground window across displays on Windows and Linux X11. Verify the result locally without a planner request or an image.
+* Show the recipient before enabling images, distinguish captures from planner calls and keep longer status messages readable when resizing.
+* Show when the mic is starting, listening or losing its signal. Ignore late callbacks from a stopped session.
+* Check Codex setup before capture. Stop on an unexpected window switch, even in the same application. Give a slow scroll time to repaint and stop before replaying a cycle on an unchanged image.
 
 * Change Act, Guide and Background from the request panel. Use the optional tray for listening, stopping and recent results. Recent summaries include elapsed time and stay in memory.
 * Append a line to a chosen inactive editor on classic Windows Notepad or supported X11 editors. This mode cannot control other apps in the background.

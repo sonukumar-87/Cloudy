@@ -34,6 +34,7 @@ class Entry(unittest.TestCase):
         desktop = Mock()
         desktop.launch_only.return_value = False
         desktop.active.return_value = "editor"
+        desktop.identity.return_value = ("editor", 100, 101)
         planner = Mock()
         planner.next.return_value = '{"action":"done","value":"Ready"}'
         with patch.object(app, 'desktop', return_value=desktop), \

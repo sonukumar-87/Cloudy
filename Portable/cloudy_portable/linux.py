@@ -7,6 +7,7 @@ import os
 import re
 import struct
 import sys
+import time
 from contextlib import ExitStack, contextmanager
 from typing import NamedTuple
 
@@ -62,7 +63,10 @@ _SHORTCUTS = {
 }
 _SPECIAL = {0xFF08: "BackSpace", 0xFF09: "Tab", 0xFF0D: "Return", 0xFF1B: "Escape",
             0xFF51: "Left", 0xFF52: "Up", 0xFF53: "Right", 0xFF54: "Down", 0xFFFF: "Delete"}
-_CAPABILITIES = ("session", "active", "identity", "bounds", "launch", "shortcut", "type_text", "click", "scroll")
+_CAPABILITIES = ("session", "active", "identity", "bounds", "launch", "shortcut", "type_text",
+                 "click", "scroll", "arrange")
+_TRANSFERS = frozenset(("next_display", "previous_display", "main_display"))
+_LAYOUTS = _TRANSFERS | {"left", "right", "maximize", "restore", "center"}
 
 
 class _Unavailable(RuntimeError):
@@ -198,16 +202,20 @@ class _X11:
             size = 32 + 4 * _U.from_address(data + 4).value
             if name == "get_property" and size > 1056:
                 raise _Unavailable("invalid-property")
-            return ct.string_at(data, size if name == "get_property" else 32)
+            if name == "randr_get_monitors" and size > 65536:
+                raise _Unavailable("invalid-monitors")
+            return ct.string_at(data, size if name in ("get_property", "randr_get_monitors") else 32)
         finally:
             self.free(data)
 
     def _id(self, name, *args):
         return struct.unpack_from("=I", self._reply(name, *args), 8)[0]
 
-    def _property(self, window, atom, kind, bits):
+    def _property(self, window, atom, kind, bits, *, optional=False):
         data = self._reply("get_property", 0, window, atom, kind, 0, 256)
         actual, remaining, count = struct.unpack_from("=III", data, 8)
+        if optional and not (actual or remaining or count or data[1]):
+            return b""
         length = count * (bits // 8)
         if actual != kind or data[1] != bits or remaining or length > len(data) - 32:
             raise _Unavailable("invalid-property")
@@ -287,6 +295,38 @@ class _X11:
             current = child
         raise _Unavailable("obscured-window")
 
+    def monitors(self):
+        # The extension and its library are optional even on an EWMH desktop.
+        if not self._reply("query_extension", 5, b"RANDR")[8]:
+            return []
+        try:
+            lib = _library("libxcb-randr.so.0")
+            for name, types in (("randr_query_version", (_U, _U)), ("randr_get_monitors", (_U, _B))):
+                self.requests[name] = (
+                    _bind(lib, "xcb_" + name, _Cookie, _P, *types),
+                    _bind(lib, "xcb_" + name + "_reply", _P, _P, _Cookie, _P),
+                )
+        except _Unavailable:
+            return []
+        version = struct.unpack_from("=II", self._reply("randr_query_version", 1, 5), 8)
+        if version < (1, 5):
+            return []
+        return _monitor_rows(self._reply("randr_get_monitors", self.root, 1))
+
+    def _send_checked(self, destination, mask, data):
+        cookie = self.send(self.conn, 0, destination, mask, data)
+        error = self.check(self.conn, cookie)
+        if error:
+            self.free(error)
+            raise _Unavailable("event-failed")
+        if self.error(self.conn):
+            raise _Unavailable("display-unavailable")
+
+    def wm_message(self, window, atom, fields):
+        # EWMH ClientMessage, format 32, addressed to the root for the WM.
+        data = struct.pack("=BBHII5I", 33, 32, 0, window, atom, *fields)
+        self._send_checked(self.root, (1 << 19) | (1 << 20), data)
+
     def pair(self, window, kind, code, state=0, point=(0, 0, 0, 0)):
         # Empty event mask sends only to this window's creator. Never propagate,
         # use the X11 special destinations (0/1), move focus or retry globally.
@@ -295,13 +335,7 @@ class _X11:
         for event_type in (kind, kind + 1):
             data = struct.pack("=BBHIIIIhhhhHBx", event_type, code, 0, 0, self.root,
                                window, 0, *point, state, 1)
-            cookie = self.send(self.conn, 0, window, 0, data)
-            error = self.check(self.conn, cookie)
-            if error:
-                self.free(error)
-                raise _Unavailable("event-failed")
-            if self.error(self.conn):
-                raise _Unavailable("display-unavailable")
+            self._send_checked(window, 0, data)
             if kind == 4:
                 state |= 1 << (7 + code)  # ButtonNMask on release
 
@@ -401,6 +435,196 @@ def _verify(x, pinned):
         raise _Unavailable("target-changed")
 
 
+def _monitor_rows(data):
+    # RandR 1.5 GetMonitors: each 24-byte record has its own output ID list.
+    count, outputs = struct.unpack_from("=II", data, 12)
+    if not 1 <= count <= 64 or len(data) != 32 + count * 24 + outputs * 4:
+        raise _Unavailable("invalid-monitors")
+    offset, rows = 32, []
+    for _ in range(count):
+        if offset + 24 > len(data):
+            raise _Unavailable("invalid-monitors")
+        primary, n, x, y, w, h = struct.unpack_from("=BxHhhHH", data, offset + 4)
+        if primary > 1 or not w or not h:
+            raise _Unavailable("invalid-monitors")
+        rows.append(((x, y, w, h), bool(primary)))
+        offset += 24 + 4 * n
+    if offset != len(data):
+        raise _Unavailable("invalid-monitors")
+    return rows
+
+
+def _intersection(a, b):
+    x, y = max(a[0], b[0]), max(a[1], b[1])
+    w = min(a[0] + a[2], b[0] + b[2]) - x
+    h = min(a[1] + a[3], b[1] + b[3]) - y
+    return x, y, max(0, w), max(0, h)
+
+
+def _destination(rows, bounds, layout):
+    rows = sorted(rows)
+    areas = []
+    for rect, _ in rows:
+        _, _, w, h = _intersection(rect, bounds)
+        areas.append(w * h)
+    if not areas or not max(areas) or areas.count(max(areas)) != 1:
+        raise _Unavailable("ambiguous-display")
+    current = areas.index(max(areas))
+    dest = current
+    if layout == "main_display":
+        primary = [i for i, (_, main) in enumerate(rows) if main]
+        if len(primary) != 1:
+            raise _Unavailable("no-primary-display")
+        dest = primary[0]
+    elif layout in _TRANSFERS:
+        if len(rows) < 2:
+            raise _Unavailable("no-other-display")
+        dest = (current + (1 if layout == "next_display" else -1)) % len(rows)
+    return rows[dest][0], dest == current
+
+
+class _WindowManager:
+    """One local EWMH operation. Query existing atoms only, never set properties."""
+
+    def __init__(self, x):
+        self.x = x
+        self.atoms = {}
+        self.supported = set(self.values(x.root, "_NET_SUPPORTED", 4))
+        self.state_atom = self.require("_NET_WM_STATE")
+        self.axes = (self.require("_NET_WM_STATE_MAXIMIZED_HORZ"),
+                     self.require("_NET_WM_STATE_MAXIMIZED_VERT"))
+        self.excluded = {self.atom("_NET_WM_STATE_" + flag)
+                         for flag in ("HIDDEN", "FULLSCREEN", "SHADED")}
+
+    def atom(self, name):
+        if name not in self.atoms:
+            self.atoms[name] = self.x._id("intern_atom", 1, len(name), name.encode("ascii"))
+        return self.atoms[name]
+
+    def require(self, name):
+        atom = self.atom(name)
+        if not atom or atom not in self.supported:
+            raise _Unavailable("unsupported-window-manager")
+        return atom
+
+    def values(self, window, name, kind=6, *, optional=False):
+        atom = self.atom(name)
+        if not atom:
+            raise _Unavailable("unsupported-window-manager")
+        data = self.x._property(window, atom, kind, 32, optional=optional)
+        return struct.unpack("=" + "I" * (len(data) // 4), data)
+
+    def state(self, window):
+        states = set(self.values(window, "_NET_WM_STATE", 4, optional=True))
+        if self.excluded & states or self.x._reply("get_window_attributes", window)[27]:
+            raise _Unavailable("unsupported-window-state")
+        return states.intersection(self.axes)
+
+    def extents(self, window):
+        edges = self.values(window, "_NET_FRAME_EXTENTS")
+        if len(edges) != 4 or max(edges) > 32767:
+            raise _Unavailable("invalid-frame-extents")
+        return edges
+
+    def work_area(self, monitor):
+        desktop = self.values(self.x.root, "_NET_CURRENT_DESKTOP")
+        areas = self.values(self.x.root, "_NET_WORKAREA")
+        if len(desktop) != 1 or len(areas) % 4 or desktop[0] >= len(areas) // 4:
+            raise _Unavailable("invalid-work-area")
+        offset = 4 * desktop[0]
+        rect = _intersection(monitor, areas[offset:offset + 4])
+        if not rect[2] or not rect[3]:
+            raise _Unavailable("invalid-work-area")
+        return rect
+
+    def request(self, pinned, atom, fields, confirmed):
+        self.state(pinned.window)  # Recheck hidden/fullscreen after monitor queries.
+        _verify(self.x, pinned)
+        self.x.wm_message(pinned.window, atom, fields)
+        # A checked SendEvent only confirms delivery to the X server.
+        deadline = time.monotonic() + 1.0
+        while True:
+            _verify(self.x, pinned)
+            if confirmed():
+                _verify(self.x, pinned)
+                return
+            if time.monotonic() >= deadline:
+                raise _Unavailable("arrange-unverified")
+            time.sleep(0.025)
+
+    def maximize(self, pinned, enable):
+        wanted = set(self.axes) if enable else set()
+        self.request(pinned, self.state_atom, (int(enable), *self.axes, 1, 0),
+                     lambda: self.state(pinned.window) == wanted)
+
+    def arrange(self, pinned, layout):
+        window = pinned.window
+        bounds = self.x.bounds(window)
+        root = (0, 0, *self.x.size)
+        if 0 in _intersection(bounds, root)[2:]:
+            raise _Unavailable("outside-screen")
+        state = self.state(window)
+        if layout in ("maximize", "restore"):
+            enable = layout == "maximize"
+            if state != (set(self.axes) if enable else set()):
+                self.maximize(pinned, enable)
+            return
+
+        mover = self.require("_NET_MOVERESIZE_WINDOW")
+        rows = self.x.monitors()
+        if not rows and layout in _TRANSFERS:
+            raise _Unavailable("monitors-unavailable")
+        monitor, same = _destination(rows or [(root, True)], bounds, layout)
+        if layout in _TRANSFERS and same:
+            if self.x.bounds(window) != bounds or self.state(window) != state:
+                raise _Unavailable("arrange-unverified")
+            return
+        x, y, width, height = self.work_area(_intersection(root, monitor))
+        edges = self.extents(window)
+        if state:
+            self.maximize(pinned, False)
+            bounds = self.x.bounds(window)
+            edges = self.extents(window)
+        left, right, top, bottom = edges
+        if layout in ("left", "right"):
+            half = width // 2
+            if layout == "right":
+                x += half
+                width -= half
+            else:
+                width = half
+        else:
+            w = min(bounds[2] + left + right, width)
+            h = min(bounds[3] + top + bottom, height)
+            x, y = x + (width - w) // 2, y + (height - h) // 2
+            width, height = w, h
+        outer = (x, y, width, height)
+        width -= left + right
+        height -= top + bottom
+        if not (0 < width <= 65535 and 0 < height <= 65535 and 0 <= x <= 32767 and 0 <= y <= 32767):
+            raise _Unavailable("invalid-geometry")
+
+        def placed():
+            # The WM may redecorate during a resize. Check the actual outer
+            # rectangle, including when the initial snapshot looked correct.
+            cx, cy, cw, ch = self.x.bounds(window)
+            left, right, top, bottom = self.extents(window)
+            frame = (cx - left, cy - top, cw + left + right, ch + top + bottom)
+            return frame == outer and not self.state(window)
+
+        # NorthWestGravity positions the outer corner. Sizes are client pixels.
+        if bounds != (x + left, y + top, width, height):
+            self.request(pinned, mover, (1 | (15 << 8) | (1 << 12), x, y, width, height), placed)
+        elif not placed():
+            raise _Unavailable("arrange-unverified")
+        if layout in _TRANSFERS and state == set(self.axes):
+            self.maximize(pinned, True)
+        if layout in _TRANSFERS:
+            actual, _ = _destination(rows, self.x.bounds(window), "center")
+            if actual != monitor:
+                raise _Unavailable("arrange-unverified")
+
+
 class Desktop:
     """Linux desktop contract. Construction has no side effects."""
 
@@ -421,9 +645,13 @@ class Desktop:
         try:
             with _connect() as x:
                 if not x.active_atom:
-                    for key in ("active", "identity", "bounds", "shortcut", "type_text", "click", "scroll"):
+                    for key in ("active", "identity", "bounds", "shortcut", "type_text", "click", "scroll", "arrange"):
                         status[key] = "no-ewmh"
                 else:
+                    try:
+                        _WindowManager(x).require("_NET_MOVERESIZE_WINDOW")
+                    except _Unavailable as exc:
+                        status["arrange"] = str(exc)
                     try:
                         with _keyboard(x.conn):
                             pass
@@ -463,6 +691,17 @@ class Desktop:
             rect = x.bounds(pinned.window)
             _verify(x, pinned)
             return rect
+
+    def arrange(self, layout: str, *, expected: str) -> None:
+        if type(layout) is not str or layout not in _LAYOUTS:
+            raise ValueError("unsupported-layout")
+        _validate_expected(expected)
+        if not expected:
+            raise ValueError("unsupported-target")
+        with _connect() as x:
+            pinned = x.target(expected)
+            _WindowManager(x).arrange(pinned, layout)
+            _verify(x, pinned)
 
     def shortcut(self, action: str, expected: str = "") -> None:
         if type(action) is not str or action not in _SHORTCUTS:

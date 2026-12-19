@@ -168,6 +168,23 @@ final class VoiceSample: @unchecked Sendable {
     }
     private let updates = AsyncStream<Void>.makeStream(bufferingPolicy:.bufferingNewest(1))
     var available:AsyncStream<Void> { updates.stream }
+    // Engine startup can succeed without a single tap callback. Check before
+    // handing the sample to a reader. Never consume the start of a held phrase.
+    func waitForFrames(timeout:Duration = .seconds(3)) async -> Bool {
+        if lock.withLock({ !pcm.isEmpty }) {return true}
+        let stream=available
+        await withTaskGroup(of:Void.self) { group in
+            group.addTask {
+                var events=stream.makeAsyncIterator()
+                _=await events.next()
+            }
+            group.addTask {try? await Task.sleep(for:timeout)}
+            _=await group.next()
+            group.cancelAll()
+        }
+        // finishInput also wakes the reader, even on an empty key release.
+        return lock.withLock { !pcm.isEmpty }
+    }
     private var ended = false
     func finishInput(discard:Bool = false) {
         lock.withLock {

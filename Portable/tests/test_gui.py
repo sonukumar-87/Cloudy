@@ -551,6 +551,136 @@ class Preview(unittest.TestCase):
         self.assertEqual(self.ui.voice_state.get(), "Input device unavailable")
         self.background.assert_called_once()
 
+    def test_voice_waits_for_signal_and_recovers_without_restarting(self):
+        ui = self.ui
+        ui._toggle_mic()
+        events = self.mic.call_args.kwargs
+        events["on_status"]("Preparing local speech")
+        events["on_level"](0.0)
+        ui._poll()
+        self.assertFalse(ui.listening)
+        self.root.title.assert_called_with("Cloudy · Starting mic")
+        events["on_status"]("Listening")
+        ui._poll()
+        self.assertTrue(ui.listening)
+        warning = "No microphone signal. Speak or check mute and input selection."
+        events["on_status"](warning)
+        events["on_status"]("Incomplete request skipped. Still listening.")
+        ui._poll()
+        self.assertEqual(ui.voice_state.get(), warning)
+        self.root.title.assert_called_with("Cloudy · No mic signal")
+        self.assertFalse(ui.tray.update.call_args.kwargs["listening"])
+        ui.level.configure.assert_called_with(value=0)
+        events["on_status"]("Listening")
+        ui._poll()
+        self.root.title.assert_called_with("Cloudy · Listening · Act")
+        self.assertTrue(ui.tray.update.call_args.kwargs["listening"])
+        self.mic.assert_called_once()
+
+    def test_dead_session_cannot_publish_listening_or_deliver_buffered_text(self):
+        ui = self.ui
+        ui._toggle_mic()
+        callbacks = self.mic.call_args.kwargs
+        callbacks["on_status"]("Listening")
+        callbacks["on_text"]("open notes")
+        callbacks["on_level"](.75)
+        self.mic.return_value.is_running = False
+        ui._poll()
+        self.assertNotIn("Listening", ui.voice_state.get())
+        self.assertFalse(ui.listening)
+        self.assertIsNone(ui.current)
+        ui.level.configure.assert_not_called()
+        retire = self.root.after_idle.call_args.args[0]
+        callbacks["on_status"]("Input device unavailable")
+        retire()
+        ui._poll()
+        self.assertIsNone(ui.mic)
+        self.assertEqual(ui.voice_state.get(), "Input device unavailable")
+
+    def test_silent_exit_recovers_and_old_cleanup_cannot_release_a_new_mic(self):
+        ui = self.ui
+        ui._toggle_mic()
+        self.mic.return_value.is_running = False
+        ui._poll()
+        retire = self.root.after_idle.call_args.args[0]
+        retire()
+        first_stop = self.background.call_args.args[2]
+        ui._event("muted", first_stop, None)
+        self.mic.return_value.is_running = True
+        ui._toggle_mic()
+        retire()
+        self.assertIsNotNone(ui.mic)
+        ui._toggle_mic()
+        ui._event("muted", first_stop, None)
+        self.assertTrue(ui.stopping_mic)
+        ui._event("muted", self.background.call_args.args[2], None)
+        self.assertFalse(ui.stopping_mic)
+
+    def test_late_input_scan_tray_and_speech_do_not_cross_sessions(self):
+        ui = self.ui
+        ui._devices()
+        scan = self.background.call_args.args[2]
+        ui._toggle_mic()
+        old = self.mic.call_args.kwargs
+        old["on_status"]("Listening")
+        ui._poll()
+        self.tray_factory.call_args.args[0]("mic")
+        ui._toggle_mic()
+        ui._event("muted", self.background.call_args.args[2], None)
+        ui._event("devices", scan, [(23, "Old device")])
+        self.assertEqual(ui.inputs, [None])
+        ui._toggle_mic()
+        current = ui.voice_token
+        old["on_status"]("Listening")
+        old["on_text"]("open notes")
+        old["on_status"]("Input lost")
+        ui._poll()
+        self.assertIs(ui.voice_token, current)
+        self.assertIsNone(ui.current)
+        self.assertFalse(ui.listening)
+        self.assertEqual(ui.voice_state.get(), "Preparing local speech")
+
+    def test_tray_backend_failure_does_not_block_mic_or_shutdown(self):
+        ui = self.ui
+        ui.tray.update.side_effect = RuntimeError()
+        ui.tray.stop.side_effect = RuntimeError()
+        self.tray_factory.call_args.args[0]("guide")
+        ui._toggle_mic()
+        ui._poll()
+        self.assertFalse(ui.guide.get())
+        ui._close()
+        ui.tray.stop.assert_called_once()
+        self.assertIsNone(ui.mic)
+        self.root.destroy.assert_called_once()
+
+    def test_tray_start_error_leaves_main_window_usable(self):
+        self.ui.tray.start.side_effect = RuntimeError()
+        with patch.dict(sys.modules, {"tkinter": self.tk}), \
+             patch.object(gui, "_Preview", return_value=self.ui):
+            gui.run(self.ui.desktop)
+        self.tk.Tk.return_value.mainloop.assert_called_once()
+        self.ui.tray.stop.assert_called_once()
+
+    def test_resize_rewraps_disclosure_and_long_statuses(self):
+        widgets = []
+
+        def label(*args, **kwargs):
+            widget = MagicMock()
+            if "wraplength" in kwargs:
+                widgets.append(widget)
+            return widget
+
+        self.tk.Label.side_effect = label
+        ui = self.preview(Mock(spec=()))
+        self.assertGreaterEqual(len(widgets), 4)
+        for widget in [*widgets, ui.image_box]:
+            resize = dict(c.args for c in widget.bind.call_args_list)["<Configure>"]
+            resize(Mock(width=280))
+            narrow = widget.configure.call_args.kwargs["wraplength"]
+            resize(Mock(width=820))
+            self.assertTrue(0 < narrow < 280)
+            self.assertGreater(widget.configure.call_args.kwargs["wraplength"], narrow)
+
     def test_failed_minimize_never_dispatches_command(self):
         self.minimize.side_effect = RuntimeError()
         self.ui._submit("save", False)
@@ -603,6 +733,66 @@ class Preview(unittest.TestCase):
         self.assertEqual(self.ui.current.provider, "codex")
         self.ui._stop()
         self.assertFalse(self.ui.images.get())
+
+    def test_recipient_visible_before_opt_in_and_no_capture_on_toggle(self):
+        ui = self.ui
+        for name, recipient in (("Codex", "OpenAI via Codex"), ("OpenAI", "OpenAI"),
+                                ("OpenRouter", "OpenRouter and the model provider"),
+                                ("Ollama", "local Ollama")):
+            with self.subTest(name=name):
+                ui.provider_name.set(name)
+                ui._provider()
+                self.assertFalse(ui.images.get())
+                self.assertIn(recipient, ui.image_box.configure.call_args.kwargs["text"])
+                self.assertIn("Images off", ui.notice.get())
+                ui.images.set(True)
+                ui._images_changed()
+                self.assertIn("Images on for " + recipient, ui.notice.get())
+                self.assertIsNone(ui.current)
+        self.thread.assert_not_called()
+        self.background.assert_not_called()
+        self.assertFalse(ui.desktop.mock_calls)
+
+    def test_result_distinguishes_captures_from_calls_even_after_mode_change(self):
+        ui = self.ui
+        ui.provider_name.set("Codex")
+        ui._provider()
+        ui.images.set(True)
+        ui._images_changed()
+        ui._submit("Explain this", False)
+        self.assertIn("OpenAI via Codex", ui._message.call_args.args[0])
+        ui._select_mode(True)
+        self.assertFalse(ui.images.get())
+        ui._event("done", ui.current, gui.engine.Result("changed", 0, 0, 1, "Focus changed."))
+        status, text = ui._message.call_args.args
+        self.assertIn("1 image captured", status)
+        self.assertIn("0 planner calls", status)
+        self.assertIn("OpenAI via Codex", status)
+        self.assertNotIn("sent", status.lower())
+        self.assertEqual(text, "Focus changed.")
+        ui._submit("Explain this", False)
+        ui._event("done", ui.current, gui.engine.Result("answer", 0, 1, 0, "Example"))
+        status, text = ui._message.call_args.args
+        self.assertIn("0 images captured", status)
+        self.assertIn("1 planner call", status)
+        self.assertEqual(text, "Example")
+
+    def test_wayland_names_recipient_before_chooser_and_ignores_late_status(self):
+        ui = self.preview(Mock(launch_only=Mock(return_value=True)))
+        ui._select_mode(True)
+        ui.provider_name.set("OpenRouter")
+        ui._provider()
+        ui.model.set("example/vision")
+        self.assertIn("one window with OpenRouter", ui.image_box.configure.call_args.kwargs["text"])
+        ui.images.set(True)
+        ui._images_changed()
+        ui._submit("Explain this", False)
+        job = ui.current
+        ui._event("status", job, "Choose one window to share with the planner")
+        self.assertIn("OpenRouter and the model provider", ui.state.get())
+        ui._stop()
+        ui._event("status", job, "Working")
+        self.assertEqual(ui.state.get(), "Stopping")
 
     def test_tray_stop_invalidates_an_earlier_listen(self):
         emit = self.tray_factory.call_args.args[0]

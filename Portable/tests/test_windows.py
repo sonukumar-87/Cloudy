@@ -139,6 +139,7 @@ class Platform(unittest.TestCase):
 
     def test_abi(self):
         wide = C.sizeof(C.c_void_p) == 8
+        self.assertEqual(C.sizeof(w._MonitorInfo), 40)
         self.assertEqual(C.sizeof(w._Input), 40 if wide else 28)
         self.assertEqual(C.sizeof(w._GUI), 72 if wide else 48)
         self.assertEqual(w._Input.event.offset, 8 if wide else 4)
@@ -162,6 +163,9 @@ class Platform(unittest.TestCase):
         self.assertIs(api.hit, exports.WindowFromPhysicalPoint)
         self.assertIs(api.cursor, exports.GetPhysicalCursorPos)
         self.assertIs(api.move, exports.SetPhysicalCursorPos)
+        self.assertEqual(api.position_window.argtypes[:2], (C.c_void_p, C.c_void_p))
+        self.assertEqual(api.enumerate_monitors.argtypes[2], w._MonitorProc)
+        self.assertEqual(api.system_command.restype, C.c_ssize_t)
 
     def test_packaged_activation_keeps_full_com_pointers(self):
         ole = Mock()
@@ -260,6 +264,7 @@ class Windows(unittest.TestCase):
         self.a.dpi.side_effect = lambda _: 0
         self.assertEqual(self.d.doctor()["click"], "dpi-unavailable")
         self.assertEqual(self.d.doctor()["bounds"], "dpi-unavailable")
+        self.assertEqual(self.d.doctor()["arrange"], "dpi-unavailable")
         with self.assertRaises(RuntimeError):
             self.d.bounds()
         self.a.console = lambda: 3
@@ -710,8 +715,304 @@ class Windows(unittest.TestCase):
             self.assertTrue(next(self.a.paths("blender"))[0].endswith(r"Blender 4.10\blender.exe"))
 
 
+class Arrangement(unittest.TestCase):
+    def setUp(self):
+        self.desktop = w.Desktop()
+        api = self.api = self.desktop._api = fake_api()
+        self.primary = C.c_void_p(0x100000020).value
+        # Deliberately out of order. Negative origins, a top taskbar on the
+        # primary, and a narrower portrait display with a side taskbar.
+        self.screens = {
+            3: ((1201, -200, 1801, 900), (1241, -200, 1801, 900)),
+            self.primary: ((0, 0, 1201, 900), (0, 40, 1201, 900)),
+            1: ((-1000, -100, 0, 800), (-1000, -100, 0, 760)),
+        }
+        self.rect = (100, 120, 700, 420)
+        self.maximized = False
+        self.cloaked = 0
+        api.enumerate_monitors = lambda dc, rect, cb, data: all(
+            cb(h, None, None, data) for h in self.screens)
+        api.monitor_info = self.monitor
+        api.style = lambda h, index: 0x10CF0000 if index == -16 else 0
+        api.zoomed = lambda h: self.maximized
+        api.frame = self.frame
+        api.window_rect = self.outer
+        api.position_window = Mock(side_effect=self.position)
+        api.system_command = Mock(side_effect=self.command)
+
+    def tearDown(self):
+        self.api.inject.assert_not_called()
+        self.api.move.assert_not_called()
+
+    def monitor(self, handle, out):
+        info = out._obj
+        self.assertEqual(info.size, 40)
+        bounds, work = self.screens[handle]
+        info.screen, info.work = w._Rect(*bounds), w._Rect(*work)
+        info.flags = int(handle == self.primary)
+        return 1
+
+    def frame(self, hwnd, attr, out, size):
+        if attr == 14:
+            out._obj.value = self.cloaked
+        else:
+            self.assertEqual(attr, 9)
+            r = out._obj
+            x, y, width, height = self.rect
+            r.left, r.top, r.right, r.bottom = x, y, x + width, y + height
+        return 0
+
+    def outer(self, hwnd, out):
+        r = out._obj
+        x, y, width, height = self.rect
+        r.left, r.top, r.right, r.bottom = x - 8, y, x + width + 8, y + height + 8
+        return 1
+
+    def position(self, hwnd, after, x, y, width, height, flags):
+        self.assertEqual((hwnd, after, flags), (self.api.hwnd, None, 0x4214))
+        self.rect = x + 8, y, width - 16, height - 8
+        return 1
+
+    def command(self, hwnd, msg, code, param, flags, timeout, result):
+        self.assertEqual((hwnd, msg, param), (self.api.hwnd, 0x112, 0))
+        self.assertIn(code, (0xF030, 0xF120))
+        self.maximized = code == 0xF030
+        return 1
+
+    def arrange(self, layout):
+        self.desktop.arrange(layout, expected="notes")
+
+    def test_visible_halves_share_cut_and_center_preserves_size(self):
+        self.arrange("left")
+        self.assertEqual(self.rect, (0, 40, 600, 860))
+        self.arrange("right")
+        self.assertEqual(self.rect, (600, 40, 601, 860))
+        self.arrange("center")
+        self.assertEqual(self.rect, (300, 40, 601, 860))
+        self.assertEqual(self.api.dpi.call_args.args, (123,))
+
+    def test_display_cycle_wraps_clamps_and_keeps_main_in_place(self):
+        self.arrange("main_display")
+        self.api.position_window.assert_not_called()
+        self.arrange("previous_display")
+        self.assertEqual(self.rect, (-850, 120, 700, 420))
+        self.arrange("previous_display")
+        self.assertEqual(self.rect, (1241, 140, 560, 420))
+        self.arrange("next_display")
+        self.assertEqual(self.rect, (-780, 120, 560, 420))
+        self.arrange("main_display")
+        self.assertEqual(self.rect, (320, 260, 560, 420))
+
+    def test_zoom_restore_and_move_maximized(self):
+        self.arrange("maximize")
+        self.arrange("maximize")
+        self.assertTrue(self.maximized)
+        self.api.system_command.assert_called_once()
+        self.arrange("next_display")
+        self.assertTrue(self.maximized)
+        self.assertEqual(self.rect, (1241, 140, 560, 420))
+        self.arrange("restore")
+        self.assertFalse(self.maximized)
+        self.assertEqual([c.args[2] for c in self.api.system_command.call_args_list],
+                         [0xF030, 0xF120, 0xF030, 0xF120])
+
+    def test_rejects_invalid_targets_layout_and_unsafe_window(self):
+        for layout, expected in [("left", ""), ("left", "terminal"), ("left", "cloudy"),
+                                 ("minimize", "notes"), (None, "notes")]:
+            with self.assertRaises(ValueError):
+                self.desktop.arrange(layout, expected=expected)
+        with self.assertRaises(RuntimeError):
+            self.desktop.arrange("left", expected="editor")
+        self.cloaked = 1
+        with self.assertRaises(RuntimeError):
+            self.arrange("maximize")
+        self.cloaked = 0
+        self.api.style = lambda *a: 0
+        with self.assertRaises(RuntimeError):
+            self.arrange("left")
+        self.api.position_window.assert_not_called()
+        self.api.system_command.assert_not_called()
+
+    def test_ambiguous_single_missing_and_changing_displays(self):
+        self.rect = (-100, 100, 200, 100)
+        with self.assertRaises(RuntimeError):
+            self.arrange("left")
+        self.rect = (100, 120, 700, 420)
+        screens = self.api.displays()
+        self.screens = {self.primary: self.screens[self.primary]}
+        with self.assertRaises(RuntimeError):
+            self.arrange("next_display")
+        with patch.object(self.api, "displays", side_effect=[screens, self.api.displays()]):
+            with self.assertRaises(RuntimeError):
+                self.arrange("next_display")
+        self.api.monitor_info = lambda *a: 0
+        with self.assertRaises(RuntimeError):
+            self.arrange("center")
+        self.api.position_window.assert_not_called()
+        self.api.system_command.assert_not_called()
+
+    def test_focus_change_before_move_or_between_restore_and_move(self):
+        self.api.window_rect = lambda *a: setattr(self.api, "focus", 99) or self.outer(*a)
+        with self.assertRaises(RuntimeError):
+            self.arrange("left")
+        self.maximized = True
+        self.api.system_command.side_effect = lambda *a: setattr(self.api, "focus", 75) or self.command(*a)
+        with self.assertRaises(RuntimeError):
+            self.arrange("right")
+        self.api.position_window.assert_not_called()
+        self.api.system_command.assert_called_once()
+
+    def test_geometry_change_and_missing_dpi_stop_before_mutation(self):
+        def moving_window(hwnd, out):
+            self.outer(hwnd, out)
+            self.rect = (99, 120, 700, 420)
+            return 1
+
+        self.api.window_rect = moving_window
+        with self.assertRaisesRegex(RuntimeError, "window changed"):
+            self.arrange("center")
+        self.api.dpi.side_effect = lambda context: 0
+        with self.assertRaisesRegex(RuntimeError, "DPI"):
+            self.arrange("maximize")
+        self.api.position_window.assert_not_called()
+        self.api.system_command.assert_not_called()
+
+    def test_delayed_dwm_frame_after_restore_and_move_never_replays(self):
+        self.maximized = True
+        stale = (0, 40, 1201, 860)
+        normal = self.rect
+        desired = (0, 40, 600, 860)
+        self.api.bounds = Mock(side_effect=[
+            stale, stale,  # initial frame and pre-restore guard
+            stale, normal, normal,  # restored outer rectangle precedes DWM
+            w._FrameUnavailable("not ready"), normal, desired, desired,
+        ])
+        with patch.object(w.time, "sleep") as wait:
+            self.arrange("left")
+        self.assertEqual(self.rect, desired)
+        self.assertEqual(wait.call_count, 3)
+        self.api.position_window.assert_called_once()
+        self.api.system_command.assert_called_once()
+
+    def test_pending_move_fails_immediately_on_focus_loss(self):
+        self.api.position_window.side_effect = lambda *a: setattr(self.api, "focus", 99) or 1
+        with patch.object(w.time, "sleep") as wait:
+            with self.assertRaisesRegex(RuntimeError, "foreground changed"):
+                self.arrange("left")
+        wait.assert_not_called()
+        self.api.position_window.assert_called_once()
+
+    def test_invalid_outer_or_persistent_missing_frame_is_an_error(self):
+        self.api.window_rect = lambda *args: 1  # no rectangle written
+        with self.assertRaisesRegex(RuntimeError, "rectangle unavailable"):
+            self.arrange("left")
+        self.api.position_window.assert_not_called()
+        self.api.window_rect = self.outer
+        self.api.frame = lambda *args: -1
+        with patch.object(w.time, "monotonic", side_effect=[10, 11]):
+            with self.assertRaises(w._FrameUnavailable):
+                self.api._wait_frame(self.api.target())
+        self.assertEqual(self.api.dpi.call_args.args, (123,))
+
+    def test_ignored_or_failed_request_does_not_retry(self):
+        self.api.position_window.side_effect = lambda *a: 1
+        with patch.object(w.time, "monotonic", side_effect=[10, 11]):
+            with self.assertRaises(RuntimeError):
+                self.arrange("left")
+        self.api.position_window.assert_called_once()
+        self.api.system_command.side_effect = lambda *a: 0
+        with self.assertRaises(RuntimeError):
+            self.arrange("maximize")
+        self.api.system_command.assert_called_once()
+        self.assertEqual(self.api.dpi.call_args.args, (123,))
+
+
 _SMOKE = sys.platform == "win32" and os.environ.get("CLOUDY_PORT_SMOKE") == "1"
 _NO_CONSOLE = 77
+
+
+@contextmanager
+def _smoke_window(api, create, destroy):
+    # Only this preflight can skip. Losing the desktop during the test fails.
+    try:
+        api.session()
+    except w._NoConsole:
+        raise SystemExit(_NO_CONSOLE) from None
+    # Keep the same physical coordinate system for creation, message handling
+    # and destruction. Destroy the parent before attempting to restore DPI.
+    with api.pixels():
+        area = next(d.work for d in api.displays() if d.primary)
+        x, y, width, height = area
+        window = create(0, "STATIC", "Cloudy disposable test", 0x10CF0000,
+                        x + max(0, (width - 420) // 2), y + max(0, (height - 150) // 2),
+                        420, 150, None, None, None, None)
+        if not window:
+            raise RuntimeError("cannot create disposable window")
+        try:
+            edit = create(0, "EDIT", "", 0x50800080, 10, 10, 350, 36, window, None, None, None)
+            if not edit:
+                raise RuntimeError("cannot create disposable edit")
+            yield window, edit, area
+        finally:
+            if not destroy(window):
+                raise RuntimeError("cannot destroy disposable window")
+
+
+class FixtureLifecycle(unittest.TestCase):
+    """Exercise the child's preflight and cleanup with no Win32 calls."""
+
+    def setUp(self):
+        self.api = fake_api()
+        self.api.displays = lambda: [w._Display(1, (0, 0, 1280, 800), (0, 40, 1280, 760), True)]
+        self.create = Mock(side_effect=[101, 102])
+        self.destroy = Mock(return_value=1)
+
+    def fixture(self):
+        return _smoke_window(self.api, self.create, self.destroy)
+
+    def test_only_confirmed_missing_console_skips(self):
+        self.api.console = lambda: 4
+        with self.assertRaises(SystemExit) as exit_code, self.fixture():
+            self.fail("created a window without a console")
+        self.assertEqual(exit_code.exception.code, 77)
+        self.api.console = lambda: 2
+        self.api.object_info = lambda *a: 1  # no desktop name
+        with self.assertRaisesRegex(RuntimeError, "desktop query failed"), self.fixture():
+            self.fail("invalid desktop response")
+        self.api.session_id = lambda *a: 1  # no session ID
+        with self.assertRaisesRegex(RuntimeError, "session query failed"), self.fixture():
+            self.fail("invalid session response")
+        self.create.assert_not_called()
+        self.api.dpi.assert_not_called()
+
+    def test_dpi_entry_and_exit_failures_do_not_leak_window_or_skip(self):
+        self.api.dpi.side_effect = [0, 123, 0]
+        with self.assertRaisesRegex(RuntimeError, "DPI unavailable"), self.fixture():
+            self.fail("unavailable DPI")
+        self.create.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "DPI context restore failed"), self.fixture():
+            self.destroy.assert_not_called()
+        self.destroy.assert_called_once_with(101)
+        self.assertEqual(self.api.dpi.call_args.args, (123,))
+
+    def test_child_creation_failure_cleans_parent_before_restoring_dpi(self):
+        self.create.side_effect = [101, 0]
+        self.destroy.side_effect = lambda hwnd: self.api.dpi.call_count == 1
+        with self.assertRaisesRegex(RuntimeError, "cannot create disposable edit"), self.fixture():
+            self.fail("missing control")
+        self.destroy.assert_called_once_with(101)
+        self.assertEqual(self.api.dpi.call_args.args, (123,))
+
+    def test_console_loss_after_creation_and_destroy_errors_are_failures(self):
+        with self.assertRaises(w._NoConsole), self.fixture():
+            raise w._NoConsole("console lost")
+        self.destroy.assert_called_once_with(101)
+        self.create.side_effect = [201, 202]
+        self.destroy.return_value = 0
+        with self.assertRaisesRegex(RuntimeError, "cannot destroy"), self.fixture():
+            pass
+        self.destroy.assert_called_with(201)
+        self.assertEqual(self.api.dpi.call_args.args, (123,))
 
 
 @unittest.skipUnless(_SMOKE, "requires Windows and CLOUDY_PORT_SMOKE=1")
@@ -733,6 +1034,7 @@ def _smoke_child():
     create = w._bind(u, "CreateWindowExW", p, d, s, s, d, i, i, i, i, p, p, p, p)
     destroy = w._bind(u, "DestroyWindow", i, p)
     focus = w._bind(u, "SetFocus", p, p)
+    focused = w._bind(u, "GetFocus", p)
     peek = w._bind(u, "PeekMessageW", i, p, p, d, d, d)
     translate = w._bind(u, "TranslateMessage", i, p)
     dispatch = w._bind(u, "DispatchMessageW", C.c_ssize_t, p)
@@ -741,7 +1043,10 @@ def _smoke_child():
     msg = (C.c_size_t * 16)()
 
     def pump():
-        while peek(msg, None, 0, 0, 1):
+        # A busy paint queue must not prevent the deadline checks below.
+        for _ in range(128):
+            if not peek(msg, None, 0, 0, 1):
+                break
             translate(msg)
             dispatch(msg)
         time.sleep(0.01)
@@ -760,27 +1065,31 @@ def _smoke_child():
 
     desktop = w.Desktop()
     api = desktop._api = OwnWindow()
-    try:
-        api.session()
-    except w._NoConsole:
-        raise SystemExit(_NO_CONSOLE) from None
-    window = create(0, "STATIC", "Cloudy disposable test", 0x10CF0000,
-                    100, 100, 420, 150, None, None, None, None)
-    if not window:
-        raise RuntimeError("cannot create disposable window")
-    try:
-        edit = create(0, "EDIT", "", 0x50800080, 10, 10, 350, 36, window, None, None, None)
-        if not edit:
-            raise RuntimeError("cannot create disposable edit")
+    with _smoke_window(api, create, destroy) as (window, edit, area):
         deadline = time.monotonic() + 2
         while api.foreground() != window and time.monotonic() < deadline:
             pump()
-        if api.foreground() != window:
+        api.session()
+        owner = (api.thread(), os.getpid())
+        if (api._owner(window) != owner or api._owner(edit) != owner or
+                api.root(edit, 2) != window or api.foreground() != window):
             raise RuntimeError("smoke window did not receive foreground")
-        focus(edit)
+        focus(edit)  # SetFocus returns the previous HWND, which can be null.
+        if focused() != edit:
+            raise RuntimeError("cannot focus disposable edit")
         pump()
         identity = desktop.identity()
-        desktop.bounds()
+        # The compositor may not have published the first frame at creation.
+        api._wait_frame(api.target())
+        before = desktop.bounds()
+        outer_before = api.outer_bounds(window)
+        desktop.arrange("left", expected="notes")
+        pump()
+        after = desktop.bounds()
+        if (desktop.identity() != identity or after[2:] == before[2:] or
+                api.outer_bounds(window)[2:] == outer_before[2:] or
+                after != (area[0], area[1], area[2] // 2, area[3])):
+            raise RuntimeError("disposable window resize or focus mismatch")
         buf = C.create_unicode_buffer(64)
 
         def expect_edit(text, caret):
@@ -790,9 +1099,9 @@ def _smoke_child():
                 pump()
                 if desktop.identity() != identity:
                     raise RuntimeError("smoke target changed")
-                get_text(edit, buf, len(buf))
+                count = get_text(edit, buf, len(buf))
                 selection = send_message(edit, 0x00B0, 0, 0)  # EM_GETSEL on our own EDIT
-                if buf.value == text and selection == (caret | (caret << 16)):
+                if count == len(text) and buf.value == text and selection == (caret | (caret << 16)):
                     return
             raise RuntimeError("disposable edit content or caret mismatch")
 
@@ -807,8 +1116,6 @@ def _smoke_child():
         expect_edit("Cloudy \u03a9", 6)
         desktop.shortcut("delete", expected="notes")
         expect_edit("Cloudy\u03a9", 6)
-    finally:
-        destroy(window)
 
 
 if __name__ == "__main__":

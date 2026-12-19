@@ -60,6 +60,61 @@ class OfflineCase(unittest.TestCase):
 
 
 class ConfigurationTests(OfflineCase):
+    def test_prepare_checks_only_the_selected_key_and_never_contacts_a_provider(self):
+        for provider, variable in (("openai", "OPENAI_API_KEY"), ("openrouter", "OPENROUTER_API_KEY")):
+            self.env.update(OPENAI_API_KEY="ai-fixture", OPENROUTER_API_KEY="router-fixture")
+            client = planners.planner_for(provider, "model")
+            client.prepare(self.cancel)
+            self.env.pop(variable)
+            for invalid in (None, "  ", "private\nvalue"):
+                if invalid is not None:
+                    self.env[variable] = invalid
+                with self.subTest(provider=provider, invalid=invalid), \
+                        self.assertRaises(planners.PlannerSetupError) as error:
+                    client.prepare(self.cancel)
+                self.assertIn(variable, str(error.exception))
+                self.assertNotIn("private", str(error.exception))
+        planners.planner_for("ollama", "local").prepare(self.cancel)
+        self.http.assert_not_called()
+        self.https.assert_not_called()
+        self.which.assert_not_called()
+        self.process.assert_not_called()
+
+    def test_prepare_cancellation_precedes_all_setup(self):
+        self.cancel.set()
+        self.env.clear()
+        for name in ("codex", "openai", "openrouter", "ollama"):
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "Stopped"):
+                planners.planner_for(name, "model").prepare(self.cancel)
+        self.which.assert_not_called()
+        self.process.assert_not_called()
+        self.http.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_codex_missing_and_launch_failure_are_distinct_and_safe(self):
+        client = planners.planner_for("codex")
+        with self.assertRaisesRegex(planners.PlannerSetupError, "Install.*Codex CLI"):
+            client.prepare(self.cancel)
+        self.process.assert_not_called()
+        self.replace(planners, "command_path", return_value="/fixture/bin/codex")
+        self.process.side_effect = OSError("private path")
+        with self.assertRaises(planners.PlannerSetupError) as error:
+            client.prepare(self.cancel)
+        self.assertIn("Codex CLI unavailable", str(error.exception))
+        self.assertNotIn("private", str(error.exception))
+        self.folder.return_value.cleanup.assert_called_once()
+        self.http.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_reader_start_failure_closes_the_new_cli(self):
+        self.replace(planners, "command_path", return_value="/fixture/bin/codex")
+        self.thread.return_value.start.side_effect = RuntimeError("private thread detail")
+        with self.assertRaisesRegex(planners.PlannerSetupError, "Codex CLI unavailable"):
+            planners.planner_for("codex").prepare(self.cancel)
+        self.process.return_value.terminate.assert_called_once()
+        self.process.return_value.stdin.write.assert_not_called()
+        self.folder.return_value.cleanup.assert_called_once()
+
     def test_native_and_provider_selection_do_not_touch_transports(self):
         self.assertIsNone(planners.planner_for("native"))
         for name, model in (("ollama", "local:7b"), ("openai", "x" * 160), ("codex", ""),
@@ -491,6 +546,80 @@ class CodexBridgeTests(OfflineCase):
 
     def sent(self):
         return [json.loads(c.args[0]) for c in self.proc.stdin.write.call_args_list]
+
+    def test_prepare_reuses_handshake_and_first_account_read_only(self):
+        factory = self.replace(planners, "CodexBridge", return_value=self.bridge)
+        client = planners.planner_for("codex")
+        self.feed(*start_events(), item(), completed(), *start_events("t2", "u2", first=False),
+                  item(thread="t2", turn="u2"), completed(thread="t2", turn="u2"))
+        client.prepare(self.cancel)
+        client.prepare(self.cancel)
+        self.assertEqual([f["method"] for f in self.sent()], ["initialize", "initialized", "account/read"])
+        self.assertEqual(self.sent()[-1]["params"], {"refreshToken": False})
+        self.assertNotIn(ENCODED, str(self.sent()))
+        self.assertNotIn(planners.PROMPT, str(self.sent()))
+        for image in (FRAME, None):
+            self.assertEqual(client.next(GOAL, "chrome", HISTORY, image, self.cancel), REPLY)
+        self.assertEqual([f["method"] for f in self.sent()], [
+            "initialize", "initialized", "account/read", "thread/start", "turn/start",
+            "account/read", "thread/start", "turn/start"])
+        factory.assert_called_once_with()
+        self.process.assert_called_once()
+        self.http.assert_not_called()
+        self.https.assert_not_called()
+        client.close()
+        self.proc.terminate.assert_called_once()
+
+    def test_prepare_rejects_signed_out_account_before_starting_a_turn(self):
+        self.replace(planners, "CodexBridge", return_value=self.bridge)
+        client = planners.planner_for("codex")
+        self.feed({"id": 1, "result": {}}, {"id": 2, "result": {"account": None}})
+        with self.assertRaisesRegex(planners.PlannerSetupError, "codex login.*ChatGPT"):
+            client.prepare(self.cancel)
+        self.assertEqual([f["method"] for f in self.sent()], ["initialize", "initialized", "account/read"])
+        client.close()
+        self.proc.terminate.assert_called_once()
+
+    def test_prepare_disallows_an_api_key_session_even_with_provider_key_set(self):
+        self.replace(planners, "CodexBridge", return_value=self.bridge)
+        self.feed({"id": 1, "result": {}}, {"id": 2, "result": {"account": {"type": "apiKey"}}})
+        with self.assertRaisesRegex(planners.PlannerSetupError, "ChatGPT"):
+            planners.planner_for("codex").prepare(self.cancel)
+        self.assertEqual(self.sent()[-1]["method"], "account/read")
+        self.https.assert_not_called()
+        self.proc.terminate.assert_called_once()
+
+    def test_prepare_does_not_expose_protocol_or_teardown_errors(self):
+        self.replace(planners, "CodexBridge", return_value=self.bridge)
+        self.feed({"id": 1, "result": {}}, {"id": 2, "error": {"message": "private account"}})
+        self.proc.terminate.side_effect = OSError("private process")
+        client = planners.planner_for("codex")
+        with self.assertRaises(planners.PlannerSetupError) as error:
+            client.prepare(self.cancel)
+        self.assertIn("Codex CLI unavailable", str(error.exception))
+        self.assertNotIn("private", str(error.exception))
+        client.close()
+        self.proc.terminate.assert_called_once()
+
+    def test_cancel_during_prepare_retires_bridge_without_starting_a_turn(self):
+        self.replace(planners, "CodexBridge", return_value=self.bridge)
+        self.proc.stdin.flush.side_effect = self.cancel.set
+        self.feed(*start_events())
+        with self.assertRaisesRegex(RuntimeError, "Stopped"):
+            planners.planner_for("codex").prepare(self.cancel)
+        self.assertEqual([f["method"] for f in self.sent()], ["initialize"])
+        self.proc.terminate.assert_called_once()
+
+    def test_prepare_timeout_does_not_wait_for_a_model_turn(self):
+        self.replace(planners, "CodexBridge", return_value=self.bridge)
+        clock = self.replace(planners, "time")
+        clock.monotonic.return_value = 0
+        self.proc.stdin.flush.side_effect = lambda: setattr(clock.monotonic, "return_value", 9)
+        with self.assertRaisesRegex(planners.PlannerSetupError, "Codex CLI unavailable"):
+            planners.planner_for("codex").prepare(self.cancel)
+        self.assertEqual([f["method"] for f in self.sent()], ["initialize"])
+        self.proc.terminate.assert_called_once()
+        self.folder.return_value.cleanup.assert_called_once()
 
     def test_process_is_isolated_and_never_inherits_provider_credentials(self):
         self.process.assert_called_once()
