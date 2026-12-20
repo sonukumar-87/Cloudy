@@ -345,14 +345,18 @@ class _X11:
             raise _Unavailable("invalid-client-list")
         return clients
 
-    def target(self, expected):
-        window = self._foreground()
+    def _client_app(self, window):
         parts = self._property(window, 67, 31, 8).split(b"\0")  # WM_CLASS, STRING
         if len(parts) != 3 or parts[-1]:
             raise _Unavailable("unknown-app")
         app = _CLASSES.get(parts[1].lower())
         if not app:
             raise _Unavailable("unknown-app")
+        return app
+
+    def target(self, expected):
+        window = self._foreground()
+        app = self._client_app(window)
         if expected and app != expected and not (expected == "browser" and app in _BROWSERS):
             raise _Unavailable("wrong-app")
         return _Target(app, window, self._focused_child(window))
@@ -628,6 +632,12 @@ def _destination(rows, bounds, layout):
         if len(rows) < 2:
             raise _Unavailable("no-other-display")
         dest = (current + (1 if layout == "next_display" else -1)) % len(rows)
+    # A unique source can still point at a mirrored or overlapping output.
+    # Reject it before restoring a maximized client or asking the WM to move.
+    if dest != current:
+        for index, (rect, _) in enumerate(rows):
+            if index != dest and all(_intersection(rows[dest][0], rect)[2:]):
+                raise _Unavailable("ambiguous-display")
     return rows[dest][0], dest == current
 
 
@@ -679,9 +689,17 @@ class _WindowManager:
             raise _Unavailable("invalid-work-area")
         return rect
 
-    def request(self, pinned, atom, fields, confirmed):
+    def request(self, pinned, atom, fields, confirmed, *, before_send=None):
         self.state(pinned.window)  # Recheck hidden/fullscreen after monitor queries.
         _verify(self.x, pinned)
+        if before_send is not None:
+            # The identity walk takes several X11 round trips. Check the
+            # placement after it, keeping client and focus checks last.
+            before_send()
+            self.x._client_window(pinned.window)
+            if (self.x._client_app(pinned.window) != pinned.app or self.x._foreground() != pinned.window
+                    or self.x._id("get_input_focus") != pinned.focus):
+                raise _Unavailable("target-changed")
         self.x.wm_message(pinned.window, atom, fields)
         # A checked SendEvent only confirms delivery to the X server.
         deadline = time.monotonic() + 1.0
@@ -694,10 +712,10 @@ class _WindowManager:
                 raise _Unavailable("arrange-unverified")
             time.sleep(0.025)
 
-    def maximize(self, pinned, enable):
+    def maximize(self, pinned, enable, *, before_send=None):
         wanted = set(self.axes) if enable else set()
         self.request(pinned, self.state_atom, (int(enable), *self.axes, 1, 0),
-                     lambda: self.state(pinned.window) == wanted)
+                     lambda: self.state(pinned.window) == wanted, before_send=before_send)
 
     def arrange(self, pinned, layout):
         window = pinned.window
@@ -746,27 +764,36 @@ class _WindowManager:
                     or self.x.bounds(window) != bounds):
                 raise _Unavailable("arrange-unverified")
 
+        def placement():
+            x, y, width, height = area
+            if layout in ("left", "right"):
+                half = width // 2
+                if layout == "right":
+                    x += half
+                    width -= half
+                else:
+                    width = half
+            else:
+                w = min(bounds[2] + edges[0] + edges[1], width)
+                h = min(bounds[3] + edges[2] + edges[3], height)
+                x, y = x + (width - w) // 2, y + (height - h) // 2
+                width, height = w, h
+            outer = (x, y, width, height)
+            # Even within the source monitor, a tile or centered frame can
+            # land on a mirrored region. Leave the unshared half available.
+            if same and any(rect != monitor and all(_intersection(outer, rect)[2:]) for rect, _ in rows):
+                raise _Unavailable("ambiguous-display")
+            return outer
+
+        outer = placement()
         if state:
-            check_source(state)
-            self.maximize(pinned, False)
+            self.maximize(pinned, False, before_send=lambda: check_source(state))
             # Restoring can legitimately change both size and decoration.
             bounds = self.x.bounds(window)
             edges = self.extents(window)
-        x, y, width, height = area
+            outer = placement()
+        x, y, width, height = outer
         left, right, top, bottom = edges
-        if layout in ("left", "right"):
-            half = width // 2
-            if layout == "right":
-                x += half
-                width -= half
-            else:
-                width = half
-        else:
-            w = min(bounds[2] + left + right, width)
-            h = min(bounds[3] + top + bottom, height)
-            x, y = x + (width - w) // 2, y + (height - h) // 2
-            width, height = w, h
-        outer = (x, y, width, height)
         width -= left + right
         height -= top + bottom
         if not (0 < width <= 65535 and 0 < height <= 65535 and 0 <= x <= 32767 and 0 <= y <= 32767):
@@ -780,15 +807,18 @@ class _WindowManager:
             frame = (cx - left, cy - top, cw + left + right, ch + top + bottom)
             return frame == outer and not self.state(window)
 
+        def check_placed():
+            check_layout()
+            if not placed():
+                raise _Unavailable("arrange-unverified")
+
         # NorthWestGravity positions the outer corner. Sizes are client pixels.
         if bounds != (x + left, y + top, width, height):
-            check_source(set())
-            self.request(pinned, mover, (1 | (15 << 8) | (1 << 12), x, y, width, height), placed)
-        check_layout()
-        if not placed():
-            raise _Unavailable("arrange-unverified")
+            self.request(pinned, mover, (1 | (15 << 8) | (1 << 12), x, y, width, height), placed,
+                         before_send=lambda: check_source(set()))
+        check_placed()
         if layout in _TRANSFERS and state == set(self.axes):
-            self.maximize(pinned, True)
+            self.maximize(pinned, True, before_send=check_placed)
             check_layout()
         if layout in _TRANSFERS:
             actual, _ = _destination(rows, self.x.bounds(window), "center")

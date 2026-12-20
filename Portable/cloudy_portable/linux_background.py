@@ -53,10 +53,14 @@ def _children(node, limit):
         yield child
 
 
-def _state(node):
+def _clear_cache(node):
     clear = getattr(node, "clear_cache", None)
     if clear is not None:
         clear()
+
+
+def _state(node):
+    _clear_cache(node)
     return node.getState().contains
 
 
@@ -186,6 +190,7 @@ def _windows(api, inventory, *, target=None):
         labels[key] = None if key in labels else (label, app, frame, pid)
 
     rows = {}
+    unavailable = False
     for candidate in labels.values():
         if candidate is None:
             continue  # Exclude every ambiguous instance, not unrelated PIDs.
@@ -198,11 +203,19 @@ def _windows(api, inventory, *, target=None):
                     continue
         elif app is not target:
             continue
-        doc = _document(api, frame)
-        if doc is None or _owner(doc) != pid:
+        # Only isolate failures below an already identified frame. Foreground
+        # and duplicate-label checks above must cover the entire desktop.
+        try:
+            doc = _document(api, frame)
+            if doc is None or _owner(doc) != pid:
+                continue
+        except Exception:
+            if target is not None:
+                raise
+            unavailable = True
             continue
         rows[label] = (app, frame, doc, pid)
-    if not rows and None in labels.values():
+    if not rows and (unavailable or None in labels.values()):
         raise RuntimeError
     return rows
 
@@ -305,6 +318,7 @@ def targets() -> list[tuple[object, str]]:
                     _check_inactive(api, frame, doc)
                     content = _read(doc)
                     if len(content) < _MAX_DOCUMENT:
+                        _confirm_read(api, refs, _digest(label), len(content))
                         token = _remember(refs, label, content)
                         if token is not None:
                             rows.append((token, label))
@@ -326,19 +340,37 @@ def _matches_label(label, label_hash, written):
     return written and title.startswith("*") and _digest(editor + " — " + title[1:]) == label_hash
 
 
+def _confirm_read(api, refs, label_hash, length, *, written=False):
+    # A text reply can arrive after the tab was detached or a dialog
+    # appeared. The old document proxy can still report editable and visible.
+    app, frame, doc, pid = refs
+    _clear_cache(app)
+    _check_inactive(api, frame, doc)
+    if (app.getRole() != api.ROLE_APPLICATION or app.childCount != 1
+            or app.getChildAtIndex(0) is not frame or _document(api, frame) is not doc
+            or any(_owner(obj) != pid for obj in (app, frame, doc))):
+        raise RuntimeError
+    # A hierarchy walk can itself take time. Do not use a stale EOF or a
+    # cached title, and only issue picker labels for still-inactive targets.
+    _clear_cache(frame)
+    editor = _EDITORS.get((app.name or "").lower())
+    title = frame.name
+    if not editor or not title or not _matches_label(f"{editor} — {title}", label_hash, written):
+        raise RuntimeError
+    view = doc.queryText()
+    if view.characterCount != length or view.getNSelections() != 0:
+        raise RuntimeError
+    _check_inactive(api, frame, doc)
+
+
 def _read_pinned(api, pin, *, written=False):
     refs, label_hash, _ = pin
-    app, frame, doc, _ = refs
+    app, _, doc, _ = refs
     for label, current in _windows(api, _inventory(api), target=app).items():
         if _same(refs, current) and _matches_label(label, label_hash, written):
-            # The registry walk sampled the title before it walked the document.
-            # Recheck it and focus after the remote read, including on readback.
             value = _read(doc)
-            editor = _EDITORS.get((app.name or "").lower())
-            title = frame.name
-            if editor and title and _matches_label(f"{editor} — {title}", label_hash, written):
-                _check_inactive(api, frame, doc)
-                return value
+            _confirm_read(api, refs, label_hash, len(value), written=written)
+            return value
     raise RuntimeError
 
 

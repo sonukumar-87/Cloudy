@@ -962,6 +962,51 @@ class ArrangeTests(unittest.TestCase):
             self.assertEqual(self.x.rect, (200, 364, 500, 400))
         self.assertEqual(self.x.send.call_count, 2)
 
+    def test_overlapping_destination_is_rejected_before_restore_or_move(self):
+        # The client starts entirely on one output, but the proposed target
+        # is inside that output. Moving first would make the client ambiguous.
+        source = ((0, 0, 1920, 1080), False)
+        destination = ((960, 0, 960, 1080), True)
+        for layout in ("other_display", "main_display", "next_display", "previous_display"):
+            x = ManagedX()
+            x.rows = [destination, source]
+            x.props[201] = [202, 203]
+            before = x.rect
+            with self.subTest(layout=layout), patch.object(linux, "_X11", return_value=x):
+                with self.assertRaisesRegex(RuntimeError, "ambiguous-display"):
+                    self.arrange(layout)
+                x.send.assert_not_called()
+                self.assertEqual(x.rect, before)
+                self.assertEqual(x.props[201], [202, 203])
+
+    def test_mirrored_destination_on_two_other_outputs_never_receives_a_move(self):
+        mirror = (960, 0, 960, 1080)
+        self.x.rows = [((0, 0, 960, 1080), False), (mirror, True), (mirror, False)]
+        with self.assertRaisesRegex(RuntimeError, "ambiguous-display"):
+            self.arrange("main_display")
+        self.x.send.assert_not_called()
+
+    def test_tile_into_mirrored_region_stops_before_restore_but_clear_half_works(self):
+        self.x.rows = [((0, 0, 1920, 1080), True), ((960, 0, 960, 1080), False)]
+        for state in ([], [202, 203]):
+            x = ManagedX()
+            x.rows = self.x.rows
+            x.props[201] = state
+            with self.subTest(state=state), patch.object(linux, "_X11", return_value=x):
+                with self.assertRaisesRegex(RuntimeError, "ambiguous-display"):
+                    self.arrange("right")
+                x.send.assert_not_called()
+                self.assertEqual(x.props[201], state)
+        self.arrange("left")
+        self.assertEqual(self.x.rect, (3, 52, 953, 1025))
+        self.x.send.assert_called_once()
+
+    def test_center_into_mirrored_region_never_moves(self):
+        self.x.rows = [((0, 0, 1920, 1080), True), ((660, 0, 600, 1080), False)]
+        with self.assertRaisesRegex(RuntimeError, "ambiguous-display"):
+            self.arrange("center")
+        self.x.send.assert_not_called()
+
     def test_other_display_uses_restored_frame_before_moving_and_remaximizing(self):
         self.x.rows = [((0, 540, 1920, 540), False), ((0, 0, 1920, 540), False)]
         self.x.rect = (0, 30, 1920, 510)
@@ -1039,6 +1084,61 @@ class ArrangeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "arrange-unverified"):
                     self.arrange("other_display")
                 self.assertEqual(x.send.call_count, after)
+
+    def test_late_geometry_change_during_target_check_blocks_restore_or_move(self):
+        for change in ("move", "unplug", "unplug-maximized", "work-area"):
+            x = ManagedX()
+            if change == "unplug-maximized":
+                x.props[201] = [202, 203]
+            original = x.target
+
+            def verify(expected):
+                result = original(expected)
+                if probe.call_count == 2:  # Pinned already, verifying before the first WM request.
+                    if change.startswith("unplug"):
+                        x.rows.pop(0)
+                    elif change == "move":
+                        x.rect = (42, 100, 380, 300)
+                    else:
+                        x.props[208][-1] -= 30
+                return result
+
+            with self.subTest(change=change), patch.object(linux, "_X11", return_value=x), \
+                    patch.object(x, "target", side_effect=verify) as probe:
+                with self.assertRaisesRegex(RuntimeError, "arrange-unverified"):
+                    self.arrange("other_display")
+                x.send.assert_not_called()
+
+    def test_focus_loss_during_last_source_read_blocks_message(self):
+        def bounds(window):
+            if probe.call_count == 2:
+                self.x.focus += 1
+            return self.x.rect
+
+        with patch.object(self.x, "bounds", side_effect=bounds) as probe, \
+                self.assertRaisesRegex(RuntimeError, "target-changed"):
+            self.arrange("right")
+        self.x.send.assert_not_called()
+
+    def test_final_layout_probe_must_not_hide_a_changed_or_modal_client(self):
+        for change in ("class", "transient", "modal"):
+            x = ManagedX()
+
+            def monitors():
+                if probe.call_count == 2:
+                    if change == "class":
+                        x.wm_class = b"instance\0Chromium\0"
+                    elif change == "transient":
+                        x.transient_for = 555
+                    else:
+                        x.props[201] = [x.atoms["_NET_WM_STATE_MODAL"]]
+                return x.rows
+
+            with self.subTest(change=change), patch.object(linux, "_X11", return_value=x), \
+                    patch.object(x, "monitors", side_effect=monitors) as probe:
+                with self.assertRaises(RuntimeError):
+                    self.arrange("right")
+                x.send.assert_not_called()
 
     def test_directional_moves_across_three_displays_do_not_wrap(self):
         # RandR reports the rightmost monitor first. The primary is not the

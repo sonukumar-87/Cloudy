@@ -366,6 +366,51 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(doc.inserts, [])
         self.assertEqual(doc.reads, 0)
 
+    def test_oversized_peer_tree_does_not_hide_a_ready_editor(self):
+        peer = self.add_editor(102, "Other.txt")
+        frame = self.desktop.children[-1].children[0]
+        frame.children.extend(Node("PANEL") for _ in range(256))
+        bg.append(self.pick(), "!")
+        self.assertEqual(self.doc.value, "αβ!")
+        self.assertEqual(peer.reads, 0)
+        self.assertFalse(peer.inserts)
+
+    def test_oversized_tree_still_blocks_an_ambiguous_or_pinned_editor(self):
+        token = self.pick()
+        self.frame.children.extend(Node("PANEL") for _ in range(256))
+        with self.assertRaisesRegex(RuntimeError, "^background-unavailable$"):
+            bg.targets()
+        with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
+            bg.append(token, "never")
+        self.assertFalse(self.doc.inserts)
+        duplicate = self.add_editor(102, "Sample.txt")
+        with self.assertRaisesRegex(RuntimeError, "^background-unavailable$"):
+            bg.targets()
+        self.assertEqual(duplicate.reads, 0)
+
+    def test_picker_discards_only_editor_changed_during_text_read(self):
+        peer = self.add_editor(102, "Other.txt")
+        read = self.doc.getText
+        for node, attr, changed in (
+            (self.frame, "name", "Switched.txt"),
+            (self.frame, "flags", self.frame.flags - {"VISIBLE"}),
+            (self.frame, "flags", self.frame.flags | {"PROTECTED"}),
+            (self.frame, "flags", self.frame.flags | {"DEFUNCT"}),
+            (self.doc, "flags", self.doc.flags | {"FOCUSED"}),
+            (self.app, "children", [self.frame, Node("DIALOG")]),
+        ):
+            def switch(*args):
+                value = read(*args)
+                setattr(node, attr, changed)
+                return value
+
+            with self.subTest(attr=attr, changed=changed), patch.object(node, attr, getattr(node, attr)), \
+                    patch.object(self.doc, "getText", switch):
+                rows = bg.targets()
+                self.assertEqual([(bg.process_key(t), label) for t, label in rows],
+                                 [(102, "gedit — Other.txt")])
+        self.assertFalse(self.doc.inserts or peer.inserts)
+
     def test_owner_mismatch_and_recycled_proxy_are_rejected(self):
         for node in (self.app, self.frame, self.doc):
             node.get_process_id = Mock(return_value=456)
@@ -514,6 +559,103 @@ class BackgroundTests(unittest.TestCase):
 
         with patch.object(self.doc, "getText", renamed), \
                 self.assertRaisesRegex(RuntimeError, "^background-unverified$"):
+            bg.append(token, "!")
+        self.assertEqual(self.doc.inserts, [(2, "!", 1)])
+        with self.assertRaises(ValueError):
+            bg.process_key(token)
+
+    def cache_title_until_refresh(self, switch_at):
+        # The proxy only exposes a title change after invalidating its cache.
+        current_title = self.frame.name
+        read = self.doc.getText
+
+        def switch(*args):
+            nonlocal current_title
+            value = read(*args)
+            if self.doc.reads == switch_at:
+                current_title = "Switched.txt"
+            return value
+
+        self.doc.getText = switch
+        self.frame.clear_cache = lambda: setattr(self.frame, "name", current_title)
+
+    def test_cached_title_change_during_final_read_blocks_insert(self):
+        token = self.pick()
+        self.cache_title_until_refresh(self.doc.reads + 3)
+        with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
+            bg.append(token, "!")
+        self.assertFalse(self.doc.inserts)
+
+    def test_cached_title_change_during_picker_read_does_not_issue_stale_label(self):
+        self.cache_title_until_refresh(1)
+        self.add_editor(102, "Other.txt")
+        self.assertEqual([label for _, label in bg.targets()], ["gedit — Other.txt"])
+
+    def test_last_buffer_read_must_still_belong_to_the_same_editor(self):
+        for node, attr, changed in (
+            (self.frame, "children", self.frame.children + [Node("DIALOG")]),
+            (self.app, "children", [self.frame, Node("DIALOG")]),
+            (self.pane, "children", [document()]),
+            (self.doc, "get_process_id", lambda: 999),
+        ):
+            token = self.pick()
+            read = self.doc.getText
+            final_read = self.doc.reads + 3
+
+            def change(*args):
+                value = read(*args)
+                if self.doc.reads == final_read:
+                    setattr(node, attr, changed)
+                return value
+
+            with self.subTest(role=node.role, attr=attr), patch.object(node, attr, getattr(node, attr)), \
+                    patch.object(self.doc, "inserts", []), patch.object(self.doc, "getText", change):
+                with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
+                    bg.append(token, "never")
+                self.assertFalse(self.doc.inserts)
+                with self.assertRaises(ValueError):
+                    bg.process_key(token)
+
+    def test_dialog_during_readback_is_unverified_and_does_not_block_a_peer(self):
+        peer = self.add_editor(102, "Other.txt")
+        first, other = [token for token, _ in bg.targets()]
+        read = self.doc.getText
+
+        def show_dialog(*args):
+            value = read(*args)
+            if self.doc.inserts:
+                self.frame.children.append(Node("DIALOG"))
+            return value
+
+        with patch.object(self.doc, "getText", show_dialog), \
+                self.assertRaisesRegex(RuntimeError, "^background-unverified$"):
+            bg.append(first, "!")
+        with self.assertRaises(ValueError):
+            bg.process_key(first)
+        self.assertEqual(self.doc.inserts, [(2, "!", 1)])
+        bg.append(other, "ok")
+        self.assertEqual(peer.value, "αβok")
+
+    def test_growth_during_hierarchy_recheck_cannot_insert_into_the_middle(self):
+        token = self.pick()
+        child = self.frame.getChildAtIndex
+        last_read = self.doc.reads + 3
+
+        def grow(index):
+            if self.doc.reads == last_read:
+                self.doc.value = "αβnew"
+            return child(index)
+
+        with patch.object(self.frame, "getChildAtIndex", grow), \
+                self.assertRaisesRegex(RuntimeError, "^background-changed$"):
+            bg.append(token, "never")
+        self.assertEqual(self.doc.value, "αβnew")
+        self.assertFalse(self.doc.inserts)
+
+    def test_cached_title_change_during_readback_cannot_confirm_delivery(self):
+        token = self.pick()
+        self.cache_title_until_refresh(self.doc.reads + 4)
+        with self.assertRaisesRegex(RuntimeError, "^background-unverified$"):
             bg.append(token, "!")
         self.assertEqual(self.doc.inserts, [(2, "!", 1)])
         with self.assertRaises(ValueError):
