@@ -310,6 +310,28 @@ class _Endpoint:
         self.calibrated = False
         self.foreground = 0.0
         self.sustained = 0.0
+        self.rearm: _Endpoint | None = None
+        self._rearm_left = 0
+
+    def push_input(self, rms: float, *, after_silence: bool) -> "tuple[int, bool, _Endpoint | None]":
+        """Return a replacement endpoint only if the returning signal proves to be room noise."""
+        if after_silence and rms > 0 and not self.voiced and not self.onset:
+            # Digital zeros lower the floor even during a brief gap between
+            # commands. Check a fresh calibration alongside the original onset.
+            self.rearm = _Endpoint()
+            self._rearm_left = 30
+        count, final = self.push(rms)
+        probe = self.rearm
+        if probe is not None:
+            probe.push(rms)
+            # Keep a short word that goes straight back to zero. Switch only
+            # after 300 ms of steady room or when speech rises above that room.
+            if rms == 0 or (not probe.calibrated and (probe.voiced or len(probe.levels) >= 12)):
+                self.rearm = None
+            elif probe.calibrated and (probe.voiced or self._rearm_left == 0):
+                return 0, False, probe
+            self._rearm_left -= 1
+        return count, final, None
 
     def _room_tail(self) -> int:
         # Like the Mac gate, compare a steady return to room noise with
@@ -1050,7 +1072,9 @@ class Microphone:
                 if not remaining:
                     if not stream.active or time.monotonic() - last >= _INPUT_TIMEOUT:
                         raise _InputIssue("Microphone input was lost. Check the app before repeating your request.")
-                    if not heard:
+                    # Key-up can end a short word before the first silent
+                    # frame. Keep the usual 120 ms minimum for that onset.
+                    if not heard and gate.voiced < 12:
                         raise _InputIssue(_NO_SPEECH if frames else _EMPTY_HOLD)
                     return frames
                 available = remaining
@@ -1084,12 +1108,15 @@ class Microphone:
             last = now
             frame, rms = _input_frame(data, length, np)
             frames.append(frame)
-            count, final = gate.push(rms)
+            count, final, recovered = gate.push_input(rms, after_silence=silent > 0)
+            if recovered is not None:
+                gate = recovered
+                turn_callback = None  # The provisional onset belonged to the room.
             if hold:
                 samples += length
                 if samples > rate * _HOLD_SECONDS:
                     raise _InputIssue("Push-to-talk too long. Try shorter requests.")
-                heard = heard or gate.voiced >= 12
+                heard = heard or (gate.voiced >= 12 and gate.rearm is None)
                 if hold.released.is_set():
                     continue
             # Freeze the destination on the first voiced window, even if

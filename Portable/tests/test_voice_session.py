@@ -191,6 +191,36 @@ class VoiceSessionTests(unittest.TestCase):
         self.assertEqual(self.model.recognize.call_count, 12)
         self.planner.assert_not_called()
 
+    def test_quiet_room_after_signal_loss_allows_spoken_stop_and_restart(self):
+        room = [.00105]
+        word = [.0021] * 12 + room * 30
+        self.model.recognize.side_effect = ["type first", "stop", "type preview", "type next"]
+        first = self.start()
+        self.driver.feed([.02] * 20 + [0] * 30)
+        self.finish_tasks(1)
+        self.driver.feed([0] * 210)
+        self.pump(lambda: self.ui.no_signal)
+        self.driver.feed(room * 40 + word)
+        self.pump(lambda: self.ui.mic is None and not self.ui.stopping_mic)
+        self.assertEqual(self.model.recognize.call_count, 2)
+        self.assertFalse(first.is_running)
+        self.driver.close.assert_called_once()
+
+        # Startup zeros can be shorter than the signal warning. The first
+        # real word after calibration must use its own mode, even mid-switch.
+        current = self.start()
+        self.driver.feed([0] * 60 + room * 12)
+        self.ui._select_mode(True)
+        self.driver.feed(word[:6])
+        self.ui._select_mode(False)
+        self.driver.feed(word[6:] + word)
+        self.finish_tasks(3)
+        self.assertTrue(current.is_running and self.ui.listening)
+        self.assertEqual([r.outcome for r in self.results], ["sent", "guide", "sent"])
+        self.assertEqual(self.editor.actions, [("editor", "type", "first"), ("editor", "type", "next")])
+        self.assertEqual(self.model.recognize.call_count, 4)
+        self.assertEqual(self.sd.InputStream.call_count, 2)
+
     def test_f8_repeat_guide_then_two_releases_after_worker_exit(self):
         self.model.recognize.side_effect = ["type preview", "type first", "type second"]
         for index in range(3):

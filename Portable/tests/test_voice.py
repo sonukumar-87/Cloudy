@@ -964,6 +964,22 @@ class PushToTalkTests(unittest.TestCase):
         self.mic.stop()
         self.sd.InputStream.assert_called_once()
 
+    def test_hold_after_muted_start_rejects_room_but_keeps_a_soft_word(self):
+        token = self.feed([0] * 210 + [.00105] * 40)
+        self.assertTrue(self.mic.end_push_to_talk(token))
+        self.finish()
+        self.model.recognize.assert_not_called()
+        self.assertEqual(self.events[-1], voice._NO_SPEECH)
+
+        for tail in (0, 30):
+            with self.subTest(silent_frames_before_release=tail):
+                self.model.recognize.reset_mock()
+                token = self.feed([0] * 60 + [.00125] * 12 + [0] * tail)
+                self.assertTrue(self.mic.end_push_to_talk(token))
+                self.finish()
+                self.model.recognize.assert_called_once_with(72 + tail, sample_rate=16000)
+                self.assertEqual(self.events[-2:], [("Guide", "1"), "Push-to-talk finished."])
+
     def test_quiet_hold_rejects_room_alone_and_uses_only_release_deadline(self):
         first = self.feed([.002] * 120)
         self.assertTrue(self.mic.end_push_to_talk(first))
