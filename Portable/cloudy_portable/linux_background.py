@@ -1,5 +1,6 @@
 """Explicit picker and one-shot AT-SPI append for inactive Linux text editors."""
 
+from contextlib import contextmanager
 import hashlib
 import os
 import re
@@ -14,7 +15,13 @@ _EDITORS = {"gedit": "gedit", "org.gnome.gedit": "gedit", "xed": "Xed",
             "mousepad": "Mousepad", "org.xfce.mousepad": "Mousepad"}
 _MAX_DOCUMENT = 65536
 _MAX_APPEND = 4096
+_MAX_JOBS = 4
+# Never wait for a native operation while holding the pin registry lock.
 _lock = threading.Lock()
+_busy = set()
+# pyatspi shares a registry, proxy cache and bus across all editor PIDs.
+# Serialize access to those objects, not entire jobs or any retry delay.
+_native = threading.Lock()
 
 
 class _Token:
@@ -46,10 +53,14 @@ def _children(node, limit):
         yield child
 
 
-def _state(node):
+def _clear_cache(node):
     clear = getattr(node, "clear_cache", None)
     if clear is not None:
         clear()
+
+
+def _state(node):
+    _clear_cache(node)
     return node.getState().contains
 
 
@@ -112,7 +123,7 @@ def _owner(node):
 
 def _inventory(api):
     active = []
-    registered = False
+    registered = waiting_for_frame = False
     candidates = []
     desktop = api.Registry.getDesktop(0)
     for app in _children(desktop, 256):
@@ -126,6 +137,10 @@ def _inventory(api):
                 active.append((app, window))
             if editor:
                 frames.append((window, has))
+        # AT-SPI can publish an application before its first frame. A
+        # different ready editor doesn't settle the pending title or PID.
+        if editor and not frames:
+            waiting_for_frame = True
         # One top-level frame only. Never guess through a dialog or popup.
         registered |= bool(frames)
         if len(frames) == 1:
@@ -134,7 +149,7 @@ def _inventory(api):
                     and has(api.STATE_ENABLED) and has(api.STATE_SENSITIVE)
                     and not has(api.STATE_ACTIVE) and not has(api.STATE_FOCUSED)):
                 candidates.append((app, window, editor))
-    return active, candidates, registered
+    return active, candidates, registered and not waiting_for_frame
 
 
 def _controller_active():
@@ -145,16 +160,8 @@ def _controller_active():
         return x.controller_active()
 
 
-def _windows(api, *, picker=False):
-    active, candidates, registered = _inventory(api)
-    # The bus can publish the desktop before an editor has registered a
-    # frame. Only the explicit picker waits. Never retry an edit or ambiguity.
-    if picker:
-        for _ in range(3):
-            if len(active) > 1 or (active and registered):
-                break
-            time.sleep(0.1)
-            active, candidates, registered = _inventory(api)
+def _windows(api, inventory, *, target=None):
+    active, candidates, _ = inventory
     if len(active) == 1:
         foreground, front = active[0]
         front_state = _state(front)
@@ -163,32 +170,53 @@ def _windows(api, *, picker=False):
                 or front_state(api.STATE_DEFUNCT) or front_state(api.STATE_ICONIFIED)):
             raise RuntimeError
         front_pid = _owner(foreground)
-        if _owner(front) != front_pid:
+        if front_pid is None or _owner(front) != front_pid:
             raise RuntimeError
     elif not active and candidates and _controller_active():
         foreground, front_pid = None, os.getpid()
     else:
         raise RuntimeError
 
-    rows = {}
-    labels = set()
+    labels = {}
     for app, frame, editor in candidates:
         pid = _owner(app)
-        if (app is foreground or (foreground is None and pid is None)
-                or (pid is not None and pid == front_pid) or _owner(frame) != pid):
-            continue
-        doc = _document(api, frame)
-        if doc is None or _owner(doc) != pid:
+        if app is foreground or pid is None or pid == front_pid or _owner(frame) != pid:
             continue
         title = frame.name
         if not title or not title.strip() or len(title) > 240 or not title.isprintable():
             continue
         label = f"{editor} — {title}"
         key = unicodedata.normalize("NFC", label).casefold()
-        if key in labels:
-            raise RuntimeError
-        labels.add(key)
+        labels[key] = None if key in labels else (label, app, frame, pid)
+
+    rows = {}
+    unavailable = False
+    for candidate in labels.values():
+        if candidate is None:
+            continue  # Exclude every ambiguous instance, not unrelated PIDs.
+        label, app, frame, pid = candidate
+        # Recheck desktop-wide focus and title ambiguity, but do not walk a
+        # different editor's document hierarchy during a pinned operation.
+        if target is None:
+            with _lock:
+                if pid in _busy:
+                    continue
+        elif app is not target:
+            continue
+        # Only isolate failures below an already identified frame. Foreground
+        # and duplicate-label checks above must cover the entire desktop.
+        try:
+            doc = _document(api, frame)
+            if doc is None or _owner(doc) != pid:
+                continue
+        except Exception:
+            if target is not None:
+                raise
+            unavailable = True
+            continue
         rows[label] = (app, frame, doc, pid)
+    if not rows and (unavailable or None in labels.values()):
+        raise RuntimeError
     return rows
 
 
@@ -213,53 +241,136 @@ def _same(refs, current):
 
 def _remember(refs, label, content):
     fingerprint = (_digest(label), _digest(content))
-    for token, (known, title_hash, text_hash) in _pins.items():
-        if _same(refs, known) and fingerprint == (title_hash, text_hash):
-            return token
-    token = _Token()
-    _pins[token] = (refs, *fingerprint)
-    return token
+    with _lock:
+        if refs[3] in _busy:
+            return None
+        for token, (known, title_hash, text_hash) in _pins.items():
+            if _same(refs, known) and fingerprint == (title_hash, text_hash):
+                return token
+        token = _Token()
+        _pins[token] = (refs, *fingerprint)
+        return token
+
+
+def process_key(token) -> int:
+    """Read the pinned PID without desktop I/O. The append revalidates identity."""
+    if type(token) is _Token:
+        with _lock:
+            pin = _pins.get(token)
+            if pin is not None:
+                pid = pin[0][3]
+                if type(pid) is int and pid > 0:
+                    return pid
+    raise ValueError("background-invalid")
+
+
+def cancel_pending(token) -> None:
+    """Revoke a selection, even during preflight. A sent insert cannot be recalled."""
+    if type(token) is _Token:
+        with _lock:
+            _pins.pop(token, None)
+
+
+def _require_pending(token):
+    with _lock:
+        if token not in _pins:
+            raise RuntimeError
+
+
+@contextmanager
+def _native_for(token):
+    # Stop can revoke a job queued behind an unrelated slow bus call. The
+    # in-flight native call itself cannot safely be interrupted or replayed.
+    while not _native.acquire(timeout=0.05):
+        _require_pending(token)
+    try:
+        _require_pending(token)
+        yield
+    finally:
+        _native.release()
 
 
 def targets() -> list[tuple[object, str]]:
     """Return local picker rows only. Never send or log their labels."""
-    with _lock:
-        try:
-            rows = []
-            unavailable = False
-            api = _api()
-            for label, refs in _windows(api, picker=True).items():
-                _, frame, doc, _ = refs
-                try:
+    try:
+        rows = []
+        unavailable = False
+        # Only the picker waits for late registration. Leave the bus free
+        # for ongoing edits while waiting for the editor to appear.
+        for attempt in range(4):
+            with _native:
+                api = _api()
+                inventory = _inventory(api)
+                active, _, ready = inventory
+                if attempt == 3 or len(active) > 1 or (active and ready):
+                    windows = _windows(api, inventory)
+                    break
+            time.sleep(0.1)
+        for label, refs in windows.items():
+            _, frame, doc, pid = refs
+            try:
+                with _native:
+                    with _lock:
+                        if pid in _busy:
+                            continue
                     if doc.queryEditableText() is None:
                         continue
                     _check_inactive(api, frame, doc)
                     content = _read(doc)
-                except Exception:
-                    # A selection or an unavailable Text interface in another
-                    # editor must not remove a separate valid picker choice.
-                    unavailable = True
-                    continue
-                if len(content) < _MAX_DOCUMENT:
-                    rows.append((_remember(refs, label, content), label))
-            if rows or not unavailable:
-                return rows
-        except Exception:
-            pass
+                    if len(content) < _MAX_DOCUMENT:
+                        _confirm_read(api, refs, _digest(label), len(content))
+                        token = _remember(refs, label, content)
+                        if token is not None:
+                            rows.append((token, label))
+            except Exception:
+                # One unavailable Text interface must not hide other editors.
+                unavailable = True
+        if rows or not unavailable:
+            return rows
+    except Exception:
+        pass
     raise RuntimeError("background-unavailable")
 
 
-def _locate(api, pin, *, written=False):
+def _matches_label(label, label_hash, written):
+    if _digest(label) == label_hash:
+        return True
+    # GTK editors may prepend a modified indicator on the first edit.
+    editor, title = label.split(" — ", 1)
+    return written and title.startswith("*") and _digest(editor + " — " + title[1:]) == label_hash
+
+
+def _confirm_read(api, refs, label_hash, length, *, written=False):
+    # A text reply can arrive after the tab was detached or a dialog
+    # appeared. The old document proxy can still report editable and visible.
+    app, frame, doc, pid = refs
+    _clear_cache(app)
+    _check_inactive(api, frame, doc)
+    if (app.getRole() != api.ROLE_APPLICATION or app.childCount != 1
+            or app.getChildAtIndex(0) is not frame or _document(api, frame) is not doc
+            or any(_owner(obj) != pid for obj in (app, frame, doc))):
+        raise RuntimeError
+    # A hierarchy walk can itself take time. Do not use a stale EOF or a
+    # cached title, and only issue picker labels for still-inactive targets.
+    _clear_cache(frame)
+    editor = _EDITORS.get((app.name or "").lower())
+    title = frame.name
+    if not editor or not title or not _matches_label(f"{editor} — {title}", label_hash, written):
+        raise RuntimeError
+    view = doc.queryText()
+    if view.characterCount != length or view.getNSelections() != 0:
+        raise RuntimeError
+    _check_inactive(api, frame, doc)
+
+
+def _read_pinned(api, pin, *, written=False):
     refs, label_hash, _ = pin
-    for label, current in _windows(api).items():
-        if _same(refs, current):
-            # GTK editors may prepend a modified indicator on the first edit.
-            original = label
-            if written:
-                editor, title = label.split(" — ", 1)
-                original = editor + " — " + title.removeprefix("*")
-            if _digest(label) == label_hash or _digest(original) == label_hash:
-                return current[2]
+    app, _, doc, _ = refs
+    for label, current in _windows(api, _inventory(api), target=app).items():
+        if _same(refs, current) and _matches_label(label, label_hash, written):
+            value = _read(doc)
+            _confirm_read(api, refs, label_hash, len(value), written=written)
+            return value
     raise RuntimeError
 
 
@@ -279,35 +390,53 @@ def append(token, text: str) -> None:
     if (type(token) is not _Token or type(text) is not str or not 1 <= len(text) <= _MAX_APPEND
             or any(not ch.isprintable() and ch not in "\n\t" for ch in text)):
         raise RuntimeError("background-invalid")
-    reason = "background-changed"
     with _lock:
-        try:
-            pin = _pins.pop(token)
-            (_, frame, _, _), _, original_digest = pin
+        pin = _pins.get(token)
+        if pin is None:
+            raise RuntimeError("background-changed")
+        (_, frame, doc, pid), _, original_digest = pin
+        if pid in _busy or len(_busy) >= _MAX_JOBS:
+            raise RuntimeError("background-busy")
+        _busy.add(pid)
+
+    reason = "background-changed"
+    try:
+        with _native_for(token):
             api = _api()
-            doc = _locate(api, pin)
-            before = _read(doc)
-            if _digest(before) != original_digest or len(before) + len(text) > _MAX_DOCUMENT:
-                raise RuntimeError
+            before = _read_pinned(api, pin)
+        if _digest(before) != original_digest or len(before) + len(text) > _MAX_DOCUMENT:
+            raise RuntimeError
+        with _native_for(token):
             editable = doc.queryEditableText()
             _check_inactive(api, frame, doc)
-            if editable is None or _read(doc) != before or _locate(api, pin) is not doc:
+            if editable is None or _read(doc) != before:
                 raise RuntimeError
-            _check_inactive(api, frame, doc)
+            _require_pending(token)
+            # A tab switch, selection or concurrent edit can arrive during the
+            # final desktop-wide check. Confirm the exact buffer and EOF again.
+            if _read_pinned(api, pin) != before:
+                raise RuntimeError
             # Offsets are characters. GTK's insertion length is UTF-8 bytes.
+            _require_pending(token)
             reason = "background-unverified"
             if not editable.insertText(len(before), text, len(text.encode("utf-8"))):
                 raise RuntimeError
-            # An editor can acknowledge an insertion before its accessibility
-            # tree updates. Wait only on the original snapshot, never write twice.
-            for attempt in range(5):
-                observed = _read(_locate(api, pin, written=True))
-                _check_inactive(api, frame, doc)
-                if observed == before + text:
-                    return
-                if observed != before or attempt == 4:
-                    break
-                time.sleep(0.05)
-        except Exception:
-            pass
+
+        # Keep the PID reserved, but let another process make progress while
+        # waiting for the original editor's accessibility tree to catch up.
+        for attempt in range(5):
+            with _native_for(token):
+                observed = _read_pinned(api, pin, written=True)
+            _require_pending(token)
+            if observed == before + text:
+                return
+            if observed != before or attempt == 4:
+                break
+            time.sleep(0.05)
+    except Exception:
+        pass
+    finally:
+        with _lock:
+            _pins.pop(token, None)
+            _busy.remove(pid)
     raise RuntimeError(reason)

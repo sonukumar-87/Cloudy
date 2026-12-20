@@ -493,6 +493,47 @@ class Preview(unittest.TestCase):
         self.assertFalse(ui.recent)
         self.root.destroy.assert_called_once()
 
+    def test_failed_window_handoff_holds_typing_until_review_but_allows_launch_and_guide(self):
+        ui = self.ui
+        ui._submit("new window", False)
+        first = ui.current
+        ui._submit("type private fixture", True)
+        edit = ui.pending[-1]
+        ui._submit("draw a star", False)
+        ui._submit("open calculator", False)
+        ui._submit("new tab", False, guide_only=True)
+        ui._event("done", first, gui.engine.Result("changed", 1, 0, 0, "Check the editor"))
+        self.assertEqual(ui.current.text, "draw a star")
+        self.assertEqual([j.text for j in ui.pending], ["open calculator", "new tab"])
+        self.assertTrue(edit.cancel.is_set())
+        self.assertEqual(edit.text, "")
+        self.assertEqual(list(ui._held), ["type private fixture"])
+        self.assertNotIn("private fixture", repr(ui.recent))
+        ui._review_next()
+        ui.entry.insert.assert_not_called()
+        while ui.current:
+            self.finish(ui.current)
+        ui._review_next()
+        ui.entry.insert.assert_called_once_with(0, "type private fixture")
+        self.assertIsNone(ui.current)
+        self.assertFalse(ui._held)
+        self.thread.assert_not_called()
+
+    def test_uncertain_edit_does_not_replay_queued_requests_or_override_existing_draft(self):
+        ui = self.ui
+        ui._submit("type one", False)
+        ui._submit("type two", False)
+        ui._submit("new tab", False)
+        ui._event("done", ui.current, gui.engine.Result("failed", 0, 0, 0, gui.engine.EDIT_WARNING, True))
+        self.assertIsNone(ui.current)
+        self.assertEqual(len(ui._held), 2)
+        self.edit_draft("present")
+        ui._review_next()
+        ui.entry.insert.assert_not_called()
+        ui._stop()
+        self.assertFalse(ui._held)
+        ui.review_queue.grid_remove.assert_called()
+
     def test_queued_finishes_publish_newest_codes_once_then_clear_both_views(self):
         ui = self.ui
         ui.tray = tray.QuickTray(self.fail)  # State only. No backend or desktop.
@@ -1973,6 +2014,7 @@ class Preview(unittest.TestCase):
         self.tk.PhotoImage.return_value = image
         with patch.object(Path, "is_file", side_effect=[False, True]):
             self.assertIs(gui._mark(self.tk, self.root), image.subsample.return_value)
+        self.assertEqual(self.tk.PhotoImage.call_args.kwargs["format"], "png")
         path = Path(self.tk.PhotoImage.call_args.kwargs["file"])
         self.assertEqual(path.parts[-3:], ("App", "Resources", "CloudMark.png"))
         image.subsample.assert_called_once_with(29, 29)
@@ -2132,6 +2174,51 @@ class Preview(unittest.TestCase):
         self.assertNotIn("Hello", repr(ui.tray.mock_calls))
         self.assertNotIn("private", repr(ui.tray.mock_calls))
         self.assertFalse(ui.desktop.mock_calls)
+
+    def test_background_failure_clears_reusable_target_and_keeps_adapter_details_private(self):
+        ui = self.ui
+        ui.one_shot = False
+        ui._select_mode(False, True)
+        for error, status in ((RuntimeError("background-changed"), "Target changed"),
+                              (RuntimeError("background-unverified"), "Check result"),
+                              (TimeoutError("private timeout"), "Check result"),
+                              (RuntimeError("private failure"), "Check result")):
+            with self.subTest(status=status, error=error), patch.object(gui, "_editor_api") as api:
+                if ui.target_scan is None:
+                    ui._scan_editors()
+                token = object()
+                ui._event("editors", ui.target_scan, [(token, "private editor")])
+                ui.editor_box.current.return_value = 0
+                self.assertTrue(ui._submit("Type private words", False))
+                api.return_value.append.side_effect = error
+                gui._execute(ui.desktop, ui.current, ui.events)
+                ui._poll()
+                api.return_value.append.assert_called_once_with(token, "private words")
+                self.assertFalse(ui.editors)
+                self.assertEqual(ui._message.call_args.args[0], status)
+                self.assertIn(status, ui.recent[0])
+                self.assertNotIn("private", repr((ui._message.call_args, ui.recent, ui.tray.mock_calls)))
+                if status == "Check result":
+                    self.assertTrue(ui._review_edit)
+                    ui._acknowledge_edit()
+
+    def test_stop_after_single_append_before_poll_keeps_success_without_a_late_reply(self):
+        ui = self.ui
+        ui._select_mode(False, True)
+        token = object()
+        ui._event("editors", ui.target_scan, [(token, "Fixture")])
+        ui.editor_box.current.return_value = 0
+        self.assertTrue(ui._submit("Type sample", False))
+        ui._start(ui.current)
+        with patch.object(gui, "_editor_api") as api, patch.object(ui, "_speak_status") as speak:
+            gui._execute(ui.desktop, ui.current, ui.events)
+            ui._stop()
+            ui._poll()
+            api.return_value.append.assert_called_once_with(token, "sample")
+            api.return_value.cancel_pending.assert_not_called()
+            speak.assert_not_called()
+        self.assertIn("Sent", ui.recent[0])
+        self.assertFalse(ui._review_edit)
 
     def test_no_cross_mode_fallback_or_late_picker_results(self):
         ui = self.ui

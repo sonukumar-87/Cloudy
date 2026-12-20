@@ -45,6 +45,20 @@ enum ModelService:String,CaseIterable,Identifiable {
         guard let fetched else {return []}
         return entry.vision ? fetched.images : fetched.text
     }
+    // Manual IDs can be absent from the catalog. Only block a known conflict.
+    static func imageMismatch(model:String, vision:Bool, endpoint:CompatibleEndpoint?,
+                              catalog:CompatibleEndpoint.Catalog?) -> Bool {
+        guard vision, endpoint?.isOpenRouter == true, let catalog else { return false }
+        let id = model.trimmingCharacters(in:.whitespacesAndNewlines)
+        return catalog.text.contains(id) && !catalog.images.contains(id)
+    }
+    private var modelMismatch:Bool {
+        Self.imageMismatch(model:entry.model, vision:entry.vision, endpoint:endpoint, catalog:fetched)
+    }
+    private var canSave:Bool {
+        !busy && !inUse && !entry.model.isEmpty && endpoint != nil && !needsKey && !modelMismatch
+            && (!isSelected || entry.vision) && (!hub.profiles.localOnly || keyless)
+    }
     private var sameHost:Bool {saved?.baseURL == host && saved != nil}
     private var isSelected:Bool {saved != nil && saved?.id==hub.profiles.selectedID}
     private var options:[String] {search.isEmpty ? catalog:catalog.filter{$0.localizedCaseInsensitiveContains(search)}}
@@ -167,14 +181,19 @@ enum ModelService:String,CaseIterable,Identifiable {
                                 picking=true
                             }
                         }
-                    if isSelected && !entry.vision {
+                    if modelMismatch {
+                        Text(isSelected
+                             ? "OpenRouter lists this model as text-only. Choose a model that accepts images for the main bar."
+                             : "OpenRouter lists this model as text-only. Choose another model or turn off “Model accepts images” to use it in a window.")
+                            .font(.callout.weight(.medium)).foregroundStyle(colors.accent)
+                    } else if isSelected && !entry.vision {
                         Text("Select a different model for the main bar before changing this entry to a text-only service.")
                             .font(.callout.weight(.medium))
                     }
                     Text(entry.vision ? "Desktop requests include the active display. A window agent shares just its selected window." :
                          "Text-only models can work with accessibility rows in a selected window. They receive no images.")
                         .font(.callout)
-                    if !isSelected && entry.vision && session.mayChangeDestination {
+                    if !isSelected && entry.vision && !modelMismatch && session.mayChangeDestination {
                         Toggle("Use for the main bar",isOn:$useOnDesktop)
                     }
                     if let issue {Text(issue).font(.callout.bold()).foregroundStyle(colors.accent).textSelection(.enabled)}
@@ -196,7 +215,7 @@ enum ModelService:String,CaseIterable,Identifiable {
                 Button("Cancel"){operation?.cancel();key="";dismiss()}.buttonStyle(SoftButton())
                     .disabled(pending).keyboardShortcut(.cancelAction)
                 Button("Save",action:save).buttonStyle(SoftButton(primary:true))
-                    .disabled(busy || inUse || entry.model.isEmpty || endpoint==nil || needsKey || (isSelected && !entry.vision) || (hub.profiles.localOnly && !keyless))
+                    .disabled(!canSave)
                     .accessibilityIdentifier("agents.save")
             }
         }
@@ -241,7 +260,7 @@ enum ModelService:String,CaseIterable,Identifiable {
         }
     }
     private func save() {
-        guard !busy,!inUse,!needsKey,(!isSelected || entry.vision),let endpoint else {return}
+        guard canSave,let endpoint else {return}
         var item=entry
         item.baseURL=endpoint.baseURL
         guard !hub.profiles.localOnly || item.runsLocally else {issue="Choose a model that runs on this Mac.";return}

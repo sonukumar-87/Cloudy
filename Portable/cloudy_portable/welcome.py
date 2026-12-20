@@ -61,28 +61,32 @@ def _install(events, cancel):
 
 _OLLAMA_DOWNLOAD = "https://ollama.com/download"
 _OLLAMA_DOCS = "https://docs.ollama.com/"
+_OLLAMA_MODEL = "qwen3-vl:2b"
 _OLLAMA_HINT = ("Empty list? Check that Ollama is running at 127.0.0.1:11434. "
                 "After the download finishes, try Find models again.")
 _PLANNERS = {
-    "Native": "Ready now. No account, key or model needed. Native handles built-in commands locally "
-              "and stops on other requests. Links and searches still use your browser.",
+    "Native": "Ready now. No account, model or API fee. Native handles built-in commands locally "
+              "and stops on other requests. Links and searches still use your browser. "
+              "For a local AI planner, choose Ollama above.",
     "Ollama": f"1. Install and start Ollama ({_OLLAMA_DOWNLOAD}).\n"
-              "2. To download a model in PowerShell or a terminal, run\n"
-              "    ollama pull qwen3-vl:2b\n"
-              "3. Choose Use Ollama, then Find models.\n"
-              "4. Pick the downloaded model in the Model list.",
-    "Codex": "Install the native Codex CLI on PATH and sign in with ChatGPT. Use Find models or leave Model blank "
-             "for the default. Requests go to OpenAI through Codex.",
+              "2. Copy the ollama pull command above.\n"
+              "3. Run it in PowerShell or a terminal to get the model.\n"
+              "4. Choose Use Ollama, then Find models.\n"
+              f"5. Select {_OLLAMA_MODEL} to run locally without API fees.",
+    "Codex": "Install the Codex CLI on PATH. Run codex login and sign in with ChatGPT. "
+             "Use Find models or leave Model blank for the default. Requests go to OpenAI. "
+             "Your account limits apply.",
     "OpenAI": "Set OPENAI_API_KEY in your environment before starting Cloudy. Enter a model ID "
-              "in Model. Requests go to OpenAI. Charges may apply.",
+              "in Model. OpenAI bills API use separately from ChatGPT.",
     "OpenRouter": "Set OPENROUTER_API_KEY before starting Cloudy. Enter a model ID or use Find models "
                   "to fetch the public catalog online without a key. OpenRouter and the model provider "
-                  "receive requests. Charges may apply.",
+                  "receive requests. Costs depend on the model.",
 }
 _PACKAGES = ("sounddevice", "numpy", "onnx-asr", "onnxruntime")
 _NAVY, _MUTED, _BLUE, _TINT = "#182540", "#52647e", "#2855cf", "#eaf0ff"
 _TABS = ("Welcome", "Planner", "Listening", "Modes", "Try it")
-_LISTEN_HELP = "Hold F8 to speak and release to send. Listen submits each phrase until you mute."
+_LISTEN_HELP = ("Hold F8 in Cloudy to talk. Release to send. Listen submits each phrase until Mute. "
+                "Anyone nearby can be heard.")
 
 
 def _speech_check(*, verified=False):
@@ -142,7 +146,7 @@ class Welcome:
         def line(parent, text, font=None, color=_NAVY, **options):
             label = tk.Label(parent, text=text, bg="white", fg=color, anchor="w", justify="left",
                              wraplength=wrap, font=fit(font or app.normal), **options)
-            label.pack(fill="x", pady=(0, 8))
+            label.pack(fill="x", pady=(0, 4 if parent is listening else 8))
             return label
 
         banner = tk.Frame(win, bg=_TINT, padx=16, pady=10)
@@ -154,33 +158,39 @@ class Welcome:
         self.counter = tk.Label(banner, bg=_TINT, fg=_BLUE, font=fit(app.bold))
         self.counter.pack(side="right")
 
+        # Leave room for the notebook theme's own margins at high DPI.
+        inset = 6 if large else 14
         self.tabs = ttk.Notebook(win, takefocus=True)
-        self.tabs.pack(fill="both", expand=True, padx=14, pady=(12, 0))
+        self.tabs.pack(fill="both", expand=True, padx=inset, pady=(12, 0))
         pages = []
         for title in _TABS:
-            page = tk.Frame(self.tabs, bg="white", padx=14, pady=12)
+            page = tk.Frame(self.tabs, bg="white", padx=inset, pady=12)
             self.tabs.add(page, text=title)
             pages.append(page)
         intro, planner, listening, modes, practice = pages
         heading = (app.normal[0], 14, "bold")
 
-        line(intro, "Welcome. Let’s start small.", heading)
-        line(intro, "Type a short request like “Open calculator”. You can preview what Cloudy "
-                    "would do before letting it act.")
-        line(intro, "Ready with just your keyboard", app.bold, _BLUE)
-        line(intro, "Native understands built-in commands without an account. A planner for other "
-                    "requests and a microphone for voice are both optional.")
-        line(intro, "Nothing starts as you look around. Skip any time and come back with Set up.",
-             app.normal, _MUTED)
-        line(intro, "Done or Skip remembers only that you finished this tour.", app.small, _MUTED)
+        line(intro, "Start with a preview", heading)
+        line(intro, "Cloudy starts in Act, which runs commands. To preview instead, select Guide only "
+                    "(Alt+G) in the main window. Type a request and press Enter.")
+        self.try_sample = button(intro, "Preview “Open calculator”", self._try_sample)
+        self.try_sample.pack(anchor="w", pady=(0, 10))
+        line(intro, "Typing works right away", app.bold, _BLUE)
+        line(intro, "Native handles built-in commands without an account. For local AI, "
+                    "open Planner and choose Ollama. For voice input or spoken replies, open Listening.")
+        line(intro, "Done or Skip saves only that you finished this tour. Close with × to leave it "
+                    "unfinished. Reopen anytime with Set up.", app.small, _MUTED)
 
         line(planner, "How should Cloudy help?", heading)
-        line(planner, "Explore the options, then press Use to apply your choice for this session. "
-                      "Switching planners turns off image sharing.", app.small, _MUTED)
-        self.provider = ttk.Combobox(planner, values=tuple(_PLANNERS), state="readonly", font=fit(app.bold))
+        line(planner, "Press Use to choose a planner for this session. Switching planners turns off "
+                      "image sharing and paid speech.", app.small, _MUTED)
+        picker = tk.Frame(planner, bg="white")
+        picker.pack(fill="x", pady=(0, 6))
+        self.provider = ttk.Combobox(picker, values=tuple(_PLANNERS), state="readonly",
+                                     width=14, font=fit(app.bold))
         current = self._active_planner = app.provider_name.get()
         self.provider.set(current)
-        self.provider.pack(fill="x", pady=(0, 6))
+        self.provider.pack(side="left", fill="x", expand=True)
         self.detail = line(planner, _PLANNERS[current], height=5)
         self.provider.bind("<<ComboboxSelected>>", self._details)
         line(planner, "Built-in commands skip the planner. Even in Guide, a selected planner can receive "
@@ -194,16 +204,23 @@ class Welcome:
         self.apply_planner = button(choices, f"Use {current}", self._planner, True)
         self.apply_planner.pack(side="left")
         self.ollama_download = button(choices, "Download page", self._ollama)
-        self.ollama_docs = None
+        self.ollama_docs = self.pull_command = None
+        self.pull = tk.StringVar(win, f"ollama pull {_OLLAMA_MODEL}")
 
         def links(name):
             if name == "Ollama" and self.ollama_docs is None:
+                # A selectable example only. Cloudy never runs the command or changes the clipboard.
+                self.pull_command = ttk.Entry(picker, textvariable=self.pull, state="readonly",
+                                              width=26, font=fit(app.normal), exportselection=False)
+                self.pull_command.pack(side="left", padx=(6, 0), fill="x", expand=True)
                 self.ollama_download.pack(side="left", padx=6)
                 self.ollama_docs = button(choices, "Ollama docs", lambda: self._ollama(docs=True))
                 self.ollama_docs.pack(side="left")
                 if self.link_token is not None:
                     self.ollama_docs.configure(state="disabled")
             elif name != "Ollama" and self.ollama_docs is not None:
+                self.pull_command.destroy()
+                self.pull_command = None
                 self.ollama_download.pack_forget()
                 self.ollama_docs.destroy()
                 self.ollama_docs = None
@@ -216,22 +233,24 @@ class Welcome:
         tk.Label(speech, text="Input and replies", bg="white", fg=_NAVY, font=fit(heading)).pack(side="left")
         self.voice_options = button(speech, "Voice options", self._voice_options, True)
         self.voice_options.pack(side="right")
-        line(listening, "We recommend Parakeet v3 for local input. OpenAI bills separately for optional "
-                        "GPT Live input (streamed mic audio) and GPT Voice replies (brief status text).")
+        line(listening, "Parakeet v3 recognizes speech locally. Replies start off.")
+        system_voice = "Windows has a built-in voice." if sys.platform == "win32" else "Linux needs espeak-ng."
+        line(listening, "For spoken status, open Voice options, choose System and press Apply. "
+                        f"{system_voice} No Parakeet download needed for replies.", app.small)
+        line(listening, "OpenAI bills GPT Live (streamed mic audio) and GPT replies (status text) "
+                        "separately from ChatGPT. Both need OPENAI_API_KEY.", app.small, _MUTED)
         if getattr(sys, "frozen", False):
-            line(listening, "Cloudy includes the speech libraries. Choose Download / verify Parakeet "
-                            "below to get the model.", app.small, _MUTED)
-            if sys.platform.startswith("linux"):
-                line(listening, "Linux audio may need PortAudio (libportaudio2 on Ubuntu).", app.small, _MUTED)
+            audio = " Linux may need PortAudio (libportaudio2 on Ubuntu)." if sys.platform.startswith("linux") else ""
+            line(listening, f"Speech libraries are included.{audio}", app.small, _MUTED)
         else:
-            line(listening, "For Parakeet, run this in Cloudy’s folder and Python environment. "
-                            "Linux may need PortAudio. See docs/voice.md.", app.small, _MUTED)
+            line(listening, "For speech input or GPT replies, run this in Cloudy’s folder and Python "
+                            "environment. Linux may need PortAudio. See docs/voice.md.", app.small, _MUTED)
             self.command = tk.StringVar(win, "python -m pip install -r requirements-optional.txt")
             ttk.Entry(listening, textvariable=self.command, state="readonly", font=fit(app.normal)).pack(
                 fill="x", pady=(0, 6))
         self.health = line(listening, "", app.small, _MUTED, height=2)
-        line(listening, "Download / verify fetches missing or damaged files from Hugging Face "
-                        "(about 670 MB on first use). It won’t start the mic.", app.small, _MUTED)
+        line(listening, "For local input, choose Download / verify Parakeet. It gets missing or damaged files "
+                        "from Hugging Face (about 670 MB initially). The mic stays off.", app.small, _MUTED)
         actions = tk.Frame(listening, bg="white")
         actions.pack(fill="x", pady=(0, 6))
         self.download = button(actions, "Download / verify Parakeet", self.start)
@@ -243,17 +262,25 @@ class Welcome:
         self.note = line(listening, _LISTEN_HELP, app.small, _BLUE, height=2)
         win.bind("<FocusIn>", self.refresh_voice)
 
-        line(modes, "Choose how much to do", heading)
+        line(modes, "Choose a mode for new requests", heading)
         line(modes, "Guide only   ·   Alt+G", app.bold, _BLUE)
-        line(modes, "See the next step without taking an action. An optional planner can still receive data.")
+        line(modes, "Preview without acting. A planner can still receive your request and enabled images.")
         line(modes, "Act   ·   Alt+A", app.bold, _BLUE)
-        line(modes, "Run real commands. Keep the intended app just behind Cloudy. "
-                    "Your browser contacts websites and sends searches to Google or YouTube.")
-        if not app.launch_only:
+        line(modes, "On Wayland, open apps or websites, search or draw. Choose Guide only to use a planner."
+             if app.launch_only else "Run commands. Keep the target app just behind Cloudy for foreground actions.")
+        line(modes, "Your browser contacts sites and sends searches to Google or YouTube.", app.small, _MUTED)
+        if app.launch_only:
+            line(modes, "Background is unavailable on Wayland.", app.bold, _BLUE)
+        else:
             line(modes, "Background   ·   Alt+B", app.bold, _BLUE)
-            line(modes, "Append a single “Type …” request to a supported editor you pick. No planner or images.")
-        line(modes, "Wayland supports launches, web requests and drawing in Act. Background is unavailable."
-             if app.launch_only else "Stop or Esc in Cloudy clears the queue and mutes the mic.", app.small, _MUTED)
+            editors = ("Use classic Notepad on Windows. Put the caret at the end."
+                       if sys.platform == "win32" else "On X11, use gedit, Xed or Mousepad with AT-SPI.")
+            line(modes, f"{editors} Leave the editor visible behind Cloudy. Choose Find editors, "
+                        "pick a document and enter “Type hello”. Append sends it immediately without "
+                        "switching apps. No planner or images.")
+            line(modes, "Add edit prepares up to four edits, one per app process. For two edits, "
+                        "leave the request box empty and choose Run 2.", app.small, _MUTED)
+        line(modes, "Stop or Esc in Cloudy clears the queue and mutes the mic.", app.small, _MUTED)
 
         line(practice, "Try a preview", heading)
         line(practice, "Pick a sample to see the local steps. Nothing runs and your draft stays as it is.")
@@ -431,6 +458,11 @@ class Welcome:
         self.window.withdraw()
         self.app.root.lift()
         widget.focus_set()
+
+    def _try_sample(self):
+        self.tabs.select(len(_TABS) - 1)
+        self._sample("Open calculator")
+        self.tabs.focus_set()
 
     def _sample(self, text):
         steps = local_plan(text)

@@ -39,6 +39,7 @@ _DECODE_SECONDS = 15.0
 _DECODE_TIMEOUT = "Local recognition timed out. Voice input stopped. Try again."
 _BUSY = "Previous speech session is still stopping. Try again."
 _INPUT_TIMEOUT = 2.0
+_INPUT_STALLED = "Microphone timed out. Voice input stopped. Check the device and try again."
 _HOLD_SECONDS = 120
 _RELEASE_SECONDS = 30
 _RELEASE_TIMEOUT = "Push-to-talk timed out. Hold again to retry."
@@ -309,6 +310,28 @@ class _Endpoint:
         self.calibrated = False
         self.foreground = 0.0
         self.sustained = 0.0
+        self.rearm: _Endpoint | None = None
+        self._rearm_left = 0
+
+    def push_input(self, rms: float, *, after_silence: bool) -> "tuple[int, bool, _Endpoint | None]":
+        """Return a replacement endpoint only if the returning signal proves to be room noise."""
+        if after_silence and rms > 0 and not self.voiced and not self.onset:
+            # Digital zeros lower the floor even during a brief gap between
+            # commands. Check a fresh calibration alongside the original onset.
+            self.rearm = _Endpoint()
+            self._rearm_left = 30
+        count, final = self.push(rms)
+        probe = self.rearm
+        if probe is not None:
+            probe.push(rms)
+            # Keep a short word that goes straight back to zero. Switch only
+            # after 300 ms of steady room or when speech rises above that room.
+            if rms == 0 or (not probe.calibrated and (probe.voiced or len(probe.levels) >= 12)):
+                self.rearm = None
+            elif probe.calibrated and (probe.voiced or self._rearm_left == 0):
+                return 0, False, probe
+            self._rearm_left -= 1
+        return count, final, None
 
     def _room_tail(self) -> int:
         # Like the Mac gate, compare a steady return to room noise with
@@ -621,6 +644,7 @@ class _Run:
         # One deadline for each queued or running piece, in decoder order.
         # A long multipart turn can pause between pieces with no deadline.
         self._deadlines = deque()
+        self._input_deadline = None
         self.timed_out = False
         self.jobs = Queue(maxsize=12)
         self._turn = 0
@@ -655,41 +679,65 @@ class _Run:
         with self._state:
             if self.cancel.is_set():
                 return
+            # Only continuous local speech uses this watchdog. Capture
+            # arms the input deadline once it owns the device lock.
+            self._input_deadline = math.inf
             if loading:
                 self._deadlines.append(time.monotonic() + _LOAD_SECONDS)
         threading.Thread(target=self._watch, args=(status,), daemon=True).start()
+
+    def expect_input(self):
+        # A returning poll can report zero frames. The read loop handles
+        # that case separately, including its one same-device retry.
+        if self._input_deadline is None:
+            return
+        with self._state:
+            now = time.monotonic()
+            if now >= self._input_deadline:
+                raise _InputIssue(_INPUT_STALLED)
+            if self._input_deadline == math.inf:
+                self._state.notify()
+            self._input_deadline = now + _INPUT_TIMEOUT
+
+    def _deadline(self):
+        decode = self._deadlines[0] if self._deadlines else math.inf
+        if self._input_deadline is not None and self._input_deadline < decode:
+            return self._input_deadline, _INPUT_STALLED
+        return decode, _DECODE_TIMEOUT
 
     def _watch(self, status):
         # One sleeping watchdog for the entire continuous session. Never
         # detach inference into a new worker that could outlive its owner.
         with self._state:
             while not self.cancel.is_set():
-                if not self._deadlines:
+                deadline, reason = self._deadline()
+                if deadline == math.inf:
                     self._state.wait()
                     continue
-                remaining = self._deadlines[0] - time.monotonic()
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self.timed_out = True
                     break
                 self._state.wait(remaining)
             else:
                 return
-        self.fail(status, _DECODE_TIMEOUT)
+        self.fail(status, reason)
 
-    def expired(self):
+    def timeout_reason(self):
         # Native code may return before a delayed watchdog can run.
         with self._state:
-            if self._deadlines and time.monotonic() >= self._deadlines[0]:
+            deadline, reason = self._deadline()
+            if time.monotonic() >= deadline:
                 self.timed_out = True
-            return self.timed_out
+            return reason if self.timed_out else None
 
     def ready(self, status, *, check_release=False):
         if check_release and self.hold and (
                 self.hold.deadline is None or time.monotonic() >= self.hold.deadline):
             self.fail(status, _RELEASE_TIMEOUT, timed_out=True)
             return False
-        if self.expired():
-            self.fail(status, _DECODE_TIMEOUT)
+        if reason := self.timeout_reason():
+            self.fail(status, reason)
             return False
         return not self.cancel.is_set()
 
@@ -745,11 +793,12 @@ class _Run:
 
     def deliver(self, callback, words, status):
         with self.events:
-            if not self.expired():
+            reason = self.timeout_reason()
+            if not reason:
                 if not self.cancel.is_set():
                     callback(words)
                 return
-        self.fail(status, _DECODE_TIMEOUT)
+        self.fail(status, reason)
 
     def deliver_hold(self, callback, words, status):
         # A late timer cannot turn an already delivered final into a failure.
@@ -949,6 +998,7 @@ class Microphone:
             try:
                 if run.cancel.is_set():
                     return
+                run.expect_input()
                 # Stop also sets released. Key-up during lookup must not
                 # start a late stream or a fallback format.
                 try:
@@ -1022,12 +1072,17 @@ class Microphone:
                 if not remaining:
                     if not stream.active or time.monotonic() - last >= _INPUT_TIMEOUT:
                         raise _InputIssue("Microphone input was lost. Check the app before repeating your request.")
-                    if not heard:
+                    # Key-up can end a short word before the first silent
+                    # frame. Keep the usual 120 ms minimum for that onset.
+                    if not heard and gate.voiced < 12:
                         raise _InputIssue(_NO_SPEECH if frames else _EMPTY_HOLD)
                     return frames
                 available = remaining
             else:
+                run.expect_input()
                 available = stream.read_available
+                if run.cancel.is_set():
+                    return
                 if hold and hold.released.is_set():
                     continue
             if not stream.active or available < 0:
@@ -1053,12 +1108,15 @@ class Microphone:
             last = now
             frame, rms = _input_frame(data, length, np)
             frames.append(frame)
-            count, final = gate.push(rms)
+            count, final, recovered = gate.push_input(rms, after_silence=silent > 0)
+            if recovered is not None:
+                gate = recovered
+                turn_callback = None  # The provisional onset belonged to the room.
             if hold:
                 samples += length
                 if samples > rate * _HOLD_SECONDS:
                     raise _InputIssue("Push-to-talk too long. Try shorter requests.")
-                heard = heard or gate.voiced >= 12
+                heard = heard or (gate.voiced >= 12 and gate.rearm is None)
                 if hold.released.is_set():
                     continue
             # Freeze the destination on the first voiced window, even if

@@ -609,6 +609,97 @@ class InputTests(unittest.TestCase):
         self.assertIn("lost", self.statuses()[-1])
         self.text.assert_not_called()
 
+    def test_watchdog_preserves_one_retry_for_responsive_empty_polls(self):
+        now = 100.0
+
+        def empty(stream):
+            nonlocal now
+            now += voice._INPUT_TIMEOUT / 2
+            return 0
+
+        second = Mock(active=True, samplerate=16000)
+        for stream in (self.stream, second):
+            type(stream).read_available = property(empty)
+        self.sd.InputStream.side_effect = [self.stream, second]
+        with patch.object(voice, "time", SimpleNamespace(monotonic=lambda: now)):
+            self.run.start_watchdog(self.status, loading=False)
+            self.capture()
+        self.assertEqual(self.sd.InputStream.call_count, 2)
+        self.assertTrue(self.statuses()[0].startswith("No microphone signal. Reconnecting"))
+        self.assertIn("No microphone frames", self.statuses()[-1])
+        self.text.assert_not_called()
+
+    def test_blocked_stream_start_times_out_before_driver_returns(self):
+        entered, release, failed = Event(), Event(), Event()
+        now = time.monotonic()
+
+        def start():
+            entered.set()
+            release.wait(5)
+
+        self.stream.start.side_effect = start
+        self.status.side_effect = lambda msg: failed.set() if "timed out" in msg else None
+        with patch.dict(sys.modules, {"numpy": self.np, "sounddevice": self.sd}), \
+                patch.object(voice, "_load_model"), \
+                patch.object(voice, "time", SimpleNamespace(monotonic=lambda: now)):
+            self.mic.start()
+            run = self.mic._run
+            try:
+                self.assertTrue(entered.wait(1))
+                with run._state:
+                    now += voice._INPUT_TIMEOUT
+                    run._state.notify_all()
+                self.assertTrue(failed.wait(1))
+                self.assertFalse(self.mic.is_running)
+                self.assertTrue(run.capture.is_alive())
+                self.stream.close.assert_not_called()
+            finally:
+                release.set()
+                self.mic.stop()
+        self.assertEqual(len(self.statuses()), 2)
+        self.assertIn("Microphone", self.statuses()[-1])
+        self.sd.InputStream.assert_called_once()
+        self.stream.read.assert_not_called()
+        self.stream.close.assert_called_once()
+        self.text.assert_not_called()
+
+    def test_blocked_poll_rejects_late_decode_even_before_watchdog_runs(self):
+        entered, release = Event(), Event()
+        now = time.monotonic()
+        turn = [.02] * 20 + [.0001] * 30
+        self.stream.read.side_effect = [(self.Block(160, (rms,)), False) for rms in turn]
+
+        def available(stream):
+            if stream.read.call_count == len(turn):
+                entered.set()
+                release.wait(5)
+            return 160
+
+        def recognize(*args, **kwargs):
+            nonlocal now
+            entered.wait(2)
+            now += voice._INPUT_TIMEOUT + 1
+            return "stale"
+
+        type(self.stream).read_available = property(available)
+        with patch.dict(sys.modules, {"numpy": self.np, "sounddevice": self.sd}), \
+                patch.object(voice, "_load_model") as load, patch.object(voice._Run, "_watch"), \
+                patch.object(voice, "time", SimpleNamespace(monotonic=lambda: now)):
+            load.return_value.recognize.side_effect = recognize
+            self.mic.start()
+            run = self.mic._run
+            try:
+                self.assertTrue(entered.wait(1))
+                run.worker.join(1)
+                self.text.assert_not_called()
+                self.assertFalse(self.mic.is_running)
+                self.assertIn("Microphone", self.statuses()[-1])
+                self.assertIn("timed out", self.statuses()[-1])
+                load.return_value.recognize.assert_called_once()
+            finally:
+                release.set()
+                self.mic.stop()
+
     def test_device_error_retires_stuck_recognition_before_driver_cleanup(self):
         entered, release, closed = Event(), Event(), Event()
         self.addCleanup(release.set)
@@ -872,6 +963,22 @@ class PushToTalkTests(unittest.TestCase):
         self.assertTrue(self.mic.is_running)
         self.mic.stop()
         self.sd.InputStream.assert_called_once()
+
+    def test_hold_after_muted_start_rejects_room_but_keeps_a_soft_word(self):
+        token = self.feed([0] * 210 + [.00105] * 40)
+        self.assertTrue(self.mic.end_push_to_talk(token))
+        self.finish()
+        self.model.recognize.assert_not_called()
+        self.assertEqual(self.events[-1], voice._NO_SPEECH)
+
+        for tail in (0, 30):
+            with self.subTest(silent_frames_before_release=tail):
+                self.model.recognize.reset_mock()
+                token = self.feed([0] * 60 + [.00125] * 12 + [0] * tail)
+                self.assertTrue(self.mic.end_push_to_talk(token))
+                self.finish()
+                self.model.recognize.assert_called_once_with(72 + tail, sample_rate=16000)
+                self.assertEqual(self.events[-2:], [("Guide", "1"), "Push-to-talk finished."])
 
     def test_quiet_hold_rejects_room_alone_and_uses_only_release_deadline(self):
         first = self.feed([.002] * 120)

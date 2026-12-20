@@ -70,28 +70,43 @@ class DesktopBuildTests(unittest.TestCase):
         for system in ("win32", "linux"):
             args = build.command(system, self.root)
             self.assertEqual(args[:4], [sys.executable, "-IB", "-m", "PyInstaller"])
-            self.assertEqual(Path(args[-1]), CI / "desktop_entry.py")
+            self.assertEqual(Path(args[-1]), CI / "desktop_entry.py" if system == "win32"
+                             else self.root / "linux_entry.py")
             self.assertEqual("--windowed" in args, system == "win32")
             self.assertEqual("--onefile" in args, system == "win32")
             self.assertEqual("--onedir" in args, system == "linux")
             self.assertIn("pystray._win32" if system == "win32" else "pystray._xorg", args)
+            for module in ("gi._gi", "gi.repository.Gtk", "gi.repository.Atspi", "pyatspi"):
+                self.assertEqual(module in args, system == "linux")
+            for resource in ("Atspi-2.0.typelib:gi_typelibs", "libatspi.so.0:.",
+                             "Gtk-3.0.typelib:gi_typelibs", "libgtk-3.so.0:."):
+                self.assertEqual(any(arg.endswith(resource) for arg in args), system == "linux")
             metadata = {args[i + 1] for i, arg in enumerate(args) if arg == "--copy-metadata"}
             self.assertEqual(metadata, {"sounddevice", "onnxruntime", "onnx-asr", "numpy",
                                         "websocket-client", "Pillow", "pystray"})
             data = [Path(args[i + 1].rsplit(os.pathsep, 1)[0])
-                    for i, arg in enumerate(args) if arg == "--add-data"]
+                    for i, arg in enumerate(args) if arg == "--add-data" and not args[i + 1].endswith(":gi_typelibs")]
             self.assertEqual({p.name for p in data}, {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE",
                              "THIRD_PARTY.md", "NOTICE.md", "voice.md", "CloudMark.png"})
             self.assertTrue(all(p.is_file() for p in data))
             self.assertNotIn("--collect-all", args)
             self.assertNotIn("onnxruntime", [args[i + 1] for i, v in enumerate(args) if v == "--collect-data"])
 
-    def _simulate(self, system, *, missing=False):
+    def _simulate(self, system, *, missing=False, missing_x11=False):
         calls = []
         dest = self.root / "dist"
         name = "Cloudy-0.1.0-preview.5-" + ("windows-x64.exe" if system == "win32" else "linux-x64.tar.gz")
 
         def run(args, *, cwd, check, env, **options):
+            if args[0] == "dbus-run-session":
+                self.assertEqual(system, "linux")
+                self.assertEqual(args[1], "--")
+                self.assertEqual(env["CLOUDY_CHECK_X11"], "1")
+                for key in ("GI_TYPELIB_PATH", "AT_SPI_BUS_ADDRESS", "DBUS_SESSION_BUS_ADDRESS"):
+                    self.assertNotIn(key, env)
+                args = args[2:]
+            elif system == "linux":
+                self.assertNotIn("--smoke-file", args)
             calls.append(args)
             self.assertTrue(check)
             if len(calls) == 1:
@@ -99,8 +114,12 @@ class DesktopBuildTests(unittest.TestCase):
                 binary = output / ("Cloudy.exe" if system == "win32" else "Cloudy/Cloudy")
                 _binary(binary, system)
                 if system == "linux":
-                    (binary.parent / "_internal").mkdir()
-                    (binary.parent / "_internal" / "tk").write_bytes(b"data")
+                    internal = binary.parent / "_internal"
+                    (internal / "gi_typelibs").mkdir(parents=True)
+                    (internal / "tk").write_bytes(b"data")
+                    for namespace, soname in build._GI_LIBRARIES.items():
+                        (internal / soname).write_bytes(b"lib")
+                        (internal / "gi_typelibs" / (namespace + ".typelib")).write_bytes(b"typelib")
                 return
             executable = Path(args[0])
             self.assertTrue(executable.is_file())
@@ -114,13 +133,17 @@ class DesktopBuildTests(unittest.TestCase):
                 self.assertEqual(executable.name, name)
             if args[1] == "--smoke-file" and not missing:
                 Path(args[2]).write_text(json.dumps(_proof(system)), encoding="utf-8")
+            return SimpleNamespace(stdout=b"" if missing_x11 else build._X11_OK.encode() + b"\n")
 
         with (patch.object(build, "DIST", dest), patch.object(build.platform, "machine", return_value="AMD64"),
               patch.object(build, "sys", SimpleNamespace(platform=system, executable=sys.executable)),
+              patch.object(build, "_linux_inputs") as prepare,
               patch.object(build.subprocess, "run", side_effect=run), redirect_stdout(io.StringIO())):
             build.build()
+        self.assertEqual(prepare.call_count, int(system == "linux"))
         self.assertEqual([call[1] for call in calls[1:]], ["--doctor", "--smoke-file"])
-        self.assertTrue((dest / (name + ".smoke.json")).is_file())
+        report = json.loads((dest / (name + ".smoke.json")).read_text(encoding="utf-8"))
+        self.assertEqual(report.get("x11_background_dependencies"), True if system == "linux" else None)
         digest = hashlib.sha256((dest / name).read_bytes()).hexdigest()
         self.assertEqual((dest / (name + ".sha256")).read_bytes(), f"{digest}  {name}\n".encode())
         return dest / name
@@ -138,6 +161,67 @@ class DesktopBuildTests(unittest.TestCase):
         with tarfile.open(self._simulate("linux")) as archive:
             self.assertTrue(archive.getmember("Cloudy/Cloudy").mode & 0o111)
             self.assertIn("Cloudy/_internal/tk", archive.getnames())
+
+    @unittest.skipIf(os.name == "nt", "Linux staging uses Unix symlinks")
+    def test_linux_analysis_only_exposes_selected_distro_packages(self):
+        packages = self.root / "dist-packages"
+        packages.mkdir()
+        for name in ("gi", "pyatspi", "dbus", "cairo", "unrelated"):
+            (packages / name).mkdir()
+        (packages / "_dbus_bindings.cpython-312-x86_64-linux-gnu.so").touch()
+        (packages / "PyGObject-3.48.2.egg-info").mkdir()
+        (packages / "unrelated-1.0.dist-info").mkdir()
+        build._linux_inputs(self.root, packages)
+        self.assertEqual({p.name for p in (self.root / "bindings").iterdir()},
+                         {"gi", "pyatspi", "dbus", "cairo", "PyGObject-3.48.2.egg-info",
+                          "_dbus_bindings.cpython-312-x86_64-linux-gnu.so"})
+        script = self.root / "linux_entry.py"
+        compile(script.read_bytes(), str(script), "exec")
+
+    @unittest.skipIf(os.name == "nt", "Unix archive mode")
+    def test_desktop_and_voice_success_without_frozen_x11_check_cannot_publish(self):
+        with self.assertRaisesRegex(RuntimeError, "X11 background"):
+            self._simulate("linux", missing_x11=True)
+        self.assertFalse((self.root / "dist").exists())
+
+    @unittest.skipIf(os.name == "nt", "Unix archive mode")
+    def test_missing_native_library_cannot_be_masked_by_an_installed_system_copy(self):
+        binary = self.root / "output/Cloudy/Cloudy"
+        _binary(binary, "linux")
+        with self.assertRaisesRegex(RuntimeError, "libatspi"):
+            build.package("linux", self.root, "missing.tar.gz")
+
+    def test_background_smoke_rejects_host_bindings_typelibs_and_missing_bus(self):
+        gi = Mock()
+        gi.__file__ = str(self.root / "gi/__init__.py")
+        gi._gi.__file__ = str(self.root / "gi/_gi.so")
+        repository = gi._gi.Repository.get_default.return_value
+        for name in ("Atspi", "Gtk"):
+            (self.root / name).touch()
+        repository.get_typelib_path.side_effect = lambda name: str(self.root / name)
+        gtk = Mock()
+        gtk.get_major_version.return_value = 3
+        gtk.init_check.return_value = (True, [])
+        atspi = Mock()
+        atspi.get_desktop_count.return_value = 1
+        api, background = Mock(), Mock()
+        api.__file__ = str(self.root / "pyatspi/__init__.py")
+        background._api.return_value = api
+        modules = {"gi": gi, "gi.repository": SimpleNamespace(Atspi=atspi, Gtk=gtk),
+                   "cloudy_portable": SimpleNamespace(linux_background=background,
+                                                      gui=SimpleNamespace(_editor_api=lambda: background))}
+        with patch.dict(sys.modules, modules), patch.object(sys, "_MEIPASS", str(self.root), create=True):
+            build._check_x11()
+            background.targets.assert_not_called()
+            background.append.assert_not_called()
+            with patch.object(api, "__file__", str(CI / "host.py")), self.assertRaises(RuntimeError):
+                build._check_x11()
+            with patch.object(repository, "get_typelib_path", return_value=str(CI / "native.py")), \
+                    self.assertRaises(RuntimeError):
+                build._check_x11()
+            api.Registry.getDesktop.return_value = None
+            with self.assertRaises(RuntimeError):
+                build._check_x11()
 
     def test_success_exit_without_proof_cannot_publish(self):
         with self.assertRaises(FileNotFoundError):
@@ -164,7 +248,8 @@ class DesktopBuildTests(unittest.TestCase):
             cli.main.side_effect = lambda args: print(json.dumps(doctor)) or 0
             with (self.subTest(system=system, reason=reason), patch.object(entry, "sys", SimpleNamespace(
                     platform=system, frozen=True)), patch.object(entry.time, "monotonic", side_effect=[0, 9]),
-                    patch.object(entry, "_imports") as imports, patch.object(build.subprocess, "run")):
+                    patch.object(entry, "_imports") as imports, patch.object(build.subprocess, "run",
+                        return_value=SimpleNamespace(stdout=build._X11_OK.encode()))):
                 with self.assertRaisesRegex(RuntimeError, "capabilities"):
                     entry._smoke(path, cli)
                 imports.assert_not_called()

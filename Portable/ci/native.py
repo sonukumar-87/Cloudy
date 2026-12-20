@@ -118,7 +118,8 @@ _CONTROLS = (
 _WINDOWS_CHECKS = {
     "editor": (("test_windows.py", "NativeSmoke"),),
     "controls": _CONTROLS,
-    "background": (("test_windows_background.py", "NativeBackground"),),
+    "background": (("test_windows_background.py", "NativeBackground"),
+                   ("native_background.py", "WindowsParallelBackground", "ci")),
 }
 
 
@@ -128,7 +129,10 @@ def _checks(module, case):
     for check in _CONTROLS:
         _run(*check)
     if sys.platform == "win32":
-        _run("test_windows_background.py", "NativeBackground")
+        for check in _WINDOWS_CHECKS["background"]:
+            _run(*check)
+    else:
+        _run("native_background.py", "LinuxParallelBackground", "ci")
 
 
 def main(phase=None):

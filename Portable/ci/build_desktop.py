@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,71 @@ VERSION = "0.1.0-preview.5"
 NOTICES = ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY.md",
            "tools/local-speech/NOTICE.md")
 METADATA = ("numpy", "onnxruntime", "onnx-asr", "sounddevice", "websocket-client", "Pillow", "pystray")
+_X11_OK = "Cloudy frozen X11 background dependencies verified"
+_GI_LIBRARIES = {"Atspi-2.0": "libatspi.so.0", "Gtk-3.0": "libgtk-3.so.0"}
+
+
+def _check_x11():
+    """Runs inside the extracted application, after PyInstaller's GI runtime hook."""
+    from pathlib import Path
+    import sys
+    import gi
+    gi.require_version("Atspi", "2.0")
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Atspi, Gtk
+    from cloudy_portable import gui, linux_background
+
+    if gui._editor_api() is not linux_background:
+        raise RuntimeError("Missing X11 background adapter")
+    api = linux_background._api()  # Includes the production X11 session guard.
+    root = Path(sys._MEIPASS).resolve()
+    for module in (gi, gi._gi, api):
+        if not Path(module.__file__).resolve().is_relative_to(root):
+            raise RuntimeError("Background module resolved outside the bundle")
+    repository = gi._gi.Repository.get_default()
+    for name in ("Atspi", "Gtk"):
+        path = Path(repository.get_typelib_path(name)).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise RuntimeError(f"Missing bundled {name} typelib")
+    # Query only the root of the private CI bus. Never enumerate or edit documents.
+    if (Gtk.get_major_version() != 3 or not Gtk.init_check([])[0]
+            or Atspi.get_desktop_count() < 1 or api.Registry.getDesktop(0) is None):
+        raise RuntimeError("GTK or AT-SPI unavailable on the disposable display")
+
+
+def _linux_inputs(work, packages=Path("/usr/lib/python3/dist-packages")):
+    # Ubuntu 24.04 and setup-python both use the CPython 3.12 x64 ABI. Expose
+    # just these distro bindings to analysis, never all of dist-packages.
+    bindings = work / "bindings"
+    bindings.mkdir()
+    for name in ("gi", "pyatspi", "dbus", "cairo"):
+        source = packages / name
+        if not source.is_dir():
+            raise RuntimeError(f"Missing Ubuntu Python package {name}")
+        (bindings / name).symlink_to(source, target_is_directory=True)
+    # PyInstaller's GI hook asks importlib.metadata for the PyGObject
+    # version. Ubuntu installs that record beside gi, outside its folder.
+    records = [p for p in packages.iterdir() if p.name.lower().startswith("pygobject-")
+               and p.suffix in (".egg-info", ".dist-info")]
+    if len(records) != 1:
+        raise RuntimeError("Expected one Ubuntu PyGObject metadata record")
+    record = records[0]
+    (bindings / record.name).symlink_to(record, target_is_directory=record.is_dir())
+    for extension in packages.glob("_dbus*_bindings*.so"):
+        (bindings / extension.name).symlink_to(extension)
+
+    # Use an ordinary entry script so PyInstaller has installed its GI search
+    # paths before importing the dynamic namespaces. Keep normal launches lazy.
+    (work / "linux_entry.py").write_text(
+        "import multiprocessing, os, sys\nfrom desktop_entry import main, _streams\n\n"
+        + inspect.getsource(_check_x11) + "\n"
+        "if __name__ == '__main__':\n"
+        "    _streams()\n"
+        "    multiprocessing.freeze_support()\n"
+        "    if sys.argv[1:2] == ['--smoke-file'] and os.environ.pop('CLOUDY_CHECK_X11', '') == '1':\n"
+        "        _check_x11()\n"
+        f"        print({_X11_OK!r}, flush=True)\n"
+        "    sys.exit(main(sys.argv[1:]))\n", encoding="utf-8")
 
 
 def artifact_name(system, machine, bits):
@@ -36,6 +102,7 @@ def artifact_name(system, machine, bits):
 
 def command(system, work):
     windows = system == "win32"
+    entry = CI / "desktop_entry.py"
     mark = ROOT / "App" / "Resources" / "CloudMark.png"
     args = [sys.executable, "-IB", "-m", "PyInstaller", "--noconfirm", "--noupx",
             "--name", "Cloudy", "--paths", str(PORTABLE), "--specpath", str(work),
@@ -44,7 +111,16 @@ def command(system, work):
         args += ["--onefile", "--windowed", "--icon", str(mark),
                  "--hidden-import", "pystray._win32", "--collect-binaries", "_sounddevice_data"]
     else:
+        entry = work / "linux_entry.py"
         args += ["--onedir", "--hidden-import", "pystray._xorg", "--collect-submodules", "Xlib"]
+        args += ["--paths", str(CI), "--paths", str(work / "bindings"),
+                 "--hidden-import", "gi._gi", "--hidden-import", "gi.repository.Gtk",
+                 "--hidden-import", "gi.repository.Atspi", "--collect-submodules", "pyatspi"]
+        # Dynamic GI namespaces can otherwise be satisfied by the build host.
+        lib = Path("/usr/lib/x86_64-linux-gnu")
+        for namespace, soname in _GI_LIBRARIES.items():
+            args += ["--add-data", f"{lib}/girepository-1.0/{namespace}.typelib:gi_typelibs",
+                     "--add-binary", f"{lib}/{soname}:."]
 
     # Keep resources beside the package, as expected by gui._mark(). Never
     # collect the checkout, the user's model cache or ONNX Runtime datasets.
@@ -63,7 +139,7 @@ def command(system, work):
     # Include the library's own frontend/resampling assets. Parakeet weights
     # are installed separately by the user and are never a build input.
     args += ["--collect-submodules", "onnx_asr", "--collect-data", "onnx_asr",
-             "--collect-binaries", "onnxruntime", str(CI / "desktop_entry.py")]
+             "--collect-binaries", "onnxruntime", str(entry)]
     return args
 
 
@@ -102,6 +178,11 @@ def package(system, work, name):
         with tarfile.open(artifact, "r:gz") as archive:
             archive.extractall(unpacked, filter="data")
         executable = unpacked / "Cloudy" / "Cloudy"
+        internal = executable.parent / "_internal"
+        for namespace, soname in _GI_LIBRARIES.items():
+            for resource in (internal / soname, internal / "gi_typelibs" / (namespace + ".typelib")):
+                if not resource.resolve().is_relative_to(internal) or not resource.is_file():
+                    raise RuntimeError(f"Missing frozen Linux dependency {resource.name}")
     check_binary(executable, system)
     return artifact, executable
 
@@ -114,15 +195,29 @@ def smoke(system, executable, proof):
                PYSTRAY_BACKEND="win32" if system == "win32" else "xorg")
     # Test from outside the source tree's import path. Windowed Windows
     # binaries need the proof file even if their console output is empty.
-    for args in (["--doctor"], ["--smoke-file", str(proof)]):
-        subprocess.run([str(executable), *args], cwd=proof.parent, env=env,
-                       stdin=subprocess.DEVNULL, check=True, timeout=120)
+    run = dict(cwd=proof.parent, env=env, stdin=subprocess.DEVNULL, check=True, timeout=120)
+    subprocess.run([str(executable), "--doctor"], **run)
+    args = [str(executable), "--smoke-file", str(proof)]
+    if system == "linux":
+        for key in ("AT_SPI_BUS_ADDRESS", "DBUS_SESSION_BUS_ADDRESS", "GI_TYPELIB_PATH",
+                    "NO_AT_BRIDGE", "GTK_PATH"):
+            env.pop(key, None)
+        env.update(CLOUDY_CHECK_X11="1", GDK_BACKEND="x11", GSETTINGS_BACKEND="memory")
+        result = subprocess.run(["dbus-run-session", "--", *args], stdout=subprocess.PIPE, **run)
+        if _X11_OK.encode() not in result.stdout.splitlines():
+            raise RuntimeError("Missing frozen X11 background proof")
+    else:
+        subprocess.run(args, **run)
     report = json.loads(proof.read_text(encoding="utf-8"))
     require_desktop(system, report.get("doctor", {}).get("desktop"))
     if (report.get("platform") != system
             or not all(report.get(k) is True for k in ("ok", "frozen", "setup", "guide", "voice_dependencies"))
             or not all(report.get("versions", {}).get(name) for name in METADATA)):
         raise RuntimeError("Incomplete frozen setup proof")
+    if system == "linux":
+        report["x11_background_dependencies"] = True
+        proof.write_text(json.dumps(report, sort_keys=True) + "\n", encoding="utf-8")
+        print(_X11_OK)
 
 
 def build():
@@ -130,6 +225,8 @@ def build():
     name = artifact_name(system, platform.machine(), struct.calcsize("P") * 8)
     with tempfile.TemporaryDirectory(prefix="desktop-", dir=CI) as scratch:
         work = Path(scratch)
+        if system == "linux":
+            _linux_inputs(work)
         env = dict(os.environ, PYINSTALLER_CONFIG_DIR=str(work / "cache"))
         subprocess.run(command(system, work), cwd=PORTABLE, env=env, check=True)
         artifact, executable = package(system, work, name)

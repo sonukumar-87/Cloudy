@@ -30,10 +30,29 @@ import SwiftUI
 
         var detail: String {
             switch self {
-            case .background: "Keep tasks in separate windows. Name the app in your request."
-            case .guide: "Reads and points only. You do all the clicking and typing."
-            case .privateWindow: "Cloudy can see and use only the window you pick."
-            case .foreground: "Uses your active app and runs supported tasks like Chess alongside it."
+            case .background: "Name an open app. Cloudy works in a supported window while you keep typing."
+            case .guide: "Cloudy reads the screen and can point out the next step. You click and type."
+            case .privateWindow: "Limit what Cloudy can see and use to one window you choose."
+            case .foreground: "Cloudy can control the active app or run supported tasks in the background."
+            }
+        }
+
+        /// A pinned window takes precedence over ordinary app commands.
+        func practice(pinned: Bool) -> (context: String, request: String) {
+            let destination = pinned && self != .guide ? Self.privateWindow : self
+            switch destination {
+            case .privateWindow:
+                let context = pinned ? "This goes to the window you picked."
+                    : "First, go to Work mode → Private → Choose window… and pick a sample document."
+                return (context, "What’s visible in this window?")
+            case .foreground:
+                return ("Automatic can open an app for you.", "Open Calculator")
+            case .background:
+                return ("Leave one sample document open in TextEdit and switch to another app.",
+                        "Summarize the document in TextEdit")
+            case .guide:
+                return ("Bring a sample document to the front. You’ll do the clicking.",
+                        "Where do I change the font?")
             }
         }
     }
@@ -75,7 +94,11 @@ import SwiftUI
             } else if !canPick {
                 hint("End window tasks and MCP sessions before changing Private access.")
             } else if mode == .foreground {
-                hint("You can keep working during background tasks. Your input pauses desktop control.")
+                hint("Your input pauses desktop control.")
+            } else if mode == .background {
+                hint("Keep the window open and unminimized on this desktop.")
+            } else if mode == .privateWindow {
+                hint("Private keeps your model choice. A hosted model can still receive this window’s content.")
             }
         }
         .multilineTextAlignment(.leading)

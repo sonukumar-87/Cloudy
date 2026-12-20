@@ -45,12 +45,16 @@ struct LocalDownloadButtons: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if download == .both {
-                Text("Qwen plans tasks on this Mac. Add Stockfish if you play chess.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            } else if download == .stockfish {
-                Text("Stockfish is optional and only used for chess.").font(.callout).foregroundStyle(.secondary)
+            Group {
+                if download == .stockfish {
+                    Text("Stockfish is optional and only used for chess.")
+                } else if download == .both && runtime.installation == .idle {
+                    Text("Start with **Download Qwen only**. Add Stockfish now or later for chess. Keep Cloudy open until verification finishes.")
+                } else {
+                    Text("Keep Cloudy open while it downloads and checks the files.")
+                }
             }
+            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             ForEach(download.choices, id: \.self) { choice in
                 Button(runtime.installTitle(for: choice)) { start(choice) }
                     .buttonStyle(SoftButton(primary: choice == .qwen))
@@ -167,7 +171,7 @@ struct SetupProviderView: View {
                         .font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("setup.currentModel")
                     hint(profiles.localOnly
-                         ? "Local only is on. Speech stays on this Mac until you choose a paid option again in Voice."
+                         ? "Local only is on. Hosted models and paid speech are blocked."
                          : "Local only is off. Hosted providers are allowed.")
                     if expanded != .local, let runtime = profiles.selected?.runtime {
                         if let notice = runtime.installationNotice { hint(notice) }
@@ -302,6 +306,9 @@ struct SetupProviderView: View {
                 Text(model.name).lineLimit(2).truncationMode(.middle)
                 Spacer()
                 useButton(model, localOnly: true)
+            }
+            if model == .onDevice, profiles?.selected != model {
+                hint("Click “Use local only” here to switch planners. Downloading alone keeps your current choice.")
             }
             if let runtime = model.runtime {
                 if let notice = runtime.installationNotice { hint(notice) }

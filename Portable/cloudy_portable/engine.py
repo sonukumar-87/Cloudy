@@ -227,7 +227,26 @@ class Engine:
                 check(.06)
             raise Changed("Launch requested. The app didn’t take focus.")
 
-        def new_window_token(app, old):
+        def window_inventory(pinned, *, existing=None):
+            # Inventory handles only. Eligibility still comes from the normal
+            # foreground checks, including app ownership and keyboard focus.
+            app, (first, second) = pinned
+            handle = second if first == app else first  # X11 app/XID or Windows HWND/PID
+            check()
+            try:
+                handles = self.desktop.window_inventory()
+            except (AttributeError, RuntimeError, OSError, ValueError):
+                check()
+                raise Changed("Couldn’t verify the open windows. Check the active document.") from None
+            check()
+            if (type(handle) is not int or handle <= 0 or not isinstance(handles, frozenset) or handle not in handles
+                    or self.desktop.active() != app or read_window(app) != pinned):
+                raise Changed("Couldn’t confirm the active window. Check the active document.")
+            if existing is not None and handle in existing:
+                raise Changed("An existing window became active. Check the active document.")
+            return handles
+
+        def new_window_token(app, old, existing):
             # Sending the shortcut doesn't prove a new document opened. A
             # focused child changing inside the old window does not count.
             until = time.monotonic() + 1.2
@@ -238,12 +257,13 @@ class Engine:
                     break
                 if current == app:
                     window = read_window(app)
-                    if old and window != old:
+                    if window != old:
+                        window_inventory(window, existing=existing)
                         return window
                 check(.04)
             raise Changed("Couldn’t confirm a new window. Check the active document.")
 
-        def perform(action, surface=None):
+        def post(action, surface):
             nonlocal expected, pinned_window, tab_change, typing_started
             check()
             if action.kind == "launch":
@@ -268,9 +288,10 @@ class Engine:
             if (current not in APPS - {"terminal"}
                     or (action.target and not _matches_recipient(current, action.target))):
                 raise Changed("Select the target app first.")
-            # A single-target adapter without identity can perform the first
-            # step, but must never authorize a second foreground action.
-            if track_window and (expected or hasattr(self.desktop, "identity")):
+            # Even a standalone new window needs a baseline for verification.
+            # Other first steps still support adapters without identity.
+            opening = action.kind == "key" and action.value == "new_window"
+            if opening or (track_window and (expected or hasattr(self.desktop, "identity"))):
                 window = read_window(current)
                 if pinned_window is not None and window != pinned_window:
                     raise Changed("The active window changed. Switch back and ask again.")
@@ -284,9 +305,11 @@ class Engine:
                     # Child focus and top-level identity cannot distinguish
                     # the tab we requested from the original one.
                     raise Unverified("I couldn’t verify the tab change, so I left the tab open.")
+                existing = window_inventory(pinned_window) if opening else None
                 self.desktop.shortcut(action.value, expected=current)
                 if action.value in {"next_tab", "previous_tab", "new_tab", "reopen_tab", "close_tab"}:
                     tab_change = True
+                return existing
             elif action.kind == "window":
                 try:
                     self.desktop.arrange(action.value, expected=current)
@@ -306,6 +329,16 @@ class Engine:
                 self.desktop.click(*surface.point(action), expected=current)
             else:
                 raise ValueError("Unsupported command")
+
+        def perform(action, surface=None):
+            nonlocal steps, pinned_window
+            existing = post(action, surface)
+            steps += 1
+            check()
+            # Verify before the settling delay, for both native and planned
+            # shortcuts. Count the post even if the handoff cannot be proven.
+            if existing is not None:
+                pinned_window = new_window_token(expected, pinned_window, existing)
 
         try:
             route = request_shape(goal)
@@ -345,14 +378,7 @@ class Engine:
                     if steps >= self.max_steps:
                         return result("limit", "Step limit reached.")
                     follow = steps + 1 < len(actions)
-                    opening = follow and action.kind == "key" and action.value == "new_window"
                     perform(action)
-                    steps += 1
-                    check()
-                    # Observe the handoff immediately. Waiting first could bind
-                    # a third window selected by the user during the delay.
-                    if opening:
-                        pinned_window = new_window_token(expected, pinned_window)
                     if follow:
                         check(self.settle)
                 return result("sent", "Local action sent." if steps == 1 else f"{steps} local actions sent.")
@@ -388,7 +414,7 @@ class Engine:
                     captures += 1
                 check()
                 return guide_result(decode_action(propose("", image), bool(image)))
-            previous = None
+            previous = previous_point = None
             prior_scroll = None
             # Remember only a short, in-memory observation history for this run.
             recent = deque(maxlen=4)
@@ -464,10 +490,16 @@ class Engine:
                         if previous.kind == "scroll" and not surface:
                             raise Unverified("Scroll sent. I couldn’t verify movement without a view of the page.")
                     return result("answer" if action.kind == "done" else "ask", action.value)
-                # A second scroll is useful only after observing fresh pixels.
-                if action == previous and not (surface and action.kind == "scroll"):
+                # Different normalized coordinates can land on the same pixel.
+                # Keep the raw action check too, including across window moves.
+                point = surface.point(action) if surface and action.kind == "click" else None
+                same_pixel = point is not None and point == previous_point
+                if same_pixel or (action == previous and not (surface and action.kind == "scroll")):
                     return result("ask", "The planner repeated its last step. Check the app before continuing.")
-                if surface and (action, window, image) in recent:
+                if surface and any(
+                    old_window == window and (old == action or (point is not None and point == old_point))
+                    and old_image == image for old, old_window, old_image, old_point in recent
+                ):
                     return result("ask", "The same step came back on an unchanged screen. Check the app.")
                 if not surface and action.kind not in ("launch", "draw"):
                     if not token or app != self.desktop.active() or token != self.desktop.identity():
@@ -480,15 +512,12 @@ class Engine:
                     raise Changed("Confirm the change yourself in the app.")
                 self.status("Working")
                 perform(action, surface)
-                steps += 1
                 if surface:
-                    recent.append((action, window, image))
+                    recent.append((action, window, image, point))
                     if action.kind == "scroll":
                         prior_scroll = image, surface.rect, int(action.value)
-                previous = action
+                previous, previous_point = action, point
                 history.append(describe(action))
-                if action.kind == "key" and action.value == "new_window":
-                    pinned_window = new_window_token(app, window)
                 check(self.settle)
             return result("limit", "Step limit reached.")
         except Stopped:

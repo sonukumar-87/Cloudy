@@ -97,6 +97,8 @@ Download the matching checksum and [compare the SHA-256 digest](docs/local-setup
 
 ### Background agents
 
+**Coming after Preview 5** · [Parallel edits on Windows and Linux X11](Portable/README.md#try-background) let you stage text for up to four supported editor processes. Each edit has its own result. The Preview 5 downloads handle one editor at a time.
+
 On Mac, Cloudy can work in up to **four supported apps** at once, one job per app process. Keep windows open and unminimized on the current desktop. Two tabs in one browser process share a slot.
 
 Pick a window in **Settings → Agents → Background**. For voice control, choose a model that accepts images and select **Use with main bar** before **Run task**. [Manage window tasks][background]

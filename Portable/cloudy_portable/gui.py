@@ -79,6 +79,18 @@ class _Job:
     minimize_deadline: float | None = None
     dispatched: bool = False
     slow: bool = False
+    process: int | None = None
+    group: list[str] | None = None
+    slot: int = 0
+    edit_done: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
+    suppress_reply: bool = field(default=False, init=False)
+
+    def finish(self, events, result):
+        # Publish completion before notifying Tk. Stop can run between these
+        # two operations, or while the notification is still in the queue.
+        if self.target is not None:
+            self.edit_done.set()
+        events.put(("done", self, result))
 
     def needs_minimize(self, launch_only):
         # Local instructions and the Wayland chooser don't need foreground context.
@@ -181,6 +193,35 @@ def _editor_api():
     return api
 
 
+def _append_edit(job, text):
+    changed = engine.Result("changed", 0, 0, 0, "The selected editor changed or closed. Choose it again.")
+    try:
+        editor = _editor_api()
+        # A picker pin can expire between Run and the worker's first turn.
+        pid = editor.process_key(job.target)
+        if job.process is not None and (type(pid) is not int or pid != job.process):
+            return changed
+    except ValueError:
+        return changed
+    except Exception:
+        return "Could not start background editing. Check the editor setup."
+    if job.cancel.is_set():
+        return None
+    try:
+        editor.append(job.target, text)
+    except Exception as error:
+        # Only explicit adapter codes establish that no insert was sent.
+        # Never copy native error text into results or infer success on timeout.
+        if isinstance(error, RuntimeError) and len(error.args) == 1 and type(error.args[0]) is str:
+            if error.args[0] == "background-changed":
+                return changed
+            if error.args[0] in ("background-invalid", "background-busy"):
+                return "Could not start the edit. Check the request and selected editor."
+        return engine.Result("unverified", 0, 0, 0,
+                             "Could not verify the edit. Check the document before retrying.")
+    return engine.Result("sent", 1, 0, 0, "Appended text in the selected editor.")
+
+
 def _execute(desktop, job, events):
     """Worker boundary. Only plain data crosses into Tk's event loop."""
     planner = None
@@ -198,14 +239,7 @@ def _execute(desktop, job, events):
             if job.guide or not plan or len(plan) != 1 or plan[0].kind != "type":
                 result = "Background accepts only a single Type request."
                 return
-            try:
-                editor = _editor_api()
-                if job.cancel.is_set():
-                    return
-                editor.append(job.target, plan[0].value)
-                result = engine.Result("sent", 1, 0, 0, "Appended text in the selected editor.")
-            except Exception:
-                result = "Check the selected document before retrying. The change could not be verified."
+            result = _append_edit(job, plan[0].value)
             return
         use_planner = request_shape(job.text) == "planner" and job.provider != "native"
         if use_planner:
@@ -231,7 +265,7 @@ def _execute(desktop, job, events):
                 planner.close()
             except Exception:
                 result = "Planner cleanup failed. Check the active app before retrying."
-        events.put(("done", job, result))
+        job.finish(events, result)
 
 
 def _background(events, kind, token, function):
@@ -249,7 +283,8 @@ def _mark(tk, parent):
     for path in (folder / "CloudMark.png", folder.parent.parent / "App" / "Resources" / "CloudMark.png"):
         try:
             if path.is_file():
-                image = tk.PhotoImage(master=parent, file=str(path))
+                # Automatic format detection can select a system icon on Tk Aqua.
+                image = tk.PhotoImage(master=parent, file=str(path), format="png")
                 factor = max(1, math.ceil(max(image.width(), image.height()) / 44))
                 return image.subsample(factor, factor)
         except (OSError, tk.TclError):
@@ -270,6 +305,11 @@ class _Preview:
         self.reply_epoch = None
         self._reply_error = None
         self.events, self.pending = queue.SimpleQueue(), deque()
+        # The Tk thread owns admission and completion. current stays occupied
+        # until the last concurrent edit retires, keeping foreground work serial.
+        self._peers: list[_Job] = []
+        self._staged: list[_Job] = []
+        self._held = deque()
         events = self.events
         self.launch_only = getattr(desktop, "launch_only", lambda: False)() is True
         self.slow_next = False
@@ -423,6 +463,11 @@ class _Preview:
         self.editor_box.bind("<<ComboboxSelected>>", self._refresh_hint)
         self.scan_editors = button(self.editor_row, "Find editors", self._scan_editors, _BG)
         self.scan_editors.grid(row=0, column=1)
+        self.add_edit = button(self.editor_row, "Add edit", self._stage_edit, _BG)
+        self.undo_edit = button(self.editor_row, "Undo add", self._undo_edit, _BG)
+        for col, control in enumerate((self.add_edit, self.undo_edit), 2):
+            control.configure(font=self.small, padx=6)
+            control.grid(row=0, column=col, padx=(6, 0))
         audio = section(2)
         audio.columnconfigure(2, weight=1)
         self.listen = button(audio, "Listen  Alt+M", self._toggle_mic)
@@ -486,6 +531,8 @@ class _Preview:
         # the result. This notice holds no transcript, app or editor details.
         self.edit_notice = button(activity, "Check for partial text before retrying   ·   Dismiss",
                                   self._acknowledge_edit, "#fff3da", "#684004")
+
+        self.review_queue = button(activity, "", self._review_next, "#fff3da", "#684004")
 
         # Tk Text normally consumes Tab even when it is read-only.
         self.output.bind("<Tab>", self._leave_output)
@@ -783,8 +830,76 @@ class _Preview:
         self.entry.insert(0, text)
         self._focus_request()
 
+    @staticmethod
+    def _process_key(token):
+        try:
+            pid = _editor_api().process_key(token)
+        except (RuntimeError, ValueError, OSError, ImportError):
+            return None
+        return pid if type(pid) is int and pid > 0 else None
+
+    def _drop_staged(self):
+        for job in self._staged:
+            job.text = ""
+        self._staged.clear()
+
+    def _stage_edit(self):
+        # Staging never starts a worker. Only Run edits may commit the group.
+        if (not self.background_mode or self.closed or self.mic or self.stopping_mic
+                or self.current or self.pending or self.target_scan or len(self._staged) >= 4):
+            return
+        text = self.entry.get().lstrip()
+        plan, problem = self._assess(text, self.guide.get())
+        if problem or not plan or plan[0].kind != "type":
+            self._message(*(problem or ("Add edit", "Enter one Type command.")))
+            return
+        token = self._selected_editor()
+        pid = self._process_key(token)
+        if pid is None or any(j.process == pid for j in self._staged):
+            self._message("Pick another editor", "Use one document per app process. Choose another editor or undo the last addition.")
+            return
+        self._staged.append(_Job(text, False, "native", "", False, False, target=token, process=pid))
+        self.entry.delete(0, "end")
+        self.editor_box.set("")
+        self._settings()
+        self._show_staged()
+        self._focus_request()
+
+    def _show_staged(self):
+        names = {id(token): label for token, label in self.editors}
+        self._message("Ready to run", "\n".join(
+            f"{i}. {names.get(id(j.target), 'Editor changed')}" for i, j in enumerate(self._staged, 1)))
+
+    def _undo_edit(self):
+        if self._staged:
+            self._staged.pop().text = ""
+            self._settings()
+            if self._staged:
+                self._show_staged()
+            else:
+                self._message("Edit removed", "No text sent.")
+
+    def _run_edits(self):
+        if (not self.background_mode or self.closed or self.mic or self.stopping_mic
+                or not self._staged or self.current or self.pending or self.target_scan):
+            return
+        if any(self._process_key(j.target) != j.process for j in self._staged):
+            self._drop_staged()
+            self._settings()
+            self._message("Editor changed", "No text sent. Find editors and choose the documents again.")
+            return
+        self._stop_reply()
+        outcomes = ["Waiting"] * len(self._staged)
+        for i, job in enumerate(self._staged):
+            job.started = time.monotonic()
+            job.group, job.slot = outcomes, i
+            self.pending.append(job)
+        self._staged.clear()
+        self._next()
+
     def _scan_editors(self):
-        if not self.background_mode or self.mic or self.target_scan is not None:
+        if (not self.background_mode or self.mic or self.target_scan is not None or self._staged
+                or self.current and self.current.group is not None):
             return
         self.editors = []
         self.editor_box.set("")
@@ -831,6 +946,9 @@ class _Preview:
                 self.editor_row.grid(row=3, column=0, columnspan=2, sticky="ew")
                 self._scan_editors()
             else:
+                if self._staged:
+                    self._drop_staged()
+                    self._message("Edits cleared", "Unsent additions discarded.")
                 self.editors = []
                 self._cancel_editor_scan()
                 self.editor_box.set("")
@@ -1119,7 +1237,7 @@ class _Preview:
         context = "Unmatched requests" if self.launch_only else "Unmatched requests and app context"
         caption = "Window images off"
         if self.background_mode:
-            details = "Local editor only. No screenshots or planner. Switch to Act for other commands."
+            details = "Local edits only. Add up to four edits in separate app processes. Switching modes clears staged edits."
         elif self.launch_only and not self.guide.get():
             details = ("Wayland uses Guide for planners and window sharing. Your browser opens links "
                        "and sends searches to Google or YouTube.")
@@ -1165,7 +1283,7 @@ class _Preview:
             self.pace_choice.set(self.slow_next)
             self.pace_button.configure(state="normal" if self._can_set_pace() else "disabled")
         self.editor_box.configure(state="disabled" if editor_locked else "readonly")
-        self.scan_editors.configure(state="disabled" if editor_locked else "normal")
+        self.scan_editors.configure(state="disabled" if editor_locked or self._staged else "normal")
         local = self.provider == "native"
         self.providers.configure(state="disabled" if locked else "readonly")
         self.model_box.configure(state="disabled" if locked or local else "normal")
@@ -1178,7 +1296,16 @@ class _Preview:
         can_scan = self.provider in ("ollama", "openrouter", "codex") and self.model_scan is None
         self.scan_models.configure(state="normal" if not locked and can_scan else "disabled")
         self._refresh_hint()
-        self.queue_size.set(f"{len(self.pending)} queued" if self.pending else "")
+        counts = []
+        if self.current and self.current.group is not None:
+            counts.append(f"{1 + len(self._peers)} running")
+        if self._held:
+            counts.append(f"{len(self._held)} to review")
+        if self.pending:
+            counts.append(f"{len(self.pending)} queued")
+        if self._staged:
+            counts.append(f"{len(self._staged)}/4 ready")
+        self.queue_size.set(" · ".join(counts))
         self._notice()
         self._update_tray()
 
@@ -1219,6 +1346,18 @@ class _Preview:
             hint = "Wayland can open an app or link, search the web or draw. Use Guide for other tasks."
         else:
             hint = "Act uses the foreground app. Put the target window just behind Cloudy."
+        if self.background_mode:
+            can_add = (ready and label == "Append" and not self.current and not self.pending
+                       and not self.mic and not self.stopping_mic and len(self._staged) < 4)
+            self.add_edit.configure(state="normal" if can_add else "disabled")
+            self.undo_edit.configure(state="normal" if self._staged else "disabled")
+            if self._staged and label != "Stop":
+                if not text:
+                    label, ready = f"Run {len(self._staged)}", True
+                    hint = "Run the staged edits together, or choose another editor and add an edit."
+                elif ready:
+                    label, hint = "Add edit", "Add this edit, then run the group with an empty draft."
+                    ready = can_add
         if self.current or self.pending:
             hint += " Mode changes apply to new requests."
         self.mode_hint.configure(text=hint)
@@ -1284,14 +1423,20 @@ class _Preview:
         self._start_mic()
 
     def _finishing_edit(self):
-        return self.one_shot and (self.current and self.current.target is not None
-                                  or any(job.target is not None for job in self.pending))
+        target = self._selected_editor()
+        return any(j is not None and j.target is not None and
+                   ((self.one_shot and (target is None or j.target is target))
+                    or j.group is not None and j.target is target)
+                   for j in (self.current, *self._peers, *self.pending))
 
     def _start_mic(self, *, hold=None):
         if self.closed or self.mic is not None or self.stopping_mic:
             return
         if self.setup is not None and self.setup.installing:
             self.voice_state.set(_VOICE_SETUP_PENDING)
+            return
+        if self._staged:
+            self._message("Edits ready", "Run the staged edits or undo them before starting voice.")
             return
         if self.background_mode and self._finishing_edit():
             self._message("Finishing edit", "Wait for the change and choose the document again.")
@@ -1400,6 +1545,15 @@ class _Preview:
         if not self._first_press(event):
             return "break"
         self.activity.select(self.result_page)
+        if self._staged:
+            text = self.entry.get().lstrip()
+            if not text:
+                self._run_edits()
+                return "break"
+            plan, _ = self._assess(text, False)
+            if not plan or plan[0].kind != "stop":
+                self._stage_edit()
+                return "break"
         if self._submit(self.entry.get(), False):
             self.entry.delete(0, "end")
         else:
@@ -1464,6 +1618,9 @@ class _Preview:
             return True
         self._cancel_scan()
         if self.background_mode:
+            if self._staged:
+                self._message("Edits ready", "Run or undo the staged edits first.")
+                return False
             job = _Job(text, spoken, "native", "", False, False, target=self._selected_editor())
             if self.one_shot and self.mic is not None:
                 self._mic_off()
@@ -1518,7 +1675,7 @@ class _Preview:
         self._start_timer = self.root.after(delay, lambda: self._start(job))
 
     def _start(self, job):
-        if self.closed or job is not self.current or job.dispatched:
+        if self.closed or job is not self.current or job.dispatched or job.edit_done.is_set():
             return
         self._start_timer = None
         if job.cancel.is_set():
@@ -1545,11 +1702,21 @@ class _Preview:
             if not ready or expired:
                 self._event("done", job, "Could not confirm the window switch. Select the target app and try again.")
                 return
-        job.dispatched = True
-        try:
-            threading.Thread(target=_execute, args=(self.desktop, job, self.events), daemon=True).start()
-        except RuntimeError:
-            self._event("done", job, "Could not start the task worker.")
+        if job.group is not None:
+            # All targets were pinned and checked together. Do not admit an
+            # unrelated request between group members, even if a thread fails.
+            while self.pending and self.pending[0].group is job.group:
+                self._peers.append(self.pending.popleft())
+            self._settings()
+        for worker in (job, *self._peers):
+            if worker.group is not None:
+                worker.group[worker.slot] = "Running"
+            worker.dispatched = True
+            try:
+                threading.Thread(target=_execute, args=(self.desktop, worker, self.events), daemon=True).start()
+            except (RuntimeError, OSError):
+                worker.dispatched = False
+                worker.finish(self.events, "Could not start the task worker.")
 
     def _schedule_restore(self):
         if self.restore and not self.closed and self._restore_timer is None:
@@ -1572,6 +1739,74 @@ class _Preview:
         except (RuntimeError, OSError, self.tk.TclError):
             pass  # Never force activation or retry against a replaced window.
 
+    def _review_next(self):
+        if self.closed or not self._held:
+            return
+        if self.current or self.pending or self.mic or self.stopping_mic or self.background_mode or self.entry.get():
+            self._message("Review pending", "Finish active work, mute, leave Background and clear the draft first.")
+            return
+        self.entry.insert(0, self._held.popleft())
+        self._refresh_hold()
+        self._message("Check the destination", "Select the right app, check the mode and run the draft when ready.")
+        self._focus_request()
+
+    def _refresh_hold(self):
+        if self._held:
+            self.review_queue.configure(text=f"Check target · Review next request ({len(self._held)})")
+            self.review_queue.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        else:
+            self.review_queue.grid_remove()
+
+    def _hold_followups(self, owner, outcome, text):
+        if owner.target is not None or owner.guide or owner.cancel.is_set() or not self.pending:
+            return
+        actions = local_plan(owner.text)
+        switch = not actions or any(a.kind in ("launch", "web", "window") or
+                                    (a.kind == "key" and a.value in ("new_window", "new_tab",
+                                      "next_tab", "previous_tab", "close_tab", "reopen_tab"))
+                                    for a in actions)
+        if not (outcome in ("changed", "unverified") or text == engine.EDIT_WARNING
+                or (switch and outcome in ("failed", "timeout", "limit"))):
+            return
+        # A new request must not bind itself to the old editor by accident.
+        # Retain the draft only. Replaying old images or model choices on a
+        # different window requires an explicit new submission.
+        for _ in range(len(self.pending)):
+            waiting = self.pending.popleft()
+            plan = local_plan(waiting.text)
+            independent = plan and all(a.kind in ("launch", "web", "draw") for a in plan)
+            if waiting.target is not None or waiting.guide or waiting.cancel.is_set() or independent:
+                self.pending.append(waiting)
+            else:
+                self._held.append(waiting.text)
+                waiting.text = ""
+                waiting.cancel.set()
+        self._refresh_hold()
+
+    def _cancel_jobs(self):
+        self._held.clear()
+        if not self.closed:
+            self._refresh_hold()
+        self._drop_staged()
+        for job in (self.current, *self._peers):
+            if job is None:
+                continue
+            if job.edit_done.is_set():
+                # Keep the worker's result and pin. Stop still mutes any reply.
+                job.suppress_reply = True
+                continue
+            job.cancel.set()
+            if job.target is not None and job.dispatched:
+                try:
+                    _editor_api().cancel_pending(job.target)
+                except (RuntimeError, OSError, ImportError):
+                    pass
+        for job in self.pending:
+            job.text = ""
+            if job.group is not None:
+                job.group[job.slot] = "Stopped"
+        self.pending.clear()
+
     def _stop(self, event=None):
         if self.setup is not None:
             self.setup.cancel()
@@ -1580,9 +1815,7 @@ class _Preview:
         self.slow_next = False
         self._cancel_editor_scan()
         self._stop_reply()
-        if self.current:
-            self.current.cancel.set()
-        self.pending.clear()
+        self._cancel_jobs()
         self._clear()
         self.images.set(False)
         self._reset_catalog()
@@ -1613,12 +1846,10 @@ class _Preview:
         self._stop_reply()
         if self.setup is not None:
             self.setup.cancel()
-        if self.current:
-            self.current.cancel.set()
-            if self.launch_only and self.current.images:
-                from .wayland import wait_for_picker
-                wait_for_picker(self.current.cancel)
-        self.pending.clear()
+        self._cancel_jobs()
+        if self.current and self.launch_only and self.current.images:
+            from .wayland import wait_for_picker
+            wait_for_picker(self.current.cancel)
         for timer in (self._start_timer, self._restore_timer, self._poll_timer):
             self._cancel_timer(timer)
         self._start_timer = self._restore_timer = self._poll_timer = None
@@ -1820,13 +2051,21 @@ class _Preview:
                     self.catalog_note = (f"Choose from {len(value)} models or enter a model ID." if value else
                                          "Ollama is running. Download a local model, then retry Find models.")
                 self._settings()
-        elif owner is self.current and owner is not None:
+        elif owner is not None and (owner is self.current or owner in self._peers):
             if kind == "done":
-                self._start_timer = None
-                self.current = None
+                if owner is self.current:
+                    self._start_timer = None
+                    self.current = self._peers.pop(0) if self._peers else None
+                else:
+                    self._peers.remove(owner)
                 same_editor = (owner.target is not None and self.background_mode
                                and owner.target is self._selected_editor())
-                if same_editor and (self.one_shot or not isinstance(value, engine.Result)):
+                last_in_group = owner.group is not None and self.current is None
+                reusable = (not self.one_shot and not owner.cancel.is_set()
+                            and isinstance(value, engine.Result) and value.outcome == "sent")
+                if ((same_editor and not reusable)
+                        or last_in_group and self.background_mode and
+                        any(token is owner.target for token, _ in self.editors)):
                     if self.mic is not None:
                         self._mic_off()
                     self.editor_box.set("")
@@ -1847,11 +2086,12 @@ class _Preview:
                         self.slow_next = True
                 else:
                     outcome, text = "failed", value or "Couldn’t finish the request."
-                if text == engine.EDIT_WARNING:
+                if text == engine.EDIT_WARNING or (owner.target is not None and outcome == "unverified"):
                     self._review_edit = True
                     self.edit_notice.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
                 status = _OUTCOMES[outcome]
                 seconds = max(0.0, time.monotonic() - owner.started)
+                self._hold_followups(owner, outcome, text)
                 category, summary = owner.summary(local_plan(owner.text))
                 task = RecentTask(category, outcome, round(seconds * 1000))
                 self._history.appendleft((f"{summary}  ·  {task.result}  ·  {seconds:.1f} s", task))
@@ -1866,8 +2106,22 @@ class _Preview:
                     status += f" · {value.captures} {frames} captured · {value.calls} planner {calls}"
                     if owner.provider in _RECIPIENTS:
                         status += f" · {_RECIPIENTS[owner.provider]}"
+                if owner.group is not None:
+                    owner.group[owner.slot] = task.result
+                    text = "  ·  ".join(f"{i}. {v}" for i, v in enumerate(owner.group, 1))
+                    if self.current:
+                        status = "Editing"
+                    elif any(v != _OUTCOMES["sent"] for v in owner.group):
+                        status = "Check editors"
+                        if _OUTCOMES["failed"] in owner.group:
+                            text += "\nEdits marked “Check setup” could not start."
+                        text += "\nCheck each document before retrying."
+                    else:
+                        status = "Edits complete"
+                    text += "\nChoose Find editors to refresh the list."
                 self._message(status, text)
-                if not owner.cancel.is_set():
+                if (not owner.cancel.is_set() and not owner.suppress_reply
+                        and not self.current and status != "Check editors"):
                     self._speak_status(outcome)
                 self._next()
             elif not owner.cancel.is_set():

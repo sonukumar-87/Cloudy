@@ -177,11 +177,12 @@ class DispatchTests(unittest.TestCase):
         clock = patch.object(engine, "time", SimpleNamespace(monotonic=lambda: self.stop.now))
         clock.start()
         self.addCleanup(clock.stop)
-        self.desktop = Mock(spec_set=["launch_only", "active", "identity", "bounds", "launch",
+        self.desktop = Mock(spec_set=["launch_only", "active", "identity", "window_inventory", "bounds", "launch",
                                      "shortcut", "scroll", "type_text", "click", "arrange"])
         self.desktop.launch_only.return_value = False
         self.desktop.active.return_value = "chrome"
         self.desktop.identity.return_value = (11, 12)
+        self.desktop.window_inventory.return_value = frozenset({11})
         self.desktop.bounds.return_value = (-240, 50, 201, 101)
         self.planner = Mock(spec_set=["next"])
         self.planner.next.side_effect = AssertionError("Unexpected planner call")
@@ -265,6 +266,23 @@ class DispatchTests(unittest.TestCase):
         before, after = self.planner.next.call_args_list[1:]
         self.assertEqual(before.args[:3], after.args[:3])
         self.assertEqual(after.args[3], b"ready")
+
+    def test_blank_recovery_cannot_click_the_same_pixel_with_different_coordinates(self):
+        self.desktop.bounds.return_value = (-320, 50, 320, 200)
+        self.grab.side_effect = [b"initial", b"loading", b"ready", b"unexpected"]
+        self.planner.next.side_effect = ['{"action":"click","x":500,"y":500}', engine.EmptyPlan("Blank"),
+                                         '{"action":"click","x":501,"y":500}', DONE]
+        self.check_result(self.dispatch(visual=True), "ask", actions=1, calls=3, captures=3)
+        self.desktop.click.assert_called_once_with(-160, 150, expected="chrome")
+
+    def test_adjacent_clicks_are_distinct_but_unchanged_pixels_cannot_cycle(self):
+        self.desktop.bounds.return_value = (0, 0, 320, 200)
+        self.planner.next.side_effect = ['{"action":"click","x":500,"y":500}',
+                                         '{"action":"click","x":504,"y":500}',
+                                         '{"action":"click","x":501,"y":500}', DONE]
+        self.check_result(self.dispatch(visual=True), "ask", actions=2, calls=3, captures=3)
+        self.assertEqual(self.desktop.click.call_args_list,
+                         [call(160, 100, expected="chrome"), call(161, 100, expected="chrome")])
 
     def test_no_retry_for_first_blank_text_only_or_provider_error(self):
         for visual, replies in [(True, [engine.EmptyPlan("Blank")]),
@@ -422,6 +440,7 @@ class DispatchTests(unittest.TestCase):
     def test_unconfirmed_new_window_never_edits_the_original(self):
         self.desktop.active.return_value = "editor"
         self.desktop.identity.return_value = ("editor", 25, 8)
+        self.desktop.window_inventory.return_value = frozenset({25})
         def change_child(*args, **kw):
             self.desktop.identity.return_value = ("editor", 25, 9)
         self.desktop.shortcut.side_effect = change_child
@@ -449,6 +468,7 @@ class DispatchTests(unittest.TestCase):
         self.grab.assert_called_once()
 
     def test_new_window_requested_may_acquire_its_own_identity(self):
+        self.desktop.window_inventory.side_effect = [frozenset({11}), frozenset({11, 44})]
         def switch(*args, **kw):
             self.desktop.identity.return_value = (44, 15)
         self.desktop.shortcut.side_effect = switch
@@ -646,6 +666,7 @@ class DispatchTests(unittest.TestCase):
             with self.subTest(after=after):
                 self.desktop.reset_mock()
                 self.desktop.identity.return_value = old
+                self.desktop.window_inventory.side_effect = [frozenset({11}), frozenset({11, 21})]
 
                 def open_window(*args, **kwargs):
                     self.desktop.identity.return_value = new
@@ -662,7 +683,84 @@ class DispatchTests(unittest.TestCase):
                     self.check_result(result, "sent", actions=2)
                     self.desktop.arrange.assert_called_once_with("next_display", expected="chrome")
 
+    def test_existing_same_app_window_cannot_satisfy_a_new_window_request(self):
+        for before, other in [((11, 7, 1), (22, 7, 2)), ((11, 7), (22, 9)),
+                              (("editor", 11, 1), ("editor", 22, 2))]:
+            for goal in ("new window", "new window then press backspace", GOAL):
+                with self.subTest(before=before, other=other, goal=goal):
+                    self.desktop.reset_mock()
+                    self.grab.reset_mock()
+                    self.desktop.active.return_value = "editor"
+                    self.desktop.identity.return_value = before
+                    self.desktop.window_inventory.return_value = frozenset({11, 22})
+                    self.desktop.shortcut.side_effect = lambda *a, **k: setattr(
+                        self.desktop.identity, "return_value", other)
+                    self.planner.next.side_effect = [reply("key", "new_window"), reply("type", "sample"), DONE]
+                    result = self.dispatch(goal, visual=goal == GOAL)
+                    calls = int(goal == GOAL)
+                    self.check_result(result, "changed", actions=1, calls=calls, captures=calls)
+                    self.assertEqual(self.effects(), [call.shortcut("new_window", expected="editor")])
+                    self.assertEqual(self.grab.call_count, calls)
+
+    def test_new_window_requires_a_complete_inventory_and_stable_source_before_posting(self):
+        for rows in (frozenset(), frozenset({22}), RuntimeError("private"), None):
+            with self.subTest(rows=rows):
+                self.desktop.window_inventory.side_effect = [rows]
+                result = self.dispatch("new window then press backspace")
+                self.check_result(result, "changed")
+                self.assertNotIn("private", result.text)
+        def switch():
+            self.desktop.identity.return_value = (22, 12)
+            return frozenset({11, 22})
+        self.desktop.window_inventory.side_effect = switch
+        self.check_result(self.dispatch("new window"), "changed")
+        self.desktop.shortcut.assert_not_called()
+
+    def test_missing_destination_in_post_inventory_cannot_authorize_input(self):
+        self.desktop.shortcut.side_effect = lambda *a, **k: setattr(self.desktop.identity, "return_value", (22, 12))
+        self.check_result(self.dispatch("new window then press backspace"), "changed", actions=1)
+        self.desktop.shortcut.assert_called_once_with("new_window", expected="chrome")
+
+    def test_switch_during_destination_inventory_invalidates_standalone_proof(self):
+        def inventory():
+            if self.desktop.shortcut.called:
+                self.desktop.identity.return_value = (11, 12)
+                return frozenset({11, 22})
+            return frozenset({11})
+        self.desktop.window_inventory.side_effect = inventory
+        self.desktop.shortcut.side_effect = lambda *a, **k: setattr(self.desktop.identity, "return_value", (22, 12))
+        self.check_result(self.dispatch("new window"), "changed", actions=1)
+        self.desktop.shortcut.assert_called_once_with("new_window", expected="chrome")
+
+    def test_stop_during_new_window_inventory_never_posts(self):
+        def cancel():
+            self.stop.set()
+            return frozenset({11})
+        self.desktop.window_inventory.side_effect = cancel
+        self.check_result(self.dispatch("new window"), "stopped")
+        self.desktop.shortcut.assert_not_called()
+
+    def test_standalone_new_window_requires_a_different_top_level(self):
+        self.desktop.identity.return_value = ("chrome", 42, 1)
+        self.desktop.window_inventory.return_value = frozenset({42})
+        self.stop.on_wait = lambda: setattr(self.desktop.identity, "return_value", ("chrome", 42, 2))
+        self.check_result(self.dispatch("open a new window"), "changed", actions=1)
+        self.assertEqual(self.effects(), [call.shortcut("new_window", expected="chrome")])
+
+    def test_standalone_new_window_waits_for_proof_without_reposting(self):
+        self.desktop.window_inventory.side_effect = [frozenset({11}), frozenset({11, 21})]
+        self.stop.on_wait = lambda: setattr(self.desktop.identity, "return_value", (21, 12))
+        self.check_result(self.dispatch("new window"), "sent", actions=1)
+        self.assertGreater(self.stop.now, 0)
+        self.assertEqual(self.effects(), [call.shortcut("new_window", expected="chrome")])
+
+    def test_standalone_new_window_without_initial_identity_never_posts(self):
+        self.desktop.identity.return_value = None
+        self.check_result(self.dispatch("new window"), "changed")
+        self.assertFalse(self.effects())
+
     def test_new_window_may_arrive_after_the_shortcut_returns(self):
+        self.desktop.window_inventory.side_effect = [frozenset({11}), frozenset({11, 21})]
         self.stop.on_wait = lambda: setattr(self.desktop.identity, "return_value", (21, 12))
         self.check_result(self.dispatch("new window then reload"), "sent", actions=2)
         self.assertEqual(self.effects(), [call.shortcut("new_window", expected="chrome"),

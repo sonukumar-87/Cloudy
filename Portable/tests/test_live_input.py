@@ -194,6 +194,18 @@ class LiveInputTests(unittest.TestCase):
         self.audio.InputStream.assert_called_once()
         self.assertTrue(self.mic.is_running)
 
+    def test_short_digital_gap_between_commands_cannot_stream_room_as_a_new_turn(self):
+        self.mic.start()
+        self.feed([.03] * 20 + [0] * 60)
+        self.until(lambda: len(self.texts) == 1)
+        self.feed([.00105] * 40)
+        self.mode = "act"
+        self.feed([.0021] * 12 + [.00105] * 30)
+        self.until(lambda: len(self.texts) == 2)
+        self.assertEqual(self.texts, [("guide", "one"), ("act", "two")])
+        self.assertEqual([sum(t.sizes) for t in self.turns], [41 * 480, 51 * 480])
+        self.audio.InputStream.assert_called_once()
+
     def test_f8_returning_room_after_digital_mute_does_not_open_a_turn(self):
         token = self.mic.begin_push_to_talk()
         self.feed([0] * 200 + [0.00105] * 40)

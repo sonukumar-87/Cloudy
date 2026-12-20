@@ -39,6 +39,7 @@ class _MonitorInfo(C.Structure):
 
 
 _MonitorProc = getattr(C, "WINFUNCTYPE", C.CFUNCTYPE)(_I, _P, _P, C.POINTER(_Rect), C.c_ssize_t)
+_WindowProc = getattr(C, "WINFUNCTYPE", C.CFUNCTYPE)(_I, _P, C.c_ssize_t)
 
 
 class _Display(NamedTuple):
@@ -374,6 +375,7 @@ class _Win32:
         self.desktop = _bind(u, "GetThreadDesktop", _P, _D)
         self.object_info = _bind(u, "GetUserObjectInformationW", _I, _P, _I, _P, _D, _P)
         self.foreground = _bind(u, "GetForegroundWindow", _P)
+        self.enumerate_windows = _bind(u, "EnumWindows", _I, _WindowProc, C.c_ssize_t)
         self.gui = _bind(u, "GetGUIThreadInfo", _I, _D, _P)
         self.tid = _bind(u, "GetWindowThreadProcessId", _D, _P, _P)
         self.visible = _bind(u, "IsWindowVisible", _I, _P)
@@ -604,7 +606,7 @@ class _Win32:
                      and self._owner(info.focus)[1] == owner, "foreign focus")
         return info.focus
 
-    def target(self):
+    def _foreground_window(self):
         self.session()
         hwnd = self.foreground()
         cloaked = _D()
@@ -612,6 +614,10 @@ class _Win32:
                  and not self.minimized(hwnd)
                  and self.frame(hwnd, 14, C.byref(cloaked), C.sizeof(cloaked)) == 0
                  and not cloaked.value, "foreground unavailable")
+        return hwnd
+
+    def target(self):
+        hwnd = self._foreground_window()
         tid, pid = self._owner(hwnd)
         with ExitStack() as stack:
             _, created = stack.enter_context(self.running(pid))
@@ -622,6 +628,21 @@ class _Win32:
             focus = self._focus(hwnd, owner)
             _require(self._owner(hwnd) == (tid, pid) and self.foreground() == hwnd, "foreground changed")
             return _Target(hwnd, pid, tid, owner, focus, app, created, owner_created)
+
+    def window_inventory(self):
+        # Include hidden and minimized top levels. A restored window is not
+        # new. No titles, document data or other process details are needed.
+        handles = set()
+
+        @_WindowProc
+        def collect(hwnd, data):
+            if not hwnd or hwnd in handles or len(handles) >= 4096:
+                return 0
+            handles.add(hwnd)
+            return 1
+
+        _require(self.enumerate_windows(collect, 0) and handles, "window enumeration failed")
+        return frozenset(handles)
 
     def bounds(self, target):
         r = _Rect()
@@ -657,25 +678,36 @@ class _Win32:
         _require(sum(d.primary for d in result) == 1, "primary display unavailable")
         return sorted(result, key=lambda d: d.screen[:2])
 
-    def _arrange_guard(self, target, displays, frame=None):
+    def _arrange_guard(self, target, displays, frame=None, *, outer=None, zoomed=False):
+        # Resolving the process and executable can take time. Recheck the
+        # monitor snapshot and placement after that lookup, before mutation.
+        _require(self.target() == target, "foreground changed")
+        _require(self.displays() == displays, "display layout changed")
         hwnd = target.window
-        cloaked = _D()
+        _require(frame is None or self.bounds(target) == frame, "window changed")
+        if outer is not None:
+            # USER32 can already have resized the window while DWM still
+            # reports the old frame used to calculate the invisible borders.
+            _require(self.outer_bounds(hwnd) == outer and bool(self.zoomed(hwnd)) == zoomed,
+                     "window changed")
+        # Keep the last console, window and focus checks after the geometry
+        # queries without resolving the executable a second time.
+        _require(self._foreground_window() == hwnd and self._owner(hwnd) == (target.thread, target.pid),
+                 "foreground changed")
         style = self.style(hwnd, -16)
         _require(self.root(hwnd, 3) == hwnd and style & 0x40000 and not style & 0x40000000
-                 and not self.style(hwnd, -20) & 0x80
-                 and self.frame(hwnd, 14, C.byref(cloaked), C.sizeof(cloaked)) == 0
-                 and not cloaked.value, "unsupported window")
-        _require(self.displays() == displays, "display layout changed")
-        _require(frame is None or self.bounds(target) == frame, "window changed")
-        self.guard(target)
+                 and not self.style(hwnd, -20) & 0x80, "unsupported window")
+        self._input_state(target)
 
     def _set_zoom(self, target, displays, maximize, frame):
         hwnd = target.window
         _require(not maximize or self.style(hwnd, -16) & 0x10000, "maximize unavailable")
-        self._arrange_guard(target, displays, frame)
-        if bool(self.zoomed(hwnd)) == maximize:
+        zoomed = bool(self.zoomed(hwnd))
+        self._arrange_guard(target, displays, frame, outer=self.outer_bounds(hwnd), zoomed=zoomed)
+        if zoomed == maximize:
             return
         # WM_SYSCOMMAND, SC_MAXIMIZE or SC_RESTORE. Never activate via ShowWindow.
+        _require(not maximize or self.style(hwnd, -16) & 0x10000, "maximize unavailable")
         result = C.c_size_t()
         _require(self.system_command(hwnd, 0x112, 0xF030 if maximize else 0xF120,
                                      0, 0x23, 750, C.byref(result)), "window command failed")
@@ -713,7 +745,8 @@ class _Win32:
         if layout == "main_display":
             destination = next(d for d in displays if d.primary)
             if source == destination:
-                self._arrange_guard(target, displays, frame)
+                self._arrange_guard(target, displays, frame, outer=self.outer_bounds(hwnd),
+                                    zoomed=bool(self.zoomed(hwnd)))
                 return
         elif layout == "other_display":
             _require(len(displays) == 2, "other display requires exactly two displays")
@@ -741,8 +774,7 @@ class _Win32:
         _require(_overlap(raw, frame) == frame[2] * frame[3], "inconsistent window frame")
         rect = tuple(n + r - f for n, r, f in zip(desired, raw, frame))
         _require(all(-2**31 <= v < 2**31 for v in rect), "invalid window rectangle")
-        _require(not self.zoomed(hwnd), "window changed")
-        self._arrange_guard(target, displays, frame)
+        self._arrange_guard(target, displays, frame, outer=raw)
         if desired != frame:
             # NOZORDER | NOACTIVATE | NOOWNERZORDER | ASYNCWINDOWPOS. Bound
             # the wait for a foreign queue and never reissue a delayed move.
@@ -778,16 +810,22 @@ class _Win32:
             hit = self.hit(_Point(x, y))
             _require(hit and self.root(hit, 2) == target.window
                      and self._owner(hit)[1] in (target.pid, target.owner), "point obscured")
+        self._input_state(target, keys=keys, pointer=point is not None)
+        if point is not None:
+            return rect
+
+    def _input_state(self, target, *, keys=(), pointer=False):
         # A process or publisher check can take time. Sample physical keys late
         # and never synthesize a key-up for an already held shortcut key.
         _require(not any(self.pressed(k) & 0x8000 for k in _BLOCKING_KEYS + keys),
                  "key or mouse button held")
-        if point is None:
-            _require(target.focus and self._focus(target.window, target.owner) == target.focus,
-                     "keyboard focus changed")
+        # A control can capture the pointer while WM_NULL is outstanding.
+        # A hit test still reports the window under the pointer in that case.
+        # Pointer operations allow a stable absence of keyboard focus.
+        _require((pointer or target.focus)
+                 and self._focus(target.window, target.owner) == target.focus,
+                 "keyboard focus changed")
         _require(self.foreground() == target.window, "foreground changed")
-        if point is not None:
-            return rect
 
     def send(self, target, events, point=None, frame=None, *, cancel=None):
         batch = (_Input * len(events))(*events)
@@ -868,6 +906,12 @@ class Desktop:
             target = self._target(api, "", keyboard=True)
             _require(api.target() == target, "foreground changed")
             return tuple(target)
+
+    def window_inventory(self) -> frozenset[int]:
+        with _LOCK:
+            api = self._native()
+            api.session()
+            return api.window_inventory()
 
     def launch(self, app: str) -> None:
         if type(app) is not str or app not in _APPS:

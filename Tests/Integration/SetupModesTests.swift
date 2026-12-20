@@ -77,6 +77,33 @@ private struct SetupNoCredentials: AgentCredentialStore {
         }
     }
 
+    @Test func practiceBackgroundExampleFindsOnlyTheNamedApp() throws {
+        let mode = SetupModeView.Mode.background
+        let example = mode.practice(pinned: false)
+        let request = try #require(WindowDispatch(example.request, automatic: true, lookup: { _ in nil }))
+        let sample = Choice(id: 81, pid: 901, name: "TextEdit · Sample")
+        let other = Choice(id: 82, pid: 902, name: "Preview · TextEdit")
+        #expect(try request.choose([other, sample]) == sample)
+        #expect(throws: WindowDispatch.Failure.missing) { try request.choose([other]) }
+        #expect(WindowDispatch.scopedGoal(example.request, for: sample) == "Summarize the document")
+    }
+
+    @Test func practiceFollowsTheWindowPinAndGuideTakesPrecedence() throws {
+        typealias Mode = SetupModeView.Mode
+        let unbound = Mode.privateWindow.practice(pinned: false)
+        let pinned = Mode.privateWindow.practice(pinned: true)
+        #expect(unbound.context.contains("Choose window…"))
+        #expect(!pinned.context.contains("Choose window…"))
+        for mode in [Mode.foreground, .background] {
+            #expect(mode.practice(pinned: true).request == pinned.request)
+            #expect(mode.practice(pinned: false).request != pinned.request)
+        }
+        let guide = Mode.guide.practice(pinned: false)
+        #expect(Mode.guide.practice(pinned: true).request == guide.request)
+        #expect(guide.request != pinned.request)
+        #expect(QuickDestination.preview(guide.request, mode: Mode.guide.rawValue).contains("Guide"))
+    }
+
     @Test func idleComposerNamesOnlyAnExplicitWindowAndNeverThePlanner() throws {
         let f = try Fixture(managed: true)
         defer { f.hub.shutdown() }
