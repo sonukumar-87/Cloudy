@@ -1480,6 +1480,119 @@ class Arrangement(unittest.TestCase):
         self.api.position_window.assert_not_called()
         self.api.system_command.assert_not_called()
 
+    def arrange_during_lookup(self, layout, change):
+        identify = self.api._identify
+
+        def lookup(*args):
+            # The first lookup pins the app. The next runs after the adapter
+            # has picked a monitor and read the original window geometry.
+            if probe.call_count == 2:
+                change()
+            return identify(*args)
+
+        with patch.object(self.api, "_identify", side_effect=lookup) as probe:
+            self.arrange(layout)
+
+    def test_user_move_during_app_recheck_is_not_overwritten(self):
+        moved = (-850, 70, 620, 520)
+        with self.assertRaisesRegex(RuntimeError, "window changed"):
+            self.arrange_during_lookup("right_display", lambda: setattr(self, "rect", moved))
+        self.assertEqual(self.rect, moved)
+        self.api.position_window.assert_not_called()
+        self.api.system_command.assert_not_called()
+        self.assertEqual(self.api.dpi.call_args.args, (123,))
+
+    def test_unplug_during_app_recheck_stops_before_move(self):
+        with self.assertRaisesRegex(RuntimeError, "display layout changed"):
+            self.arrange_during_lookup("right_display", lambda: self.screens.pop(3))
+        self.api.position_window.assert_not_called()
+        self.api.system_command.assert_not_called()
+
+    def test_unplug_during_app_recheck_keeps_maximized_window_intact(self):
+        self.maximized = True
+        with self.assertRaisesRegex(RuntimeError, "display layout changed"):
+            self.arrange_during_lookup("right_display", lambda: self.screens.pop(3))
+        self.assertTrue(self.maximized)
+        self.api.position_window.assert_not_called()
+        self.api.system_command.assert_not_called()
+
+    def test_outer_rectangle_changed_while_dwm_still_reports_old_frame(self):
+        def resized(hwnd, out):
+            self.outer(hwnd, out)
+            out._obj.right += 120
+            return 1
+
+        with self.assertRaisesRegex(RuntimeError, "window changed"):
+            self.arrange_during_lookup("left", lambda: setattr(self.api, "window_rect", resized))
+        self.api.position_window.assert_not_called()
+
+    def test_stale_dwm_cannot_authorize_zoom_transfer_or_primary_noop(self):
+        def moved(hwnd, out):
+            self.outer(hwnd, out)
+            out._obj.left -= 1000
+            out._obj.right -= 1000
+            return 1
+
+        for layout, zoomed in (("maximize", False), ("restore", True),
+                               ("right_display", True), ("main_display", False),
+                               ("main_display", True)):
+            with self.subTest(layout=layout, zoomed=zoomed), patch.object(self.api, "window_rect", self.outer):
+                self.maximized = zoomed
+                with self.assertRaisesRegex(RuntimeError, "window changed"):
+                    self.arrange_during_lookup(layout, lambda: setattr(self.api, "window_rect", moved))
+                self.api.system_command.assert_not_called()
+                self.api.position_window.assert_not_called()
+                self.assertEqual(self.maximized, zoomed)
+
+    def test_losing_maximize_box_during_lookup_prevents_system_command(self):
+        def lose_maximize_box():
+            style = self.api.style
+            self.api.style = lambda hwnd, index: style(hwnd, index) & ~0x10000
+
+        with self.assertRaisesRegex(RuntimeError, "maximize unavailable"):
+            self.arrange_during_lookup("maximize", lose_maximize_box)
+        self.api.system_command.assert_not_called()
+        self.api.position_window.assert_not_called()
+        self.assertFalse(self.maximized)
+
+    def test_user_restore_during_transfer_does_not_trigger_a_move_or_remaximize(self):
+        self.maximized = True
+        with self.assertRaisesRegex(RuntimeError, "window changed"):
+            self.arrange_during_lookup("right_display", lambda: setattr(self, "maximized", False))
+        self.assertFalse(self.maximized)
+        self.api.system_command.assert_not_called()
+        self.api.position_window.assert_not_called()
+
+    def test_primary_noop_preserves_stable_maximized_window(self):
+        self.maximized = True
+        self.rect = (0, 40, 1201, 860)
+        self.arrange("main_display")
+        self.assertTrue(self.maximized)
+        self.api.system_command.assert_not_called()
+        self.api.position_window.assert_not_called()
+
+    def test_maximize_during_app_recheck_stops_before_placement(self):
+        with self.assertRaisesRegex(RuntimeError, "window changed"):
+            self.arrange_during_lookup("center", lambda: setattr(self, "maximized", True))
+        self.api.position_window.assert_not_called()
+        self.api.system_command.assert_not_called()
+
+    def test_focus_console_and_window_must_remain_valid_through_final_geometry_read(self):
+        for name, changed in (("focus", 77), ("console", lambda: 3),
+                              ("enabled", lambda hwnd: hwnd != self.api.hwnd)):
+            with self.subTest(change=name), patch.object(self.api, name, getattr(self.api, name)):
+                def read(hwnd, out):
+                    result = self.outer(hwnd, out)
+                    if probe.call_count == 2:
+                        setattr(self.api, name, changed)
+                    return result
+
+                with patch.object(self.api, "window_rect", side_effect=read) as probe:
+                    with self.assertRaises(RuntimeError):
+                        self.arrange("left")
+                self.api.position_window.assert_not_called()
+                self.api.system_command.assert_not_called()
+
     def test_delayed_dwm_frame_after_restore_and_move_never_replays(self):
         self.maximized = True
         stale = (0, 40, 1201, 860)
