@@ -117,9 +117,9 @@ extension NativeShortcut.Request {
         let matches=running(app).filter{$0.bundleIdentifier==app.rawValue && $0.processIdentifier>0}
         if let solePID,matches.first?.processIdentifier != solePID {throw AgentFailure.stale}
         guard matches.count<=1 else {throw AgentFailure.inactive}
-        let currentApp:App?
-        if action == .newTab {currentApp=try await settled()} else {currentApp=try current()}
-        guard let prior=currentApp else {throw AgentFailure.inactive}
+        // The composer can resign between the first read and the running-app
+        // lookup. Retry only a missing foreground, never activation or input.
+        guard let prior=try await settled() else {throw AgentFailure.inactive}
         if let target=matches.first,prior.processIdentifier==target.processIdentifier,
            prior.bundleIdentifier==app.rawValue {return (prior,nil)}
         guard prior.processIdentifier==front.processIdentifier,prior.bundleIdentifier==id else {throw AgentFailure.stale}
@@ -153,9 +153,20 @@ private struct BrowserInstruction {
     let browser:NativeShortcut.Host?
     let pieces:[Substring]
     let tail:ArraySlice<String>
-    private static let names=NativeShortcut.Host.allCases.filter(\.browser).flatMap { host in
-        host.names.map { ($0.components(separatedBy:" "),host) }
-    }.sorted { $0.0.count > $1.0.count }
+    // An explicit generic browser authorizes a web search, but still uses
+    // the system URL handler. Keep that distinct from an unscoped search.
+    let hasRecipient:Bool
+    private static let names:[([String],NativeShortcut.Host?)] = {
+        var entries:[([String],NativeShortcut.Host?)] = []
+        for host in NativeShortcut.Host.allCases where host.browser {
+            for name in host.names {entries.append((name.components(separatedBy:" "),host))}
+        }
+        for name in ["browser","web browser","default browser"] {
+            let words=name.components(separatedBy:" ")
+            entries += [(words,nil),(["the"]+words,nil),(["my"]+words,nil)]
+        }
+        return entries.sorted { $0.0.count > $1.0.count }
+    }()
 
     init?(_ raw:String) {
         guard var text=LocalRequest.directCommand(raw) else {return nil}
@@ -167,6 +178,7 @@ private struct BrowserInstruction {
         let tokens=pieces.map{$0.lowercased()}
         var rest=tokens[...]
         var target:NativeShortcut.Host?
+        var addressed=false
         var start=rest
         if let verb=start.first,["open","launch","start","in"].contains(verb) {
             start=start.dropFirst()
@@ -190,14 +202,16 @@ private struct BrowserInstruction {
                 }
                 rest=start
                 target=host
+                addressed=true
             }
         }
         for (name,host) in Self.names where rest.count>name.count && rest.suffix(name.count).elementsEqual(name) {
             var address=rest.dropLast(name.count)
-            if address.last=="my" || address.last=="the" {address=address.dropLast()}
+            if host != nil && (address.last=="my" || address.last=="the") {address=address.dropLast()}
             if let prep=address.last,["in","using","with","on"].contains(prep) {
-                guard target==nil else {return nil}
+                guard !addressed else {return nil}
                 target=host
+                addressed=true
                 rest=address.dropLast()
                 break
             }
@@ -206,6 +220,7 @@ private struct BrowserInstruction {
         self.pieces=pieces
         tail=rest
         browser=target
+        hasRecipient=addressed
     }
 }
 
@@ -239,10 +254,7 @@ struct BrowserDestination:Equatable {
         }
         try Task.checkCancellation()
         let app=try await workspace.open([link],withApplicationAt:recipient,configuration:.init())
-        try Task.checkCancellation()
-        guard !app.isTerminated,app.bundleIdentifier==id else {
-            return .init("I couldn’t verify which browser received the link.",problem:true)
-        }
+        if let issue=try await MacActions.browserHandoff(app,id:id) {return issue}
         // Launch Services confirms handoff only. It cannot prove the page loaded.
         return .init(success,
                      chromePID:id==NativeShortcut.Host.chrome.rawValue ? app.processIdentifier:nil)
@@ -280,7 +292,7 @@ struct BrowserSearch:Equatable {
             guard !explicit else {return nil}
             tail=tail.dropLast(2)
         }
-        guard explicit || suffix || target != nil,!tail.isEmpty else {return nil}
+        guard explicit || suffix || instruction.hasRecipient,!tail.isEmpty else {return nil}
         let phrase=pieces[tail.indices].joined(separator:" ")
         guard let query=LocalRequest.searchSubject(phrase,bareSearch:!hasFor) else {return nil}
         return Self(browser:target,query:query,video:video || onYouTube)

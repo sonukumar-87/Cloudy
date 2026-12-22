@@ -35,7 +35,8 @@ class BrowserRecipientTests(unittest.TestCase):
 
     def test_generic_tab_stays_in_the_active_browser(self):
         for current in ("chrome", "firefox", "edge", "browser"):
-            for text in ("Open a tab in web browser", "In browser, new tab", "New tab"):
+            for text in ("Open a tab in web browser", "In browser, new tab", "New tab",
+                         "Open a new tab in the browser", "In the web browser, open another tab"):
                 with self.subTest(current=current, text=text):
                     self.desktop.active.return_value = current
                     self.dispatch(text, "sent", 1, [call.shortcut("new_tab", expected=current)])

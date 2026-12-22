@@ -213,7 +213,13 @@ class Microphone(voice.Microphone):
                 raise voice._InputIssue(_LOST)
             if releasing and not remaining:
                 if token is None:
-                    raise voice._InputIssue(voice._NO_SPEECH if total else voice._EMPTY_HOLD)
+                    # As for local F8, key-up can end a short word while the
+                    # room check is still pending. Keep the 120 ms minimum
+                    # and submit only after the capture device has closed.
+                    if gate.rearm is None or gate.voiced < 12:
+                        raise voice._InputIssue(voice._NO_SPEECH if total else voice._EMPTY_HOLD)
+                    token = object()
+                    streaming = True
                 run.input_until = math.inf
                 # The shared capture loop closes the device before submitting
                 # this final packet. No endpoint or internal split ends a hold.
@@ -248,7 +254,7 @@ class Microphone(voice.Microphone):
                 raise voice._InputIssue("Voice request too long. Try shorter requests.")
             pending.append(frame)
             before = len(gate.levels) + 1
-            count, final, recovered = gate.push_input(rms, after_silence=silent > 0 and token is None)
+            count, final, recovered = gate.push_input(rms, can_rearm=token is None)
             if recovered is not None:
                 gate = recovered
                 pending = pending[-len(gate.levels):]

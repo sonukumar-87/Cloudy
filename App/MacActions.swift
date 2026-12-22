@@ -119,6 +119,16 @@ import AssistantScreenText
         return false
     }
 
+    // Opening a URL can return while the previous browser still has focus.
+    // Only retry the foreground check. The link was already handed off.
+    static func browserHandoff(_ app:NSRunningApplication,id:String) async throws -> Result? {
+        let active=try await awaitActivation(target:app.processIdentifier) {
+            guard !app.isTerminated,app.bundleIdentifier==id else {throw AgentFailure.stale}
+            return NSWorkspace.shared.frontmostApplication?.processIdentifier
+        }
+        return active ? nil:Result("The browser received the link but didn’t come to the front.",problem:true)
+    }
+
     static func run(_ request:LocalRequest,source:String,settings:SettingsStore,recentChrome:pid_t? = nil,allowProviderLookup:Bool=true) async throws -> Result {
         let workspace = NSWorkspace.shared
         let url: URL
@@ -153,17 +163,19 @@ import AssistantScreenText
         }
         let safari = source.range(of:#"(?i)\b(?:in|on|using|with) safari[.!? ]*$"#,options:.regularExpression) != nil
         let preferred = workspace.urlForApplication(withBundleIdentifier:safari ? "com.apple.Safari" : "com.google.Chrome")
-        guard LocalRequest.safeLink(url.absoluteString) == url, let browser = preferred ?? workspace.urlForApplication(toOpen:url)
+        guard LocalRequest.safeLink(url.absoluteString) == url, let browser = preferred ?? workspace.urlForApplication(toOpen:url),
+              let id=Bundle(url:browser)?.bundleIdentifier
         else { return Result("Check your default web browser.",problem:true) }
         let app = try await workspace.open([url],withApplicationAt:browser,configuration:.init())
-        try Task.checkCancellation()
+        if let issue=try await browserHandoff(app,id:id) {return issue}
         if case let .youtube(query, true) = request {
             guard let match = await YouTubeResults.find(query:query,browserPID:app.processIdentifier),
                   app.isActive, !app.isTerminated, !Task.isCancelled else {
                 return Result("Opened YouTube results. I couldn’t verify a match. Choose a video there.",problem:true)
             }
             try Task.checkCancellation()
-            _ = try await workspace.open([match],withApplicationAt:browser,configuration:.init())
+            let player=try await workspace.open([match],withApplicationAt:browser,configuration:.init())
+            if let issue=try await browserHandoff(player,id:id) {return issue}
             return Result("Opened matching video")
         }
         return Result(success)

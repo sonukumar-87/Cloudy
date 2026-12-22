@@ -752,6 +752,102 @@ import AssistantControl
         #expect(events==["Open Notes","miss","miss","miss","miss","Switch"])
     }
 
+    @Test(arguments:[20,40,60])
+    func splitOnsetKeepsShortInterruptionsAfterThreeCommands(gapMS:Int) async throws {
+        // A 40 ms attack and an 80 ms vowel meet the voiced minimum
+        // together. The quiet consonant between them contributes no time.
+        let voice=VoiceSession()
+        defer {voice.stop()}
+        let pause=level(LiveSpeechGate.pauseSamples,0)
+        let request=level(6400)+pause
+        let stop=level(640)+level(gapMS*16,0)+level(1280)+pause
+        let stream=LocalCaptionStream(decode:{ pcm in
+            guard let pcm else {return ""}
+            if pcm==request {return "Open Notes"}
+            if pcm==stop {return "Stop"}
+            Issue.record("The decoder received a clipped or overlapping turn")
+            return ""
+        })
+        let decoder=VoiceCaption(engine:.parakeet,injected:stream)
+        voice.attachDecoder(decoder)
+        try await stream.drain()
+        voice.personalSpeech={_ in false}
+        var starts=[Int](),events=[String]()
+        voice.reception={words,_ in
+            let directive=VoiceIntent.check(words)
+            return .init(accept:directive != .ignore,hold:false,directive:directive)
+        }
+        voice.onLocalSpeech={ [weak voice] in starts.append(voice?.activity.latestStart ?? -1) }
+        voice.onBarge={events.append("interrupt")}
+        voice.onWords={ [weak voice] id,words in
+            if words=="Stop" {#expect(voice?.acceptedDirective == .cancel)}
+            events.append("\(id) \(words)")
+        }
+        // All six turns arrive before the decoder can publish a single result.
+        var input=Data(),expected=[Int]()
+        for turn in [request,request,request,stop,stop,request] {
+            expected.append(input.count/2)
+            input.append(turn)
+        }
+        voice.consumeSpeech(input,rate:16000,submit:{decoder.feed($0,rate:16000)},
+                            finalize:{decoder.finalizePause(signalEnd:voice.activity.signalEnd)})
+        try await stream.drain()
+        await voice.waitForCaptions()
+        #expect(starts==expected)
+        #expect(events==["interrupt","1 Open Notes","interrupt","2 Open Notes","interrupt","3 Open Notes",
+                         "interrupt","4 Stop","interrupt","5 Stop","interrupt","6 Open Notes"])
+    }
+
+    @Test func splitOnsetRetainsOnlyVoicedSamplesAcrossPacketBoundaries() {
+        for factor in [1,3] {
+            for packets in [[157,1,713,53],[32_000]] {
+                let fixture=PacketFixture()
+                let prefix=level(480*factor)+level(800*factor,0)
+                let pause=level(LiveSpeechGate.pauseSamples*factor,0)
+                let short=prefix+level(1280*factor)+pause // 110 ms voiced
+                let whole=prefix+level(1440*factor)+pause // 120 ms voiced
+                let data=short+whole+whole
+                fixture.feed(data,rate:UInt32(16000*factor),packets:packets)
+                let start=short.count/(2*factor), length=whole.count/(2*factor)
+                #expect(fixture.starts==3)
+                #expect(fixture.pauses==[start+length,start+2*length])
+                #expect(fixture.voice.activity.latestStart==start+length)
+                #expect(fixture.voice.activity.idle)
+            }
+        }
+    }
+
+    @Test func splitOnsetCannotReuseSamplesClaimedByALateFinal() {
+        let fixture=PacketFixture()
+        // Apple finalizes the first 40 ms while a new onset is still
+        // unconfirmed. The new 80 ms cannot borrow those committed samples.
+        fixture.feed(level(640)+level(640,0)+level(480))
+        fixture.voice.receiveCaption("Open Notes",final:true,endingAt:640)
+        fixture.feed(level(800)+level(LiveSpeechGate.pauseSamples,0))
+        #expect(fixture.words==["Open Notes"])
+        #expect(fixture.starts==1 && fixture.pauses.isEmpty)
+        #expect(fixture.voice.activity.latestStart==1280)
+    }
+
+    @Test func splitOnsetCannotPoolTicksOrCrossARetiredTurn() {
+        let attack=level(640),gap=level(640,0),pause=level(LiveSpeechGate.pauseSamples,0)
+        let ticks=PacketFixture()
+        for _ in 0..<10 {ticks.feed(attack+gap)}
+        ticks.feed(pause)
+        #expect(ticks.starts==0 && ticks.pauses.isEmpty)
+        for boundary in ["expired","stop","switch"] {
+            let fixture=PacketFixture()
+            fixture.feed(attack+gap)
+            if boundary=="expired" {fixture.feed(level(480,0))}
+            if boundary=="stop" {fixture.voice.retirePendingSpeech()}
+            if boundary=="switch" {fixture.voice.suspendInput();fixture.sent.removeAll()}
+            let next=fixture.sent.count/2
+            fixture.feed(level(1280)+pause)
+            #expect(fixture.starts==1 && fixture.pauses.isEmpty)
+            #expect(fixture.voice.activity.latestStart==next)
+        }
+    }
+
     @Test func packetNoiseCannotAccumulateAnOnsetOrSuppressValidWords() async {
         let isolated=level(320)+level(7680,0)
         var sparse=Data()

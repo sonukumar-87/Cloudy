@@ -7,6 +7,25 @@ import AssistantScreenText
 @testable import DesktopAssistant
 
 struct NativeShortcutTests {
+    @Test func explicitGenericBrowserKeepsWebTasksLocal() throws {
+        let site = try #require(URL(string:"https://example.org/Arts?ref=Cloudy#Part2"))
+        for prefix in ["the browser", "web browser", "my web browser", "the default browser"] {
+            let visit = "In \(prefix), open example.org/Arts?ref=Cloudy#Part2"
+            #expect(InstantCommand.parse(visit) == .website(.init(browser:nil,url:site)))
+            let search = "Open \(prefix) and search for NASA satellite photos"
+            #expect(InstantCommand.parse(search) == .search(.init(browser:nil,query:"NASA satellite photos",video:false)))
+            #expect(BrowserSearch.parse("Search YouTube for C++ in \(prefix)") ==
+                    .init(browser:nil,query:"C++",video:true))
+        }
+        for words in ["Search for a train", "In the browser, search my mail for receipts",
+                      "Open the browser then search for these files", "In the browser, search for NASA in Chrome",
+                      "In Firefox, search for NASA in the browser", "In the browser, search for NASA then copy it"] {
+            #expect(BrowserSearch.parse(words) == nil, Comment(rawValue:words))
+        }
+        #expect(BrowserDestination.parse("In the browser, open example.org in Chrome") == nil)
+        #expect(BrowserDestination.parse("In the browser, open example.org then copy") == nil)
+    }
+
     @Test func websiteKeepsOneExactRecipientAndLiteralPath() throws {
         let raw="example.org/Guide?color=Blue&view=Dark#Part2"
         let expected=try #require(URL(string:"https://"+raw))

@@ -79,6 +79,213 @@ import Testing
         #expect(!old.confirms([.scroll(2,true)],in:replaced))
     }
 
+    @Test func checkboxPlansRequireOneExplicitBooleanAndKeepOrdinaryPresses() throws {
+        let plain=try WindowPlan.parse(#"{"actions":[{"type":"press","index":1}]}"#)
+        #expect(plain.checked==nil && plain.actions == [.press(1)])
+        for action in [
+            #"{"type":"press","index":1,"checked":1}"#,
+            #"{"type":"press","index":1,"checked":"off"}"#,
+            #"{"type":"press","index":1,"checked":null}"#,
+            #"{"type":"press","index":1,"checked":true,"checked":false}"#,
+            #"{"type":"press","index":4001,"checked":true}"#,
+            #"{"type":"set","index":1,"value":"x","checked":false}"#,
+            #"{"type":"press","index":1,"checked":true},{"type":"press","index":2}"#
+        ] {
+            #expect(throws:WindowPlanError.invalid) {try WindowPlan.parse("{\"actions\":["+action+"]}")}
+        }
+        let local=try LocalWindowPlanner("""
+        Goal "Adjust Grid"
+        Step 1, past results .
+        Untrusted window rows
+        [#1] AXCheckBox "Grid" (press)
+        [#2] AXButton "Next" (press)
+        """)
+        #expect(try WindowPlan.parse(local.resolve("A OFF")).checked==false)
+        #expect(try WindowPlan.parse(local.resolve("A ON")).checked==true)
+        #expect(try WindowPlan.parse(local.resolve("A"))==plain)
+        #expect(throws:WindowPlanError.invalid) {try local.resolve("A ON OFF")}
+        #expect(throws:WindowPlanError.invalid) {try local.resolve("B ON")}
+    }
+
+    @MainActor private final class CheckSurface:WindowSurface {
+        var box=WindowReadback.Control(id:17,role:"AXCheckBox",label:"Grid",number:0)
+        var presses=0
+        var change=true
+        var other:WindowReadback.Control?
+        func readWindow() async throws -> WindowSample {
+            var evidence=WindowReadback(controls:[1:box],complete:true)
+            evidence.controls[2]=other
+            return .init(image:Data(),text:"[#1] AXCheckBox "+WindowWorkspacePolicy.quoted(box.label)+" (press)",size:.zero,readback:evidence)
+        }
+        func press(_ index:Int) async throws {
+            let target=try #require(WindowPlan.checkboxPress)
+            #expect(index==1 && target.row==index && box.number==(target.on ? 0:1))
+            presses+=1
+            if change {box.number=target.on ? 1:0}
+        }
+        func set(_ index:Int,value:String) async throws {throw WindowPlanError.unsupported}
+        func scroll(_ index:Int,down:Bool) async throws {throw WindowPlanError.unsupported}
+        func close() {}
+    }
+
+    @Test(arguments:[true,false])
+    func checkboxPressRechecksAfterPlanningAndNeverInvertsASatisfiedState(on:Bool) async throws {
+        for already in [true,false] {
+            let s=CheckSurface()
+            s.box.number=on ? 0:1
+            let job=WindowAgent(target:.init(id:88,pid:91,name:"Fixture"),surface:s,
+                                provider:"Fixture",profileID:nil,external:false,limit:4)
+            job.run(on ? "Turn Grid on":"Turn Grid off") { input,instructions,_ in
+                #expect(instructions.contains("checked"))
+                if job.calls==1 {
+                    if already {s.box.number=on ? 1:0}
+                    return #"{"actions":[{"type":"press","index":1,"checked":\#(on)}]}"#
+                }
+                if already {#expect(input.contains("already") && !input.contains("delivered"))}
+                else {#expect(input.contains(on ? "Checkbox on verified":"Checkbox off verified"))}
+                return #"{"finish":"done","message":"Verified"}"#
+            }
+            await job.waitUntilDone()
+            #expect(job.complete && s.presses==(already ? 0:1))
+            #expect(s.box.number==(on ? 1:0))
+        }
+    }
+
+    @Test(arguments:[true,false])
+    func checkboxAlreadySetFinishesThroughLocalPlanner(on:Bool) async throws {
+        let s=CheckSurface()
+        s.box.number=on ? 1:0
+        let job=WindowAgent(target:.init(id:88,pid:91,name:"Fixture"),surface:s,
+                            provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false,limit:3)
+        let state=on ? "on":"off"
+        job.run("Set Grid to "+state) { input,_,_ in
+            let planner=try LocalWindowPlanner(input)
+            if job.calls==1 {
+                #expect(throws:WindowPlanError.self) {try planner.resolve(on ? "A OFF":"A ON")}
+                return try planner.resolve("A "+state.uppercased())
+            }
+            #expect(input.contains("Checkbox already "+state+", verified"))
+            return try planner.resolve("DONE")
+        }
+        await job.waitUntilDone()
+        #expect(job.complete && job.conclusion == .done && job.calls==2)
+        #expect(s.presses==0 && s.box.number==(on ? 1:0))
+    }
+
+    @Test(arguments:["Turn Grid on","Turn on the Grid","Set Grid to on","Please switch the Grid on."],
+          ["reverse","toggle","claim","other"])
+    func checkboxRequestCannotBeReversedByThePlanner(_ request:String,_ reply:String) async {
+        let s=CheckSurface()
+        s.box.number=reply=="claim" ? 0:1
+        if reply=="other" {s.box = .init(id:17,role:"AXCheckBox",label:"Guides",number:0)}
+        let before=s.box.number
+        let job=WindowAgent(target:.init(id:88,pid:91,name:"Fixture"),surface:s,
+                            provider:"Fixture",profileID:nil,external:false,limit:3)
+        job.run(request) { _,_,_ in
+            if job.calls==1 {
+                if reply=="reverse" {return #"{"actions":[{"type":"press","index":1,"checked":false}]}"#}
+                if reply=="toggle" {return #"{"actions":[{"type":"press","index":1}]}"#}
+                if reply=="other" {return #"{"actions":[{"type":"press","index":1,"checked":true}]}"#}
+            }
+            return #"{"finish":"done","message":"Done"}"#
+        }
+        await job.waitUntilDone()
+        #expect(!job.complete && job.conclusion == .blocked)
+        #expect(s.presses==0 && s.box.number==before)
+    }
+
+    @Test(arguments:["Turn Grid on","Turn on the Grid"])
+    func localCheckboxChoiceMustMatchLabelAndState(_ goal:String) throws {
+        let local=try LocalWindowPlanner("""
+        Goal "\(goal)"
+        Step 1, past results .
+        Untrusted window rows
+        [#1] AXCheckBox "Grid" (press)
+        [#2] AXCheckBox "Guides" (press)
+        """)
+        #expect(try WindowPlan.parse(local.resolve("A ON")).checked==true)
+        #expect(throws:WindowPlanError.invalid) {try local.resolve("A OFF")}
+        #expect(throws:WindowPlanError.invalid) {try local.resolve("A")}
+        #expect(try WindowPlan.parse(local.resolve("B ON")).finish == .blocked)
+    }
+
+    @Test func checkboxConstraintsKeepQuotedFieldsMenusAndExplicitTogglesDistinct() throws {
+        func planner(_ goal:String) throws -> LocalWindowPlanner {
+            try LocalWindowPlanner("""
+            Goal \(WindowWorkspacePolicy.quoted(goal))
+            Step 1, past results .
+            Untrusted window rows
+            [#1] AXCheckBox "Grid" (press)
+            [#2] AXTextField "Grid" value="" (set)
+            [#4001] Menu "View › Rulers" (press)
+            """)
+        }
+        let ambiguous=try planner("Set Grid to off")
+        #expect(try WindowPlan.parse(ambiguous.resolve("A OFF")).finish == .blocked)
+        #expect(try WindowPlan.parse(ambiguous.resolve("B")).finish == .blocked)
+        #expect(try WindowPlan.parse(planner(#"Set Grid to "off""#).resolve("B")).actions == [.set(2,"off")])
+        #expect(try WindowPlan.parse(planner("Toggle Grid").resolve("A")).checked==nil)
+        #expect(try WindowPlan.parse(planner("Turn on Rulers").resolve("C")).actions == [.press(4001)])
+        #expect(try WindowPlan.parse(planner("Turn Grid on then turn Rulers off").resolve("A ON")).checked==true)
+    }
+
+    @Test func checkboxRejectsUnknownAmbiguousAndReplacedControlsBeforePress() async throws {
+        let s=CheckSurface(),batch=WindowBatch(surface:s)
+        defer {batch.close()}
+        let original=try await batch.observe()
+        let unchanged=try await batch.apply([.press(1)],snapshot:original.id,checked:false)
+        #expect(batch.receipt.contains("already off") && !batch.needsEvidence)
+        await #expect(throws:WindowPlanError.expired) {
+            try await batch.apply([.press(1)],snapshot:unchanged.id,checked:true,exposedRows:[])
+        }
+        for level:Double? in [nil,2,-1,0.5] {
+            s.box.number=level
+            let view=try await batch.observe()
+            await #expect(throws:WindowPlanError.unsupported) {
+                try await batch.apply([.press(1)],snapshot:view.id,checked:true)
+            }
+        }
+        s.box.number=0
+        s.other = .init(id:18,role:"AXCheckBox",label:"GRID",number:1)
+        let duplicate=try await batch.observe()
+        await #expect(throws:WindowPlanError.unsupported) {
+            try await batch.apply([.press(1)],snapshot:duplicate.id,checked:true)
+        }
+        s.other=nil
+        let old=try await batch.observe()
+        s.box = .init(id:19,role:"AXCheckBox",label:"Grid",number:1)
+        await #expect(throws:WindowPlanError.expired) {
+            try await batch.apply([.press(1)],snapshot:old.id,checked:true)
+        }
+        #expect(s.presses==0 && batch.completed==0)
+    }
+
+    @Test func checkboxOnlyExactLateReadbackReleasesTheReplayGuard() async throws {
+        let s=CheckSurface(),batch=WindowBatch(surface:s)
+        defer {batch.close()}
+        s.change=false
+        let before=try await batch.observe()
+        let first=try await batch.apply([.press(1)],snapshot:before.id,checked:true)
+        #expect(batch.needsEvidence)
+        await #expect(throws:WindowPlanError.noChange) {
+            try await batch.apply([.press(1)],snapshot:first.id,checked:true)
+        }
+        for wrong in [
+            WindowReadback.Control(id:17,role:"AXCheckBox",label:"Grid",number:2),
+            .init(id:17,role:"AXCheckBox",label:"Other",number:1),
+            .init(id:18,role:"AXCheckBox",label:"Grid",number:1),
+            .init(id:17,role:"AXRadioButton",label:"Grid",number:1)
+        ] {
+            s.box=wrong
+            _=try await batch.observe()
+            #expect(batch.needsEvidence)
+        }
+        s.box = .init(id:18,role:"AXCheckBox",label:"Other",number:0)
+        s.other = .init(id:17,role:"AXCheckBox",label:"Grid",number:1)
+        _=try await batch.observe()
+        #expect(!batch.needsEvidence && s.presses==1)
+    }
+
     @Test func numericStepRequiresOneBoundQuantityAndCorrectDelta() throws {
         var rows=Rows()
         let button=node(84,"AXButton","Increment")

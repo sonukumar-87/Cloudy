@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Mac, Windows and Linux can pick up the next voice command when a quiet room becomes noisy again. On Windows and Linux, releasing F8 during the first part of a short command preserves speech that reached the minimum duration.
+- On Windows and Linux X11, a new request uses the current browser even when the previous request just opened a different one.
+- On Windows, **New window** in Notepad and VS Code requests a separate window. A tool palette or popup no longer counts as the new document.
+- On Linux X11, **Open the browser** waits for the selected browser before sending follow-up shortcuts. Opening a terminal can complete without making it a target for typing. Background editing checks for a native X11 session.
+- On both desktops, visual clicks and scrolling recheck where the window was when the image was captured. If it moved or resized, Cloudy stops before sending the next input.
+- On Mac, Cloudy handles a brief gap in focus as the composer closes. Follow-up commands that depend on a browser opening require a verified handoff, and a tab opened in the background cannot authorize a relative shortcut in your foreground browser.
+- If one site fails to open on Mac, a later successful browser request keeps its own queued shortcuts. For example, a failed Safari visit no longer drops a zoom command meant for a new Chrome page.
+- Mac Background checks that the requested checkbox and its intended state match before acting or reporting success.
+
+- On Mac, Windows and Linux, “Open the browser and search for NASA satellite photos” now goes straight to the default browser. Cloudy skips the planner and screen capture for this request. The browser still sends the query to the search service.
+- On Mac, speech recognition keeps the beginning of a word across a brief dip in volume. A pause between commands still starts a fresh turn.
+- In Mac Background mode, the planner can request a specific checkbox state. Cloudy checks the setting before acting, skips a redundant click and verifies the result on the same control.
+- Windows and Linux X11 recheck the window, focused control and Stop signal just before sending input. Clicks and scrolling also check for a moved or obscured target. Windows releases the mouse if the system accepts only the first half of a click.
+- On Windows and Linux, Cloudy no longer continues a plan after unconfirmed typing or scrolling. A click followed by an identical view cannot be marked complete on the planner’s word alone.
+- OpenRouter’s image picker on Windows and Linux now lists only models that accept both the prompt and its image and can reply in text.
+
 - The portable client explicitly decodes the Cloudy logo as a PNG so the system image loader cannot substitute another icon.
 - First launch now explains which local planner to install, how to set up Parakeet speech recognition and how to choose spoken replies separately. The walkthrough shows what each work mode can do on your desktop, with a first request to try.
 - Windows and Linux stop showing Listening if the local microphone driver stalls. Late transcripts are discarded. A driver that never returns can require restarting Cloudy.

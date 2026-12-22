@@ -12,8 +12,10 @@ from unittest.mock import Mock, patch
 
 
 _path = Path(__file__).resolve().parents[1] / "cloudy_portable" / "linux_background.py"
-_spec = importlib.util.spec_from_file_location("_background_test", _path)
+_spec = importlib.util.spec_from_file_location("cloudy_portable._background_test", _path)
 bg = importlib.util.module_from_spec(_spec)
+with patch.object(sys, "path", [str(_path.parents[1]), *sys.path]):
+    from cloudy_portable import linux
 with patch.dict(sys.modules, {"pyatspi": None}):
     _spec.loader.exec_module(bg)
 
@@ -95,6 +97,7 @@ class BackgroundTests(unittest.TestCase):
             for name in names.split():
                 setattr(self.api, prefix + "_" + name, name)
         for item in (patch.object(sys, "platform", "linux"),
+                     patch.object(linux, "_X11"),
                      patch.object(bg.time, "sleep"), patch.object(bg, "_controller_active", return_value=False),
                      patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0"}, clear=True),
                      patch.dict(sys.modules, {"pyatspi": self.api})):
@@ -691,6 +694,19 @@ class BackgroundTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bg.append(bg.targets()[0][0], "xx")
         self.assertEqual(self.doc.inserts, [])
+
+    def test_xwayland_server_blocks_even_an_active_accessibility_registry(self):
+        token = self.pick()
+        reads = self.doc.reads
+        with patch.object(linux, "_X11", side_effect=linux._Unavailable("wayland")), \
+                patch.object(self.api.Registry, "getDesktop", wraps=self.api.Registry.getDesktop) as registry:
+            with self.assertRaisesRegex(RuntimeError, "^background-unavailable$"):
+                bg.targets()
+            with self.assertRaisesRegex(RuntimeError, "^background-changed$"):
+                bg.append(token, "never")
+            registry.assert_not_called()
+        self.assertEqual(self.doc.reads, reads)
+        self.assertFalse(self.doc.inserts)
 
     def test_unavailable_runtime_and_ambiguous_foreground(self):
         for env in ({"XDG_SESSION_TYPE": "wayland"}, {"WAYLAND_DISPLAY": "wayland-0"},

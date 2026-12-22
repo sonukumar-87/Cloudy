@@ -3,8 +3,6 @@
 from contextlib import contextmanager
 import hashlib
 import os
-import re
-import sys
 import threading
 import time
 import unicodedata
@@ -34,11 +32,11 @@ _pins = weakref.WeakKeyDictionary()
 
 
 def _api():
-    if (sys.platform != "linux" or os.environ.get("XDG_SESSION_TYPE", "").lower() != "x11"
-            or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("WAYLAND_SOCKET")
-            or not re.fullmatch(r":[0-9]{1,5}(?:\.0)?", os.environ.get("DISPLAY", ""))):
-        raise RuntimeError
-    import pyatspi
+    # An active AT-SPI frame does not prove native X11. Check the actual
+    # server before opening the registry, including on a later append.
+    from .linux import _connect
+    with _connect():
+        import pyatspi
     return pyatspi
 
 

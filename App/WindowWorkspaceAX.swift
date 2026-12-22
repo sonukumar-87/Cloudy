@@ -336,6 +336,14 @@ actor WindowWorkspaceAX {
         // Never substitute another handle after the last suspension.
         guard control == reference.control else { throw Failure.stale }
         try control.authorize(operation)
+        // Numeric levels are separate from the published control. After
+        // the last suspension, require the opposite binary state on the
+        // exact authorized object. Never flip a newly satisfied setting.
+        if let target=WindowPlan.checkboxPress {
+            guard case .press=operation,index==target.row,control.role==kAXCheckBoxRole else {throw Failure.unsupported}
+            let value=try attributes(element,[kAXValueAttribute])[kAXValueAttribute] as? NSNumber
+            guard value?.doubleValue==(target.on ? 0:1) else {throw WindowPlanError.expired}
+        }
         try background(window.pid)
         try check()
         return element

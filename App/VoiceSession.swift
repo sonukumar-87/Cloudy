@@ -334,6 +334,9 @@ struct LiveSpeechGate {
     static let pauseSamples=VoiceExcerpt.rate*295/1000
     private static let breathSamples=VoiceExcerpt.rate*1250/1000
     private static let minimumSignal=VoiceExcerpt.rate*120/1000
+    // A short word can start with a voiced burst, a quiet consonant and
+    // a vowel. Keep just one span of sample positions, never extra audio.
+    private var onsetPrefix:Range<Int>?
     private var active=0,quiet=0
     private(set) var nextID=0
     private(set) var speaking:Int?
@@ -437,6 +440,16 @@ struct LiveSpeechGate {
                 pause = .breath
             }
             if speaking==nil && active>=Self.onsetSamples {
+                // The second burst must qualify on its own. Only then
+                // recover the start and voiced time of a nearby prefix.
+                // Repeated ticks cannot pool their way into an onset.
+                if let prefix=onsetPrefix,let latestStart,
+                   latestStart>prefix.upperBound,latestStart-prefix.upperBound<=Self.onsetSamples,
+                   signalEnd-latestStart==active {
+                    self.latestStart=prefix.lowerBound
+                    active+=prefix.count
+                }
+                onsetPrefix=nil
                 // Apple can deliver an untimed final without an onset.
                 // Keep the next pause, preview and missing result on one ID.
                 nextID=max(nextID,finalID)+1
@@ -444,10 +457,15 @@ struct LiveSpeechGate {
                 return .began(nextID)
             }
         } else if !idle {
-            // Bridge one 10 ms dip without crediting it as voiced time.
             guard let speaking else {
-                if active>=Self.onsetSamples/2,samples.count<=VoiceExcerpt.rate/100,
-                   let latestStart,samples.lowerBound-latestStart==active {return nil}
+                if active>=Self.onsetSamples/2,let latestStart,signalEnd-latestStart==active {
+                    // A single 10 ms dip still permits immediate onset.
+                    // A longer dip starts a fresh, independent candidate.
+                    if samples.upperBound-signalEnd<=VoiceExcerpt.rate/100 {return nil}
+                    close()
+                    onsetPrefix=latestStart..<signalEnd
+                    return nil
+                }
                 close();return nil
             }
             quiet += samples.count
@@ -459,6 +477,7 @@ struct LiveSpeechGate {
         return nil
     }
     private mutating func close() {
+        onsetPrefix=nil
         active=0
         quiet=0
         speaking=nil
@@ -474,6 +493,9 @@ struct LiveSpeechGate {
         return end>latestStart && end<=submitted
     }
     mutating func final(endingAt end:Int?) -> Int? {
+        // An Apple final for the prefix can arrive during the next
+        // candidate. Retire that prefix without closing the new signal.
+        if let onsetPrefix,let end,end>onsetPrefix.lowerBound,end<=submitted {self.onsetPrefix=nil}
         guard ownsLatest(endingAt:end) else {return nil}
         let turn=speaking
         close()
@@ -672,6 +694,7 @@ private struct OpeningRoom {
 /// Tracks room sound separately from transcript timing. All state belongs
 /// to one microphone input and is reset on device and decoder changes.
 struct SpeechLevels {
+    private static let onsetFloor=0.0010
     private var floor=0.0013
     private var foreground=0.0
     private var room=SteadyRoomTone()
@@ -685,6 +708,8 @@ struct SpeechLevels {
     private var leadingLimit:Double?
     private var quietLow=0.0,quietHigh=0.0
     private var quietCount=0
+    private var faintPeak=0.0
+    private var faintSamples=0,riseSamples=0
     private var pendingAttack=0
     private(set) var confirmedPrefix=0
 
@@ -719,6 +744,34 @@ struct SpeechLevels {
         quietCount=0
     }
 
+    // After near-silence the room can straddle the onset floor, resetting
+    // tentative onsets. Learn it only after a sustained rise, so neither
+    // a short soft word by itself nor an isolated tick raises the floor.
+    private mutating func returningRoom(_ rms:Double,samples:Int,idle:Bool)->Double? {
+        if verifiedRoom>0,verifiedRoom<SteadyRoomTone.releaseFloor,idle || faintSamples>0 {
+            let upper=Self.onsetFloor*1.1
+            if rms>=Self.onsetFloor*0.9,rms<=upper {
+                if riseSamples>0 {faintPeak=0;faintSamples=0}
+                faintPeak=max(faintPeak,rms)
+                faintSamples+=samples
+                riseSamples=0
+                return nil
+            }
+            // One 10 ms window can straddle the room and the word.
+            if faintSamples>=VoiceExcerpt.rate/10,rms>upper,
+               riseSamples==0 || rms>=Self.onsetFloor*1.6 {
+                riseSamples+=samples
+                guard riseSamples>=VoiceExcerpt.rate/10 else {return nil}
+                // A mixed trailing frame can restart the pause. Use the band
+                // edge for release, then decay to the measured room by onset.
+                floor=max(floor,upper)
+                return faintPeak
+            }
+        }
+        faintPeak=0;faintSamples=0;riseSamples=0
+        return nil
+    }
+
     mutating func observe(_ rms:Double,samples:Int,activity:LiveSpeechGate) -> (signal:Bool,cutoff:Double) {
         // The ambient estimate only learns from quiet frames. After loud
         // speech, a fan above that estimate could otherwise count as speech
@@ -731,9 +784,10 @@ struct SpeechLevels {
         }
         let empty=activity.repeatedEmpty
         let ceiling=0.018
+        let returning=returningRoom(rms,samples:samples,idle:activity.idle)
         // Include the 60 ms onset in the reference for fast speakers.
-        // A failed onset discards its history on the next idle window.
-        let ambient=room.observe(rms,samples:samples,foreground:foreground)
+        // A failed onset discards its speech history on the next idle window.
+        let ambient=room.observe(rms,samples:samples,foreground:foreground) ?? returning
         let lower=roomReturn.observe(rms,samples:samples,confirmed:activity.confirmed,verified:verifiedRoom)
         if let estimate=opening.observe(rms,samples:samples,activity:activity) {
             // Keep the upper noise envelope separate from the median.
@@ -763,7 +817,7 @@ struct SpeechLevels {
         let relative=activity.confirmed ? foreground*0.08 : 0
         // Let the end of an already-started whisper fall a little below
         // the onset floor. Room tone and a recent loud voice still win.
-        let minimum=activity.confirmed && verifiedRoom>0 ? SteadyRoomTone.releaseFloor : 0.0010
+        let minimum=activity.confirmed && verifiedRoom>0 ? SteadyRoomTone.releaseFloor : Self.onsetFloor
         var cutoff=min(limit,max(minimum,relative,baseline*multiplier,roomPeak*1.25))
         // A room tick can straddle two frames. Only after a clear drop
         // from loud speech require a third frame for moderate excursions.

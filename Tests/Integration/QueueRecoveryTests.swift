@@ -19,6 +19,145 @@ import Testing
         _=store.set("spokenStatus","0")
         return store
     }
+    @Test(arguments:["unverified","throw","verified","cancelled"],[false,true])
+    func deferredTabActionRequiresTheBrowserHandoff(_ outcome:String,_ scheduled:Bool) async throws {
+        let store=options(),world=SimulatedDesktop()
+        let session=ComposerSession()
+        defer {session.stop()}
+        session.injectedWorld=world
+        session.canRecord={true}
+        var actions=[InstantCommand]()
+        let goal="Visit docs.example/Guide in Safari"
+        let visit=InstantCommand.website(try #require(BrowserDestination.parse(goal)))
+        session.runInstant={ command in
+            actions.append(command)
+            if command==visit {
+                if outcome=="throw" {throw AgentFailure.inactive}
+                return .init("Browser fixture",problem:outcome=="unverified")
+            }
+            return .init("Shortcut fixture")
+        }
+        session.receiveSpokenTurn(goal,store:store,turn:1)
+        session.receiveSpokenTurn("After this, close this tab",store:store,turn:2)
+        session.receiveSpokenTurn(scheduled ? "After this, Open a new tab":"Open a new tab",store:store,turn:3)
+        try #require(session.queuedSpeech==["close this tab","Open a new tab"])
+        if outcome=="cancelled" {session.receiveSpokenTurn("Stop",store:store,turn:4)}
+        await session.waitForTask()
+        let expected:[InstantCommand]=outcome=="cancelled" ? [.newTab] :
+            outcome=="verified" ? [visit,.closeTab,.newTab]:[visit,.newTab]
+        #expect(actions==expected)
+        #expect(!session.busy && session.queuedSpeech.isEmpty && world.frames==0)
+    }
+
+    @Test(arguments:["unverified","throw","cancelled"],[false,true])
+    func queuedVisitOwnsItsOwnRelativeShortcut(_ first:String,_ secondFails:Bool) async throws {
+        let store=options(),world=SimulatedDesktop()
+        let session=ComposerSession()
+        defer {session.stop()}
+        session.injectedWorld=world
+        session.canRecord={true}
+        let safari="Visit docs.example/First in Safari",chrome="Visit docs.example/Second in Chrome"
+        let a=InstantCommand.website(try #require(BrowserDestination.parse(safari)))
+        let b=InstantCommand.website(try #require(BrowserDestination.parse(chrome)))
+        var actions=[InstantCommand]()
+        session.runInstant={ command in
+            actions.append(command)
+            if command==a && first=="throw" {throw AgentFailure.inactive}
+            return .init("Browser fixture",problem:command==a || (command==b && secondFails))
+        }
+        for (i,text) in [safari,"Then close this tab",chrome,"Then zoom in"].enumerated() {
+            session.acceptLocalFinal(text,turn:i+1,store:store)
+        }
+        try #require(session.queuedSpeech==["close this tab",chrome,"zoom in"])
+        if first=="cancelled" {session.receiveSpokenTurn("Stop",store:store,turn:5)}
+        await session.waitForTask()
+        var expected=first=="cancelled" ? [b]:[a,b]
+        if !secondFails {expected.append(.shortcut(.zoomIn))}
+        #expect(actions==expected)
+        #expect(!session.busy && session.queuedSpeech.isEmpty && world.frames==0)
+    }
+
+    @Test(arguments:[false,true])
+    func failedLocalSearchReleasesOnlyIndependentTurns(_ failed:Bool) async throws {
+        let store=options(local:true),world=SimulatedDesktop()
+        var actions=[InstantCommand](),searches=0
+        let session=ComposerSession(run:{ request in
+            #expect(request == .search("tulips"))
+            searches+=1
+            return .init("Search fixture",problem:failed)
+        })
+        defer {session.stop()}
+        session.injectedWorld=world
+        session.canRecord={true}
+        session.runInstant={actions.append($0);return .init("Shortcut fixture")}
+        session.receiveSpokenTurn("Search for tulips",store:store,turn:1)
+        session.receiveSpokenTurn("Then go back",store:store,turn:2)
+        session.receiveSpokenTurn("Open a new tab",store:store,turn:3)
+        try #require(session.queuedSpeech==["go back","Open a new tab"])
+        await session.waitForTask()
+        #expect(searches==1 && actions==(failed ? [.newTab]:[.back,.newTab]))
+        #expect(world.frames==0 && session.queuedSpeech.isEmpty && !session.busy)
+    }
+
+    @Test(arguments:["close this tab","scroll down","go back"])
+    func backgroundTabCannotAuthorizeAForegroundShortcut(_ followUp:String) async throws {
+        let store=options(),world=SimulatedDesktop()
+        let profiles=AgentProfiles(owner:store.profile,defaults:PlannerMemoryDefaults(),credentials:Never())
+        let hub=AgentHub(store:store,profiles:profiles)
+        hub.foregroundPID={24}
+        hub.runningApps={[(24,"Safari"),(42,"Google Chrome")]}
+        var tabs=0,actions=[InstantCommand]()
+        hub.openBackgroundTab={host,pid in
+            #expect(host == .chrome && pid==42)
+            tabs+=1
+            return .init("Tab change verified")
+        }
+        let session=ComposerSession()
+        defer {session.stop();hub.shutdown()}
+        session.hub=hub
+        session.injectedWorld=world
+        session.canRecord={true}
+        session.runInstant={actions.append($0);return .init("Foreground")}
+        session.receiveSpokenTurn("Open a new tab in Chrome",store:store,turn:1)
+        session.receiveSpokenTurn("After this, "+followUp,store:store,turn:2)
+        session.receiveSpokenTurn("Open a new tab",store:store,turn:3)
+        try #require(session.queuedSpeech==[followUp,"Open a new tab"])
+        await session.waitForTask()
+        #expect(tabs==1)
+        #expect(actions==[.newTab])
+        #expect(world.frames==0 && session.queuedSpeech.isEmpty && !session.busy)
+    }
+
+    @Test(arguments:[false,true])
+    func queuedTabRequiresForegroundDeliveryForItsOwnFollowUp(_ activated:Bool) async throws {
+        let store=options(),world=SimulatedDesktop()
+        let profiles=AgentProfiles(owner:store.profile,defaults:PlannerMemoryDefaults(),credentials:Never())
+        let hub=AgentHub(store:store,profiles:profiles)
+        var front:pid_t=24,tabs=0,actions=[InstantCommand]()
+        hub.foregroundPID={front}
+        hub.runningApps={[(24,"Safari"),(42,"Google Chrome")]}
+        hub.openBackgroundTab={host,pid in
+            #expect(host == .chrome && pid==42)
+            tabs+=1
+            if activated {front=pid}
+            return .init("Tab change verified",deliveredTo:activated ? FocusLease(pid:pid,window:7,bounds:nil,focus:2):nil)
+        }
+        let session=ComposerSession()
+        defer {session.stop();hub.shutdown()}
+        session.hub=hub
+        session.injectedWorld=world
+        session.canRecord={true}
+        let goal="Visit docs.example/First in Safari"
+        let visit=InstantCommand.website(try #require(BrowserDestination.parse(goal)))
+        session.runInstant={actions.append($0);return .init("Fixture",problem:$0==visit)}
+        for (i,text) in [goal,"After this, open a new tab in Chrome","Then go back"].enumerated() {
+            session.receiveSpokenTurn(text,store:store,turn:i+1)
+        }
+        await session.waitForTask()
+        #expect(tabs==1 && actions==(activated ? [visit,.back]:[visit]))
+        #expect(!session.busy && session.queuedSpeech.isEmpty && world.frames==0)
+    }
+
     @Test func ordinaryTypedFailureRestoresDraftAndNeverRepeatsTheFailedGoal() async {
         let store=options(),world=SimulatedDesktop()
         var attempts=0

@@ -180,6 +180,60 @@ struct VoiceEndpointTests {
         #expect(delayed.cuts == [end + LiveSpeechGate.pauseSamples])
     }
 
+    @Test(arguments: [0.0, 0.0001], [false, true])
+    func returningRoomAfterNearSilenceSeparatesShortCommands(quiet: Double, fluctuating: Bool) {
+        var input = Input()
+        for _ in 0..<2 {
+            input.feed(0.03, ms: 180)
+            input.feed(quiet, ms: 300)
+        }
+        input.feed(quiet, ms: 16_000)
+        #expect(input.cuts.count == 2 && input.gate.idle)
+
+        if fluctuating {
+            for _ in 0..<4 {
+                for level in [0.00095, 0.00105, 0.001] { input.feed(level, ms: 10) }
+            }
+        } else {
+            input.feed(0.00105, ms: 400)
+        }
+        for turn in 3...4 {
+            let start = input.cursor
+            input.feed(0.0021, ms: 120)
+            #expect(input.gate.speaking == turn && input.gate.signalEnd == input.cursor)
+            if turn == 4 { #expect(input.gate.latestStart == start) }
+            let end = input.cursor
+            input.feed(0.00105, ms: 300)
+            #expect(input.cuts.count == turn && input.cuts.last == end + LiveSpeechGate.pauseSamples)
+            #expect(input.gate.idle)
+        }
+
+        // A short word straight out of silence still owns its first sample.
+        input.feed(quiet, ms: 600)
+        let onset = input.cursor
+        input.feed(0.00125, ms: 120)
+        #expect(input.gate.latestStart == onset && input.gate.speaking == 5)
+        input.feed(quiet, ms: 295)
+        #expect(input.cuts.count == 5 && input.cuts.last == input.cursor)
+    }
+
+    @Test func mixedRoomFrameKeepsThePauseAndTheNextSoftOnset() {
+        var input = Input()
+        input.feed(0.0001, ms: 600)
+        input.feed(0.00105, ms: 400)
+        input.feed(0.0021, ms: 120)
+        let end = input.cursor
+        // 52 voiced samples and 108 room samples in one 10 ms window.
+        input.feed(0.00148, ms: 10)
+        input.feed(0.00105, ms: 290)
+        #expect(input.cuts == [end + LiveSpeechGate.pauseSamples] && input.gate.idle)
+        let next = input.cursor
+        input.feed(0.0017, ms: 120)
+        #expect(input.gate.latestStart == next && input.gate.speaking == 2)
+        input.feed(0.00105, ms: 295)
+        #expect(input.cuts == [end + LiveSpeechGate.pauseSamples, input.cursor])
+    }
+
     @Test func lowContrastTailReleasesAndRearmsForASoftFollowUp() {
         var input = Input()
         // Only the onset contains 120 ms at the higher level. The lower

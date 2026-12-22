@@ -10,7 +10,8 @@ from typing import Callable
 
 from .scroll_feedback import verify_scroll
 from .planners import EmptyPlan, PlannerReplyError, PlannerSetupError
-from .commands import APPS, BROWSERS, LAYOUTS, TAB_KEYS, Action, decode_action, local_plan, request_shape
+from .commands import (APPS, BROWSERS, LAYOUTS, TAB_KEYS, Action, StoppedAfterDispatch,
+                       decode_action, local_plan, request_shape)
 
 
 @dataclass(frozen=True)
@@ -196,9 +197,7 @@ class Engine:
                 return result("answer", "Guide only. No actions were sent.\n" + hint.value)
             return result("guide", describe(hint))
 
-        def read_window(app):
-            # HWND/PID on Windows, app/XID on X11. Focus may legitimately
-            # move to another child control between completed actions.
+        def read_identity():
             try:
                 token = self.desktop.identity()
             except (AttributeError, RuntimeError, OSError, ValueError):
@@ -207,7 +206,11 @@ class Engine:
             check()
             if not isinstance(token, tuple) or len(token) < 2:
                 raise Changed("Couldn’t verify the active window.")
-            return app, token[:2]
+            return token
+
+        def read_window(app):
+            # Child focus may legitimately move between completed actions.
+            return app, read_identity()[:2]
 
         def launch(app):
             nonlocal pinned_window
@@ -263,7 +266,7 @@ class Engine:
                 check(.04)
             raise Changed("Couldn’t confirm a new window. Check the active document.")
 
-        def post(action, surface):
+        def post(action, surface, observed):
             nonlocal expected, pinned_window, tab_change, typing_started
             check()
             if action.kind == "launch":
@@ -285,17 +288,31 @@ class Engine:
                     raise Changed("Select the requested browser first.")
                 if not _matches_recipient(current, browser):
                     current = launch(browser)
+                    observed = None
             if (current not in APPS - {"terminal"}
                     or (action.target and not _matches_recipient(current, action.target))):
                 raise Changed("Select the target app first.")
             # Even a standalone new window needs a baseline for verification.
             # Other first steps still support adapters without identity.
             opening = action.kind == "key" and action.value == "new_window"
-            if opening or (track_window and (expected or hasattr(self.desktop, "identity"))):
-                window = read_window(current)
+            pinned_input = getattr(self.desktop, "supports_pinned_input", False) is True
+            options = {}
+            if pinned_input or opening or (track_window and (expected or hasattr(self.desktop, "identity"))):
+                live = read_identity()
+                if observed is not None and live != observed:
+                    raise Changed("The focused control changed. Check the active window.")
+                window = current, live[:2]
                 if pinned_window is not None and window != pinned_window:
                     raise Changed("The active window changed. Switch back and ask again.")
                 pinned_window = window
+                if pinned_input:
+                    # Validate the same child again inside the native dispatch lock.
+                    options.update(identity=live, cancel=cancel)
+                    if (surface and action.kind in ("click", "scroll")
+                            and getattr(self.desktop, "supports_pinned_bounds", False) is True):
+                        # The absolute point may still be inside a shifted window.
+                        # Pin the captured rectangle as well as its identity.
+                        options["expected_bounds"] = surface.rect
             expected = current
             check()
             if action.kind == "key":
@@ -306,33 +323,40 @@ class Engine:
                     # the tab we requested from the original one.
                     raise Unverified("I couldn’t verify the tab change, so I left the tab open.")
                 existing = window_inventory(pinned_window) if opening else None
-                self.desktop.shortcut(action.value, expected=current)
+                check()
+                self.desktop.shortcut(action.value, expected=current, **options)
                 if action.value in {"next_tab", "previous_tab", "new_tab", "reopen_tab", "close_tab"}:
                     tab_change = True
                 return existing
             elif action.kind == "window":
                 try:
-                    self.desktop.arrange(action.value, expected=current)
+                    self.desktop.arrange(action.value, expected=current, **options)
+                except StoppedAfterDispatch:
+                    raise
                 except (OSError, RuntimeError, ValueError) as err:
+                    check()
                     raise Changed("Couldn’t verify the placement. Check the active window and displays.") from err
             elif action.kind == "scroll":
-                self.desktop.scroll(int(action.value), expected=current)
+                self.desktop.scroll(int(action.value), expected=current, **options)
             elif action.kind == "type":
                 if current not in {"editor", "notes"}:
                     raise Changed("Select a supported text editor first.")
                 typing_started = True
                 if getattr(self.desktop, "supports_typing_cancel", False) is True:
-                    self.desktop.type_text(action.value, expected=current, cancel=cancel)
-                else:
-                    self.desktop.type_text(action.value, expected=current)
+                    options["cancel"] = cancel
+                self.desktop.type_text(action.value, expected=current, **options)
             elif action.kind == "click" and surface and self.visual:
-                self.desktop.click(*surface.point(action), expected=current)
+                self.desktop.click(*surface.point(action), expected=current, **options)
             else:
                 raise ValueError("Unsupported command")
 
-        def perform(action, surface=None):
+        def perform(action, surface=None, observed=None):
             nonlocal steps, pinned_window
-            existing = post(action, surface)
+            try:
+                existing = post(action, surface, observed)
+            except StoppedAfterDispatch:
+                steps += 1
+                raise Stopped("Stopped after dispatch.") from None
             steps += 1
             check()
             # Verify before the settling delay, for both native and planned
@@ -483,19 +507,26 @@ class Engine:
                 action = decode_action(reply, bool(image))
                 if self.guide:
                     return guide_result(action)
-                if action.kind in ("done", "ask"):
-                    if action.kind == "done" and previous is not None:
-                        if previous.kind == "type" and (not surface or (recent and recent[-1][2] == image)):
-                            raise Unverified("Typing sent. Check the editor before continuing.")
-                        if previous.kind == "scroll" and not surface:
-                            raise Unverified("Scroll sent. I couldn’t verify movement without a view of the page.")
-                    return result("answer" if action.kind == "done" else "ask", action.value)
+                if action.kind == "ask":
+                    return result("ask", action.value)
                 # Different normalized coordinates can land on the same pixel.
                 # Keep the raw action check too, including across window moves.
                 point = surface.point(action) if surface and action.kind == "click" else None
                 same_pixel = point is not None and point == previous_point
                 if same_pixel or (action == previous and not (surface and action.kind == "scroll")):
                     return result("ask", "The planner repeated its last step. Check the app before continuing.")
+                # An intervening key must not erase a missing acknowledgement.
+                # In particular Undo might revert the user's previous edit.
+                if previous is not None:
+                    unchanged = bool(recent) and recent[-1][2] == image
+                    if previous.kind == "type" and (not surface or unchanged):
+                        raise Unverified("Typing sent. Check the editor before continuing.")
+                    if previous.kind == "scroll" and not surface:
+                        raise Unverified("Scroll sent. I couldn’t verify movement without a view of the page.")
+                    if previous.kind == "click" and unchanged and action.kind == "done":
+                        raise Unverified("Click sent. The window still looks the same. Check the result.")
+                if action.kind == "done":
+                    return result("answer", action.value)
                 if surface and any(
                     old_window == window and (old == action or (point is not None and point == old_point))
                     and old_image == image for old, old_window, old_image, old_point in recent
@@ -511,7 +542,7 @@ class Engine:
                         (not surface or app not in {"editor", "notes"})):
                     raise Changed("Confirm the change yourself in the app.")
                 self.status("Working")
-                perform(action, surface)
+                perform(action, surface, token)
                 if surface:
                     recent.append((action, window, image, point))
                     if action.kind == "scroll":
@@ -537,6 +568,11 @@ class Engine:
             if isinstance(exc, ImportError):
                 return result("failed", "Install the optional dependency for this feature.")
             return result("failed", "Couldn’t complete this step. Check setup and the foreground app.")
+        finally:
+            # Launch hints are scoped to this request, even on cancellation
+            # or when the worker handles another command immediately.
+            if not self.guide and (end_request := getattr(self.desktop, "end_request", None)) is not None:
+                end_request()
 
 
 def describe(a: Action) -> str:

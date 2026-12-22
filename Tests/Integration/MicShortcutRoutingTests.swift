@@ -236,6 +236,43 @@ import AssistantScreenText
         #expect(target.app === browser && browser.activations == 1 && waits == 9)
     }
 
+    @Test(arguments:["Focus the address bar in Safari","Find in Safari","Find on this page in Safari"])
+    func namedShortcutRechecksFocusAfterTheComposerYields(_ goal:String) async throws {
+        let request=try #require(NativeShortcut.request(goal))
+        let original=App(processIdentifier:51,bundleIdentifier:NativeShortcut.Host.chrome.rawValue)
+        let browser=App(processIdentifier:71,bundleIdentifier:NativeShortcut.Host.safari.rawValue)
+        var front=original
+        browser.onActivate={front=browser}
+        defer {browser.onActivate=nil}
+        var reads=0,waits=0
+        let target=try await request.recipient(allowActivation:true,focused:{
+            reads+=1
+            if reads==2 {throw AgentFailure.inactive}
+            return front
+        },running:{_ in [browser]},wait:{_ in waits+=1})
+        #expect(target === browser && waits==1 && browser.activations==1)
+    }
+
+    @Test func resolvingFocusNeverActivatesOverAnotherAppOrProtectedInput() async throws {
+        let original=App(processIdentifier:51,bundleIdentifier:NativeShortcut.Host.chrome.rawValue)
+        let browser=App(processIdentifier:71,bundleIdentifier:NativeShortcut.Host.safari.rawValue)
+        let other=App(processIdentifier:72,bundleIdentifier:NativeShortcut.Host.notes.rawValue)
+        let request=try #require(NativeShortcut.request("Focus the address bar in Safari"))
+        for error in [AgentFailure.privateInput,.stale,.inactive] {
+            var reads=0
+            await #expect(throws:error) {
+                try await request.recipient(allowActivation:true,focused:{
+                    reads+=1
+                    if reads==1 {return original}
+                    if reads==2 || error == .inactive {throw AgentFailure.inactive}
+                    if error == .privateInput {throw error}
+                    return other
+                },running:{_ in [browser]},wait:{_ in})
+            }
+            #expect(browser.activations==0)
+        }
+    }
+
     @Test func soleBrowserCannotBeReplacedBetweenDiscoveryAndActivation() async throws {
         let original = App(processIdentifier: 51, bundleIdentifier: "local.game")
         let browser = App(processIdentifier: 71, bundleIdentifier: NativeShortcut.Host.safari.rawValue)

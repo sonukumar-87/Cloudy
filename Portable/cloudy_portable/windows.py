@@ -16,6 +16,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from . import display_target
+from .commands import StoppedAfterDispatch
 
 
 # Windows uses LLP64. Fixed-width fields also let the ABI tests run on Unix.
@@ -177,6 +178,14 @@ class _Target(NamedTuple):
     owner_created: int
 
 
+class _PointerTarget(NamedTuple):
+    frame: tuple
+    window: int
+    thread: int
+    pid: int
+    bounds: tuple
+
+
 class _Launch(NamedTuple):
     app: str
     path: str | None
@@ -212,6 +221,12 @@ def _web_url(url):
                         for label in labels))
     except ValueError:
         return False
+
+
+def _contains(rect, point):
+    left, top, width, height = rect
+    x, y = point
+    return left <= x < left + width and top <= y < top + height
 
 
 def _overlap(a, b):
@@ -642,6 +657,11 @@ class _Win32:
             return 1
 
         _require(self.enumerate_windows(collect, 0) and handles, "window enumeration failed")
+        # EnumWindows includes owned popups and tool palettes. Keep every
+        # handle in the baseline, but neither can prove a document handoff.
+        hwnd = self.foreground()
+        _require(hwnd in handles and self.root(hwnd, 3) == hwnd and not self.style(hwnd, -20) & 0x80,
+                 "unsupported window")
         return frozenset(handles)
 
     def bounds(self, target):
@@ -699,7 +719,7 @@ class _Win32:
                  and not self.style(hwnd, -20) & 0x80, "unsupported window")
         self._input_state(target)
 
-    def _set_zoom(self, target, displays, maximize, frame):
+    def _set_zoom(self, target, displays, maximize, frame, *, cancel=None):
         hwnd = target.window
         _require(not maximize or self.style(hwnd, -16) & 0x10000, "maximize unavailable")
         zoomed = bool(self.zoomed(hwnd))
@@ -709,16 +729,18 @@ class _Win32:
         # WM_SYSCOMMAND, SC_MAXIMIZE or SC_RESTORE. Never activate via ShowWindow.
         _require(not maximize or self.style(hwnd, -16) & 0x10000, "maximize unavailable")
         result = C.c_size_t()
+        _check_cancel(cancel)
         _require(self.system_command(hwnd, 0x112, 0xF030 if maximize else 0xF120,
                                      0, 0x23, 750, C.byref(result)), "window command failed")
         self._arrange_guard(target, displays)
         _require(bool(self.zoomed(hwnd)) == maximize, "window state unchanged")
 
-    def _wait_frame(self, target, desired=None):
+    def _wait_frame(self, target, desired=None, *, cancel=None):
         # USER32 can commit a resize before DWM publishes the new frame.
         # Only poll observations, and stop immediately on lost ownership.
         deadline = time.monotonic() + 0.75
         while True:
+            _check_cancel(cancel)
             self.guard(target)
             try:
                 frame = self.bounds(target)
@@ -734,13 +756,13 @@ class _Win32:
                 _require(time.monotonic() < deadline, "window placement unconfirmed")
             time.sleep(0.01)
 
-    def arrange(self, target, layout):
+    def arrange(self, target, layout, *, cancel=None):
         hwnd = target.window
         displays = self.displays()
         frame = self.bounds(target)
         source = destination = _source(displays, frame)
         if layout in ("maximize", "restore"):
-            self._set_zoom(target, displays, layout == "maximize", frame)
+            self._set_zoom(target, displays, layout == "maximize", frame, cancel=cancel)
             return
         if layout == "main_display":
             destination = next(d for d in displays if d.primary)
@@ -765,8 +787,8 @@ class _Win32:
         # Resolve the destination only once, before restoring a maximized window.
         maximized = bool(self.zoomed(hwnd))
         if maximized:
-            self._set_zoom(target, displays, False, frame)
-            frame = self._wait_frame(target)
+            self._set_zoom(target, displays, False, frame, cancel=cancel)
+            frame = self._wait_frame(target, cancel=cancel)
         desired = _placement(layout, destination.work, frame)
         # GetWindowRect includes invisible resize borders. SetWindowPos expects
         # those same outer coordinates, while placement uses the visible frame.
@@ -778,13 +800,14 @@ class _Win32:
         if desired != frame:
             # NOZORDER | NOACTIVATE | NOOWNERZORDER | ASYNCWINDOWPOS. Bound
             # the wait for a foreign queue and never reissue a delayed move.
+            _check_cancel(cancel)
             _require(self.position_window(hwnd, None, *rect, 0x4214), "window move failed")
-            self._wait_frame(target, desired)
+            self._wait_frame(target, desired, cancel=cancel)
             self._arrange_guard(target, displays)
             _require(not self.zoomed(hwnd) and self.bounds(target) == desired,
                      "window placement changed")
         if maximized and destination != source:
-            self._set_zoom(target, displays, True, desired)
+            self._set_zoom(target, displays, True, desired, cancel=cancel)
             _require(_source(displays, self.bounds(target)) == destination,
                      "maximized display changed")
 
@@ -793,7 +816,34 @@ class _Win32:
         _require(self.cursor(C.byref(pos)), "cursor unavailable")
         return pos.x, pos.y
 
-    def guard(self, target, point=None, frame=None, keys=()):
+    def _pointer_target(self, target, point, expected_bounds=None):
+        frame = self.bounds(target)
+        # A window can move between screenshot validation and acquiring the
+        # input lock while still containing the requested physical pixel.
+        _require(expected_bounds is None or frame == expected_bounds, "window moved")
+        _require(_contains(frame, point), "outside foreground")
+        hit = self.hit(_Point(*point))
+        _require(hit and self.root(hit, 2) == target.window and self.visible(hit)
+                 and self.enabled(hit), "point obscured")
+        thread, pid = self._owner(hit)
+        _require(pid in (target.pid, target.owner), "point obscured")
+        # A child can move within a stationary frame, changing the local
+        # coordinates of the click or wheel even when its handle survives.
+        bounds = frame
+        if hit != target.window:
+            bounds = self.outer_bounds(hit)
+            _require(_contains(bounds, point), "outside control")
+        return _PointerTarget(frame, hit, thread, pid, bounds)
+
+    def _verify_pointer(self, target, point, pinned):
+        current = self._pointer_target(target, point, pinned.frame)
+        _require(current == pinned, "pointer target changed")
+
+    def guard(self, target, point=None, pinned=None, keys=()):
+        # Pin the actual hit before native lookups can block. A click keeps
+        # this same snapshot across cursor motion, which can reveal a sibling.
+        if point is not None and pinned is None:
+            pinned = self._pointer_target(target, point)
         _require(self.target() == target, "foreground changed")
         if keys or point is not None:
             # A live process can have a stalled input queue. Probe with WM_NULL
@@ -802,17 +852,9 @@ class _Win32:
             _require(self.system_command(hwnd, 0, 0, 0, 0x23, 250, C.byref(C.c_size_t())),
                      "foreground not responding")
         if point is not None:
-            x, y = point
-            rect = self.bounds(target)
-            _require(frame is None or rect == frame, "window moved")
-            left, top, w, h = rect
-            _require(left <= x < left + w and top <= y < top + h, "outside foreground")
-            hit = self.hit(_Point(x, y))
-            _require(hit and self.root(hit, 2) == target.window
-                     and self._owner(hit)[1] in (target.pid, target.owner), "point obscured")
+            self._verify_pointer(target, point, pinned)
         self._input_state(target, keys=keys, pointer=point is not None)
-        if point is not None:
-            return rect
+        return pinned
 
     def _input_state(self, target, *, keys=(), pointer=False):
         # A process or publisher check can take time. Sample physical keys late
@@ -827,20 +869,31 @@ class _Win32:
                  "keyboard focus changed")
         _require(self.foreground() == target.window, "foreground changed")
 
-    def send(self, target, events, point=None, frame=None, *, cancel=None):
+    def send(self, target, events, point=None, pinned=None, *, cancel=None):
+        _check_cancel(cancel)
         batch = (_Input * len(events))(*events)
         keys = tuple(e.key.vk for e in events if e.kind == 1 and e.key.vk
                      and not e.key.flags & _UP and e.key.vk not in _BLOCKING_KEYS)
         if batch[0].kind == 1 and batch[0].key.flags & _UNICODE:
             keys += (0x1B,)  # Stop on held Escape even when the same field still has focus.
-        self.guard(target, point, frame, keys)
+        pinned = self.guard(target, point, pinned, keys)
         if point is not None:
             _require(self.pointer() == point, "cursor moved")
+            _check_cancel(cancel)
+            # The pixel can stay fixed while the final cursor read outlives
+            # a window move, a control replacement or a change of capture.
+            self._verify_pointer(target, point, pinned)
+            self._input_state(target, keys=keys, pointer=True)
         # Target verification can take time. Check again at the batch boundary.
         _check_cancel(cancel)
         sent = self.inject(len(batch), batch, C.sizeof(_Input))
         if sent == len(batch):
             return
+        # Button-down can itself change focus or take capture. Balance the
+        # global button even on Stop, without moving the cursor or retrying.
+        if (sent == 1 and len(batch) == 2 and batch[0].kind == batch[1].kind == 0
+                and batch[0].mouse.flags == _LEFT_DOWN and batch[1].mouse.flags == _LEFT_UP):
+            self.inject(1, (_Input * 1)(_mouse(_LEFT_UP)), C.sizeof(_Input))
         # A chord is downs followed by matching ups in reverse order. If only a
         # prefix landed, release just the unmatched keys on the same target.
         # Never replay text, clicks or the missing key-down portion.
@@ -856,12 +909,20 @@ class Desktop:
     """Synchronous actions on the current local desktop. Never raise or refocus windows."""
 
     supports_typing_cancel = True
+    supports_pinned_input = True
+    supports_pinned_bounds = True
 
     def __init__(self):
         self._api = None
         # Engine.run is synchronous. Never carry one worker's pending launch
         # over to a different worker using the same Desktop.
         self._worker = threading.local()
+
+    def end_request(self) -> None:
+        # A finished launch or interrupted window poll can leave a guard
+        # behind. Retire only this worker's state before its next request.
+        self._worker.launch = None
+        self._worker.opening = None
 
     def _native(self):
         if self._api is None:
@@ -896,7 +957,18 @@ class Desktop:
         with _LOCK:
             try:
                 with self._native().operation() as api:
-                    return self._observed(api).app
+                    target = self._observed(api)
+                    # During new-window polling, the top level may appear
+                    # before its child has keyboard focus. Keep reporting the
+                    # actual app for unrelated requests such as "new tab".
+                    opening = getattr(self._worker, "opening", None)
+                    if opening:
+                        app, expires, stop = opening
+                        if target.app != app or time.monotonic() >= expires or stop.is_set():
+                            self._worker.opening = None
+                        elif not target.focus:
+                            return ""
+                    return target.app
             except (OSError, RuntimeError):
                 return ""
 
@@ -909,6 +981,7 @@ class Desktop:
 
     def window_inventory(self) -> frozenset[int]:
         with _LOCK:
+            self._worker.opening = None  # Baseline or final confirmation.
             api = self._native()
             api.session()
             return api.window_inventory()
@@ -957,10 +1030,13 @@ class Desktop:
                 _require(target == pending.confirmed, "launched app focus changed")
         return target
 
-    def _target(self, api, expected, *, keyboard=False):
+    def _target(self, api, expected, *, keyboard=False, identity=None):
         if type(expected) is not str or expected not in (_APPS | {""}) or expected == "terminal":
             raise ValueError("unsupported target")
         target = self._observed(api)
+        # Compare the complete caller snapshot under the input lock. Even the
+        # same window and process can have a different focused editor now.
+        _require(identity is None or tuple(target) == identity, "foreground changed")
         _require(target.app in _APPS - {"terminal", "browser"}, "unsupported target")
         if expected == "browser":
             expected, path = api.browser()
@@ -972,7 +1048,7 @@ class Desktop:
 
     @contextmanager
     def _input(self, cancel=None):
-        # Other foreground and background operations share this lock.
+        _check_cancel(cancel)
         while not _LOCK.acquire(timeout=0.05 if cancel is not None else -1):
             _check_cancel(cancel)
         try:
@@ -984,23 +1060,28 @@ class Desktop:
         finally:
             _LOCK.release()
 
-    def shortcut(self, action: str, expected: str = "") -> None:
+    def shortcut(self, action: str, expected: str = "", *, identity=None, cancel=None) -> None:
         if type(action) is not str or action not in _CHORDS:
             raise ValueError("unsupported shortcut")
-        chord = _CHORDS[action]
-        events = [_key(v) for v in chord] + [_key(v, flags=_UP) for v in reversed(chord)]
-        with self._input() as api:
-            target = self._target(api, expected, keyboard=True)
+        with self._input(cancel) as api:
+            target = self._target(api, expected, keyboard=True, identity=identity)
             _require(action not in _BROWSER_KEYS or target.app in _BROWSERS, "browser required")
-            api.send(target, events)
+            chord = _CHORDS[action]
+            # Ctrl+N creates a document in Notepad and VS Code. Only these
+            # editors need Shift for a separate top-level window.
+            if action == "new_window" and target.app in ("notes", "editor"):
+                chord = (_CTRL, _SHIFT, ord("N"))
+            events = [_key(v) for v in chord] + [_key(v, flags=_UP) for v in reversed(chord)]
+            api.send(target, events, cancel=cancel)
+            if action == "new_window" and cancel is not None:
+                self._worker.opening = (target.app, time.monotonic() + 1.2, cancel)
 
-    def type_text(self, text: str, expected: str = "", *, cancel=None) -> None:
+    def type_text(self, text: str, expected: str = "", *, identity=None, cancel=None) -> None:
         if (type(text) is not str or len(text) > 1000 or
                 re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]", text)):
             raise ValueError("unsupported text")
-        _check_cancel(cancel)
         with self._input(cancel) as api:
-            target = self._target(api, expected, keyboard=True)
+            target = self._target(api, expected, keyboard=True, identity=identity)
             for index, events in enumerate(_unicode(text)):
                 # Keep each scalar's down/up pairs together, even on Stop.
                 if index:
@@ -1008,34 +1089,39 @@ class Desktop:
                     time.sleep(0.015)
                 _check_cancel(cancel)
                 api.send(target, events, cancel=cancel)
-        _check_cancel(cancel)  # Also catch Stop during the final batch or cleanup.
+        if cancel is not None and cancel.is_set():
+            raise StoppedAfterDispatch()
 
-    def click(self, x: int, y: int, expected: str = "") -> None:
+    def click(self, x: int, y: int, expected: str = "", *, identity=None, cancel=None, expected_bounds=None) -> None:
         if any(type(v) is not int or not -(2**31) <= v < 2**31 for v in (x, y)):
             raise ValueError("invalid screen coordinates")
-        with self._input() as api, api.pixels():
-            target = self._target(api, expected)
-            frame = api.guard(target, (x, y))
+        with self._input(cancel) as api, api.pixels():
+            target = self._target(api, expected, identity=identity)
+            pinned = api._pointer_target(target, (x, y), expected_bounds)
+            api.guard(target, (x, y), pinned)
+            _check_cancel(cancel)
             _require(api.move(x, y), "cursor move failed")
-            api.send(target, [_mouse(_LEFT_DOWN), _mouse(_LEFT_UP)], (x, y), frame)
+            api.send(target, [_mouse(_LEFT_DOWN), _mouse(_LEFT_UP)], (x, y), pinned, cancel=cancel)
 
-    def scroll(self, amount: int, expected: str = "") -> None:
+    def scroll(self, amount: int, expected: str = "", *, identity=None, cancel=None, expected_bounds=None) -> None:
         # WM_MOUSEWHEEL encodes the signed delta in a 16-bit word.
         if type(amount) is not int or not 1 <= abs(amount) <= 273:
             raise ValueError("invalid wheel amount")
-        with self._input() as api, api.pixels():
-            target = self._target(api, expected)
-            api.send(target, [_mouse(_WHEEL, amount * 120)], api.pointer())
+        with self._input(cancel) as api, api.pixels():
+            target = self._target(api, expected, identity=identity)
+            point = api.pointer()
+            pinned = api._pointer_target(target, point, expected_bounds)
+            api.send(target, [_mouse(_WHEEL, amount * 120)], point, pinned, cancel=cancel)
 
-    def arrange(self, layout: str, *, expected: str) -> None:
+    def arrange(self, layout: str, *, expected: str, identity=None, cancel=None) -> None:
         """Arrange only the verified foreground window in physical desktop pixels."""
         if type(layout) is not str or layout not in _LAYOUTS:
             raise ValueError("unsupported window layout")
         if type(expected) is not str or not expected:
             raise ValueError("expected app required")
-        with self._input() as api, api.pixels():
-            target = self._target(api, expected, keyboard=True)
-            api.arrange(target, layout)
+        with self._input(cancel) as api, api.pixels():
+            target = self._target(api, expected, keyboard=True, identity=identity)
+            api.arrange(target, layout, cancel=cancel)
 
     def bounds(self) -> tuple[int, int, int, int]:
         with _LOCK, self._native().operation() as api, api.pixels():

@@ -60,6 +60,11 @@ class OfflineCase(unittest.TestCase):
 
 
 class ConfigurationTests(OfflineCase):
+    def test_prompt_requires_visual_state_check_before_toggling(self):
+        self.assertIn("Check the current image for the toggle's state before pressing it", planners.PROMPT)
+        self.assertIn("Leave it unchanged if it already matches the request", planners.PROMPT)
+        self.assertIn("Ask if the state is unclear", planners.PROMPT)
+
     def test_prompt_key_list_matches_planner_parser_and_excludes_native_browser_commands(self):
         advertised = set(planners.PROMPT.split("; key=")[1].split(";")[0].split(","))
         self.assertTrue({"close_tab", "reopen_tab", "reload"}.isdisjoint(advertised))
@@ -631,7 +636,7 @@ class OpenRouterTests(OfflineCase):
         self.assertEqual(response.close.call_count, 2)
         self.http.assert_not_called()
 
-    def test_catalog_partitions_both_inputs_from_one_public_response(self):
+    def test_catalog_requires_text_input_and_output_even_with_images(self):
         def model(name, inputs, outputs=("text",)):
             return {"id": name, "architecture": {"input_modalities": inputs, "output_modalities": outputs}}
 
@@ -639,15 +644,22 @@ class OpenRouterTests(OfflineCase):
         response = connection({"data": [
             model("vendor/image", ["image"]), both, model("vendor/text", ["text"]), both,
             model("vendor/output", ["text", "image"], ["image"]),
-            model("bad id", ["image"]), model("vendor/invalid", "text"),
+            model("bad id", ["text", "image"]), model("vendor/invalid", "text"),
         ]})
         self.https.return_value = response
         self.assertEqual(planners.openrouter_catalog(),
-                         {False: ("vendor/both", "vendor/text"), True: ("vendor/image", "vendor/both")})
+                         {False: ("vendor/both", "vendor/text"), True: ("vendor/both",)})
         self.https.assert_called_once_with("openrouter.ai", timeout=15)
         response.request.assert_called_once_with("GET", "/api/v1/models", None,
                                                  {"Content-Type": "application/json"})
         response.close.assert_called_once()
+
+    def test_visual_catalog_does_not_combine_modalities_from_separate_entries(self):
+        self.https.return_value = connection({"data": [
+            {"id": "vendor/split", "architecture": {"input_modalities": inputs, "output_modalities": ["text"]}}
+            for inputs in (["text"], ["image", "audio"])
+        ]})
+        self.assertEqual(planners.openrouter_catalog(), {False: ("vendor/split",), True: ()})
 
     def test_catalog_limit_and_bad_envelopes(self):
         for payload in (b"{}" + b" " * (planners._CATALOG_LIMIT - 1), {"data": {}}, {"error": "private"},

@@ -47,6 +47,7 @@ def fake_api():
     api.minimized = lambda hwnd: 0
     api.tid = lambda hwnd, out: setattr(out._obj, "value", api.pid) or 27
     api.root = lambda hwnd, kind: api.hwnd
+    api.style = lambda hwnd, index: 0
     api.open_process = lambda rights, inherit, pid: pid
     api.created = {}
     api.wait = lambda handle, timeout: 0x102
@@ -71,15 +72,19 @@ def fake_api():
         info.active, info.focus, info.capture = api.hwnd, api.focus, api.capture
         return 1
 
+    def window_rect(hwnd, out):
+        rect = out._obj
+        rect.left, rect.top, rect.right, rect.bottom = -640, -30, 500, 390
+        return 1
+
     def frame(hwnd, attr, out, size):
         if attr == 14:
             out._obj.value = 0
-            return 0
-        rect = out._obj
-        rect.left, rect.top, rect.right, rect.bottom = -640, -30, 500, 390
+        else:
+            window_rect(hwnd, out)
         return 0
 
-    api.gui, api.frame = gui, frame
+    api.gui, api.frame, api.window_rect = gui, frame, window_rect
     api.hit = lambda p: api.hwnd
     api.position = (-150, 35)
     api.move = Mock(side_effect=lambda x, y: setattr(api, "position", (x, y)) or 1)
@@ -256,6 +261,9 @@ class Platform(unittest.TestCase):
 
 
 class Windows(unittest.TestCase):
+    actions = (("shortcut", ("save",)), ("type_text", ("a",)), ("click", (10, 10)),
+               ("scroll", (-1,)), ("arrange", ("left",)))
+
     def setUp(self):
         self.d = w.Desktop()
         self.a = self.d._api = fake_api()
@@ -334,6 +342,114 @@ class Windows(unittest.TestCase):
                 self.assertEqual(self.a.inject.call_count, expected[1])
                 self.a.move.assert_not_called()
 
+    def test_editor_new_window_chord_opens_a_separate_window_before_following_keys(self):
+        for image in (r"C:\Windows\System32\notepad.exe", r"C:\Program Files\Microsoft VS Code\Code.exe"):
+            with self.subTest(image=image):
+                self.a.image = image
+                source = self.a.hwnd
+                windows = {source}
+                self.a.enumerate_windows = lambda callback, arg: all(callback(h, arg) for h in windows)
+                sent = []
+
+                def deliver(n, group, stride):
+                    keys = tuple(e.key.vk for e in group if not e.key.flags & w._UP)
+                    sent.append((self.a.hwnd, keys))
+                    if keys == (w._CTRL, w._SHIFT, ord("N")):
+                        self.a.hwnd = source + 1
+                        windows.add(self.a.hwnd)
+                        self.a.focus += 1
+                    elif keys == (w._CTRL, ord("N")):
+                        self.a.focus += 1  # New document in the original window.
+                    return n
+
+                self.a.inject.side_effect = deliver
+                result = Engine(self.d, settle=0).run("new window then press left then press right")
+                self.assertEqual((result.outcome, result.actions, result.calls, result.captures),
+                                 ("sent", 3, 0, 0))
+                self.assertEqual(sent, [(source, (17, 16, ord("N"))),
+                                        (source + 1, (0x25,)), (source + 1, (0x27,))])
+
+    def test_new_window_shortcut_uses_the_verified_app_even_without_a_requested_slug(self):
+        for image, cls, chord in (
+                (r"C:\Windows\System32\notepad.exe", "Notepad", (17, 16, 78)),
+                (r"C:\Program Files\Microsoft VS Code\Code.exe", "Chrome_WidgetWin_1", (17, 16, 78)),
+                (self.a.default, "Chrome_WidgetWin_1", (17, 78)),
+                (r"C:\Windows\explorer.exe", "CabinetWClass", (17, 78))):
+            with self.subTest(image=image):
+                self.a.image, self.a.cls = image, cls
+                self.d.shortcut("new_window")
+                batch = self.a.inject.call_args.args[1]
+                self.assertEqual(tuple(e.key.vk for e in batch), chord + chord[::-1])
+                self.assertEqual([e.key.flags for e in batch], [0] * len(chord) + [w._UP] * len(chord))
+
+    def test_new_window_rejects_owned_and_tool_popups_before_following_keys(self):
+        source = self.a.hwnd
+        for owned in (True, False):
+            with self.subTest(owned=owned):
+                self.a.hwnd = source
+                windows = {source}
+                self.a.enumerate_windows = lambda callback, arg: all(callback(h, arg) for h in windows)
+                self.a.root = lambda hwnd, mode: source if mode == 3 and owned else self.a.hwnd
+                self.a.style = lambda hwnd, index: 0x80 if index == -20 and hwnd != source and not owned else 0
+
+                def popup(n, group, stride):
+                    self.a.hwnd = source + 1
+                    windows.add(self.a.hwnd)
+                    self.a.focus += 1
+                    return n
+
+                self.a.inject.reset_mock()
+                self.a.inject.side_effect = popup
+                result = Engine(self.d, settle=0).run("new window then press backspace")
+                self.assertEqual((result.outcome, result.actions), ("changed", 1))
+                self.a.inject.assert_called_once()
+
+    def test_new_window_waits_for_keyboard_focus_and_stop_never_replays_a_key(self):
+        runner = Engine(self.d, settle=0)
+        windows = {self.a.hwnd}
+        self.a.enumerate_windows = lambda callback, arg: all(callback(h, arg) for h in windows)
+        sent = []
+
+        def deliver(n, group, stride):
+            key = group[n // 2 - 1].key.vk
+            sent.append((self.a.hwnd, self.a.focus, key))
+            if key == ord("N"):
+                self.a.hwnd += 1
+                windows.add(self.a.hwnd)
+                self.a.focus = None
+            return n
+
+        self.a.inject.side_effect = deliver
+        source = self.a.hwnd
+        stop = threading.Event()
+
+        def wait(delay=0):
+            if delay and self.a.focus is None:
+                if self.a.hwnd == source + 1:
+                    stop.set()
+                else:
+                    self.a.focus = 72
+            return stop.is_set()
+
+        with patch.object(stop, "wait", side_effect=wait):
+            result = runner.run("new window then press backspace", stop)
+            self.assertEqual((result.outcome, result.actions), ("stopped", 1))
+            self.a.focus = 62
+            stop.clear()
+            result = runner.run("new window then press left then press right", stop)
+        self.assertEqual((result.outcome, result.actions), ("sent", 3))
+        self.assertEqual(sent, [(source, 52, ord("N")), (source + 1, 62, ord("N")),
+                                (source + 2, 72, 0x25), (source + 2, 72, 0x27)])
+
+    def test_browser_without_keyboard_focus_does_not_redirect_new_tab_to_default(self):
+        self.a.image = r"C:\Program Files\Mozilla Firefox\firefox.exe"
+        self.a.focus = None
+        with patch.object(self.d, "launch", side_effect=RuntimeError) as launch:
+            result = Engine(self.d, settle=0).run("new tab")
+        launch.assert_not_called()
+        self.a.inject.assert_not_called()
+        self.assertEqual((result.outcome, result.actions), ("changed", 0))
+
     def test_identity_stable_then_changes_without_title(self):
         before = self.d.identity()
         self.assertIs(type(before), tuple)
@@ -359,6 +475,49 @@ class Windows(unittest.TestCase):
             self.a.target = Mock(side_effect=[target, target._replace(pid=7)])
             with self.assertRaises(RuntimeError):
                 method()
+
+    def test_all_actions_require_the_full_supplied_identity_before_dispatch(self):
+        self.assertIs(w.Desktop.supports_pinned_input, True)
+        original = self.d.identity()
+        self.a.created[self.a.pid] = 123456  # Same HWND, PID and focused control.
+        for name, args in self.actions:
+            for identity in (original, original[:2], ()):
+                with self.subTest(name=name, identity=identity), self.assertRaisesRegex(
+                        RuntimeError, "^foreground changed$"):
+                    getattr(self.d, name)(*args, expected="notes", identity=identity)
+        self.a.system_command.assert_not_called()
+        self.a.move.assert_not_called()
+        self.a.inject.assert_not_called()
+
+    def test_focus_changes_while_waiting_for_input_lock(self):
+        for name, args in self.actions:
+            identity = self.d.identity()
+            with self.subTest(name=name), patch.object(w, "_LOCK") as lock:
+                lock.acquire.side_effect = lambda **kw: setattr(self.a, "focus", self.a.focus + 1) or True
+                with self.assertRaisesRegex(RuntimeError, "^foreground changed$"):
+                    getattr(self.d, name)(*args, expected="notes", identity=identity)
+                lock.release.assert_called_once()
+        self.a.move.assert_not_called()
+        self.a.inject.assert_not_called()
+
+    def test_stop_on_lock_acquisition_blocks_every_action_and_releases_lock(self):
+        for name, args in self.actions:
+            stop = threading.Event()
+            with self.subTest(name=name), patch.object(w, "_LOCK") as lock, \
+                    patch.object(self.d, "_native") as native:
+                lock.acquire.side_effect = lambda **kw: stop.set() or True
+                with self.assertRaises(InterruptedError):
+                    getattr(self.d, name)(*args, expected="notes", cancel=stop)
+                native.assert_not_called()
+                lock.release.assert_called_once()
+
+    def test_matching_identity_accepts_keyboard_and_pointer_input(self):
+        identity, stop = self.d.identity(), threading.Event()
+        self.d.shortcut("save", "notes", identity=identity, cancel=stop)
+        self.d.type_text("🙂", "notes", identity=identity, cancel=stop)
+        self.d.click(10, 10, "notes", identity=identity, cancel=stop)
+        self.d.scroll(1, "notes", identity=identity, cancel=stop)
+        self.assertEqual([c.args[0] for c in self.a.inject.call_args_list], [4, 4, 2, 1])
 
     def test_process_instance_and_cloaking_block_stale_foreground(self):
         before = self.d.identity()
@@ -657,6 +816,34 @@ class Windows(unittest.TestCase):
         self.assertEqual(self.a.system_command.call_args.args[:6], (self.a.focus, 0, 0, 0, 0x23, 250))
         self.a.inject.assert_called_once()
 
+    def test_stop_during_response_check_blocks_shortcut_and_cursor_movement(self):
+        for name, args in (("shortcut", ("save",)), ("click", (10, 10))):
+            stop = threading.Event()
+            self.a.system_command.side_effect = lambda *unused: stop.set() or 1
+            with self.subTest(name=name), self.assertRaises(InterruptedError):
+                getattr(self.d, name)(*args, expected="notes", identity=self.d.identity(), cancel=stop)
+        self.a.move.assert_not_called()
+        self.a.inject.assert_not_called()
+        self.assertEqual(self.a.dpi.call_args.args, (123,))
+
+    def test_stop_during_final_cursor_read_blocks_button_and_wheel(self):
+        cursor = self.a.cursor
+        for name, args in (("click", (10, 10)), ("scroll", (-1,))):
+            stop = threading.Event()
+            self.a.system_command.reset_mock()
+
+            def read(out):
+                if self.a.system_command.called:
+                    stop.set()
+                return cursor(out)
+
+            self.a.cursor = read
+            with self.subTest(name=name), self.assertRaises(InterruptedError):
+                getattr(self.d, name)(*args, expected="notes", identity=self.d.identity(), cancel=stop)
+            self.assertEqual(self.a.dpi.call_args.args, (123,))
+        self.a.move.assert_called_once_with(10, 10)
+        self.a.inject.assert_not_called()
+
     def test_stalled_window_receives_no_shortcut_or_pointer_input(self):
         self.a.system_command.return_value = 0
         for action, args in ((self.d.shortcut, ("save",)), (self.d.click, (-150, 35)),
@@ -875,6 +1062,49 @@ class Windows(unittest.TestCase):
             self.d.shortcut("save")
         self.a.inject.assert_called_once()
 
+    def test_stop_during_partial_shortcut_still_releases_the_modifier(self):
+        stop = threading.Event()
+        self.a.inject.side_effect = lambda *args: stop.set() or 1
+        with self.assertRaisesRegex(RuntimeError, "^input incomplete or blocked$"):
+            self.d.shortcut("save", "notes", identity=self.d.identity(), cancel=stop)
+        self.assertEqual([call.args[0] for call in self.a.inject.call_args_list], [4, 1])
+        release = self.a.inject.call_args.args[1][0]
+        self.assertEqual((release.kind, release.key.vk, release.key.flags), (1, w._CTRL, w._UP))
+
+    def test_recovered_partial_click_still_reports_incomplete_without_replay(self):
+        self.a.inject.side_effect = [1, 1]
+        with self.assertRaisesRegex(RuntimeError, "^input incomplete or blocked$"):
+            self.d.click(10, 10, "notes")
+        self.assertEqual([call.args[0] for call in self.a.inject.call_args_list], [2, 1])
+        release = self.a.inject.call_args.args[1][0]
+        self.assertEqual((release.kind, release.mouse.flags), (0, w._LEFT_UP))
+        self.a.move.assert_called_once_with(10, 10)
+
+    def test_partial_click_releases_only_left_button_even_on_stop_and_capture(self):
+        stop = threading.Event()
+
+        def partial(count, records, stride):
+            if count == 2:
+                self.a.capture = self.a.focus  # Button-down itself can take capture.
+                stop.set()
+                return 1
+            return 0  # Even a blocked release must not start another attempt.
+
+        self.a.inject.side_effect = partial
+        with self.assertRaisesRegex(RuntimeError, "^input incomplete or blocked$"):
+            self.d.click(10, 10, "notes", identity=self.d.identity(), cancel=stop)
+        self.assertEqual([[(e.kind, e.mouse.flags) for e in call.args[1]]
+                          for call in self.a.inject.call_args_list],
+                         [[(0, w._LEFT_DOWN), (0, w._LEFT_UP)], [(0, w._LEFT_UP)]])
+        self.a.move.assert_called_once_with(10, 10)
+        self.assertEqual(self.a.dpi.call_args.args, (123,))
+
+    def test_blocked_click_never_synthesizes_a_release(self):
+        self.a.inject.side_effect = lambda *args: 0
+        with self.assertRaisesRegex(RuntimeError, "^input incomplete or blocked$"):
+            self.d.click(10, 10, "notes")
+        self.a.inject.assert_called_once()
+
     def test_bounds_click_and_wheel(self):
         self.assertEqual(self.d.bounds(), (-640, -30, 1140, 420))
         self.d.click(-640, -30, "notes")
@@ -916,6 +1146,125 @@ class Windows(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.d.click(10, 10)
         self.a.inject.assert_not_called()
+
+    def test_visual_pointer_input_rejects_shifted_bounds_even_when_the_point_is_inside(self):
+        identity, frame = self.d.identity(), self.d.bounds()
+        shifted = (frame[0] + 100, *frame[1:])
+        planner = Mock(spec_set=["next"])
+        runner = Engine(self.d, planner=planner, visual=True, grab=lambda surface: b"fixture", settle=0, max_steps=1)
+        for reply in ('{"action":"click","x":500,"y":500}', '{"action":"scroll","value":"-1"}'):
+            planner.next.return_value = reply
+            with self.subTest(reply=reply), patch.object(w, "_LOCK") as lock, \
+                    patch.object(self.a, "bounds", return_value=frame) as bounds:
+                # Shift only as the native input lock is acquired, after all
+                # engine checks. The app, focused child and cursor stay put.
+                lock.acquire.side_effect = lambda **kw: setattr(bounds, "return_value", shifted) or True
+                result = runner.run("Use this control.")
+                lock.acquire.assert_called_once()
+                self.assertEqual((result.actions, result.calls, result.captures), (0, 1, 1))
+        self.a.move.assert_not_called()
+        self.a.inject.assert_not_called()
+        self.d.click(-70, 180, "notes", identity=identity, expected_bounds=frame)
+        self.d.scroll(-1, "notes", identity=identity, expected_bounds=frame)
+        self.a.move.assert_called_once_with(-70, 180)
+        self.assertEqual([c.args[0] for c in self.a.inject.call_args_list], [2, 1])
+
+    def test_final_cursor_read_cannot_redirect_a_click_or_wheel(self):
+        identity, frame = self.d.identity(), self.d.bounds()
+        for action, args in ((self.d.click, (-70, 180)), (self.d.scroll, (-1,))):
+            for field, value, reason in (
+                    ("bounds", lambda _: (frame[0] + 100, *frame[1:]), "window moved"),
+                    ("hit", lambda _: 82, "pointer target changed"),
+                    ("capture", 77, "foreground busy")):
+                api = fake_api()
+                with self.subTest(action=action.__name__, field=field), patch.object(self.d, "_api", api):
+                    api.hit = lambda _: 81
+                    cursor = api.cursor
+
+                    def read(out):
+                        # Leave the physical pixel unchanged. A wheel also
+                        # reads the cursor before pinning its destination.
+                        if api.system_command.called:
+                            setattr(api, field, value)
+                        return cursor(out)
+
+                    api.cursor = read
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        action(*args, expected="notes", identity=identity, expected_bounds=frame)
+                    api.inject.assert_not_called()
+
+    def test_click_does_not_follow_a_sibling_control_revealed_by_hover(self):
+        # Same process, thread, frame and keyboard focus. Only the child at
+        # the destination changes when the mouse arrives.
+        self.a.hit = lambda point: 82 if self.a.position == (10, 10) else 81
+        with self.assertRaisesRegex(RuntimeError, "pointer target changed"):
+            self.d.click(10, 10, "notes")
+        self.a.move.assert_called_once_with(10, 10)
+        self.a.inject.assert_not_called()
+        self.assertEqual(self.a.dpi.call_args.args, (123,))
+
+    def test_control_replaced_during_response_check_blocks_motion_and_wheel(self):
+        for action, args in ((self.d.click, (10, 10)), (self.d.scroll, (-1,))):
+            with self.subTest(action=action.__name__):
+                self.a.system_command.reset_mock()
+                self.a.hit = lambda point: 82 if self.a.system_command.called else 81
+                with self.assertRaisesRegex(RuntimeError, "pointer target changed"):
+                    action(*args, expected="notes")
+                self.a.move.assert_not_called()
+                self.a.inject.assert_not_called()
+
+    def test_scroll_rejects_child_that_moves_under_a_stationary_pointer(self):
+        self.a.hit = lambda point: 81
+
+        def child_rect(hwnd, out):
+            self.assertEqual(hwnd, 81)
+            rect = out._obj
+            rect.left = -220 if self.a.system_command.called else -200
+            rect.top, rect.right, rect.bottom = 0, 100, 100
+            return 1
+
+        self.a.window_rect = child_rect
+        with self.assertRaisesRegex(RuntimeError, "pointer target changed"):
+            self.d.scroll(1, "notes")
+        self.a.inject.assert_not_called()
+
+    def test_click_rejects_child_handle_reused_on_another_thread(self):
+        self.a.hit = lambda point: 81
+
+        def thread(hwnd, out):
+            out._obj.value = self.a.pid
+            return 28 if hwnd == 81 and self.a.move.called else 27
+
+        self.a.tid = thread
+        with self.assertRaisesRegex(RuntimeError, "pointer target changed"):
+            self.d.click(10, 10, "notes")
+        self.a.move.assert_called_once_with(10, 10)
+        self.a.inject.assert_not_called()
+
+    def test_click_requires_readable_child_bounds_containing_the_point(self):
+        self.a.hit = lambda point: 81
+
+        def child_rect(hwnd, out):
+            rect = out._obj
+            rect.left, rect.top, rect.right, rect.bottom = 0, 0, 10, 20
+            return 1
+
+        self.a.window_rect = child_rect
+        with self.assertRaisesRegex(RuntimeError, "outside control"):
+            self.d.click(10, 10, "notes")  # right edge is exclusive
+        self.a.window_rect = lambda hwnd, out: 0
+        with self.assertRaisesRegex(RuntimeError, "rectangle unavailable"):
+            self.d.click(5, 10, "notes")
+        self.a.move.assert_not_called()
+        self.a.inject.assert_not_called()
+
+    def test_stable_unfocused_child_receives_one_click_and_one_wheel_batch(self):
+        self.a.hit = lambda point: 81
+        self.d.click(-150, 35, "notes")
+        self.d.scroll(-1, "notes")
+        self.a.move.assert_called_once_with(-150, 35)
+        self.assertEqual([[e.mouse.flags for e in call.args[1]] for call in self.a.inject.call_args_list],
+                         [[w._LEFT_DOWN, w._LEFT_UP], [w._WHEEL]])
 
     def test_launch_fixed_paths_and_default(self):
         with patch.object(w.subprocess, "Popen") as start, patch.object(w.os.path, "isfile", return_value=True):
@@ -1051,10 +1400,11 @@ class Windows(unittest.TestCase):
             sent.append((self.a.image, [e.key.vk for e in group if not e.key.flags & 2]))
             return n
 
-        stop = Mock()
-        stop.wait.side_effect = wait
+        # Simulate launch polling but keep the real is_set() used by input.
+        stop = threading.Event()
         self.a.inject.side_effect = inject
-        with patch.object(w.subprocess, "Popen") as start, patch.object(w.os.path, "isfile", return_value=True):
+        with patch.object(stop, "wait", side_effect=wait), patch.object(w.subprocess, "Popen") as start, \
+                patch.object(w.os.path, "isfile", return_value=True):
             result = Engine(self.d, settle=0).run(
                 "open browser then new tab then next tab then previous tab", stop)
         self.assertEqual((result.outcome, result.actions, result.calls), ("sent", 4, 0))
@@ -1141,6 +1491,46 @@ class Windows(unittest.TestCase):
             self.d.launch("notes")
             self.assertEqual(self.d.active(), "notes")
             self.a.inject.assert_not_called()
+
+    def test_reused_worker_follows_current_browser_after_standalone_launch(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        runner = Engine(self.d, settle=0)
+        self.a.image = self.a.default
+        with ThreadPoolExecutor(max_workers=1) as worker, \
+                patch.object(self.a, "launch", return_value=self.a.default.casefold()) as launch:
+            first = worker.submit(runner.run, "open browser").result()
+            self.assertEqual((first.outcome, first.actions), ("sent", 1))
+            self.a.image = r"C:\Program Files\Mozilla Firefox\firefox.exe"
+            self.a.hwnd += 1
+            self.a.focus += 1
+            launch.side_effect = RuntimeError("unexpected second launch")
+            second = worker.submit(runner.run, "new tab").result()
+        launch.assert_called_once_with("browser")
+        self.assertEqual((second.outcome, second.actions), ("sent", 1))
+        self.a.inject.assert_called_once()
+        self.assertEqual([e.key.vk for e in self.a.inject.call_args.args[1] if not e.key.flags], [17, ord("T")])
+
+    def test_cancelled_window_poll_cannot_hide_unfocused_browser_on_next_request(self):
+        runner = Engine(self.d, settle=0)
+        self.a.image = r"C:\Program Files\Mozilla Firefox\firefox.exe"
+        self.a.enumerate_windows = lambda callback, arg: callback(self.a.hwnd, arg)
+        stop = threading.Event()
+
+        def interrupt(n, group, stride):
+            self.a.focus = None
+            stop.set()
+            return n
+
+        self.a.inject.side_effect = interrupt
+        first = runner.run("new window", stop)
+        self.assertEqual((first.outcome, first.actions), ("stopped", 1))
+        stop.clear()
+        with patch.object(self.d, "launch", side_effect=RuntimeError) as launch:
+            second = runner.run("new tab", stop)
+        launch.assert_not_called()
+        self.assertEqual((second.outcome, second.actions), ("changed", 0))
+        self.a.inject.assert_called_once()
 
     def test_no_key_replay_when_browser_never_takes_focus(self):
         self.a.image = r"C:\Program Files\Mozilla Firefox\firefox.exe"
@@ -1234,6 +1624,69 @@ class Arrangement(unittest.TestCase):
 
     def arrange(self, layout):
         self.desktop.arrange(layout, expected="notes")
+
+    def test_pinned_placement_with_live_budget(self):
+        self.desktop.arrange("left", expected="notes", identity=self.desktop.identity(),
+                             cancel=threading.Event())
+        self.assertEqual(self.rect, (0, 40, 600, 860))
+        self.api.position_window.assert_called_once()
+
+    def test_stop_in_final_guard_blocks_placement_and_zoom_commands(self):
+        for layout in ("left", "maximize", "restore"):
+            stop = threading.Event()
+            self.maximized = layout == "restore"
+            self.api.pressed = lambda key: stop.set() or 0
+            with self.subTest(layout=layout), self.assertRaises(InterruptedError):
+                self.desktop.arrange(layout, expected="notes", identity=self.desktop.identity(), cancel=stop)
+            self.api.position_window.assert_not_called()
+            self.api.system_command.assert_not_called()
+            self.assertEqual(self.api.dpi.call_args.args, (123,))
+
+    def test_stop_after_restore_skips_move_and_remaximize(self):
+        self.maximized = True
+        stop = threading.Event()
+
+        def restore(*args):
+            result = self.command(*args)
+            stop.set()
+            return result
+
+        self.api.system_command.side_effect = restore
+        with self.assertRaises(InterruptedError):
+            self.desktop.arrange("next_display", expected="notes", cancel=stop)
+        self.api.system_command.assert_called_once()
+        self.assertFalse(self.maximized)
+        self.api.position_window.assert_not_called()
+
+    def test_stop_during_post_move_validation_blocks_remaximize(self):
+        self.maximized = True
+        stop = threading.Event()
+        style = self.api.style
+
+        def read_style(hwnd, index):
+            if self.api.position_window.called:
+                stop.set()
+            return style(hwnd, index)
+
+        self.api.style = read_style
+        with self.assertRaises(InterruptedError):
+            self.desktop.arrange("next_display", expected="notes", cancel=stop)
+        self.api.position_window.assert_called_once()
+        self.api.system_command.assert_called_once()
+        self.assertFalse(self.maximized)
+
+    def test_stop_while_waiting_for_move_skips_remaining_polling_and_remaximize(self):
+        self.maximized = True
+        stop = threading.Event()
+        self.api.position_window.side_effect = lambda *args: 1  # DWM still shows the old frame.
+        with patch.object(w.time, "sleep", side_effect=lambda _: stop.set()) as wait, \
+                self.assertRaises(InterruptedError):
+            self.desktop.arrange("next_display", expected="notes", cancel=stop)
+        wait.assert_called_once()
+        self.api.position_window.assert_called_once()
+        self.api.system_command.assert_called_once()
+        self.assertFalse(self.maximized)
+        self.assertEqual(self.api.dpi.call_args.args, (123,))
 
     def test_visible_halves_share_cut_and_center_preserves_size(self):
         self.arrange("left")

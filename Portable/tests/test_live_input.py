@@ -51,6 +51,7 @@ class _Stream:
 
     def __init__(self):
         self.levels = deque()
+        self.samples_read = 0
         self.lock = threading.Lock()
         self.idle = threading.Event()
         self.closed = threading.Event()
@@ -74,6 +75,7 @@ class _Stream:
 
     def read(self, size):
         level = self.levels.popleft()
+        self.samples_read += size
         if level == "short":
             return _Block(size - 1, 0.03), False
         return _Block(size, level), level == "overflow"
@@ -206,12 +208,47 @@ class LiveInputTests(unittest.TestCase):
         self.assertEqual([sum(t.sizes) for t in self.turns], [41 * 480, 51 * 480])
         self.audio.InputStream.assert_called_once()
 
+    def test_long_quiet_gap_cannot_start_streaming_room_after_two_turns(self):
+        clock = SimpleNamespace(monotonic=lambda: self.stream.samples_read / self.stream.samplerate)
+        with patch.object(live, "time", clock), patch.object(voice, "time", clock):
+            self.mic.start()
+            self.feed(([.03] * 18 + [0] * 30) * 2)
+            self.until(lambda: len(self.texts) == 2 and self.mic._run.idle())
+            # Advance past the hold limit with valid frames. Faint input
+            # comes back before the louder, steady room sound.
+            self.feed([0] * 12100 + [.0001] * 50 + [.00105] * 40)
+            self.assertTrue(self.mic._run.idle())
+            self.assertEqual(len(self.turns), 2)
+            self.mode = "act"
+            self.feed([.0021] * 12 + [.00105] * 30)
+            self.until(lambda: len(self.texts) == 3)
+            self.assertEqual(self.texts, [("guide", "one"), ("guide", "two"), ("act", "three")])
+            self.assertEqual([sum(t.sizes) for t in self.turns], [39 * 480, 48 * 480, 51 * 480])
+            self.audio.InputStream.assert_called_once()
+            self.assertTrue(self.mic.is_running)
+            self.mic.stop()
+
     def test_f8_returning_room_after_digital_mute_does_not_open_a_turn(self):
         token = self.mic.begin_push_to_talk()
         self.feed([0] * 200 + [0.00105] * 40)
         self.assertTrue(self.mic.end_push_to_talk(token))
         self.until(lambda: voice._NO_SPEECH in self.status or self.texts)
         self.assertFalse(self.turns or self.texts or self.mic.is_running)
+
+    def test_f8_release_during_room_check_keeps_a_short_soft_word(self):
+        for index, quiet in enumerate((0, .0001)):
+            token = self.mic.begin_push_to_talk()
+            self.feed([quiet] * 60 + [.00125] * 12)
+            self.assertTrue(self.mic._run.idle())
+            self.assertEqual(len(self.turns), index)
+            self.assertTrue(self.mic.end_push_to_talk(token))
+            self.until(lambda: not self.mic.is_running)
+            self.assertEqual(len(self.turns), index + 1)
+            turn = self.turns[index]
+            self.assertTrue(turn.closed_at_commit)
+            self.assertEqual(turn.finishes, 1)
+            self.assertEqual(sum(turn.sizes), (18 + 12) * 480)
+        self.assertEqual(self.texts, [("guide", "one"), ("guide", "two")])
 
     def test_signal_return_does_not_drop_short_words_between_digital_silences(self):
         self.mic.start()
@@ -308,11 +345,13 @@ class LiveInputTests(unittest.TestCase):
         self.assertEqual(self.texts, [("guide", "one")])
 
     def test_f8_silence_and_short_noise_never_commit(self):
-        token = self.mic.begin_push_to_talk()
-        self.feed([0.0002] * 100 + [0.03] * 11)
-        self.assertTrue(self.mic.end_push_to_talk(token))
-        self.until(lambda: voice._NO_SPEECH in self.status)
-        self.assertFalse(self.turns or self.texts or self.mic.is_running)
+        for level in (.03, .00125):
+            self.status.clear()
+            token = self.mic.begin_push_to_talk()
+            self.feed([0.0002] * 100 + [level] * 11)
+            self.assertTrue(self.mic.end_push_to_talk(token))
+            self.until(lambda: voice._NO_SPEECH in self.status)
+            self.assertFalse(self.turns or self.texts or self.mic.is_running)
 
     def _held_suffix_bytes(self, gap, suffix, trailing=0):
         index = len(self.turns)

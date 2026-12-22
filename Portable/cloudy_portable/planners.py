@@ -34,6 +34,8 @@ PROMPT = (
     'Use {"action":"done","value":"short answer"} when finished. '
     'Use {"action":"ask","value":"short question"} when blocked or waiting for the user. '
     'No new action if the goal is already met. '
+    "Check the current image for the toggle's state before pressing it (e.g. mute or play/pause). "
+    'Leave it unchanged if it already matches the request. Ask if the state is unclear. '
     'A sent shortcut is not proof of success. No duplicate steps. '
     'Otherwise use {"action":"key","value":"new_tab"} or a similar object. '
     'Allowed actions and values: launch=' + ','.join(sorted(APPS - {"terminal"})) +
@@ -225,7 +227,7 @@ def _valid_model(model):
 
 
 def openrouter_catalog() -> dict[bool, tuple[str, ...]]:
-    """Return text (False) and image (True) IDs from a single public response."""
+    """Return text-capable models (False) and the subset that also accepts images (True)."""
     payload = _json(http.client.HTTPSConnection(_OPENROUTER, timeout=15),
                     "GET", "/api/v1/models", limit=_CATALOG_LIMIT)
     if payload.get("error") is not None or not isinstance(payload.get("data"), list):
@@ -238,10 +240,10 @@ def openrouter_catalog() -> dict[bool, tuple[str, ...]]:
         if not isinstance(architecture, dict):
             continue
         inputs, outputs = architecture.get("input_modalities"), architecture.get("output_modalities")
-        if not isinstance(inputs, list) or not isinstance(outputs, list) or "text" not in outputs:
+        if (not isinstance(inputs, list) or "text" not in inputs
+                or not isinstance(outputs, list) or "text" not in outputs):
             continue
-        if "text" in inputs:
-            text[model["id"]] = None
+        text[model["id"]] = None
         if "image" in inputs:
             images[model["id"]] = None
     return {False: tuple(text), True: tuple(images)}

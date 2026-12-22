@@ -13,6 +13,26 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
 
 
 class DirectWebTests(TestCase):
+    def test_explicit_generic_browser_bypasses_planner_and_preserves_literals(self):
+        for name in ("the browser", "web browser", "my web browser", "the default browser"):
+            url = "https://example.org/Arts?ref=Cloudy#Part2"
+            self.assertEqual(local_plan(f"In {name}, open {url}"), (Action("web", url, "browser"),))
+            self.assertEqual(local_plan(f"Search YouTube for C++ in {name}"),
+                             (Action("web", "https://www.youtube.com/results?search_query=C%2B%2B", "browser"),))
+            desktop = Mock(spec_set=["open_web"])
+            runner = Engine(desktop, planner=Mock(spec_set=[]), visual=True)
+            result = runner.run(f"Open {name} and search for NASA satellite photos")
+            self.assertEqual((result.outcome, result.calls, result.captures), ("sent", 0, 0))
+            desktop.open_web.assert_called_once_with(
+                "https://www.google.com/search?q=NASA+satellite+photos", browser="browser")
+
+    def test_browser_scope_does_not_discard_second_target_or_local_context(self):
+        for text in ("In the browser, open example.org in Chrome", "In the browser, search for NASA in Chrome",
+                     "In Firefox, search for NASA in the browser", "In the browser, search my mail for receipts",
+                     "Open the browser then search for these files", "Search for the selected text in the browser",
+                     "In the browser, search for NASA then copy it", "Don't search for NASA in the browser"):
+            self.assertIsNone(local_plan(text), text)
+
     def test_dotted_hosts_and_browser_choice(self):
         for text, url, browser in (
             ("Open Amazon.com.", "https://amazon.com", "browser"),

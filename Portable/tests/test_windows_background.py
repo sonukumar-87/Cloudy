@@ -767,12 +767,21 @@ class ForegroundFixture(unittest.TestCase):
         api.guard.assert_called_once_with(target, None, None, (0x1B,))
         api.inject.assert_not_called()
 
-        # Negative control: disconnect the budget. The probe must reject the
-        # second batch even if the engine would notice Stop on return.
+        # Both pinned input and legacy typing support supply a budget. Drop
+        # only that argument at the adapter boundary and keep the pin intact.
+        type_text = bg.win.Desktop.type_text
+
+        def without_budget(desktop, text, *, expected, identity, cancel):
+            self.assertEqual(identity, tuple(target))
+            self.assertIsNotNone(cancel)
+            return type_text(desktop, text, expected=expected, identity=identity)
+
         deliver.reset_mock()
-        with patch.object(bg.win.Desktop, "supports_typing_cancel", False), \
+        api.guard.reset_mock()
+        with patch.object(bg.win.Desktop, "type_text", without_budget), \
                 patch.object(bg.win, "time"), self.assertRaisesRegex(AssertionError, "unexpected input batch"):
             _cancel_after_prefix(api, deliver)
+        self.assertEqual(api.guard.call_count, 2)
         deliver.assert_called_once_with(ord("Ω"))
         api.inject.assert_not_called()
 

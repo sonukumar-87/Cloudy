@@ -582,6 +582,7 @@ import Observation
     }
     @ObservationIgnored private var windowLookup:WindowLookup?
     private var findingWindow:UUID? {windowLookup?.id}
+    @ObservationIgnored private var nativeAction:UUID?
     @ObservationIgnored private var openingApp:UUID?
     @ObservationIgnored private var escapeDelay:Task<Void,Never>?
     private var speechHoldOwner:UUID?
@@ -1778,6 +1779,7 @@ import Observation
         closingWork = nil
         preparingCheckpoint = nil
         if !redirecting {
+            if mode == .acting,nativeAction==generation {discardRelativeShortcuts()}
             brokenClause=nil
             pendingQuestion=false
             unresolvedGoal=nil
@@ -1889,16 +1891,38 @@ import Observation
         mode = .transcribing
         acceptTranscript(words,ask:true,preferences:store,start:DispatchTime.now().uptimeNanoseconds)
     }
+    // "After this" schedules a turn. Only relative actions depend on the
+    // native handoff and could otherwise act on the old foreground tab.
+    private func discardRelativeShortcuts() {
+        // The next navigation or new tab verifies its own handoff. If it
+        // fails or stays in the background, it drops its own follow-ups.
+        let nextHandoff=upcoming.firstIndex { turn in
+            guard turn.afterWindow==nil else {return false}
+            if let shortcut=NativeShortcut.request(turn.text) {
+                return shortcut.action == .newTab && shortcut.app?.browser != false
+            }
+            return BrowserDestination.parse(turn.text) != nil || BrowserSearch.parse(turn.text) != nil
+        } ?? upcoming.endIndex
+        upcoming[..<nextHandoff].removeAll { turn in
+            guard turn.isDeferred,turn.afterWindow==nil else {return false}
+            if let shortcut=NativeShortcut.request(turn.text) {
+                return shortcut.app==nil && shortcut.action != .newTab
+            }
+            // Plain scroll up/down bypass NativeShortcut's page grammar.
+            let next=SpokenInstruction(turn.text)
+            return next.followsWindow || (next.body.first=="scroll" && !next.independentlyAddressed)
+        }
+    }
+
     // Local and planned failures must release the same queue. A transcript
     // is submitted, while typed text stays editable after the queue drains.
     private func releaseFailedDraft(_ original:String) {
+        if nativeAction==generation {discardRelativeShortcuts()}
+        else if !voiceTask {upcoming.removeAll {$0.isDeferred && $0.afterWindow==nil}}
         if voiceTask {
             if draft==original {draft=""}
             return
         }
-        guard !upcoming.isEmpty || followUpMic != nil else {return}
-        // Only drop turns that depended on this failed foreground task.
-        upcoming.removeAll {$0.isDeferred && $0.afterWindow==nil}
         guard followUpMic != nil || !upcoming.isEmpty else {return}
         failedTypedDraft=(draft,nil)
         draft=""
@@ -2349,6 +2373,7 @@ import Observation
     private func perform(_ request:LocalRequest, preferences:SettingsStore, start:UInt64, chromePID:pid_t?) {
         let id = UUID()
         generation = id
+        nativeAction=id
         if case .app=request {openingApp=id}
         activity.begin(id,.local,action:RecentAction.local(request))
         let original = draft
@@ -2416,6 +2441,7 @@ import Observation
                          backgroundTabPID:pid_t?=nil) {
         let id = UUID(), original = draft
         generation = id
+        nativeAction=id
         if case .open=command {openingApp=id}
         if case .shortcut = command {activity.begin(id,.shortcut,action:RecentAction.instant(command))}
         else {activity.begin(id,.local,action:RecentAction.instant(command))}
@@ -2435,6 +2461,7 @@ import Observation
                 // extra window query in front of those concurrent reads.
                 let target:Recipient?
                 if let repeating {target=repeating.target}
+                else if backgroundTabPID != nil {target=nil}
                 else if runInstant==nil,injectedWorld==nil,case .shortcut=command {target=nil}
                 else if case .quit=command {target=nil}
                 else if command.opensURL {target=nil}
@@ -2465,6 +2492,7 @@ import Observation
                     ShortcutTrace.mark(result.problem ? .failed : .finished)
                 } else {issue=nil}
                 activity.finish(id,result.problem ? .unverified : .finished,issue:issue)
+                if result.problem || (backgroundTabPID != nil && result.deliveredTo==nil) {discardRelativeShortcuts()}
                 onTaskEnd(!result.problem,0,0)
                 timing = "Local · \((DispatchTime.now().uptimeNanoseconds-start)/1_000_000) ms"
                 if let pid = result.chromePID {lastChrome = (pid,.now.advanced(by:.seconds(90)))}
@@ -2492,6 +2520,7 @@ import Observation
                 if case .shortcut(.newTab,_) = command {
                     // Even a failed menu lookup is a local targeting issue.
                     // A screenshot cannot tell us which browser the user meant.
+                    discardRelativeShortcuts()
                     MicTrace.shared.event("local_tab_unresolved")
                     notice = "Name the browser for the new tab."
                     signalControl(notice,for:.seconds(3),kind:.status)
@@ -2505,6 +2534,7 @@ import Observation
                 }
             } catch {
                 guard generation == id,!Task.isCancelled else { return }
+                discardRelativeShortcuts()
                 if let failure=error as? DesktopInputFailure.AtLine {MicTrace.shared.inputFailure(failure.reason,kind:.press)}
                 else if let failure=error as? DesktopInputFailure {MicTrace.shared.inputFailure(failure,kind:.press)}
                 onTaskEnd(false,0,0)

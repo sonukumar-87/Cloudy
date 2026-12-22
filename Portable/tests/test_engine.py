@@ -354,6 +354,28 @@ class DispatchTests(unittest.TestCase):
         self.planner.next.assert_not_called()
         self.grab.assert_not_called()
 
+    def test_pointer_dispatch_pins_captured_bounds_through_native_input_lock(self):
+        for method, proposal in (("click", CLICK), ("scroll", reply("scroll", "-1"))):
+            with self.subTest(method=method):
+                desktop = Mock(spec_set=["launch_only", "active", "identity", "bounds", "click", "scroll",
+                                         "supports_pinned_input", "supports_pinned_bounds"])
+                desktop.launch_only.return_value = False
+                desktop.active.return_value = "chrome"
+                desktop.identity.return_value = (11, 12, 13)
+                desktop.bounds.return_value = (-240, 50, 201, 101)
+                desktop.supports_pinned_input = desktop.supports_pinned_bounds = True
+                self.planner.next.side_effect = [proposal]
+                result = engine.Engine(desktop, planner=self.planner, grab=self.grab,
+                                       visual=True, max_steps=1).run(GOAL, self.stop)
+                self.check_result(result, "limit", actions=1, calls=1, captures=1)
+                options = getattr(desktop, method).call_args.kwargs
+                self.assertEqual(options.get("expected_bounds"), (-240, 50, 201, 101))
+                self.assertEqual(options["identity"], (11, 12, 13))
+                self.assertIs(options["cancel"].event, self.stop)
+                desktop.scroll.reset_mock()
+                engine.Engine(desktop).run("scroll down", self.stop)
+                self.assertNotIn("expected_bounds", desktop.scroll.call_args.kwargs)
+
     def test_display_move_rejects_wrong_foreground_app_before_dispatch(self):
         self.desktop.active.return_value = "firefox"
         for destination in ("monitor above", "other screen"):
@@ -521,8 +543,41 @@ class DispatchTests(unittest.TestCase):
     def test_alternating_steps_on_static_content_stop_before_retyping(self):
         self.desktop.active.return_value = "editor"
         self.planner.next.side_effect = [reply("type", "a"), reply("key", "left"), reply("type", "a")]
-        self.check_result(self.dispatch(visual=True), "ask", actions=2, calls=3, captures=3)
+        self.check_result(self.dispatch(visual=True), "unverified", actions=1, calls=2, captures=2)
         self.desktop.type_text.assert_called_once()
+        self.desktop.shortcut.assert_not_called()
+
+    def test_text_only_edit_does_not_repeat_or_undo_unconfirmed_typing(self):
+        self.desktop.active.return_value = "editor"
+        for key in ("left", "undo"):
+            with self.subTest(key=key):
+                self.desktop.reset_mock()
+                self.planner.next.side_effect = [reply("type", "hello"), reply("key", key),
+                                                 reply("type", "hello"), DONE]
+                self.check_result(self.dispatch(), "unverified", actions=1, calls=2)
+                self.desktop.type_text.assert_called_once()
+                self.desktop.shortcut.assert_not_called()
+
+    def test_visual_edit_can_continue_when_the_editor_updates(self):
+        self.desktop.active.return_value = "editor"
+        self.grab.side_effect = [b"empty", b"updated", b"caret"]
+        self.planner.next.side_effect = [reply("type", "hello"), reply("key", "left"), DONE]
+        self.check_result(self.dispatch(visual=True), "answer", actions=2, calls=3, captures=3)
+        self.desktop.shortcut.assert_called_once_with("left", expected="editor")
+
+    def test_same_image_cannot_confirm_a_click_even_after_a_blank_reply(self):
+        for retry in ([], [engine.EmptyPlan("Blank")]):
+            with self.subTest(retry=bool(retry)):
+                self.desktop.reset_mock()
+                self.planner.next.side_effect = [CLICK, *retry, DONE]
+                count = 2 + len(retry)
+                self.check_result(self.dispatch(visual=True), "unverified", actions=1, calls=count, captures=count)
+                self.desktop.click.assert_called_once()
+
+    def test_unverified_scroll_cannot_be_followed_by_an_unseen_shortcut(self):
+        self.planner.next.side_effect = [reply("scroll", "-1"), reply("key", "left"), DONE]
+        self.check_result(self.dispatch(), "unverified", actions=1, calls=2)
+        self.desktop.shortcut.assert_not_called()
 
     def test_native_chain_bypasses_selected_visual_planner(self):
         result = self.dispatch("Open a new tab then scroll down and draw a star then press escape",
@@ -834,17 +889,16 @@ class DispatchTests(unittest.TestCase):
     def test_text_planning_sends_only_descriptions_and_no_pixels(self):
         self.desktop.active.return_value = "editor"
         literal = "Private fixture Ω"
-        self.planner.next.side_effect = [reply("type", literal), reply("key", "undo"), DONE]
+        self.planner.next.side_effect = [reply("key", "left"), reply("type", literal), DONE]
         result = self.dispatch()
-        self.check_result(result, "answer", actions=2, calls=3)
-        self.assertEqual(result.text, "Finished")
-        self.assertEqual(self.effects(), [call.type_text(literal, expected="editor"),
-                                          call.shortcut("undo", expected="editor")])
+        self.check_result(result, "unverified", actions=2, calls=3)
+        self.assertEqual(self.effects(), [call.shortcut("left", expected="editor"),
+                                          call.type_text(literal, expected="editor")])
         typed = "Type the requested text in the editor"
         self.assertEqual(self.planner.next.call_args_list, [
             call(GOAL, "editor", (), None, engine.RequestBudget(self.stop, 180)),
-            call(GOAL, "editor", (typed,), None, engine.RequestBudget(self.stop, 180)),
-            call(GOAL, "editor", (typed, "Use undo"), None, engine.RequestBudget(self.stop, 180))])
+            call(GOAL, "editor", ("Use left",), None, engine.RequestBudget(self.stop, 180)),
+            call(GOAL, "editor", ("Use left", typed), None, engine.RequestBudget(self.stop, 180))])
         self.grab.assert_not_called()
         self.desktop.bounds.assert_not_called()
 

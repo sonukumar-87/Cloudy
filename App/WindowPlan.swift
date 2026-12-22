@@ -72,6 +72,21 @@ struct WindowReadback: Sendable {
     var checked=Set<String>()
     var windowBounds:CGRect?
 
+    // A checkbox setting needs a unique name and a binary AXValue. A
+    // mixed state cannot predict the effect of one ordinary AXPress.
+    func checkbox(_ row:Int) -> Control? {
+        guard complete,(1...4000).contains(row),let box=controls[row],
+              box.role=="AXCheckBox",box.enabled,box.number==0 || box.number==1,
+              box.label.count<180 else {return nil}
+        let name=LocalWindowPlanner.buttonName(box.label)
+        guard !name.isEmpty,!controls.contains(where:{ key,other in
+            key != row && (other.id==box.id ||
+                (["AXButton","AXRadioButton","AXCheckBox"].contains(other.role) &&
+                 LocalWindowPlanner.buttonName(other.label)==name))
+        }) else {return nil}
+        return box
+    }
+
     // Compare the full typed value on this snapshot's recipient. A previously
     // written string, a row number from another view or rendered text can’t
     // establish that a proposed write would be redundant.
@@ -90,8 +105,15 @@ struct WindowReadback: Sendable {
         return button.role=="AXButton" && button.enabled
     }
 
-    func confirms(_ actions:[WindowOperation], in next:Self, verifiedMenu:Int?=nil,
+    func confirms(_ actions:[WindowOperation], in next:Self, checked target:Bool?=nil,verifiedMenu:Int?=nil,
                   literalField:LocalWindowPlanner.LiteralField?=nil) -> Bool {
+        if let target {
+            guard actions.count==1,case .press(let row)=actions[0],let old=checkbox(row),
+                  old.number != (target ? 1:0),
+                  let key=next.controls.first(where:{$0.value.id==old.id})?.key,
+                  let live=next.checkbox(key),live.label.utf8.elementsEqual(old.label.utf8) else {return false}
+            return live.number==(target ? 1:0)
+        }
         if let newTabMenu {
             return complete && actions == [.press(newTabMenu)] && menus[newTabMenu] != nil && verifiedMenu==newTabMenu
         }
@@ -126,7 +148,8 @@ struct WindowReadback: Sendable {
                 return down ? new>old : new<old
             case .press:
                 if before.role=="AXCheckBox" || before.role=="AXRadioButton" {
-                    guard let old=before.number,let new=after?.number else {return false}
+                    guard let old=before.number,let after,let new=after.number else {return false}
+                    if before.role=="AXCheckBox",!after.label.utf8.elementsEqual(before.label.utf8) {return false}
                     return old != new && (before.role=="AXCheckBox" || new==1)
                 }
                 guard before.role=="AXButton" else {return false}
@@ -405,6 +428,10 @@ struct WindowPlan: Sendable, Equatable {
     let actions:[WindowOperation]
     let finish:Conclusion?
     let message:String
+    // A constraint on one planner press. The MCP operation vocabulary
+    // and the workspace's authorization for press remain unchanged.
+    var checked:Bool?=nil
+    @TaskLocal static var checkboxPress:(row:Int,on:Bool)?
 
     // Clip before redaction too. A shortened label must never pull additional
     // window content across the original planner boundary.
@@ -502,10 +529,19 @@ struct WindowPlan: Sendable, Equatable {
         }
         let decoder=JSONDecoder()
         if !draftRows.isEmpty {decoder.userInfo[WindowOperation.draftRows]=draftRows}
-        if Set(object.keys)==["actions"],let payload=object["actions"],
-           let a=try? decoder.decode([WindowOperation].self,from:JSONSerialization.data(withJSONObject:payload,options:.fragmentsAllowed)) {
+        if Set(object.keys)==["actions"],var payload=object["actions"] as? [[String:Any]] {
+            var checked:Bool?
+            if payload.count==1,let raw=payload[0].removeValue(forKey:"checked") {
+                // JSONSerialization collapses duplicate keys. This fixed
+                // shape has exactly four keys and no free-form strings.
+                guard value.filter({$0==":"}).count==4,payload[0]["type"] as? String=="press",
+                      let flag=raw as? NSNumber,CFGetTypeID(flag)==CFBooleanGetTypeID() else {throw WindowPlanError.invalid}
+                checked=flag.boolValue
+            }
+            guard let a=try? decoder.decode([WindowOperation].self,from:JSONSerialization.data(withJSONObject:payload)),
+                  checked==nil || (a.first?.controlIndex ?? 4001)<4001 else {throw WindowPlanError.invalid}
             try check(a)
-            return .init(actions:a,finish:nil,message:"")
+            return .init(actions:a,finish:nil,message:"",checked:checked)
         }
         guard Set(object.keys)==["finish","message"],let result=object["finish"] as? String,let kind=Conclusion(rawValue:result),
               let message=object["message"] as? String,!message.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
@@ -557,6 +593,7 @@ struct WindowActionReceipt:Encodable,Sendable {
     private struct Pending {
         let before:WindowReadback
         let actions:[WindowOperation]
+        let checked:Bool?
         let transfer:WindowSample.Transfer?
         let verifiedMenu:Int?
         let waitFor:String?
@@ -567,7 +604,7 @@ struct WindowActionReceipt:Encodable,Sendable {
             // A requested wait is an extra condition. It cannot substitute
             // for the effect of a press, write or scroll.
             if let waitFor,!view.matches(waitFor) {return false}
-            return before.confirms(actions,in:view.readback,verifiedMenu:verifiedMenu,literalField:literalField)
+            return before.confirms(actions,in:view.readback,checked:checked,verifiedMenu:verifiedMenu,literalField:literalField)
         }
         var delivered:String {actions.map{$0.label+" delivered"}.joined(separator:", ")}
     }
@@ -653,8 +690,12 @@ struct WindowActionReceipt:Encodable,Sendable {
         } else {
             // Count once where the original delivery is confirmed. A wait or
             // resumed observation can be the first read that proves it.
-            if pending.actions.count==1,case .press=pending.actions[0] {verifiedPressCount+=1}
-            receipt=pending.delivered+", window changed"
+            if let checked=pending.checked {
+                receipt=checked ? "Checkbox on verified":"Checkbox off verified"
+            } else {
+                if pending.actions.count==1,case .press=pending.actions[0] {verifiedPressCount+=1}
+                receipt=pending.delivered+", window changed"
+            }
         }
     }
     func observe() async throws -> View {
@@ -668,7 +709,7 @@ struct WindowActionReceipt:Encodable,Sendable {
         if !now.verificationOnly {current=now}
         return now
     }
-    func apply(_ actions:[WindowOperation],snapshot:UUID,exposedRows:Set<Int>?=nil,directPress:Bool=false,earlyRead:Bool=false,
+    func apply(_ actions:[WindowOperation],snapshot:UUID,checked:Bool?=nil,exposedRows:Set<Int>?=nil,directPress:Bool=false,earlyRead:Bool=false,
                literalField:LocalWindowPlanner.LiteralField?=nil,
                beforeAction:() async throws -> Void = {},valid:()->Bool = {true}) async throws -> View {
         func currentRevision() throws {
@@ -706,6 +747,24 @@ struct WindowActionReceipt:Encodable,Sendable {
         current=nil
         defer {busy=false}
         try WindowPlan.checkExposure(actions,rows:exposedRows)
+        if let checked {
+            guard actions.count==1,case .press(let row)=actions[0],
+                  let box=prior.sample.readback.checkbox(row) else {throw WindowPlanError.unsupported}
+            // The model may have taken seconds. Do not invert a box the
+            // user has since set, or follow a replacement into the same row.
+            try await beforeAction()
+            try currentRevision()
+            let fresh=try await sample()
+            try currentRevision()
+            guard let live=fresh.sample.readback.checkbox(row),live.id==box.id,
+                  live.label.utf8.elementsEqual(box.label.utf8) else {throw WindowPlanError.expired}
+            if live.number==(checked ? 1:0) {
+                receipt=checked ? "Checkbox already on, verified":"Checkbox already off, verified"
+                current=fresh
+                return fresh
+            }
+            guard live.number==box.number else {throw WindowPlanError.expired}
+        }
         // Also protect explicit batch clients. Check the complete proposal
         // before its first dispatch, even if the redundant write is last.
         guard !mutations.contains(where:prior.sample.readback.alreadySet) else {throw WindowPlanError.alreadySet}
@@ -716,7 +775,7 @@ struct WindowActionReceipt:Encodable,Sendable {
             let waitFor:String?
             if sent.count==mutations.count,case .wait(let target)=actions.last {waitFor=target}
             else {waitFor=nil}
-            return Pending(before:prior.sample.readback,actions:sent,transfer:transfer,
+            return Pending(before:prior.sample.readback,actions:sent,checked:checked,transfer:transfer,
                            verifiedMenu:surface.verifiedMenu,waitFor:waitFor,
                            literalField:literalField)
         }
@@ -764,7 +823,12 @@ struct WindowActionReceipt:Encodable,Sendable {
             guard prior.date.duration(to:.now) < .seconds(45) else {throw WindowPlanError.expired}
             completed+=1
             switch action {
-            case .press(let n):try await mutate(action) {try await surface.press(n)}
+            case .press(let n):
+                try await mutate(action) {
+                    try await WindowPlan.$checkboxPress.withValue(checked.map{(n,$0)}) {
+                        try await surface.press(n)
+                    }
+                }
             case .set(let n,let value):try await mutate(action) {try await surface.set(n,value:value)}
             case .scroll(let n,let down):try await mutate(action) {try await surface.scroll(n,down:down)}
             case .wait(let target):
@@ -841,7 +905,7 @@ struct WindowActionReceipt:Encodable,Sendable {
         if !change {
             receipt=(receipts+[Self.unverified]).joined(separator:", ")
         } else if !mutations.isEmpty {
-            receipt=(receipts+["window changed"]).joined(separator:", ")
+            if checked==nil {receipt=(receipts+["window changed"]).joined(separator:", ")}
         } else if wasPending {
             receipt=(receipts+[receipt]).joined(separator:", ")
         } else {
