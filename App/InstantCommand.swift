@@ -117,9 +117,9 @@ extension NativeShortcut.Request {
         let matches=running(app).filter{$0.bundleIdentifier==app.rawValue && $0.processIdentifier>0}
         if let solePID,matches.first?.processIdentifier != solePID {throw AgentFailure.stale}
         guard matches.count<=1 else {throw AgentFailure.inactive}
-        let currentApp:App?
-        if action == .newTab {currentApp=try await settled()} else {currentApp=try current()}
-        guard let prior=currentApp else {throw AgentFailure.inactive}
+        // The composer can resign between the first read and the running-app
+        // lookup. Retry only a missing foreground, never activation or input.
+        guard let prior=try await settled() else {throw AgentFailure.inactive}
         if let target=matches.first,prior.processIdentifier==target.processIdentifier,
            prior.bundleIdentifier==app.rawValue {return (prior,nil)}
         guard prior.processIdentifier==front.processIdentifier,prior.bundleIdentifier==id else {throw AgentFailure.stale}
@@ -254,10 +254,7 @@ struct BrowserDestination:Equatable {
         }
         try Task.checkCancellation()
         let app=try await workspace.open([link],withApplicationAt:recipient,configuration:.init())
-        try Task.checkCancellation()
-        guard !app.isTerminated,app.bundleIdentifier==id else {
-            return .init("I couldn’t verify which browser received the link.",problem:true)
-        }
+        if let issue=try await MacActions.browserHandoff(app,id:id) {return issue}
         // Launch Services confirms handoff only. It cannot prove the page loaded.
         return .init(success,
                      chromePID:id==NativeShortcut.Host.chrome.rawValue ? app.processIdentifier:nil)
