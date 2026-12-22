@@ -18,6 +18,8 @@ extension WindowWorkspace:WindowSurface {
 private struct WindowGoal {
     let readOnly:Bool
     let edit:Edit?
+    private let setting:LocalWindowPlanner.CheckboxSetting?
+    private let checkboxID:Int?
 
     init(_ request:String, in view:WindowReadback) {
         let words=SpokenInstruction(request).body
@@ -29,9 +31,33 @@ private struct WindowGoal {
         let anotherAction=outside.firstMatch(of:
             #/(?i)(?:\b(?:and|then|also|afterwards)\b|[?;,\n])\s*(?:then\s+)?(?:please\s+)?(?:(?:can|could|will|would)\s+you\s+)?(?:press|click|tap|select|choose|scroll|enter|type|write|put|fill|set|change|open|switch|turn|go)\b/#) != nil
         readOnly=question && !anotherAction
-        edit=question || anotherAction || AgentEvidence.hasMoreSteps(outside) ||
-            outside.firstMatch(of:#/[.!;]\s+\S/#) != nil ? nil :
-            Edit(request,verb:words.first ?? "",in:view)
+        let single = !question && !anotherAction && !AgentEvidence.hasMoreSteps(outside) &&
+            outside.firstMatch(of:#/[.!;]\s+\S/#) == nil
+        edit=single ? Edit(request,verb:words.first ?? "",in:view):nil
+        let check=single ? LocalWindowPlanner.CheckboxSetting(request):nil
+        setting=check
+        checkboxID=check.flatMap { goal in
+            view.controls.values.first { $0.role=="AXCheckBox" && goal.matches($0.label) }?.id
+        }
+    }
+
+    // A model can return valid JSON for the opposite state, or a plain press
+    // that would invert an already satisfied setting. Check the user's goal
+    // before dispatch and before accepting a success claim.
+    func allowsCheckbox(_ plan:WindowPlan,in view:WindowReadback)->Bool {
+        guard let setting else {return true}
+        if let outcome=plan.finish {
+            guard outcome == .done || outcome == .answer,let checkboxID else {return true}
+            guard let row=view.controls.first(where:{$0.value.id==checkboxID})?.key,
+                  let box=view.checkbox(row),setting.matches(box.label) else {return false}
+            return box.number==(setting.on ? 1:0)
+        }
+        let rows=plan.actions.compactMap(\.controlIndex)
+        guard !rows.isEmpty,checkboxID != nil || rows.contains(where:{view.controls[$0]?.role=="AXCheckBox"})
+        else {return true}
+        guard plan.checked==setting.on,rows.count==1,let box=view.checkbox(rows[0]),
+              setting.matches(box.label) else {return false}
+        return checkboxID==nil || box.id==checkboxID
     }
 
     /// A single named field can prove an already satisfied request. Bind
@@ -750,6 +776,11 @@ private struct WindowGoal {
                 }
             }
             let evidence=state.sample.readback
+            guard intent.allowsCheckbox(plan,in:evidence) else {
+                conclusion = .blocked
+                finish(false,"I couldn’t verify the requested checkbox and state.")
+                return
+            }
             if let outcome=plan.finish {
                 if outcome == .done || outcome == .answer {
                     guard !batch.needsEvidence,movedAction==nil else {throw WindowPlanError.noChange}
