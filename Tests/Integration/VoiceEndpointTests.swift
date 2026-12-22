@@ -200,6 +200,7 @@ struct VoiceEndpointTests {
         for turn in 3...4 {
             let start = input.cursor
             input.feed(0.0021, ms: 120)
+            #expect(input.gate.speaking == turn && input.gate.signalEnd == input.cursor)
             if turn == 4 { #expect(input.gate.latestStart == start) }
             let end = input.cursor
             input.feed(0.00105, ms: 300)
@@ -214,6 +215,23 @@ struct VoiceEndpointTests {
         #expect(input.gate.latestStart == onset && input.gate.speaking == 5)
         input.feed(quiet, ms: 295)
         #expect(input.cuts.count == 5 && input.cuts.last == input.cursor)
+    }
+
+    @Test func mixedRoomFrameKeepsThePauseAndTheNextSoftOnset() {
+        var input = Input()
+        input.feed(0.0001, ms: 600)
+        input.feed(0.00105, ms: 400)
+        input.feed(0.0021, ms: 120)
+        let end = input.cursor
+        // 52 voiced samples and 108 room samples in one 10 ms window.
+        input.feed(0.00148, ms: 10)
+        input.feed(0.00105, ms: 290)
+        #expect(input.cuts == [end + LiveSpeechGate.pauseSamples] && input.gate.idle)
+        let next = input.cursor
+        input.feed(0.0017, ms: 120)
+        #expect(input.gate.latestStart == next && input.gate.speaking == 2)
+        input.feed(0.00105, ms: 295)
+        #expect(input.cuts == [end + LiveSpeechGate.pauseSamples, input.cursor])
     }
 
     @Test func lowContrastTailReleasesAndRearmsForASoftFollowUp() {

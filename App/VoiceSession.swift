@@ -749,7 +749,8 @@ struct SpeechLevels {
     // a short soft word by itself nor an isolated tick raises the floor.
     private mutating func returningRoom(_ rms:Double,samples:Int,idle:Bool)->Double? {
         if verifiedRoom>0,verifiedRoom<SteadyRoomTone.releaseFloor,idle || faintSamples>0 {
-            if rms>=Self.onsetFloor*0.9,rms<=Self.onsetFloor*1.1 {
+            let upper=Self.onsetFloor*1.1
+            if rms>=Self.onsetFloor*0.9,rms<=upper {
                 if riseSamples>0 {faintPeak=0;faintSamples=0}
                 faintPeak=max(faintPeak,rms)
                 faintSamples+=samples
@@ -757,10 +758,14 @@ struct SpeechLevels {
                 return nil
             }
             // One 10 ms window can straddle the room and the word.
-            if faintSamples>=VoiceExcerpt.rate/10,rms>Self.onsetFloor*1.1,
+            if faintSamples>=VoiceExcerpt.rate/10,rms>upper,
                riseSamples==0 || rms>=Self.onsetFloor*1.6 {
                 riseSamples+=samples
-                return riseSamples>=VoiceExcerpt.rate/10 ? faintPeak:nil
+                guard riseSamples>=VoiceExcerpt.rate/10 else {return nil}
+                // A mixed trailing frame can restart the pause. Use the band
+                // edge for release, then decay to the measured room by onset.
+                floor=max(floor,upper)
+                return faintPeak
             }
         }
         faintPeak=0;faintSamples=0;riseSamples=0
