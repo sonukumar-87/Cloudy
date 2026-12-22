@@ -51,6 +51,13 @@ KEYS = {
 }
 BY_WORDS = {s: k for k, forms in KEYS.items() for s in forms}
 _WEB_NAMES = {name: app for name, app in NAMES.items() if app in BROWSERS}
+# "The browser" can mean the active browser for a relative shortcut. A URL
+# or web search instead goes through the OS default handler. Never silently
+# treat "default" as "whichever browser happens to be frontmost".
+_WEB_NAMES.update({word + " " + name: "browser" for word in ("the", "my")
+                   for name in ("browser", "web browser")})
+_WEB_DESTINATIONS = {**_WEB_NAMES, "default browser": "browser", "the default browser": "browser",
+                     "my default browser": "browser"}
 TAB_KEYS = {"reload", "reopen_tab", "new_tab", "next_tab", "previous_tab", "close_tab", "location", "back", "forward"}
 SHAPES = ("star", "circle", "arrow", "check", "clear")
 LAYOUTS = {
@@ -181,9 +188,7 @@ def _one(s: str) -> Action | None:
             obj = s[len(verb):].removeprefix("the ").removesuffix(" app")
             if obj in NAMES:
                 return Action("launch", NAMES[obj])
-    for name, app in NAMES.items():
-        if app not in BROWSERS:
-            continue
+    for name, app in _WEB_NAMES.items():
         for rest in (s.removeprefix(f"in {name}, "), s.removeprefix(f"in {name} "),
                      s.removesuffix(f" in {name}")):
             key = BY_WORDS.get(rest)
@@ -202,7 +207,7 @@ def local_plan(text: str) -> tuple[Action, ...] | None:
     if normalized.startswith("type ") and text.lower().startswith("type ") and "\n" not in text:
         return (Action("type", text[5:]),) if text[5:].strip() else None
     if normalized.startswith(("in ", "open ", "launch ", "go to ", "visit ", "search ")):
-        link = web_request(text, _WEB_NAMES)
+        link = web_request(text, _WEB_DESTINATIONS)
         if link:
             return (Action("web", *link),)
     clauses = normalized.replace(", and then ", " then ").replace(" and then ", " then ")

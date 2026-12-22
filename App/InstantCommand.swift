@@ -153,9 +153,20 @@ private struct BrowserInstruction {
     let browser:NativeShortcut.Host?
     let pieces:[Substring]
     let tail:ArraySlice<String>
-    private static let names=NativeShortcut.Host.allCases.filter(\.browser).flatMap { host in
-        host.names.map { ($0.components(separatedBy:" "),host) }
-    }.sorted { $0.0.count > $1.0.count }
+    // An explicit generic browser authorizes a web search, but still uses
+    // the system URL handler. Keep that distinct from an unscoped search.
+    let hasRecipient:Bool
+    private static let names:[([String],NativeShortcut.Host?)] = {
+        var entries:[([String],NativeShortcut.Host?)] = []
+        for host in NativeShortcut.Host.allCases where host.browser {
+            for name in host.names {entries.append((name.components(separatedBy:" "),host))}
+        }
+        for name in ["browser","web browser","default browser"] {
+            let words=name.components(separatedBy:" ")
+            entries += [(words,nil),(["the"]+words,nil),(["my"]+words,nil)]
+        }
+        return entries.sorted { $0.0.count > $1.0.count }
+    }()
 
     init?(_ raw:String) {
         guard var text=LocalRequest.directCommand(raw) else {return nil}
@@ -167,6 +178,7 @@ private struct BrowserInstruction {
         let tokens=pieces.map{$0.lowercased()}
         var rest=tokens[...]
         var target:NativeShortcut.Host?
+        var addressed=false
         var start=rest
         if let verb=start.first,["open","launch","start","in"].contains(verb) {
             start=start.dropFirst()
@@ -190,14 +202,16 @@ private struct BrowserInstruction {
                 }
                 rest=start
                 target=host
+                addressed=true
             }
         }
         for (name,host) in Self.names where rest.count>name.count && rest.suffix(name.count).elementsEqual(name) {
             var address=rest.dropLast(name.count)
-            if address.last=="my" || address.last=="the" {address=address.dropLast()}
+            if host != nil && (address.last=="my" || address.last=="the") {address=address.dropLast()}
             if let prep=address.last,["in","using","with","on"].contains(prep) {
-                guard target==nil else {return nil}
+                guard !addressed else {return nil}
                 target=host
+                addressed=true
                 rest=address.dropLast()
                 break
             }
@@ -206,6 +220,7 @@ private struct BrowserInstruction {
         self.pieces=pieces
         tail=rest
         browser=target
+        hasRecipient=addressed
     }
 }
 
@@ -280,7 +295,7 @@ struct BrowserSearch:Equatable {
             guard !explicit else {return nil}
             tail=tail.dropLast(2)
         }
-        guard explicit || suffix || target != nil,!tail.isEmpty else {return nil}
+        guard explicit || suffix || instruction.hasRecipient,!tail.isEmpty else {return nil}
         let phrase=pieces[tail.indices].joined(separator:" ")
         guard let query=LocalRequest.searchSubject(phrase,bareSearch:!hasFor) else {return nil}
         return Self(browser:target,query:query,video:video || onYouTube)

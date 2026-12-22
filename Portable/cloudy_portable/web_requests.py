@@ -111,9 +111,12 @@ def web_request(text: str, names: dict[str, str]) -> tuple[str, str] | None:
             return True
         return False
 
+    # Longest match first so a qualifier never becomes part of a query.
+    lengths = sorted({len(name.split()) for name in names}, reverse=True)
+
     def browser_prefix():
         nonlocal start
-        for n in (2, 1):
+        for n in lengths:
             if start+n >= end:
                 continue
             browser = names.get(" ".join(tokens[start:start+n]).removesuffix(","))
@@ -128,7 +131,7 @@ def web_request(text: str, names: dict[str, str]) -> tuple[str, str] | None:
         browser, _ = browser_prefix()
         if not browser:
             return None
-    for n in (2, 1):
+    for n in lengths:
         if end-start <= n+1 or tokens[end-n-1] not in ("in", "using", "with", "on"):
             continue
         match = names.get(" ".join(tokens[end-n:end]))
