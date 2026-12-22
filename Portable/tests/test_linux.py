@@ -358,6 +358,142 @@ class FakeX(linux._X11):
         return result
 
 
+class LaunchFocusTests(unittest.TestCase):
+    """Exercise the synchronous launch poll without a real clock, app or display."""
+
+    def setUp(self):
+        with patch.object(sys, "path", [str(_path.parents[1]), *sys.path]):
+            from cloudy_portable import engine
+        self.x = FakeX()
+        self.gio = Mock()
+        self.gio.g_app_info_get_default_for_uri_scheme.return_value = 11
+        self.gio.g_desktop_app_info_new.return_value = 12
+        self.gio.g_app_info_launch.return_value = 1
+        self.clock = Mock()
+        self.clock.monotonic.return_value = 0
+        self.stop = Event()
+        self.next_class = None
+
+        def wait(delay):
+            self.clock.monotonic.return_value += delay
+            if delay and self.next_class:
+                self.x.window = self.x.parent = 0x20003
+                self.x.focus = 0x20005
+                self.x.wm_class = self.next_class
+                self.next_class = None
+            return self.stop.is_set()
+
+        keys = {"t": (28, 0), "Tab": (23, 0), "a": (38, 0)}
+        for item in (patch.object(sys, "platform", "linux"),
+                     patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0"}, clear=True),
+                     patch.object(linux, "_X11", return_value=self.x),
+                     patch.object(linux, "_library", return_value=self.gio),
+                     patch.object(linux, "_keyboard", return_value=nullcontext((keys, Mock()))),
+                     patch.object(engine, "time", self.clock), patch.object(linux, "time", self.clock),
+                     patch.object(self.stop, "wait", side_effect=wait)):
+            item.start()
+            self.addCleanup(item.stop)
+        self.desktop = linux.Desktop()
+        self.runner = engine.Engine(self.desktop, settle=0, planner=Mock(spec_set=[]))
+
+    def test_default_browser_launch_waits_for_the_gio_handler_before_new_tab(self):
+        for handler, previous, launched in (
+            (b"firefox_firefox.desktop", b"Firefox\0Google-chrome\0", b"fixture\0Firefox\0"),
+            (b"google-chrome.desktop", b"fixture\0Firefox\0", b"fixture\0Google-chrome-stable\0"),
+            (b"chromium-browser.desktop", b"fixture\0Brave-browser\0", b"fixture\0Chromium\0"),
+            (b"chromium_chromium.desktop", b"fixture\0Firefox\0", b"fixture\0Chromium-browser\0"),
+        ):
+            with self.subTest(handler=handler):
+                self.x.window = self.x.parent = 0x10003
+                self.x.focus = 0x10005
+                self.x.wm_class = previous
+                self.next_class = launched
+                self.x.send.reset_mock()
+                self.gio.reset_mock()
+                self.gio.g_app_info_get_id.return_value = handler
+                result = self.runner.run("Open browser then new tab", self.stop)
+                self.assertEqual((result.outcome, result.actions, result.calls, result.captures), ("sent", 2, 0, 0))
+                self.assertEqual([(e[0], e[1], e[5], e[11]) for e in self.x.events()],
+                                 [(2, 28, 0x20005, 4), (3, 28, 0x20005, 4)])
+                self.gio.g_app_info_get_default_for_uri_scheme.assert_called_once_with(b"https")
+                self.gio.g_app_info_launch.assert_called_once_with(11, None, None, None)
+                self.gio.g_object_unref.assert_called_once_with(11)
+
+    def test_unknown_or_unfocused_default_never_redirects_to_another_browser(self):
+        for handler in (None, b"unrecognized.desktop", b"google-chrome.desktop"):
+            with self.subTest(handler=handler):
+                self.gio.reset_mock()
+                self.gio.g_app_info_get_id.return_value = handler
+                result = self.runner.run("Open browser then new tab", self.stop)
+                self.assertEqual((result.outcome, result.actions), ("changed", 0))
+                self.gio.g_app_info_launch.assert_called_once_with(11, None, None, None)
+                self.x.send.assert_not_called()
+
+    def test_terminal_launch_can_finish_without_making_a_terminal_an_input_target(self):
+        self.gio.g_app_info_get_id.return_value = b"org.gnome.Terminal.desktop"
+        self.x.wm_class = b"fixture\0XTerm\0"
+        self.next_class = b"gnome-terminal-server\0Gnome-terminal\0"
+        result = self.runner.run("Open terminal", self.stop)
+        self.assertEqual((result.outcome, result.actions, result.calls, result.captures), ("sent", 1, 0, 0))
+        self.assertIsNone(self.next_class)
+        self.gio.g_desktop_app_info_new.assert_called_once_with(b"org.gnome.Terminal.desktop")
+        self.gio.g_app_info_launch.assert_called_once_with(12, None, None, None)
+        self.assertEqual(self.desktop.active(), "")
+        for op in (self.desktop.identity, self.desktop.bounds, lambda: self.desktop.shortcut("tab"),
+                   lambda: self.desktop.type_text("a"), lambda: self.desktop.click(50, 50),
+                   lambda: self.desktop.scroll(1), lambda: self.desktop.arrange("left", expected="editor")):
+            with self.assertRaises(RuntimeError):
+                op()
+        self.x.send.assert_not_called()
+
+    def test_browser_confirmation_pins_the_control_and_class_through_first_dispatch(self):
+        self.gio.g_app_info_get_id.return_value = b"chromium-browser.desktop"
+        self.x.wm_class = b"fixture\0Chromium\0"
+        self.desktop.launch("browser")
+        self.assertEqual(self.desktop.active(), "browser")
+        with patch.object(self.x, "focus", self.x.focus + 1), self.assertRaises(RuntimeError):
+            self.desktop.identity()
+
+        def during_setup():
+            self.x.wm_class = b"fixture\0Brave-browser\0"
+
+        with patch.object(linux, "_keyboard", return_value=nullcontext(({"t": (28, 0)}, during_setup))):
+            with self.assertRaises(RuntimeError):
+                self.desktop.shortcut("new_tab", "browser")
+        self.x.send.assert_not_called()
+        self.x.wm_class = b"fixture\0Chromium\0"
+        self.desktop.shortcut("new_tab", "browser")
+        self.x.wm_class = b"fixture\0Firefox\0"
+        self.assertEqual(self.desktop.active(), "firefox")
+
+    def test_launch_poll_is_local_to_one_worker_and_expires_or_is_replaced(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.gio.g_app_info_get_id.return_value = b"google-chrome.desktop"
+        self.desktop.launch("browser")
+        self.assertEqual(self.desktop.active(), "")
+        with ThreadPoolExecutor(1) as pool:
+            self.assertEqual(pool.submit(self.desktop.active).result(), "firefox")
+        self.clock.monotonic.return_value += 6
+        self.assertEqual(self.desktop.active(), "firefox")
+        self.desktop.launch("browser")
+        self.desktop.launch("firefox")
+        self.assertEqual(self.desktop.active(), "firefox")
+
+    def test_terminal_requires_focused_normal_client_even_during_launch(self):
+        self.gio.g_app_info_get_id.return_value = b"org.gnome.Terminal.desktop"
+        self.x.wm_class = b"fixture\0Gnome-terminal\0"
+        self.desktop.launch("terminal")
+        for field, value in (("focus", 1), ("transient_for", self.x.root), ("override_redirect", True),
+                             ("wm_class", b"Gnome-terminal\0other\0")):
+            with patch.object(self.x, field, value):
+                self.assertEqual(self.desktop.active(), "")
+        with self.assertRaises(RuntimeError):
+            self.desktop.shortcut("tab")
+        self.assertEqual(self.desktop.active(), "terminal")
+        self.assertEqual(self.desktop.active(), "")
+        self.x.send.assert_not_called()
+
+
 class SwitchingX(FakeX):
     """Change desktop state while a viewability reply is in flight."""
 
@@ -877,6 +1013,57 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual([(e[0], e[1], e[11]) for e in events],
                          [(4, 1, 0), (5, 1, 256), (4, 4, 0), (5, 4, 2048),
                           (4, 4, 0), (5, 4, 2048), (4, 5, 0), (5, 5, 4096)])
+
+    def test_visual_bounds_must_match_even_when_the_original_point_still_overlaps(self):
+        identity, frame = self.desktop.identity(), self.desktop.bounds()
+        for action, args in ((self.desktop.click, (100, 40)), (self.desktop.scroll, (-1,))):
+            for changed in ((30, 20, 800, 600), (-10, 20, 740, 580)):
+                with self.subTest(action=action.__name__, changed=changed), \
+                        patch.object(self.x, "bounds", return_value=changed):
+                    with self.assertRaisesRegex(RuntimeError, "^target-changed$"):
+                        action(*args, expected="browser", identity=identity, expected_bounds=frame)
+        self.x.send.assert_not_called()
+        self.assertIs(self.desktop.supports_pinned_bounds, True)
+        self.desktop.click(100, 40, "browser", identity=identity, expected_bounds=frame)
+        self.desktop.scroll(-1, "browser", identity=identity, expected_bounds=frame)
+        self.assertEqual([(e[0], e[1]) for e in self.x.events()], [(4, 1), (5, 1), (4, 5), (5, 5)])
+
+    def test_visual_bounds_rechecked_after_the_last_pointer_read_on_every_notch(self):
+        for action, args, completed in (("click", (100, 40), 0), ("scroll", (3,), 0), ("scroll", (3,), 1)):
+            x = FakeX()
+            frame = x.bounds(x.window)
+            pointer = x.pointer
+
+            def delayed_pointer():
+                point = pointer()
+                if x.pointer.call_count == 2 + completed:
+                    x.client_size = (790, 600)
+                return point
+
+            x.pointer = Mock(side_effect=delayed_pointer)
+            with self.subTest(action=action, completed=completed), patch.object(linux, "_X11", return_value=x):
+                with self.assertRaisesRegex(RuntimeError, "^target-changed$"):
+                    getattr(self.desktop, action)(*args, expected="browser", expected_bounds=frame)
+                self.assertEqual([e[0] for e in x.events()], [4, 5] * completed)
+
+    def test_final_visual_bounds_read_cannot_hide_a_focus_change_or_stop(self):
+        for stopping in (False, True):
+            x, stop = FakeX(), Event()
+            frame = x.bounds(x.window)
+
+            def bounds(window):
+                if x.bounds.call_count == 3:  # initial hit, refreshed hit, final frame
+                    if stopping:
+                        stop.set()
+                    else:
+                        x.focus += 1
+                return frame
+
+            x.bounds = Mock(side_effect=bounds)
+            with self.subTest(stopping=stopping), patch.object(linux, "_X11", return_value=x):
+                with self.assertRaises(InterruptedError if stopping else RuntimeError):
+                    self.desktop.click(100, 40, "browser", expected_bounds=frame, cancel=stop)
+                x.send.assert_not_called()
 
     def test_held_buttons_and_modifiers_block_click_and_scroll(self):
         for mask in (1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12, 1, 4, 8, 32, 64, 128):

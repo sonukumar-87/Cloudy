@@ -7,6 +7,7 @@ import os
 import re
 import struct
 import sys
+import threading
 import time
 from contextlib import ExitStack, contextmanager
 from typing import NamedTuple
@@ -52,6 +53,36 @@ _CLASSES.update({
     b"kate": "editor",
 })
 _BROWSERS = frozenset(("browser", "chrome", "edge", "firefox"))
+
+# A generic browser request can launch a different app from the browser
+# already in front. Match the chosen desktop entry, including Ubuntu's Snap
+# Firefox ID. Terminal classes are for launch acknowledgement only.
+_LAUNCH_GROUPS = {
+    "browser": (
+        (*_APPS["chrome"], "google-chrome-stable"),
+        (*_APPS["edge"], "microsoft-edge-stable"),
+        _APPS["firefox"],
+        ("chromium", "chromium-browser", "org.chromium.chromium", "chromium_chromium"),
+        ("epiphany", "org.gnome.epiphany"), ("brave-browser",), ("vivaldi-stable",),
+    ),
+    "terminal": (
+        ("org.gnome.Terminal", "gnome-terminal", "gnome-terminal-server"),
+        ("org.gnome.Console", "kgx"), ("org.kde.konsole", "konsole"),
+        ("xfce4-terminal",), ("xterm",),
+    ),
+}
+
+
+def _launch_classes(app, desktop_id):
+    if not isinstance(desktop_id, bytes) or not desktop_id.endswith(b".desktop"):
+        return frozenset()
+    name = desktop_id.removesuffix(b".desktop").lower()
+    for group in _LAUNCH_GROUPS[app]:
+        names = frozenset(alias.lower().encode("ascii") for alias in group)
+        if name in names:
+            return names
+    return frozenset()
+
 
 _SHIFT, _CTRL, _ALT = 1, 4, 8
 _BROWSER_KEYS = frozenset(("new_tab", "next_tab", "previous_tab", "close_tab", "location",
@@ -200,12 +231,16 @@ class _Launcher:
         finally:
             self.unref(entry)
 
-    def launch(self, app):
+    def launch(self, app, *, identify=True):
         entry = self._entry(app)
         try:
+            desktop_id = None
+            if identify and app in _LAUNCH_GROUPS:
+                desktop_id = _bind(self.gio, "g_app_info_get_id", ct.c_char_p, _P)(entry)
             with self._launch_context() as context:
                 if not self.start(entry, None, context, None):
                     raise _Unavailable("launch-failed")
+            return desktop_id
         finally:
             self.unref(entry)
 
@@ -224,6 +259,13 @@ class _Target(NamedTuple):
     focus: int
 
 
+class _Launch(NamedTuple):
+    app: str
+    classes: frozenset[bytes]
+    expires: float
+    confirmed: _Target | None = None
+
+
 class _Hit(NamedTuple):
     window: int
     local: tuple[int, int]
@@ -232,6 +274,8 @@ class _Hit(NamedTuple):
 
 class _X11:
     """One XCB connection per operation. No global Xlib handlers or input grabs."""
+
+    launch_classes = None
 
     def __init__(self, display):
         lib = _library("libxcb.so.1")
@@ -352,11 +396,17 @@ class _X11:
             raise _Unavailable("invalid-client-list")
         return clients
 
-    def _client_app(self, window):
+    def _client_class(self, window):
         parts = self._property(window, 67, 31, 8).split(b"\0")  # WM_CLASS, STRING
         if len(parts) != 3 or parts[-1]:
             raise _Unavailable("unknown-app")
-        app = _CLASSES.get(parts[1].lower())
+        return parts[1].lower()
+
+    def _client_app(self, window):
+        name = self._client_class(window)
+        if self.launch_classes is not None and name not in self.launch_classes:
+            raise _Unavailable("wrong-app")
+        app = _CLASSES.get(name)
         if not app:
             raise _Unavailable("unknown-app")
         return app
@@ -587,24 +637,25 @@ def _check_cancel(cancel):
 
 
 @contextmanager
-def _input_target(expected, identity, cancel):
+def _input_target(desktop, expected, identity, cancel):
     # Resolve on the dispatch connection. A different child of the same app
     # must not inherit an action planned for the original keyboard focus.
     _check_cancel(cancel)
     with _connect() as x:
         _check_cancel(cancel)
-        pinned = x.target(expected)
+        pinned = desktop._target(x, expected)
         _check_cancel(cancel)
         if identity is not None and tuple(pinned) != identity:
             raise _Unavailable("target-changed")
         yield x, pinned
+        desktop._worker.launch = None
     # Reached only if every pair completed, including the last release.
     # Earlier interruptions still raise a plain InterruptedError.
     if cancel is not None and cancel.is_set():
         raise StoppedAfterDispatch()
 
 
-def _verify(x, pinned, *, before_send=None):
+def _verify(x, pinned, *, before_send=None, expected_bounds=None):
     if x.target(pinned.app) != pinned:
         raise _Unavailable("target-changed")
     if before_send is not None:
@@ -612,7 +663,11 @@ def _verify(x, pinned, *, before_send=None):
         # queries can themselves outlive a change of client or focus.
         before_send()
         x._client_window(pinned.window)
-        if (x._client_app(pinned.window) != pinned.app or x._foreground() != pinned.window
+        # The final pointer and property reads can outlive a resize. Check
+        # the captured frame again before the last foreground/focus reads.
+        if (x._client_app(pinned.window) != pinned.app
+                or (expected_bounds is not None and x.bounds(pinned.window) != expected_bounds)
+                or x._foreground() != pinned.window
                 or x._id("get_input_focus") != pinned.focus):
             raise _Unavailable("target-changed")
 
@@ -869,6 +924,30 @@ class Desktop:
 
     supports_typing_cancel = True
     supports_pinned_input = True
+    supports_pinned_bounds = True
+
+    def __init__(self):
+        self._worker = threading.local()
+
+    def _pending(self):
+        launch = getattr(self._worker, "launch", None)
+        if launch is not None and time.monotonic() >= launch.expires:
+            self._worker.launch = launch = None
+        return launch
+
+    def _target(self, x, expected=""):
+        launch = self._pending()
+        # Keep the filter on this operation's connection for every _verify,
+        # including browser classes that share the generic "browser" slug.
+        x.launch_classes = launch.classes if launch is not None else None
+        target = x.target(expected)
+        if launch is None:
+            return target
+        if launch.confirmed is None:
+            self._worker.launch = launch._replace(confirmed=target)
+        elif target != launch.confirmed:
+            raise _Unavailable("target-changed")
+        return target
 
     def launch_only(self) -> bool:
         """An explicitly identified Wayland desktop can only send launch requests."""
@@ -910,13 +989,21 @@ class Desktop:
     def active(self) -> str:
         try:
             with _connect() as x:
-                return x.target("").app
+                launch = self._pending()
+                if launch is not None and launch.app == "terminal":
+                    window = x._foreground()
+                    if x._client_class(window) not in launch.classes:
+                        return ""
+                    x._focused_child(window)
+                    self._worker.launch = None
+                    return "terminal"
+                return self._target(x).app
         except _Unavailable:
             return ""
 
     def identity(self) -> tuple:
         with _connect() as x:
-            return tuple(x.target(""))
+            return tuple(self._target(x))
 
     def window_inventory(self) -> frozenset[int]:
         with _connect() as x:
@@ -925,11 +1012,16 @@ class Desktop:
     def launch(self, app: str) -> None:
         if type(app) is not str or app not in _APPS:
             raise ValueError("unsupported-app")
+        self._worker.launch = None
         if self.launch_only():
-            _Launcher().launch(app)
+            _Launcher().launch(app, identify=False)
             return
         with _connect():
-            _Launcher().launch(app)
+            desktop_id = _Launcher().launch(app)
+            if app in _LAUNCH_GROUPS:
+                # Cover the engine's four-second poll and first input on
+                # this worker. Never infer focus from GIO accepting a launch.
+                self._worker.launch = _Launch(app, _launch_classes(app, desktop_id), time.monotonic() + 5)
 
     def open_web(self, url: str, *, browser: str) -> None:
         """Request one HTTPS URI from GIO. No input, activation check or retry."""
@@ -937,6 +1029,7 @@ class Desktop:
             raise ValueError("unsupported-browser")
         if not _valid_web_url(url):
             raise ValueError("unsupported-url")
+        self._worker.launch = None
         if self.launch_only():
             _Launcher().open_web(url, browser)
             return
@@ -945,7 +1038,7 @@ class Desktop:
 
     def bounds(self) -> tuple[int, int, int, int]:
         with _connect() as x:
-            pinned = x.target("")
+            pinned = self._target(x)
             rect = x.bounds(pinned.window)
             _verify(x, pinned)
             return rect
@@ -956,7 +1049,7 @@ class Desktop:
         _validate_expected(expected)
         if not expected:
             raise ValueError("unsupported-target")
-        with _input_target(expected, identity, cancel) as (x, pinned):
+        with _input_target(self, expected, identity, cancel) as (x, pinned):
             _WindowManager(x, cancel=cancel).arrange(pinned, layout)
             _check_cancel(cancel)
             _verify(x, pinned)
@@ -976,7 +1069,7 @@ class Desktop:
 
     def _keys(self, keys, modifiers, expected, *, browser_only=False, identity=None, cancel=None):
         _validate_expected(expected)
-        with _input_target(expected, identity, cancel) as (x, pinned):
+        with _input_target(self, expected, identity, cancel) as (x, pinned):
             if browser_only and pinned.app not in _BROWSERS:
                 raise _Unavailable("wrong-app")
             with _keyboard(x.conn) as (table, check_state):
@@ -993,22 +1086,25 @@ class Desktop:
                     _check_cancel(cancel)
                     x.pair(pinned.focus, 2, code, state | modifiers)
 
-    def click(self, x: int, y: int, expected: str = "", *, identity=None, cancel=None) -> None:
+    def click(self, x: int, y: int, expected: str = "", *, identity=None, cancel=None, expected_bounds=None) -> None:
         if any(type(n) is not int or not 0 <= n <= 32767 for n in (x, y)):
             raise ValueError("invalid-point")
-        self._buttons(1, 1, (x, y), expected, identity=identity, cancel=cancel)
+        self._buttons(1, 1, (x, y), expected, identity=identity, cancel=cancel, expected_bounds=expected_bounds)
 
-    def scroll(self, amount: int, expected: str = "", *, identity=None, cancel=None) -> None:
+    def scroll(self, amount: int, expected: str = "", *, identity=None, cancel=None, expected_bounds=None) -> None:
         if type(amount) is not int or not 1 <= abs(amount) <= 100:
             raise ValueError("invalid-scroll")
-        self._buttons(4 if amount > 0 else 5, abs(amount), None, expected, identity=identity, cancel=cancel)
+        self._buttons(4 if amount > 0 else 5, abs(amount), None, expected, identity=identity, cancel=cancel,
+                      expected_bounds=expected_bounds)
 
-    def _buttons(self, button, count, point, expected, *, identity=None, cancel=None):
+    def _buttons(self, button, count, point, expected, *, identity=None, cancel=None, expected_bounds=None):
         _validate_expected(expected)
-        with _input_target(expected, identity, cancel) as (x, pinned):
+        with _input_target(self, expected, identity, cancel) as (x, pinned):
             cursor = x.pointer()
             pos = cursor if point is None else point
             hit = x.hit(pinned.window, *pos)
+            if expected_bounds is not None and hit.bounds != expected_bounds:
+                raise _Unavailable("target-changed")
 
             def check_hit():
                 if x.hit(pinned.window, *pos) != hit:
@@ -1020,6 +1116,6 @@ class Desktop:
 
             for _ in range(count):
                 _check_cancel(cancel)
-                _verify(x, pinned, before_send=check_hit)
+                _verify(x, pinned, before_send=check_hit, expected_bounds=expected_bounds)
                 _check_cancel(cancel)
                 x.pair(hit.window, 4, button, 0, (*pos, *hit.local))

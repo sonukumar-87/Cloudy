@@ -657,6 +657,11 @@ class _Win32:
             return 1
 
         _require(self.enumerate_windows(collect, 0) and handles, "window enumeration failed")
+        # EnumWindows includes owned popups and tool palettes. Keep every
+        # handle in the baseline, but neither can prove a document handoff.
+        hwnd = self.foreground()
+        _require(hwnd in handles and self.root(hwnd, 3) == hwnd and not self.style(hwnd, -20) & 0x80,
+                 "unsupported window")
         return frozenset(handles)
 
     def bounds(self, target):
@@ -811,8 +816,11 @@ class _Win32:
         _require(self.cursor(C.byref(pos)), "cursor unavailable")
         return pos.x, pos.y
 
-    def _pointer_target(self, target, point):
+    def _pointer_target(self, target, point, expected_bounds=None):
         frame = self.bounds(target)
+        # A window can move between screenshot validation and acquiring the
+        # input lock while still containing the requested physical pixel.
+        _require(expected_bounds is None or frame == expected_bounds, "window moved")
         _require(_contains(frame, point), "outside foreground")
         hit = self.hit(_Point(*point))
         _require(hit and self.root(hit, 2) == target.window and self.visible(hit)
@@ -895,6 +903,7 @@ class Desktop:
 
     supports_typing_cancel = True
     supports_pinned_input = True
+    supports_pinned_bounds = True
 
     def __init__(self):
         self._api = None
@@ -935,7 +944,18 @@ class Desktop:
         with _LOCK:
             try:
                 with self._native().operation() as api:
-                    return self._observed(api).app
+                    target = self._observed(api)
+                    # During new-window polling, the top level may appear
+                    # before its child has keyboard focus. Keep reporting the
+                    # actual app for unrelated requests such as "new tab".
+                    opening = getattr(self._worker, "opening", None)
+                    if opening:
+                        app, expires, stop = opening
+                        if target.app != app or time.monotonic() >= expires or stop.is_set():
+                            self._worker.opening = None
+                        elif not target.focus:
+                            return ""
+                    return target.app
             except (OSError, RuntimeError):
                 return ""
 
@@ -948,6 +968,7 @@ class Desktop:
 
     def window_inventory(self) -> frozenset[int]:
         with _LOCK:
+            self._worker.opening = None  # Baseline or final confirmation.
             api = self._native()
             api.session()
             return api.window_inventory()
@@ -1029,12 +1050,18 @@ class Desktop:
     def shortcut(self, action: str, expected: str = "", *, identity=None, cancel=None) -> None:
         if type(action) is not str or action not in _CHORDS:
             raise ValueError("unsupported shortcut")
-        chord = _CHORDS[action]
-        events = [_key(v) for v in chord] + [_key(v, flags=_UP) for v in reversed(chord)]
         with self._input(cancel) as api:
             target = self._target(api, expected, keyboard=True, identity=identity)
             _require(action not in _BROWSER_KEYS or target.app in _BROWSERS, "browser required")
+            chord = _CHORDS[action]
+            # Ctrl+N creates a document in Notepad and VS Code. Only these
+            # editors need Shift for a separate top-level window.
+            if action == "new_window" and target.app in ("notes", "editor"):
+                chord = (_CTRL, _SHIFT, ord("N"))
+            events = [_key(v) for v in chord] + [_key(v, flags=_UP) for v in reversed(chord)]
             api.send(target, events, cancel=cancel)
+            if action == "new_window" and cancel is not None:
+                self._worker.opening = (target.app, time.monotonic() + 1.2, cancel)
 
     def type_text(self, text: str, expected: str = "", *, identity=None, cancel=None) -> None:
         if (type(text) is not str or len(text) > 1000 or
@@ -1052,23 +1079,26 @@ class Desktop:
         if cancel is not None and cancel.is_set():
             raise StoppedAfterDispatch()
 
-    def click(self, x: int, y: int, expected: str = "", *, identity=None, cancel=None) -> None:
+    def click(self, x: int, y: int, expected: str = "", *, identity=None, cancel=None, expected_bounds=None) -> None:
         if any(type(v) is not int or not -(2**31) <= v < 2**31 for v in (x, y)):
             raise ValueError("invalid screen coordinates")
         with self._input(cancel) as api, api.pixels():
             target = self._target(api, expected, identity=identity)
-            pinned = api.guard(target, (x, y))
+            pinned = api._pointer_target(target, (x, y), expected_bounds)
+            api.guard(target, (x, y), pinned)
             _check_cancel(cancel)
             _require(api.move(x, y), "cursor move failed")
             api.send(target, [_mouse(_LEFT_DOWN), _mouse(_LEFT_UP)], (x, y), pinned, cancel=cancel)
 
-    def scroll(self, amount: int, expected: str = "", *, identity=None, cancel=None) -> None:
+    def scroll(self, amount: int, expected: str = "", *, identity=None, cancel=None, expected_bounds=None) -> None:
         # WM_MOUSEWHEEL encodes the signed delta in a 16-bit word.
         if type(amount) is not int or not 1 <= abs(amount) <= 273:
             raise ValueError("invalid wheel amount")
         with self._input(cancel) as api, api.pixels():
             target = self._target(api, expected, identity=identity)
-            api.send(target, [_mouse(_WHEEL, amount * 120)], api.pointer(), cancel=cancel)
+            point = api.pointer()
+            pinned = api._pointer_target(target, point, expected_bounds)
+            api.send(target, [_mouse(_WHEEL, amount * 120)], point, pinned, cancel=cancel)
 
     def arrange(self, layout: str, *, expected: str, identity=None, cancel=None) -> None:
         """Arrange only the verified foreground window in physical desktop pixels."""

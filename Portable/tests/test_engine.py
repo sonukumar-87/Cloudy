@@ -354,6 +354,28 @@ class DispatchTests(unittest.TestCase):
         self.planner.next.assert_not_called()
         self.grab.assert_not_called()
 
+    def test_pointer_dispatch_pins_captured_bounds_through_native_input_lock(self):
+        for method, proposal in (("click", CLICK), ("scroll", reply("scroll", "-1"))):
+            with self.subTest(method=method):
+                desktop = Mock(spec_set=["launch_only", "active", "identity", "bounds", "click", "scroll",
+                                         "supports_pinned_input", "supports_pinned_bounds"])
+                desktop.launch_only.return_value = False
+                desktop.active.return_value = "chrome"
+                desktop.identity.return_value = (11, 12, 13)
+                desktop.bounds.return_value = (-240, 50, 201, 101)
+                desktop.supports_pinned_input = desktop.supports_pinned_bounds = True
+                self.planner.next.side_effect = [proposal]
+                result = engine.Engine(desktop, planner=self.planner, grab=self.grab,
+                                       visual=True, max_steps=1).run(GOAL, self.stop)
+                self.check_result(result, "limit", actions=1, calls=1, captures=1)
+                options = getattr(desktop, method).call_args.kwargs
+                self.assertEqual(options.get("expected_bounds"), (-240, 50, 201, 101))
+                self.assertEqual(options["identity"], (11, 12, 13))
+                self.assertIs(options["cancel"].event, self.stop)
+                desktop.scroll.reset_mock()
+                engine.Engine(desktop).run("scroll down", self.stop)
+                self.assertNotIn("expected_bounds", desktop.scroll.call_args.kwargs)
+
     def test_display_move_rejects_wrong_foreground_app_before_dispatch(self):
         self.desktop.active.return_value = "firefox"
         for destination in ("monitor above", "other screen"):

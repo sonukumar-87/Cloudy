@@ -308,6 +308,11 @@ class Engine:
                 if pinned_input:
                     # Validate the same child again inside the native dispatch lock.
                     options.update(identity=live, cancel=cancel)
+                    if (surface and action.kind in ("click", "scroll")
+                            and getattr(self.desktop, "supports_pinned_bounds", False) is True):
+                        # The absolute point may still be inside a shifted window.
+                        # Pin the captured rectangle as well as its identity.
+                        options["expected_bounds"] = surface.rect
             expected = current
             check()
             if action.kind == "key":

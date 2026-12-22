@@ -47,6 +47,7 @@ def fake_api():
     api.minimized = lambda hwnd: 0
     api.tid = lambda hwnd, out: setattr(out._obj, "value", api.pid) or 27
     api.root = lambda hwnd, kind: api.hwnd
+    api.style = lambda hwnd, index: 0
     api.open_process = lambda rights, inherit, pid: pid
     api.created = {}
     api.wait = lambda handle, timeout: 0x102
@@ -340,6 +341,114 @@ class Windows(unittest.TestCase):
                 self.assertEqual((result.outcome, result.actions), expected)
                 self.assertEqual(self.a.inject.call_count, expected[1])
                 self.a.move.assert_not_called()
+
+    def test_editor_new_window_chord_opens_a_separate_window_before_following_keys(self):
+        for image in (r"C:\Windows\System32\notepad.exe", r"C:\Program Files\Microsoft VS Code\Code.exe"):
+            with self.subTest(image=image):
+                self.a.image = image
+                source = self.a.hwnd
+                windows = {source}
+                self.a.enumerate_windows = lambda callback, arg: all(callback(h, arg) for h in windows)
+                sent = []
+
+                def deliver(n, group, stride):
+                    keys = tuple(e.key.vk for e in group if not e.key.flags & w._UP)
+                    sent.append((self.a.hwnd, keys))
+                    if keys == (w._CTRL, w._SHIFT, ord("N")):
+                        self.a.hwnd = source + 1
+                        windows.add(self.a.hwnd)
+                        self.a.focus += 1
+                    elif keys == (w._CTRL, ord("N")):
+                        self.a.focus += 1  # New document in the original window.
+                    return n
+
+                self.a.inject.side_effect = deliver
+                result = Engine(self.d, settle=0).run("new window then press left then press right")
+                self.assertEqual((result.outcome, result.actions, result.calls, result.captures),
+                                 ("sent", 3, 0, 0))
+                self.assertEqual(sent, [(source, (17, 16, ord("N"))),
+                                        (source + 1, (0x25,)), (source + 1, (0x27,))])
+
+    def test_new_window_shortcut_uses_the_verified_app_even_without_a_requested_slug(self):
+        for image, cls, chord in (
+                (r"C:\Windows\System32\notepad.exe", "Notepad", (17, 16, 78)),
+                (r"C:\Program Files\Microsoft VS Code\Code.exe", "Chrome_WidgetWin_1", (17, 16, 78)),
+                (self.a.default, "Chrome_WidgetWin_1", (17, 78)),
+                (r"C:\Windows\explorer.exe", "CabinetWClass", (17, 78))):
+            with self.subTest(image=image):
+                self.a.image, self.a.cls = image, cls
+                self.d.shortcut("new_window")
+                batch = self.a.inject.call_args.args[1]
+                self.assertEqual(tuple(e.key.vk for e in batch), chord + chord[::-1])
+                self.assertEqual([e.key.flags for e in batch], [0] * len(chord) + [w._UP] * len(chord))
+
+    def test_new_window_rejects_owned_and_tool_popups_before_following_keys(self):
+        source = self.a.hwnd
+        for owned in (True, False):
+            with self.subTest(owned=owned):
+                self.a.hwnd = source
+                windows = {source}
+                self.a.enumerate_windows = lambda callback, arg: all(callback(h, arg) for h in windows)
+                self.a.root = lambda hwnd, mode: source if mode == 3 and owned else self.a.hwnd
+                self.a.style = lambda hwnd, index: 0x80 if index == -20 and hwnd != source and not owned else 0
+
+                def popup(n, group, stride):
+                    self.a.hwnd = source + 1
+                    windows.add(self.a.hwnd)
+                    self.a.focus += 1
+                    return n
+
+                self.a.inject.reset_mock()
+                self.a.inject.side_effect = popup
+                result = Engine(self.d, settle=0).run("new window then press backspace")
+                self.assertEqual((result.outcome, result.actions), ("changed", 1))
+                self.a.inject.assert_called_once()
+
+    def test_new_window_waits_for_keyboard_focus_and_stop_never_replays_a_key(self):
+        runner = Engine(self.d, settle=0)
+        windows = {self.a.hwnd}
+        self.a.enumerate_windows = lambda callback, arg: all(callback(h, arg) for h in windows)
+        sent = []
+
+        def deliver(n, group, stride):
+            key = group[n // 2 - 1].key.vk
+            sent.append((self.a.hwnd, self.a.focus, key))
+            if key == ord("N"):
+                self.a.hwnd += 1
+                windows.add(self.a.hwnd)
+                self.a.focus = None
+            return n
+
+        self.a.inject.side_effect = deliver
+        source = self.a.hwnd
+        stop = threading.Event()
+
+        def wait(delay=0):
+            if delay and self.a.focus is None:
+                if self.a.hwnd == source + 1:
+                    stop.set()
+                else:
+                    self.a.focus = 72
+            return stop.is_set()
+
+        with patch.object(stop, "wait", side_effect=wait):
+            result = runner.run("new window then press backspace", stop)
+            self.assertEqual((result.outcome, result.actions), ("stopped", 1))
+            self.a.focus = 62
+            stop.clear()
+            result = runner.run("new window then press left then press right", stop)
+        self.assertEqual((result.outcome, result.actions), ("sent", 3))
+        self.assertEqual(sent, [(source, 52, ord("N")), (source + 1, 62, ord("N")),
+                                (source + 2, 72, 0x25), (source + 2, 72, 0x27)])
+
+    def test_browser_without_keyboard_focus_does_not_redirect_new_tab_to_default(self):
+        self.a.image = r"C:\Program Files\Mozilla Firefox\firefox.exe"
+        self.a.focus = None
+        with patch.object(self.d, "launch", side_effect=RuntimeError) as launch:
+            result = Engine(self.d, settle=0).run("new tab")
+        launch.assert_not_called()
+        self.a.inject.assert_not_called()
+        self.assertEqual((result.outcome, result.actions), ("changed", 0))
 
     def test_identity_stable_then_changes_without_title(self):
         before = self.d.identity()
@@ -1037,6 +1146,28 @@ class Windows(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.d.click(10, 10)
         self.a.inject.assert_not_called()
+
+    def test_visual_pointer_input_rejects_shifted_bounds_even_when_the_point_is_inside(self):
+        identity, frame = self.d.identity(), self.d.bounds()
+        shifted = (frame[0] + 100, *frame[1:])
+        planner = Mock(spec_set=["next"])
+        runner = Engine(self.d, planner=planner, visual=True, grab=lambda surface: b"fixture", settle=0, max_steps=1)
+        for reply in ('{"action":"click","x":500,"y":500}', '{"action":"scroll","value":"-1"}'):
+            planner.next.return_value = reply
+            with self.subTest(reply=reply), patch.object(w, "_LOCK") as lock, \
+                    patch.object(self.a, "bounds", return_value=frame) as bounds:
+                # Shift only as the native input lock is acquired, after all
+                # engine checks. The app, focused child and cursor stay put.
+                lock.acquire.side_effect = lambda **kw: setattr(bounds, "return_value", shifted) or True
+                result = runner.run("Use this control.")
+                lock.acquire.assert_called_once()
+                self.assertEqual((result.actions, result.calls, result.captures), (0, 1, 1))
+        self.a.move.assert_not_called()
+        self.a.inject.assert_not_called()
+        self.d.click(-70, 180, "notes", identity=identity, expected_bounds=frame)
+        self.d.scroll(-1, "notes", identity=identity, expected_bounds=frame)
+        self.a.move.assert_called_once_with(-70, 180)
+        self.assertEqual([c.args[0] for c in self.a.inject.call_args_list], [2, 1])
 
     def test_click_does_not_follow_a_sibling_control_revealed_by_hover(self):
         # Same process, thread, frame and keyboard focus. Only the child at
