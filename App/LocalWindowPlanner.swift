@@ -9,6 +9,7 @@ struct LocalWindowPlanner {
     }
     private let choices:[String:Choice]
     private var checkboxes=Set<Int>()
+    private let requestedCheck:Bool?
     private let matchingCodes:[String]?
     private let question:Bool
 
@@ -393,6 +394,8 @@ struct LocalWindowPlanner {
         }
         changed=advanced && !remaining
         let target=Target(goal)
+        let setting=goal.wholeMatch(of:#/(?i)set (?:the )?(.+?) to (on|off)[.!]?/#)
+        requestedCheck=setting.map{$0.2.lowercased()=="on"}
         let literal=Self.literal(goal)
         fieldText=literal
         let edit=literal == nil ? nil : LiteralField(original)
@@ -415,7 +418,7 @@ struct LocalWindowPlanner {
         let requested=initial && readOnly ? Self.requestedField(original) : nil
         var fields=[String:String]()
         var formLabels=Set<String>()
-        func offer(_ choice:Choice,_ description:String,_ label:String,menu:Bool=false,button:Bool=false,field:Bool=false) {
+        func offer(_ choice:Choice,_ description:String,_ label:String,menu:Bool=false,button:Bool=false,field:Bool=false,checkbox:Bool=false) {
             let code=Self.code(options.count)
             options[code]=choice
             actions.append(code+" "+description)
@@ -424,7 +427,9 @@ struct LocalWindowPlanner {
                    !decoded.isEmpty,decoded.count<180,Target.name(decoded)==decoded.lowercased() {
                     formLabels.insert(decoded.lowercased())
                 }
-                guard target.matches(choice,label:decoded,menu:menu) else {return}
+                // Count a same-named field and checkbox as competing choices.
+                let namedBox=checkbox && setting.map{Target.name(String($0.1))==Target.name(decoded)}==true
+                guard namedBox || target.matches(choice,label:decoded,menu:menu) else {return}
                 matches.append(code)
                 if lastPress,!pair,button,case .press(let index)=choice {lastButton=index}
                 // Only a literal, one-step invocation of a live button can
@@ -473,7 +478,7 @@ struct LocalWindowPlanner {
                     if value==nil,label != "\"\"" {
                         if role=="AXCheckBox" {checkboxes.insert(index)}
                         let verb=menu ? "Menu " : role=="AXCheckBox" ? "Checkbox " : "Press "
-                        offer(.press(index),verb+label,label,menu:menu,button:role=="AXButton")
+                        offer(.press(index),verb+label,label,menu:menu,button:role=="AXButton",checkbox:role=="AXCheckBox")
                         continue
                     }
                 case ("AXTextField","set"),("AXTextArea","set"):
@@ -601,7 +606,10 @@ struct LocalWindowPlanner {
         switch choice {
         case .press(let index):
             action=["type":"press","index":index]
-            if checkboxes.contains(index),!tail.isEmpty {
+            if checkboxes.contains(index),let requestedCheck {
+                guard tail.uppercased()==(requestedCheck ? "ON":"OFF") else {throw WindowPlanError.invalid}
+                action["checked"]=requestedCheck
+            } else if checkboxes.contains(index),!tail.isEmpty {
                 guard ["ON","OFF"].contains(tail.uppercased()) else {throw WindowPlanError.invalid}
                 action["checked"]=tail.uppercased()=="ON"
             } else if !tail.isEmpty {

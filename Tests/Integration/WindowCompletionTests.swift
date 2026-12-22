@@ -151,6 +151,27 @@ import Testing
         }
     }
 
+    @Test(arguments:[true,false])
+    func checkboxAlreadySetFinishesThroughLocalPlanner(on:Bool) async throws {
+        let s=CheckSurface()
+        s.box.number=on ? 1:0
+        let job=WindowAgent(target:.init(id:88,pid:91,name:"Fixture"),surface:s,
+                            provider:"Fixture",profileID:AgentProfile.onDevice.id,external:false,limit:3)
+        let state=on ? "on":"off"
+        job.run("Set Grid to "+state) { input,_,_ in
+            let planner=try LocalWindowPlanner(input)
+            if job.calls==1 {
+                #expect(throws:WindowPlanError.self) {try planner.resolve(on ? "A OFF":"A ON")}
+                return try planner.resolve("A "+state.uppercased())
+            }
+            #expect(input.contains("Checkbox already "+state+", verified"))
+            return try planner.resolve("DONE")
+        }
+        await job.waitUntilDone()
+        #expect(job.complete && job.conclusion == .done && job.calls==2)
+        #expect(s.presses==0 && s.box.number==(on ? 1:0))
+    }
+
     @Test func checkboxRejectsUnknownAmbiguousAndReplacedControlsBeforePress() async throws {
         let s=CheckSurface(),batch=WindowBatch(surface:s)
         defer {batch.close()}
