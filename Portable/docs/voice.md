@@ -188,6 +188,8 @@ Capture tries 16 kHz, the reported input rate, 48 kHz and 44.1 kHz on the same d
 
 ## Local continuous speech boundaries
 
+If a long quiet stretch lowers the baseline, Cloudy checks for steady room noise when sound returns. This can prevent an air conditioner or fan from holding the next command open. With F8, releasing after at least 120 ms of speech can finish a short word while that check is still in progress.
+
 Both modes can learn a quiet background from 120 ms of steady input. This lets a soft first command and repeated commands stand out even when they are only twice as loud as the room. A flat low signal at startup becomes the baseline. The minimum energy and duration requirements still apply. Energy alone cannot distinguish speech from all music or changing background noise. Wait for a brief quiet interval before speaking in a new session.
 
 The adaptive energy gate keeps up to 180 ms of pre-roll. Six voiced windows in 80 ms establish onset, allowing brief gaps between fast syllables. A turn still needs 120 ms of voiced input. Short turns end after 300 ms of quiet. After 2.5 seconds of voiced input, a 1.25 second pause allows for a breath. Requests separated by shorter pauses can be grouped together. This policy uses acoustic timing only.

@@ -48,10 +48,14 @@ desktop work.
   these properties between keystrokes, even when the window ID stays the same.
   Tab, address and navigation shortcuts including `reload` (Ctrl+R) and
   `reopen_tab` (Ctrl+Shift+T) require a recognized foreground browser on X11.
-- `launch("browser")` uses the system HTTPS handler with no URL. Other launches
-  use fixed desktop IDs in `_APPS`. Only `terminal` is launch-only and the adapter
-  excludes terminals from recognition. `launch()` accepts no command, path,
-  URL or arguments. Check foreground identity separately before sending input.
+- `launch("browser")` uses the system HTTPS handler with no URL. On X11 the
+  adapter matches that handler to the foreground client before sending the
+  first shortcut. A different browser already in front cannot satisfy the
+  launch. Other apps use fixed desktop IDs in `_APPS`. A matching terminal
+  can confirm its launch but cannot receive input. `launch()` accepts no
+  command, path, URL or arguments.
+- A visual click or scroll requires the same window rectangle as the last
+  capture. The adapter checks it again before each wheel event.
 - `open_web(url, browser=...)` is separate. For explicit user requests the
   engine supplies one HTTPS address and a required browser slug. `browser`
   uses the system HTTPS handler. `chrome`, `edge` and `firefox` require a
