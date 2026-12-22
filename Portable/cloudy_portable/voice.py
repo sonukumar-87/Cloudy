@@ -301,6 +301,7 @@ class _Endpoint:
 
     _MINIMUM = 0.001
     _ONSET_FACTOR = 2.65
+    _ROOM_SPREAD = 1.25
 
     def __init__(self):
         self.levels: list[float] = []
@@ -313,20 +314,25 @@ class _Endpoint:
         self.rearm: _Endpoint | None = None
         self._rearm_left = 0
 
-    def push_input(self, rms: float, *, after_silence: bool) -> "tuple[int, bool, _Endpoint | None]":
+    def push_input(self, rms: float, *, can_rearm: bool = True) -> "tuple[int, bool, _Endpoint | None]":
         """Return a replacement endpoint only if the returning signal proves to be room noise."""
-        if after_silence and rms > 0 and not self.voiced and not self.onset:
-            # Digital zeros lower the floor even during a brief gap between
-            # commands. Check a fresh calibration alongside the original onset.
-            self.rearm = _Endpoint()
-            self._rearm_left = 30
+        if can_rearm and rms > 0 and not self.voiced and not self.onset and self.levels:
+            # Near-silence can lower the floor just like a digital mute.
+            # Start on the first frame of a returning room band, even if
+            # that frame is just below the speech threshold.
+            previous = self.levels[-1]
+            rising = previous < self._MINIMUM and rms > previous * self._ROOM_SPREAD
+            if previous == 0 or (rising and rms * self._ROOM_SPREAD >= self._MINIMUM):
+                self.rearm = _Endpoint()
+                self._rearm_left = 30
         count, final = self.push(rms)
         probe = self.rearm
         if probe is not None:
             probe.push(rms)
-            # Keep a short word that goes straight back to zero. Switch only
-            # after 300 ms of steady room or when speech rises above that room.
-            if rms == 0 or (not probe.calibrated and (probe.voiced or len(probe.levels) >= 12)):
+            # A short word can fall back to near-silence, too. A drop below
+            # the steady room band ends the word even on the last probe frame.
+            dropped = probe.calibrated and self.quiet and rms * self._ROOM_SPREAD < probe.floor
+            if rms == 0 or dropped or (not probe.calibrated and (probe.voiced or len(probe.levels) >= 12)):
                 self.rearm = None
             elif probe.calibrated and (probe.voiced or self._rearm_left == 0):
                 return 0, False, probe
@@ -406,7 +412,7 @@ class _Endpoint:
                 if (not self.calibrated and not self.onset and len(self.levels) >= 12
                         and self.floor * self._ONSET_FACTOR > self._MINIMUM):
                     room = self.levels[-12:]
-                    if max(room) <= min(0.002, min(room) * 1.25):
+                    if max(room) <= min(0.002, min(room) * self._ROOM_SPREAD):
                         self.floor = sum(room) / len(room)
                         self.calibrated = True
                 return 0, False
@@ -1108,7 +1114,7 @@ class Microphone:
             last = now
             frame, rms = _input_frame(data, length, np)
             frames.append(frame)
-            count, final, recovered = gate.push_input(rms, after_silence=silent > 0)
+            count, final, recovered = gate.push_input(rms)
             if recovered is not None:
                 gate = recovered
                 turn_callback = None  # The provisional onset belonged to the room.

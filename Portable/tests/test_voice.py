@@ -1350,6 +1350,39 @@ class TurnCallbackTests(unittest.TestCase):
         self.assertEqual(self.delivered, [("Guide", 1), ("Act", 1)])
         self.default.assert_not_called()
 
+    def test_soft_repeats_after_two_turns_and_long_nonzero_quiet(self):
+        def levels():
+            quiet = [.0001]
+            room = [.00105]
+            yield from ([.03] * 18 + quiet * 30) * 2
+            yield from quiet * 1600 + room * 40
+            self.mode = "Act"
+            yield from [.0021] * 12 + room * 30
+            self.mode = "Guide"
+            yield from [.0021] * 12 + room * 30
+
+        self.observe(levels())
+        _drain(self.mic, self.run, self.np)
+        self.assertEqual(self.delivered, [("Guide", 1), ("Guide", 1), ("Act", 1), ("Guide", 1)])
+        self.assertEqual([c.args[0] for c in self.mic._model.recognize.call_args_list], [39, 48, 51, 42])
+        self.default.assert_not_called()
+
+    def test_soft_word_ends_in_nonzero_quiet_at_calibration_boundary(self):
+        self.np.concatenate = tuple
+        self.observe([0] * 210 + [.00125] * 30 + [.0001] * 30)
+        _drain(self.mic, self.run, self.np)
+        self.mic._model.recognize.assert_called_once_with(
+            (0,) * 18 + (.00125,) * 30 + (.0001,) * 21, sample_rate=16000)
+        self.assertEqual(self.delivered, [("Guide", 1)])
+
+    def test_first_room_frame_can_be_just_below_the_onset_minimum(self):
+        room = [.00095, .00105, .001] * 4
+        word = [.0021] * 12 + [.00105] * 30
+        self.observe([0] * 210 + room + word + [.0001] * 210 + room + word)
+        _drain(self.mic, self.run, self.np)
+        self.assertEqual([c.args[0] for c in self.mic._model.recognize.call_args_list], [45, 45])
+        self.assertEqual(self.delivered, [("Guide", 1), ("Guide", 1)])
+
     def test_onset_precedes_first_cut_and_all_parts_use_one_callback(self):
         def levels():
             yield from [0] * 20
