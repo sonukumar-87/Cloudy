@@ -2,6 +2,7 @@
 
 import base64
 import http.client
+import io
 import json
 from pathlib import Path
 import queue
@@ -260,6 +261,169 @@ class TransportTests(OfflineCase):
                     planners._json(conn, "GET", "/test")
                 self.assertNotIn("private", str(raised.exception))
                 conn.close.assert_called_once()
+
+
+class HostedConnectionTests(unittest.TestCase):
+    """Real HTTP framing and Stop watchers over in-memory sockets only."""
+
+    def setUp(self):
+        self.enterContext(patch.object(planners, "_provider_key", return_value="fixture"))
+        self.enterContext(patch.object(planners.socket, "create_connection", side_effect=AssertionError))
+        self.probe = self.enterContext(patch.object(planners.select, "select", return_value=([], [], [])))
+        self.https = self.enterContext(patch.object(http.client, "HTTPSConnection", side_effect=self.connection))
+        self.sockets = []
+
+    def connection(self, host, timeout):
+        conn = http.client.HTTPConnection(host, 443, timeout=timeout)
+        conn.default_port = 443
+        sock = Mock()
+
+        def connect():
+            self.sockets.append(sock)
+            conn.sock = sock
+
+        conn.connect = connect
+        sock.pending.return_value = 0
+        answer = ({"choices": [{"finish_reason": "stop", "message": {"content": REPLY}}]}
+                  if host == "openrouter.ai" else {"status": "completed", "output": [
+                      {"type": "message", "content": [{"type": "output_text", "text": REPLY}]}]})
+        data = json.dumps(answer).encode()
+        if host == "openrouter.ai":
+            reply = b"Transfer-Encoding: chunked\r\n\r\n%X\r\n" % len(data) + data + b"\r\n0\r\n\r\n"
+        else:
+            reply = b"Content-Length: %d\r\n\r\n" % len(data) + data
+        sock.makefile.side_effect = lambda _: io.BytesIO(b"HTTP/1.1 200 OK\r\n" + reply)
+        return conn
+
+    def start(self, provider="openai"):
+        self.cancel = threading.Event()
+        self.sockets.clear()
+        self.https.reset_mock()
+        client = planners.planner_for(provider, "fixture")
+        self.addCleanup(client.close)
+        client.prepare(self.cancel)
+        self.https.assert_not_called()
+        self.assertEqual(client.next(GOAL, "chrome", (), FRAME, self.cancel), REPLY)
+        return client, self.sockets[0]
+
+    def posts(self):
+        return [c.args[0] for sock in self.sockets for c in sock.sendall.call_args_list
+                if c.args[0].startswith(b"POST ")]
+
+    def test_reuse_only_within_one_prepared_task_and_refresh_timeout(self):
+        for provider, host in (("openai", "api.openai.com"), ("openrouter", "openrouter.ai")):
+            with self.subTest(provider=provider):
+                client, sock = self.start(provider)
+                self.cancel.deadline = planners.time.monotonic() + 10
+                self.assertEqual(client.next(GOAL, "chrome", HISTORY, None, self.cancel), REPLY)
+                self.https.assert_called_once()
+                self.assertEqual(len(self.sockets), 1)
+                self.assertEqual(len(self.posts()), 2)
+                self.assertTrue(all(b"Host: " + host.encode() + b"\r\n" in p for p in self.posts()))
+                self.assertNotIn(ENCODED.encode(), sock.sendall.call_args.args[0])
+                self.assertTrue(0 < sock.settimeout.call_args.args[0] <= 10)
+                sock.close.assert_not_called()
+                client.close()
+                client.close()
+                sock.close.assert_called_once()
+
+    def test_model_provider_budget_prepare_and_close_end_reuse(self):
+        for change in ("model", "provider", "budget", "prepare", "close"):
+            with self.subTest(change=change):
+                client, sock = self.start()
+                cancel = self.cancel
+                if change == "model":
+                    client.model = "another"
+                elif change == "provider":
+                    client.provider = "openrouter"
+                elif change == "budget":
+                    cancel = threading.Event()
+                elif change == "prepare":
+                    client.prepare(cancel)
+                else:
+                    client.close()
+                self.assertEqual(client.next(GOAL, "chrome", (), FRAME, cancel), REPLY)
+                self.assertEqual((len(self.sockets), len(self.posts())), (2, 2))
+                sock.close.assert_called_once()
+
+    def test_stale_socket_replaced_before_post_only(self):
+        for stale in ("readable", "pending", "closed", "host", "port"):
+            with self.subTest(stale=stale):
+                client, sock = self.start()
+                self.probe.return_value = ([sock], [], []) if stale == "readable" else ([], [], [])
+                if stale == "pending":
+                    sock.pending.return_value = 1
+                if stale == "closed":
+                    sock.pending.side_effect = OSError()
+                if stale == "host":
+                    client._idle.host = "other.invalid"
+                if stale == "port":
+                    client._idle.port = 444
+                self.assertEqual(client.next(GOAL, "chrome", (), FRAME, self.cancel), REPLY)
+                self.assertEqual((len(self.sockets), len(self.posts())), (2, 2))
+                sock.close.assert_called_once()
+
+    def test_server_close_retires_socket_before_next_step(self):
+        client, sock = self.start()
+        body = sock.makefile.side_effect("rb").getvalue()
+        sock.makefile.side_effect = lambda _: io.BytesIO(body.replace(
+            b"Content-Length:", b"Connection: close\r\nContent-Length:", 1))
+        self.assertEqual(client.next(GOAL, "chrome", HISTORY, None, self.cancel), REPLY)
+        sock.close.assert_called_once()
+        self.assertEqual(client.next(GOAL, "chrome", HISTORY, FRAME, self.cancel), REPLY)
+        self.assertEqual((len(self.sockets), len(self.posts())), (2, 3))
+
+    def test_only_explicit_reasoning_rejection_reposts_on_a_fresh_connection(self):
+        client, sock = self.start("openrouter")
+        error = b'{"error":{"message":"Reasoning is mandatory"}}'
+        sock.makefile.side_effect = lambda _: io.BytesIO(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: %d\r\n\r\n" % len(error) + error)
+        self.assertEqual(client.next(GOAL, "chrome", HISTORY, FRAME, self.cancel), REPLY)
+        self.assertEqual((len(self.sockets), len(self.posts()), client.retry_count), (2, 3, 1))
+        sock.close.assert_called_once()
+
+    def test_reused_transport_failure_never_replays_a_post(self):
+        for error in (TimeoutError(), http.client.RemoteDisconnected(), BrokenPipeError()):
+            with self.subTest(error=type(error)):
+                client, sock = self.start("openrouter")
+                operation = sock.sendall if isinstance(error, BrokenPipeError) else sock.makefile
+                operation.side_effect = error
+                with self.assertRaises(planners.PlannerReplyError):
+                    client.next(GOAL, "chrome", (), FRAME, self.cancel)
+                self.assertEqual((len(self.sockets), len(self.posts()), client.retry_count), (1, 2, 0))
+                sock.close.assert_called_once()
+
+    def test_stop_between_steps_closes_idle_connection_before_another_post(self):
+        client, sock = self.start()
+        self.cancel.set()
+        with self.assertRaisesRegex(RuntimeError, "^Stopped$"):
+            client.next(GOAL, "chrome", (), FRAME, self.cancel)
+        sock.close.assert_called_once()
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_stop_or_deadline_interrupts_reused_socket_without_another_post(self):
+        for reason in ("stop", "deadline"):
+            with self.subTest(reason=reason), patch.object(planners, "time") as clock:
+                clock.monotonic.return_value = 100
+                client, sock = self.start()
+                self.cancel.deadline = 101
+                interrupted = threading.Event()
+                sock.shutdown.side_effect = lambda _: interrupted.set()
+
+                def stall(_):
+                    if reason == "stop":
+                        self.cancel.set()
+                    else:
+                        clock.monotonic.return_value = 101
+                    self.assertTrue(interrupted.wait(2))
+                    raise OSError()
+
+                sock.makefile.side_effect = stall
+                with self.assertRaisesRegex(RuntimeError, "^Stopped$" if reason == "stop" else "timed out"):
+                    client.next(GOAL, "chrome", (), FRAME, self.cancel)
+                sock.shutdown.assert_called_once_with(planners.socket.SHUT_RDWR)
+                sock.close.assert_called_once()
+                self.assertEqual((len(self.sockets), len(self.posts())), (1, 2))
 
 
 class InterruptTests(unittest.TestCase):

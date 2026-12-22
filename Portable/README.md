@@ -116,6 +116,25 @@ The [optional tray menu](docs/tray.md) offers **Show Cloudy**, **Listen** or **M
 
 **Stop** clears staged and queued edits and requests cancellation of running ones. Leaving Background also discards unsent additions. Each edit can succeed or fail independently. Cloudy cannot undo an edit already sent. Check each document before retrying and use **Find editors** for the next group.
 
+## Navigate and point
+
+These additions are in the source build after Preview 5.
+
+| Try this | What happens |
+| --- | --- |
+| **Press Tab twice, then Enter** | Cloudy sends two Tab presses and one Enter. Try it first in Guide to preview the sequence. |
+| **Press the left arrow three times, then right** | Each key goes to the active supported window. Stop or a window switch interrupts the sequence. |
+| **Zoom in twice, then zoom out once** | Cloudy uses the app’s keyboard shortcuts. Counts work for arrows, Tab and zoom, up to eight actions in a single request. |
+| **Circle my cursor** | A ring appears for three seconds at the pointer’s current position. The pointer stays free. Use **Clear drawings** or **Stop** to remove it early. |
+
+These commands run locally in **Act** on Windows and Linux X11. They need no planner or screen image. Drawing and clearing leave Cloudy’s window in place.
+
+To get help with an unfamiliar control, select **Guide only**, choose a planner that accepts images and turn on window images. Put the target app behind Cloudy and ask **Where do I click to open the filter menu?** The selected planner receives the request and a window image. When it suggests a click, Cloudy can mark the location without moving the mouse or clicking. Text directions remain available if the ring cannot be shown.
+
+If another window covers the target or you switch windows, Guide dismisses its ring. A drawing followed by a shortcut stays tied to the original control. If a drawing fails before Cloudy can open a new destination, review any held text before sending it.
+
+The ring needs a local Windows desktop or an X11 server with SHAPE 1.1 and `libxcb-shape0` on Ubuntu. Wayland’s window picker supplies an image without a reliable global position. Guide shows text there, and **Draw a circle** still works on Cloudy’s drawing board.
+
 ## Move a window without a model
 
 On Windows or X11, put the target window in front, then open Cloudy. Start with Guide to preview a command or Act to run it.

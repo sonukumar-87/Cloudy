@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import struct
 import subprocess
@@ -23,10 +24,12 @@ PORTABLE = CI.parent
 ROOT = PORTABLE.parent
 DIST = CI / "dist"
 VERSION = "0.1.0-preview.5"
+_WINDOWS_VERSION_FILE = "Cloudy.version.txt"
 NOTICES = ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY.md",
            "tools/local-speech/NOTICE.md")
 METADATA = ("numpy", "onnxruntime", "onnx-asr", "sounddevice", "websocket-client", "Pillow", "pystray")
 _X11_OK = "Cloudy frozen X11 background dependencies verified"
+_MARKER_OK = "Cloudy frozen X11 marker dependencies verified"
 _GI_LIBRARIES = {"Atspi-2.0": "libatspi.so.0", "Gtk-3.0": "libgtk-3.so.0"}
 
 
@@ -58,6 +61,22 @@ def _check_x11():
         raise RuntimeError("GTK or AT-SPI unavailable on the disposable display")
 
 
+def _check_x11_marker():
+    """Resolve the marker's optional system library without opening a display."""
+    from pathlib import Path
+    import sys
+    from cloudy_portable import linux_marker
+
+    if (not Path(linux_marker.__file__).resolve().is_relative_to(Path(sys._MEIPASS).resolve())
+            or not callable(getattr(linux_marker, "show", None))):
+        raise RuntimeError("Missing bundled X11 marker")
+    shape = linux_marker._library("libxcb-shape.so.0")
+    for symbol in ("xcb_shape_query_version", "xcb_shape_query_version_reply", "xcb_shape_get_rectangles",
+                   "xcb_shape_get_rectangles_reply", "xcb_shape_rectangles_checked"):
+        if not callable(getattr(shape, symbol, None)):
+            raise RuntimeError(f"Missing X11 marker symbol {symbol}")
+
+
 def _linux_inputs(work, packages=Path("/usr/lib/python3/dist-packages")):
     # Ubuntu 24.04 and setup-python both use the CPython 3.12 x64 ABI. Expose
     # just these distro bindings to analysis, never all of dist-packages.
@@ -84,12 +103,15 @@ def _linux_inputs(work, packages=Path("/usr/lib/python3/dist-packages")):
     (work / "linux_entry.py").write_text(
         "import multiprocessing, os, sys\nfrom desktop_entry import main, _streams\n\n"
         + inspect.getsource(_check_x11) + "\n"
+        + inspect.getsource(_check_x11_marker) + "\n"
         "if __name__ == '__main__':\n"
         "    _streams()\n"
         "    multiprocessing.freeze_support()\n"
         "    if sys.argv[1:2] == ['--smoke-file'] and os.environ.pop('CLOUDY_CHECK_X11', '') == '1':\n"
         "        _check_x11()\n"
         f"        print({_X11_OK!r}, flush=True)\n"
+        "        _check_x11_marker()\n"
+        f"        print({_MARKER_OK!r}, flush=True)\n"
         "    sys.exit(main(sys.argv[1:]))\n", encoding="utf-8")
 
 
@@ -98,6 +120,39 @@ def artifact_name(system, machine, bits):
         raise RuntimeError("Use native x64 Windows or Linux with 64-bit Python")
     suffix = "windows-x64.exe" if system == "win32" else "linux-x64.tar.gz"
     return f"Cloudy-{VERSION}-{suffix}"
+
+
+def _windows_version():
+    """Use the preview number as the fourth Windows version word."""
+    from PyInstaller.utils.win32 import versioninfo as vi
+
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-preview\.([0-9]+))?", VERSION)
+    if not match:
+        raise ValueError("Invalid Windows release version")
+    numbers = tuple(int(part) for part in match.groups("0"))
+    if max(numbers) > 0xFFFF:
+        raise ValueError("Windows version components must fit in 16 bits")
+    flags = 0x2 if match[4] is not None else 0  # VS_FF_PRERELEASE
+    fields = {
+        "ProductName": "Cloudy", "FileDescription": "Cloudy Desktop Assistant",
+        "InternalName": "Cloudy", "OriginalFilename": "Cloudy.exe",
+        "FileVersion": VERSION, "ProductVersion": VERSION,
+    }
+    # The Unicode string table and translation must use the same language and code page.
+    table = vi.StringTable("040904B0", [vi.StringStruct(key, value) for key, value in fields.items()])
+    return vi.VSVersionInfo(
+        ffi=vi.FixedFileInfo(filevers=numbers, prodvers=numbers, flags=flags),
+        kids=[vi.StringFileInfo([table]), vi.VarFileInfo([vi.VarStruct("Translation", [1033, 1200])])])
+
+
+def _check_windows_version(path):
+    from PyInstaller.utils.win32 import versioninfo
+
+    # Load the renamed EXE as data. Compare the full resource, including both
+    # fixed versions and the strings Explorer displays, before running it.
+    actual = versioninfo.read_version_info_from_executable(str(path))
+    if actual is None or actual.toRaw() != _windows_version().toRaw():
+        raise RuntimeError("Missing or incorrect Cloudy version resource")
 
 
 def command(system, work):
@@ -109,6 +164,7 @@ def command(system, work):
             "--workpath", str(work / "build"), "--distpath", str(work / "output")]
     if windows:
         args += ["--onefile", "--windowed", "--icon", str(mark),
+                 "--version-file", str(work / _WINDOWS_VERSION_FILE),
                  "--hidden-import", "pystray._win32", "--collect-binaries", "_sounddevice_data"]
     else:
         entry = work / "linux_entry.py"
@@ -184,6 +240,8 @@ def package(system, work, name):
                 if not resource.resolve().is_relative_to(internal) or not resource.is_file():
                     raise RuntimeError(f"Missing frozen Linux dependency {resource.name}")
     check_binary(executable, system)
+    if system == "win32":
+        _check_windows_version(executable)
     return artifact, executable
 
 
@@ -204,8 +262,11 @@ def smoke(system, executable, proof):
             env.pop(key, None)
         env.update(CLOUDY_CHECK_X11="1", GDK_BACKEND="x11", GSETTINGS_BACKEND="memory")
         result = subprocess.run(["dbus-run-session", "--", *args], stdout=subprocess.PIPE, **run)
-        if _X11_OK.encode() not in result.stdout.splitlines():
+        lines = result.stdout.splitlines()
+        if _X11_OK.encode() not in lines:
             raise RuntimeError("Missing frozen X11 background proof")
+        if _MARKER_OK.encode() not in lines:
+            raise RuntimeError("Missing frozen X11 marker proof")
     else:
         subprocess.run(args, **run)
     report = json.loads(proof.read_text(encoding="utf-8"))
@@ -216,8 +277,10 @@ def smoke(system, executable, proof):
         raise RuntimeError("Incomplete frozen setup proof")
     if system == "linux":
         report["x11_background_dependencies"] = True
+        report["x11_marker_dependencies"] = True
         proof.write_text(json.dumps(report, sort_keys=True) + "\n", encoding="utf-8")
         print(_X11_OK)
+        print(_MARKER_OK)
 
 
 def build():
@@ -227,6 +290,8 @@ def build():
         work = Path(scratch)
         if system == "linux":
             _linux_inputs(work)
+        elif system == "win32":
+            (work / _WINDOWS_VERSION_FILE).write_text(str(_windows_version()), encoding="utf-8")
         env = dict(os.environ, PYINSTALLER_CONFIG_DIR=str(work / "cache"))
         subprocess.run(command(system, work), cwd=PORTABLE, env=env, check=True)
         artifact, executable = package(system, work, name)

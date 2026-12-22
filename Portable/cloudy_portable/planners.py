@@ -7,6 +7,7 @@ import json
 import os
 import queue
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -164,7 +165,8 @@ def _interruptible(cancel, abort, *, until, failed=None):
         check()
 
 
-def _json(conn, method, path, body=None, key=None, *, limit=1_048_576, cancel=None):
+def _json(conn, method, path, body=None, key=None, *, limit=1_048_576, cancel=None,
+          connected=False, on_idle=None):
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
@@ -172,6 +174,7 @@ def _json(conn, method, path, body=None, key=None, *, limit=1_048_576, cancel=No
         encoded = None if body is None else json.dumps(body).encode()
         remaining = _check_cancel(cancel)
         guard = nullcontext()
+        sock = None
         if cancel is not None:
             # Keep cold inference time separate from loopback connection time.
             # The absolute cap also covers a response arriving a byte at a time.
@@ -183,7 +186,10 @@ def _json(conn, method, path, body=None, key=None, *, limit=1_048_576, cancel=No
             # Connect before sending any data so Stop during setup can still
             # prevent the POST. Keep the actual socket even if getresponse()
             # detaches it for a Connection: close response.
-            conn.connect()
+            if connected:
+                conn.sock.settimeout(_timeout(cancel, 30))
+            else:
+                conn.connect()
             sock = conn.sock
             if local_chat:
                 sock.settimeout(_timeout(cancel, 30, local_chat=True))
@@ -197,17 +203,34 @@ def _json(conn, method, path, body=None, key=None, *, limit=1_048_576, cancel=No
                 if r.status != 200:
                     raise _http_error(r, path)
                 data = _read_body(r, limit)
+                complete = on_idle is not None and r.will_close is False and r.isclosed()
             finally:
                 r.close()
         result = json.loads(data)
         _check_cancel(cancel)
         if not isinstance(result, dict):
             raise ValueError("Unexpected response")
+        # Only hand back a fully consumed response after the Stop watcher exits.
+        if complete and sock is not None and conn.sock is sock:
+            on_idle(conn)
+            conn = None
         return result
     except (http.client.HTTPException, RecursionError, UnicodeError):
         raise PlannerReplyError("The planner reply was unreadable. Check the connection and model.") from None
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
+
+
+def _idle_https(conn, host):
+    # A readable idle TLS socket may contain EOF or unsolicited data. Replace
+    # it only before sending. A later send/read failure must never replay a POST.
+    sock = conn.sock
+    try:
+        return (conn.host == host and conn.port == 443 and sock is not None
+                and not sock.pending() and not any(select.select([sock], [], [sock], 0)))
+    except (OSError, ValueError):
+        return False
 
 
 def installed_models(cancel=None):
@@ -430,6 +453,7 @@ class Planner:
         self.provider, self.model = provider, model
         self._codex = None
         self._prepared_ollama = None
+        self._https_task = self._idle = None
         self._reasoning_model = None
         self.retry_count = 0
 
@@ -446,12 +470,15 @@ class Planner:
 
     def prepare(self, cancel):
         """Check prerequisites before capture, without pulling a model or sending a prompt."""
+        self._close_https()
         self.retry_count = 0
         self._prepared_ollama = None
         _check_cancel(cancel)
         try:
             if self.provider in _KEY_NAMES:
                 _provider_key(self.provider)
+                if cancel is not None:
+                    self._https_task = (self.provider, self.model, cancel)
             elif self.provider == "codex":
                 self._bridge(cancel).prepare(cancel)
             elif self.provider == "ollama":
@@ -471,10 +498,38 @@ class Planner:
         raise PlannerSetupError(message)
 
     def close(self):
+        self._close_https()
         self._prepared_ollama = None
         bridge, self._codex = self._codex, None
         if bridge is not None:
             bridge.close()
+
+    def _close_https(self):
+        self._https_task = None
+        conn, self._idle = self._idle, None
+        if conn is not None:
+            conn.close()
+
+    def _post(self, host, path, body, key, cancel):
+        # A prepared task owns at most one idle connection. No pool across
+        # requests, extra warmup traffic or saved authorization headers.
+        task = self._https_task
+        conn, self._idle = self._idle, None
+        if conn is not None and not _idle_https(conn, host):
+            conn.close()
+            conn = None
+        connected = conn is not None
+        if not connected:
+            conn = http.client.HTTPSConnection(host, timeout=_timeout(cancel, 30))
+
+        def retain(connection):
+            if self._https_task is task:
+                self._idle = connection
+            else:
+                connection.close()
+
+        return _json(conn, "POST", path, body, key, cancel=cancel, connected=connected,
+                     on_idle=retain if task is not None else None)
 
     def _openrouter(self, question, data, cancel):
         key = _provider_key("openrouter")
@@ -486,8 +541,7 @@ class Planner:
                 "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": content}]}
 
         def request():
-            return _json(http.client.HTTPSConnection(_OPENROUTER, timeout=_timeout(cancel, 30)),
-                         "POST", "/api/v1/chat/completions", body, key, cancel=cancel)
+            return self._post(_OPENROUTER, "/api/v1/chat/completions", body, key, cancel)
 
         if self._reasoning_model != self.model:
             body["reasoning"] = {"enabled": False}
@@ -543,6 +597,10 @@ class Planner:
         return _chat_text(answer.get("message"))
 
     def next(self, goal, app, history, image, cancel):
+        if self._https_task is not None:
+            provider, model, task = self._https_task
+            if task is not cancel or provider != self.provider or model != self.model or task.is_set():
+                self._close_https()
         _check_cancel(cancel)
         question = json.dumps({"platform": sys.platform, "goal": goal, "app": app or "unknown",
                                "sent": history[-12:], "current_image": image is not None}, ensure_ascii=False)
@@ -569,8 +627,7 @@ class Planner:
                 body = {"model": self.model, "instructions": PROMPT, "store": False,
                         "input": [{"role": "user", "content": content}],
                         "text": {"format": {"type": "json_object"}}}
-                answer = _json(http.client.HTTPSConnection("api.openai.com", timeout=_timeout(cancel, 30)),
-                               "POST", "/v1/responses", body, key, cancel=cancel)
+                answer = self._post("api.openai.com", "/v1/responses", body, key, cancel)
                 return _openai_text(answer)
         except (KeyError, AttributeError, TypeError, ValueError):
             raise PlannerReplyError("The planner returned an unreadable reply. Check the selected model.") from None

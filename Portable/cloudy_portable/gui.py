@@ -83,7 +83,9 @@ class _Job:
     group: list[str] | None = None
     slot: int = 0
     edit_done: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
-    suppress_reply: bool = field(default=False, init=False)
+    draw_done: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
+    stop_requested: bool = field(default=False, init=False)
+    guide_mark: tuple[engine.Surface, tuple[int, int]] | None = field(default=None, init=False, repr=False)
 
     def finish(self, events, result):
         # Publish completion before notifying Tk. Stop can run between these
@@ -97,6 +99,8 @@ class _Job:
         if (self.spoken and not self.in_window) or self.target is not None:
             return False
         plan = local_plan(self.text)
+        if plan and all(step.kind == "draw" for step in plan):
+            return False
         if plan and plan[0].kind == "web":
             return False  # The browser receives a URL directly, including on Wayland.
         if self.guide and (launch_only or self.provider == "native" or plan):
@@ -115,6 +119,16 @@ class _Job:
         source = "Voice" if self.spoken else "Typed"
         mode = "Background" if self.target is not None else "Guide" if self.guide else "Act"
         return ("append" if self.target is not None else code), f"{source}  ·  {mode}  ·  {category}"
+
+
+def _show_marker(x=None, y=None):
+    if sys.platform == "win32":
+        from .windows_marker import show
+    elif sys.platform == "linux":
+        from .linux_marker import show
+    else:
+        raise RuntimeError("No desktop marker on this platform.")
+    return show(x, y)
 
 
 def _capture(surface):
@@ -231,6 +245,24 @@ def _execute(desktop, job, events):
         if not job.cancel.is_set():
             events.put((kind, job, value))
 
+    def suggest(surface, point):
+        # Tk checks focus once more after the worker has closed the planner.
+        job.guide_mark = (surface, point)
+
+    def draw(shape):
+        job.draw_done.clear()
+        post("draw", shape)
+        # A standalone local drawing is already ordered before its "done"
+        # message. A chain or planner must wait for Tk before taking another
+        # action. In particular, never send a key after a failed highlight.
+        if not use_planner and len(local_plan(job.text) or ()) == 1:
+            return
+        deadline = time.monotonic() + 3
+        while not job.cancel.is_set() and not job.draw_done.wait(0.04):
+            if time.monotonic() >= deadline and not job.cancel.is_set():
+                job.error = "The drawing window didn’t respond. Try again."
+                job.cancel.set()
+
     try:
         if job.cancel.is_set():
             return
@@ -252,7 +284,8 @@ def _execute(desktop, job, events):
         if not job.cancel.is_set():
             runner = engine.Engine(
                 desktop, planner=planner, visual=visual, guide=job.guide, grab=_capture,
-                draw=lambda shape: post("draw", shape), status=lambda text: post("status", text),
+                guide_point=suggest if job.guide and visual else None,
+                draw=draw, status=lambda text: post("status", text),
                 **({"settle": _SLOW_SETTLE} if job.slow else {}),
             )
             result = runner.run(job.text, job.cancel)
@@ -336,6 +369,7 @@ class _Preview:
         self._history: deque[tuple[str, RecentTask]] = deque(maxlen=10)
         self.saved: list[str] = []  # Explicit drafts only. Never copy jobs, targets or voice turns.
         self.current = self.mic = self.voice_token = self.overlay = None
+        self._marker = self._marker_timer = self._marker_check = None
         self.listening = False
         self.no_signal = False
         self.device_scan = None
@@ -1328,6 +1362,9 @@ class _Preview:
                 hint = "Append to the selected editor without switching apps."
             elif plan and plan[0].kind == "web":
                 hint = _web_hint(plan[0], guide)
+            elif plan and len(plan) == 1 and plan[0].kind == "draw" and plan[0].value == "pointer":
+                hint = ("Guide only · Preview the highlight without drawing it." if guide else
+                        "Show a ring at the pointer for 3 seconds. No planner or images.")
             elif not plan:
                 sharing = "Window images" if self.images.get() else "Text"
                 hint = f"{'Guide only' if guide else 'Act'} · {sharing} for {_RECIPIENTS[self.provider]}."
@@ -1341,7 +1378,9 @@ class _Preview:
                     "Open a supported editor and choose Find editors." if not self.editors else
                     "Pick a document, then say or enter “Type …” to append without switching apps.")
         elif guide:
-            hint = "Show the next step without taking action."
+            hint = ("Ask where to click. Cloudy can mark a target without clicking."
+                    if self.images.get() and not self.launch_only else
+                    "Show the next step without taking action.")
         elif self.launch_only:
             hint = "Wayland can open an app or link, search the web or draw. Use Guide for other tasks."
         else:
@@ -1578,6 +1617,9 @@ class _Preview:
             if guide or not plan or len(plan) != 1 or plan[0].kind != "type":
                 return plan, ("Background", "Try “Type buy coffee”. Use Act for other desktop commands.")
             return plan, None
+        if self.launch_only and not guide and plan and any(
+                step.kind == "draw" and step.value == "pointer" for step in plan):
+            return plan, ("Wayland", "Cursor highlights need Windows or Linux X11. Try Draw a circle.")
         if self.launch_only and not guide and not (
                 plan and (all(step.kind == "draw" for step in plan) or
                           (len(plan) == 1 and plan[0].kind in ("launch", "web")))):
@@ -1658,7 +1700,7 @@ class _Preview:
         else:
             _, summary = job.summary(plan)
             self._message(status, summary)
-        if job.images:
+        if job.images or self._marker is not None:
             self._clear()
         delay = 0
         if job.needs_minimize(self.launch_only):
@@ -1719,12 +1761,12 @@ class _Preview:
                 worker.finish(self.events, "Could not start the task worker.")
 
     def _schedule_restore(self):
-        if self.restore and not self.closed and self._restore_timer is None:
+        if self.restore and not self.closed and self._restore_timer is None and self._marker is None:
             self._restore_timer = self.root.after_idle(self._restore)
 
     def _restore(self):
         self._restore_timer = None
-        if not self.restore or self.closed or self.current or self.pending:
+        if not self.restore or self.closed or self.current or self.pending or self._marker is not None:
             return
         self.restore = False
         window, self._windows_window = self._windows_window, None
@@ -1758,7 +1800,11 @@ class _Preview:
             self.review_queue.grid_remove()
 
     def _hold_followups(self, owner, outcome, text):
-        if owner.target is not None or owner.guide or owner.cancel.is_set() or not self.pending:
+        if owner.target is not None or owner.guide or owner.stop_requested or not self.pending:
+            return
+        # Failed drawings cancel their own sequence. Only an explicit Stop
+        # clears the queue and separates later submissions from that failure.
+        if owner.cancel.is_set() and outcome != "drawing_error":
             return
         actions = local_plan(owner.text)
         switch = not actions or any(a.kind in ("launch", "web", "window") or
@@ -1766,7 +1812,7 @@ class _Preview:
                                       "next_tab", "previous_tab", "close_tab", "reopen_tab"))
                                     for a in actions)
         if not (outcome in ("changed", "unverified") or text == engine.EDIT_WARNING
-                or (switch and outcome in ("failed", "timeout", "limit"))):
+                or (switch and outcome in ("failed", "timeout", "limit", "drawing_error"))):
             return
         # A new request must not bind itself to the old editor by accident.
         # Retain the draft only. Replaying old images or model choices on a
@@ -1791,9 +1837,9 @@ class _Preview:
         for job in (self.current, *self._peers):
             if job is None:
                 continue
+            job.stop_requested = True
             if job.edit_done.is_set():
                 # Keep the worker's result and pin. Stop still mutes any reply.
-                job.suppress_reply = True
                 continue
             job.cancel.set()
             if job.target is not None and job.dispatched:
@@ -1840,6 +1886,7 @@ class _Preview:
 
     def _end_timers(self):
         self.closed = True
+        self._dismiss_marker()
         self._local_recognizer.clear()
         self._cancel_scan()
         self._cancel_editor_scan()
@@ -2086,6 +2133,20 @@ class _Preview:
                         self.slow_next = True
                 else:
                     outcome, text = "failed", value or "Couldn’t finish the request."
+                mark, owner.guide_mark = owner.guide_mark, None
+                if (mark and outcome == "guide" and owner.guide and owner.images
+                        and not self.launch_only and not self.pending
+                        and callable(getattr(self.desktop, "validate_guide_point", None))):
+                    surface, point = mark
+                    try:
+                        self._check_guide_target(surface, point)
+                    except (RuntimeError, OSError, ValueError):
+                        outcome, text = "changed", "The target moved or is covered. Show it and ask again."
+                    else:
+                        try:
+                            self._highlight(*point, surface=surface)
+                        except (ImportError, OSError, RuntimeError, self.tk.TclError):
+                            self._dismiss_marker()  # Keep the textual directions.
                 if text == engine.EDIT_WARNING or (owner.target is not None and outcome == "unverified"):
                     self._review_edit = True
                     self.edit_notice.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
@@ -2120,7 +2181,7 @@ class _Preview:
                         status = "Edits complete"
                     text += "\nChoose Find editors to refresh the list."
                 self._message(status, text)
-                if (not owner.cancel.is_set() and not owner.suppress_reply
+                if (not owner.cancel.is_set() and not owner.stop_requested
                         and not self.current and status != "Check editors"):
                     self._speak_status(outcome)
                 self._next()
@@ -2136,18 +2197,64 @@ class _Preview:
                 elif kind == "draw":
                     try:
                         self._draw(value)
-                    except self.tk.TclError:
+                    except (ImportError, OSError, RuntimeError, self.tk.TclError):
                         self._clear()
                         owner.error = "Check window manager support for overlays."
                         owner.cancel.set()
+                    finally:
+                        owner.draw_done.set()
+
+    def _dismiss_marker(self):
+        dismiss, self._marker = self._marker, None
+        self._cancel_timer(self._marker_timer)
+        self._cancel_timer(self._marker_check)
+        self._marker_timer = self._marker_check = None
+        if dismiss is not None:
+            try:
+                dismiss()
+            except (RuntimeError, OSError):
+                pass  # The display may already have closed.
+
+    def _check_guide_target(self, surface, point):
+        # Recheck identity, bounds and the topmost control at the marked
+        # pixel together, without three extra desktop reads on Tk's thread.
+        self.desktop.validate_guide_point(*point, identity=surface.identity, expected_bounds=surface.rect)
+
+    def _highlight(self, x=None, y=None, *, surface=None):
+        self._clear()
+        dismiss = self._marker = _show_marker(x, y)
+
+        def expire():
+            if self._marker is dismiss:
+                self._dismiss_marker()
+                self._schedule_restore()
+
+        def check_window():
+            if self._marker is not dismiss:
+                return
+            self._marker_check = None
+            try:
+                self._check_guide_target(surface, (x, y))
+            except (RuntimeError, OSError, ValueError):
+                expire()
+                return
+            self._marker_check = self.root.after(180, check_window)
+
+        if surface is not None:
+            self._marker_check = self.root.after(180, check_window)
+        self._marker_timer = self.root.after(3000, expire)
 
     def _clear(self):
+        self._dismiss_marker()
         if self.overlay:
             self.overlay.destroy()
             self.overlay = None
 
     def _draw(self, shape):
         """A short-lived drawing board owned by Cloudy, never a mark in another app."""
+        if shape == "pointer":
+            self._highlight()
+            return
         if shape not in SHAPES:
             return
         self._clear()

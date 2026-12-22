@@ -1105,6 +1105,76 @@ class Windows(unittest.TestCase):
             self.d.click(10, 10, "notes")
         self.a.inject.assert_called_once()
 
+    def _guide_snapshot(self):
+        # A window straddles two staggered displays. The upper right corner
+        # of its frame is not on either physical display.
+        self.a.displays = lambda: (
+            w._Display(1, (-800, -60, 800, 700), (-800, -60, 800, 660), False),
+            w._Display(2, (0, 0, 1024, 768), (0, 32, 1024, 736), True))
+        self.a.cursor = Mock(side_effect=AssertionError("unexpected cursor read"))
+        for operation in (self.a.move, self.a.inject, self.a.system_command):
+            self.addCleanup(operation.assert_not_called)
+        return dict(identity=self.d.identity(), expected_bounds=self.d.bounds())
+
+    def test_guide_checks_only_the_physical_center_before_drawing_and_on_refresh(self):
+        snapshot = self._guide_snapshot()
+        self.a.dpi.reset_mock()
+        # The click-through ring has a transparent center. A child under it
+        # need not be the control with keyboard focus.
+        self.a.hit = Mock(return_value=81)
+        for _ in range(2):
+            self.assertIsNone(self.d.validate_guide_point(-70, -10, **snapshot))
+        self.assertEqual({(p.x, p.y) for (p,), _ in self.a.hit.call_args_list}, {(-70, -10)})
+        self.assertEqual([c.args for c in self.a.dpi.call_args_list], [(-4,), (123,)] * 2)
+        # An unrelated topmost window can cover the point without taking focus.
+        self.a.root = lambda hwnd, mode: 99 if hwnd == 99 else self.a.hwnd
+        self.a.hit.return_value = 99
+        with self.assertRaisesRegex(RuntimeError, "obscured"):
+            self.d.validate_guide_point(-70, -10, **snapshot)
+        self.assertEqual(self.a.dpi.call_args.args, (123,))
+
+    def test_guide_rejects_display_gaps_invalid_points_and_missing_snapshots(self):
+        snapshot = self._guide_snapshot()
+        self.d.validate_guide_point(0, 0, **snapshot)  # Screen, not work area.
+        for point in ((0, -1), (500, 10), (-641, 0), (True, 0), (0, 1.5), (2**32, 0)):
+            with self.subTest(point=point), self.assertRaises((RuntimeError, ValueError)):
+                self.d.validate_guide_point(*point, **snapshot)
+        for key in snapshot:
+            with self.subTest(key=key), self.assertRaises((RuntimeError, ValueError)):
+                self.d.validate_guide_point(5, 5, **(snapshot | {key: None}))
+
+    def test_guide_rejects_changed_focus_capture_frame_and_unusable_hits(self):
+        snapshot = self._guide_snapshot()
+        for attr, value in (("focus", 88), ("capture", 81), ("hwnd", 123),
+                            ("pressed", lambda k: 0x8000 if k == 1 else 0),
+                            ("bounds", lambda _: (-639, -30, 1140, 420)), ("hit", lambda p: None)):
+            with self.subTest(attr=attr), patch.object(self.a, attr, value), self.assertRaises(RuntimeError):
+                self.d.validate_guide_point(-70, 180, **snapshot)
+        self.a.hit = lambda p: 81
+        for attr in ("visible", "enabled"):
+            with (self.subTest(attr=attr), patch.object(self.a, attr, lambda h: h != 81),
+                  self.assertRaises(RuntimeError)):
+                self.d.validate_guide_point(-70, 180, **snapshot)
+        owner = self.a._owner
+        with (patch.object(self.a, "_owner", lambda h: (27, 99) if h == 81 else owner(h)),
+              self.assertRaisesRegex(RuntimeError, "obscured")):
+            self.d.validate_guide_point(-70, 180, **snapshot)
+
+    def test_guide_rechecks_the_hit_and_focus_during_validation(self):
+        snapshot = self._guide_snapshot()
+        self.a.hit = Mock(side_effect=[81, 82])
+        with self.assertRaisesRegex(RuntimeError, "pointer target changed"):
+            self.d.validate_guide_point(-70, 180, **snapshot)
+
+        def hit_changed(point):
+            if self.a.hit.call_count == 2:
+                self.a.focus = 91
+            return self.a.hwnd
+
+        self.a.hit = Mock(side_effect=hit_changed)
+        with self.assertRaises(RuntimeError):
+            self.d.validate_guide_point(-70, 180, **snapshot)
+
     def test_bounds_click_and_wheel(self):
         self.assertEqual(self.d.bounds(), (-640, -30, 1140, 420))
         self.d.click(-640, -30, "notes")
@@ -2301,6 +2371,28 @@ def _smoke_child():
         api._wait_frame(api.target())
         before = desktop.bounds()
         outer_before = api.outer_bounds(window)
+        if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+            from cloudy_portable import windows_marker
+
+            left, top, width, height = api.outer_bounds(edit)
+            center = left + width // 2, top + height // 2
+            pointer = api.pointer()
+
+            def check_center():
+                desktop.validate_guide_point(*center, identity=identity, expected_bounds=before)
+                if (api.hit(w._Point(*center)) != edit or api.foreground() != window
+                        or focused() != edit or api.pointer() != pointer):
+                    raise AssertionError("Guide changed the disposable editor hit, focus or pointer")
+
+            check_center()
+            dismiss = windows_marker.show(*center)
+            try:
+                pump()
+                check_center()
+            finally:
+                dismiss()
+            check_center()
+
         # Exercise the actual request parser and dispatcher on the disposable
         # Win32 window. A native placement must never hit a visual planner.
         runner = Engine(desktop, visual=True, planner=Mock(spec_set=[]),
@@ -2401,6 +2493,19 @@ def _smoke_child():
             expect_edit("CloudyAZ\u03a9", 8)
             if get_text(second, buf, len(buf)) != len(seed) or buf.value != seed:
                 raise AssertionError("recovery reached the other editor")
+
+            # One Left would land at the same caret. Observe all three real
+            # SendInput batches, including each matching release.
+            with patch.object(api, "inject", wraps=api.inject) as inject:
+                result = runner.run("press left twice then right")
+            if (result.outcome, result.actions, result.calls, result.captures) != ("sent", 3, 0, 0):
+                raise AssertionError("counted arrow sequence did not run locally")
+            batches = [(count, [(r.kind, r.key.vk, r.key.flags) for r in records])
+                       for count, records, _ in (call.args for call in inject.call_args_list)]
+            if batches != [(2, [(1, vk, w._EXTENDED), (1, vk, w._EXTENDED | w._UP)])
+                           for vk in (0x25, 0x25, 0x27)]:
+                raise AssertionError("expected separate Left, Left, Right key pairs")
+            expect_edit("CloudyAZ\u03a9", 7)
 
 
 if __name__ == "__main__":

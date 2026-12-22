@@ -103,7 +103,7 @@ def _widgets(parent):
         yield from _widgets(child)
 
 
-def _x11_typing_stop(case, root, tk):
+def _x11_typing_stop(case, root, tk, show_marker):
     """Interrupt one real X11 typing action in a disposable field on this window."""
     import struct
     from cloudy_portable import linux
@@ -130,6 +130,34 @@ def _x11_typing_stop(case, root, tk):
         pinned = desktop.identity()
     case.assertEqual(pinned[:2], ("editor", wrapper))
     case.assertIn(pinned[2], {wrapper, root.winfo_id(), field.winfo_id()})
+
+    # The transparent center must remain visible to the X11 hit test. A
+    # separate non-activating panel over the same pixel must fail that test,
+    # even if the original entry retains keyboard focus throughout.
+    point = (field.winfo_rootx() + 80, field.winfo_rooty() + 16)
+    with linux._connect() as x, patch.dict(linux._CLASSES, classes, clear=True):
+        pointer = x.pointer()
+        bounds = desktop.bounds()
+        desktop.validate_guide_point(*point, identity=pinned, expected_bounds=bounds)
+        # This probe owns its ring. Keep the subsequent UI's marker history
+        # independent so an extra draw or missing Stop cannot pass unnoticed.
+        dismiss = show_marker(*point)
+        try:
+            desktop.validate_guide_point(*point, identity=pinned, expected_bounds=bounds)
+            case.assertEqual((desktop.identity(), x.pointer()), (pinned, pointer))
+        finally:
+            dismiss()
+    panel = tk.Toplevel(root)
+    try:
+        panel.overrideredirect(True)
+        panel.geometry(f"36x24+{point[0] - 18}+{point[1] - 12}")
+        yield "map non-activating X11 panel", panel.winfo_viewable
+        with patch.dict(linux._CLASSES, classes, clear=True):
+            case.assertEqual(desktop.identity(), pinned)
+            with case.assertRaises(RuntimeError):
+                desktop.validate_guide_point(*point, identity=pinned, expected_bounds=bounds)
+    finally:
+        panel.destroy()
 
     original = linux._X11._send_checked
     sent = []
@@ -191,6 +219,18 @@ class GuiLifecycleSmoke(unittest.TestCase):
             resume.clear()
 
         editor = Editor(after_edit)
+        show_marker = gui._show_marker
+        marker_events = []
+
+        def observe_marker(x, y):
+            dismiss = show_marker(x, y)
+            marker_events.append("visible")
+
+            def close():
+                dismiss()
+                marker_events.append("closed")
+
+            return close
 
         def steps(root):
             def visible():
@@ -200,7 +240,7 @@ class GuiLifecycleSmoke(unittest.TestCase):
             widgets = list(_widgets(root))
             entry, = [w for w in widgets if isinstance(w, tk.Entry) and w.bind("<Return>")]
             if sys.platform == "linux":
-                yield from _x11_typing_stop(self, root, tk)
+                yield from _x11_typing_stop(self, root, tk, show_marker)
                 entry.focus_set()
             buttons = [w for w in widgets if w.winfo_class() in ("Button", "TButton")]
             run, = [w for w in buttons if w.cget("text").split()[:1] == ["Run"]]
@@ -238,6 +278,15 @@ class GuiLifecycleSmoke(unittest.TestCase):
             selectors["Act"].invoke()
             yield "guide result", lambda: "Step shown" in history.get(0)
             self.assertTrue(visible())
+            self.assertEqual(editor.actions, [])
+            self.assertEqual(marker_events, [])
+            submit("circle my cursor")
+            yield "cursor highlight", lambda: "Drawing" in history.get(0)
+            self.assertIn("Sent", history.get(0))
+            self.assertEqual(marker_events, ["visible"])
+            self.assertTrue(visible())
+            stop.invoke()
+            self.assertEqual(marker_events, ["visible", "closed"])
             self.assertEqual(editor.actions, [])
             selectors["Background"].invoke()
             yield "editor picker", lambda: len([w for w in widgets if w.winfo_class() == "TCombobox"
@@ -330,7 +379,7 @@ class GuiLifecycleSmoke(unittest.TestCase):
         document = object()
         with patch.object(tk, "Tk", Fixture), patch.object(gui, "planner_for") as planner, \
                 patch.object(gui.voice, "Microphone") as mic, patch.object(engine, "capture") as capture, \
-                patch.object(gui, "_editor_api") as api:
+                patch.object(gui, "_show_marker", observe_marker), patch.object(gui, "_editor_api") as api:
             api.return_value.targets.return_value = [(document, "Practice window")]
             gui.run(editor)
         if errors:

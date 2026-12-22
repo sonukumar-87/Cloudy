@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- On Windows and Linux X11, **Press Tab twice, then Enter** and counted arrows or zoom steps run locally. Stop or a window switch interrupts the sequence. The entire request is limited to eight local actions.
+- With images enabled, **Guide** can point to a visible control without clicking it. **Circle my cursor** draws a local ring for three seconds without sharing an image. On Wayland, Guide keeps its text directions.
+- Drawing and clearing no longer minimize the portable app. When a request includes a drawing and another action, Cloudy waits for the drawing before continuing.
+- On Windows and Linux X11, a window switch during a drawing stops the next keystroke. If a drawing fails before the new app opens, queued text waits for review. Guide hides its ring if another window takes over the target pixel.
+- On X11, clicks and scrolling skip gaps between offset monitors when the display server reports the layout.
+- The Windows and Linux OpenAI and OpenRouter planners can reuse a connection within one task. This avoids repeated setup when the server keeps the connection open. It does not change the number of model calls.
+- Windows test builds now carry Cloudy’s product and preview version in Explorer. Linux package checks verify that the X11 marker can load.
+
 - Mac, Windows and Linux can pick up the next voice command when a quiet room becomes noisy again. On Windows and Linux, releasing F8 during the first part of a short command preserves speech that reached the minimum duration.
 - On Windows and Linux X11, a new request uses the current browser even when the previous request just opened a different one.
 - On Windows, **New window** in Notepad and VS Code requests a separate window. A tool palette or popup no longer counts as the new document.

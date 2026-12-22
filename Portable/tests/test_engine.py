@@ -98,6 +98,30 @@ class LocalGrammarTests(unittest.TestCase):
         self.assertIsNone(local_plan("type one\ntwo"))
         self.assertIsNone(local_plan("type " + "a" * 508))
 
+    def test_navigation_counts_expand_before_the_eight_step_limit(self):
+        for request, expected in (
+            ("Cloudy, press left three times.", ("left",) * 3),
+            ("press Tab twice then Enter", ("tab", "tab", "enter")),
+            ("press the down arrow key 3 times, then right", ("down",) * 3 + ("right",)),
+            ("press up twice, then down four times", ("up",) * 2 + ("down",) * 4),
+            ("press right arrow eight times", ("right",) * 8),
+            ("zoom in twice and then zoom out once", ("zoom_in", "zoom_in", "zoom_out")),
+        ):
+            with self.subTest(request=request):
+                self.assertEqual(local_plan(request), tuple(Action("key", key) for key in expected))
+        self.assertEqual(local_plan("Type press left twice then enter"),
+                         (Action("type", "press left twice then enter"),))
+
+    def test_counts_cannot_broaden_an_ambiguous_or_unsupported_request(self):
+        for text in ("press tab eight times then enter", "press down 0 times", "press left 2.5 times",
+                     "press down -2 times", "press enter twice", "press delete 3 times", "paste twice",
+                     "open Chrome twice", "press tab twice then delete", "press left two times or three",
+                     "press left twice then explain the result", "press right then then down", "left twice",
+                     "press tab twice in Notes", "press left twice in Firefox in Chrome",
+                     "do not press left twice", "zoom out twice then enter", "open Chrome then enter"):
+            with self.subTest(text=text):
+                self.assertIsNone(local_plan(text))
+
     def test_request_limits_precede_routing(self):
         self.assertEqual(request_shape("x" * 4096), "planner")
         for text in ("", " \t\n", "type one\0two", "x" * 4097):
@@ -617,6 +641,28 @@ class DispatchTests(unittest.TestCase):
         self.grab.assert_not_called()
         self.planner.next.assert_not_called()
 
+    def test_counted_navigation_has_no_model_calls_or_pixels_in_act_or_guide(self):
+        goal = "Press Tab twice then Enter"
+        preview = self.dispatch(goal, visual=True, guide=True)
+        self.check_result(preview, "guide")
+        self.assertEqual(preview.text, "Use tab → Use tab → Use enter")
+        self.assertFalse(self.desktop.method_calls)
+        self.check_result(self.dispatch(goal, visual=True), "sent", actions=3)
+        self.assertEqual(self.effects(), [call.shortcut(k, expected="chrome") for k in ("tab", "tab", "enter")])
+        self.grab.assert_not_called()
+        self.planner.next.assert_not_called()
+
+    def test_counted_navigation_stops_before_the_next_key_when_cancelled_or_redirected(self):
+        def switch(*args, **kw):
+            self.desktop.identity.return_value = (22, 12)
+        self.desktop.shortcut.side_effect = switch
+        self.check_result(self.dispatch("Press Tab twice then Enter"), "changed", actions=1)
+        self.desktop.shortcut.assert_called_once_with("tab", expected="chrome")
+        self.desktop.shortcut.reset_mock()
+        self.desktop.shortcut.side_effect = lambda *a, **k: self.stop.set()
+        self.check_result(self.dispatch("Press left three times"), "stopped", actions=1)
+        self.desktop.shortcut.assert_called_once_with("left", expected="chrome")
+
     def test_native_typing_preserves_literals_and_never_targets_a_browser(self):
         literal = "  Undo and then Stop!  "
         for app in ("notes", "editor", "chrome", "terminal", ""):
@@ -637,6 +683,93 @@ class DispatchTests(unittest.TestCase):
         self.draw.assert_called_once_with("clear")
         self.check_result(self.dispatch("draw an arrow", draw=None), "failed")
         self.assertEqual(self.desktop.method_calls, [])
+
+    def test_leading_draw_cannot_redirect_input_during_paint_or_settling(self):
+        for goal, when, before, app, after, drawn in (
+                ("Circle my cursor then press Tab twice then Enter", "draw",
+                 (11, 12, 13), "notes", (21, 22, 23), 1),
+                ("Draw a star then press Enter", "wait",
+                 ("editor", 11, 13), "editor", ("editor", 21, 23), 1),
+                ("Draw a star then press Enter", "draw",
+                 (11, 12, 13), "editor", (21, 12, 23), 1),
+                ("Draw a star then clear drawings then scroll down", "wait",
+                 ("editor", 11, 13), "editor", ("editor", 11, 23), 2)):
+            with self.subTest(goal=goal, when=when, after=after):
+                self.desktop.reset_mock()
+                self.desktop.active.return_value = "editor"
+                self.desktop.identity.return_value = before
+
+                def switch(*args):
+                    self.desktop.active.return_value = app
+                    self.desktop.identity.return_value = after
+
+                self.draw.side_effect = switch if when == "draw" else None
+                self.stop.on_wait = switch if when == "wait" else None
+                self.check_result(self.dispatch(goal), "changed", actions=drawn)
+                self.assertEqual(self.effects(), [])
+
+    def test_leading_draw_allows_tab_to_move_focus_after_dispatch(self):
+        self.desktop.identity.return_value = ("chrome", 11, 1)
+
+        def move_focus(*args, **kwargs):
+            self.desktop.identity.return_value = ("chrome", 11, self.desktop.shortcut.call_count + 1)
+
+        self.desktop.shortcut.side_effect = move_focus
+        self.check_result(self.dispatch("Circle my cursor then press Tab twice then Enter"), "sent", actions=4)
+        self.assertEqual(self.effects(), [call.shortcut(k, expected="chrome") for k in ("tab", "tab", "enter")])
+
+    def test_leading_draw_cannot_adopt_a_window_when_the_original_is_unverified(self):
+        self.desktop.identity.return_value = None
+        self.draw.side_effect = lambda shape: setattr(self.desktop.identity, "return_value", (21, 22))
+        self.check_result(self.dispatch("Draw a star then press Enter"), "changed")
+        self.draw.assert_not_called()
+        self.desktop.shortcut.assert_not_called()
+
+    def test_draw_only_and_draw_before_launch_need_no_initial_window(self):
+        self.desktop.active.return_value = ""
+        self.desktop.identity.return_value = None
+        self.check_result(self.dispatch("Draw a star then clear drawings"), "sent", actions=2)
+        self.assertEqual(self.desktop.method_calls, [])
+
+        def launch(app):
+            self.desktop.active.assert_not_called()
+            self.desktop.identity.assert_not_called()
+            self.desktop.active.return_value = app
+            self.desktop.identity.return_value = (21, 22, 23)
+
+        self.desktop.launch.side_effect = launch
+        self.check_result(self.dispatch("Draw a star then open Firefox then reload"), "sent", actions=3)
+        self.assertEqual(self.effects(), [call.launch("firefox"), call.shortcut("reload", expected="firefox")])
+
+    def test_draw_before_new_tab_pins_an_existing_browser_but_allows_a_launch(self):
+        goal = "Draw a star then open a new tab in Chrome"
+        self.draw.side_effect = lambda shape: setattr(self.desktop.identity, "return_value", (21, 22))
+        self.check_result(self.dispatch(goal), "changed", actions=1)
+        self.assertEqual(self.effects(), [])
+
+        self.desktop.active.return_value = ""
+        self.desktop.identity.return_value = None
+        self.draw.side_effect = None
+
+        def launch(app):
+            self.desktop.active.return_value = app
+            self.desktop.identity.return_value = (31, 32)
+
+        self.desktop.launch.side_effect = launch
+        self.check_result(self.dispatch(goal), "sent", actions=2)
+        self.assertEqual(self.effects(), [call.launch("chrome"), call.shortcut("new_tab", expected="chrome")])
+
+    def test_draw_cannot_redirect_a_planned_browser_launch_to_an_unrelated_window(self):
+        def switch(shape):
+            self.desktop.active.return_value = "firefox"
+            self.desktop.identity.return_value = (21, 22)
+
+        self.draw.side_effect = switch
+        for app in ("editor", ""):
+            with self.subTest(app=app):
+                self.desktop.active.return_value = app
+                self.check_result(self.dispatch("Draw a star then new tab then press Enter"), "changed", actions=1)
+                self.assertEqual(self.effects(), [])
 
     def test_new_tab_waits_for_the_named_or_default_browser(self):
         for goal, launch, focused in (("Open a new tab in Chrome", "chrome", "chrome"),
@@ -1028,6 +1161,17 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("25%", guide.text)
         self.assertIn("75%", guide.text)
         self.assertEqual(self.effects(), [])
+
+    def test_portal_coordinates_never_turn_into_a_global_marker(self):
+        self.desktop.launch_only.return_value = True
+        self.planner.next.side_effect = [CLICK]
+        guide_point = Mock()
+        with patch.object(engine, "portal_frame", return_value=b"window"):
+            result = self.dispatch(visual=True, guide=True, guide_point=guide_point)
+        self.check_result(result, "guide", calls=1, captures=1)
+        self.assertIn("25%", result.text)
+        guide_point.assert_not_called()
+        self.assertFalse(self.effects())
 
     def test_unsupported_focus_and_invalid_bounds_stop_before_capture(self):
         for unsupported in ("", "terminal", "other"):
