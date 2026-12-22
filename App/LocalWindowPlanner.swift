@@ -8,6 +8,7 @@ struct LocalWindowPlanner {
         case press(Int), set(Int), scroll(Int, down:Bool)
     }
     private let choices:[String:Choice]
+    private var checkboxes=Set<Int>()
     private let matchingCodes:[String]?
     private let question:Bool
 
@@ -470,7 +471,9 @@ struct LocalWindowPlanner {
                 switch (role,state) {
                 case ("AXButton","press"),("AXCheckBox","press"),("AXRadioButton","press"),("Menu","press"):
                     if value==nil,label != "\"\"" {
-                        offer(.press(index),(menu ? "Menu " : "Press ")+label,label,menu:menu,button:role=="AXButton")
+                        if role=="AXCheckBox" {checkboxes.insert(index)}
+                        let verb=menu ? "Menu " : role=="AXCheckBox" ? "Checkbox " : "Press "
+                        offer(.press(index),verb+label,label,menu:menu,button:role=="AXButton")
                         continue
                     }
                 case ("AXTextField","set"),("AXTextArea","set"):
@@ -520,6 +523,9 @@ struct LocalWindowPlanner {
             }
             if literal==nil && options.values.contains(where:{if case .set=$0 {return true};return false}) {
                 rules.append("For Set append the requested text after the letter.")
+            }
+            if !checkboxes.isEmpty {
+                rules.append("For a checkbox append ON or OFF to the letter for the requested state. Use the letter alone only for an explicit toggle. Ask if unclear.")
             }
             if actions.isEmpty {rules.append("For a question reply ANSWER followed by the answer.")}
             if pair {rules.append("For a board move output both button codes, source then destination, separated by a space.")}
@@ -595,7 +601,10 @@ struct LocalWindowPlanner {
         switch choice {
         case .press(let index):
             action=["type":"press","index":index]
-            if !tail.isEmpty {
+            if checkboxes.contains(index),!tail.isEmpty {
+                guard ["ON","OFF"].contains(tail.uppercased()) else {throw WindowPlanError.invalid}
+                action["checked"]=tail.uppercased()=="ON"
+            } else if !tail.isEmpty {
                 guard board,matchingCodes==nil,case .press(let other)?=choices[tail.uppercased()],
                       index != other,index<4001,other<4001 else {throw WindowPlanError.invalid}
                 return try Self.json(["actions":[action,["type":"press","index":other]]])
