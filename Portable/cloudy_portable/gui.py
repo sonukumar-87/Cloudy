@@ -84,7 +84,7 @@ class _Job:
     slot: int = 0
     edit_done: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     draw_done: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
-    suppress_reply: bool = field(default=False, init=False)
+    stop_requested: bool = field(default=False, init=False)
     guide_mark: tuple[engine.Surface, tuple[int, int]] | None = field(default=None, init=False, repr=False)
 
     def finish(self, events, result):
@@ -1800,7 +1800,11 @@ class _Preview:
             self.review_queue.grid_remove()
 
     def _hold_followups(self, owner, outcome, text):
-        if owner.target is not None or owner.guide or owner.cancel.is_set() or not self.pending:
+        if owner.target is not None or owner.guide or owner.stop_requested or not self.pending:
+            return
+        # Failed drawings cancel their own sequence. Only an explicit Stop
+        # clears the queue and separates later submissions from that failure.
+        if owner.cancel.is_set() and outcome != "drawing_error":
             return
         actions = local_plan(owner.text)
         switch = not actions or any(a.kind in ("launch", "web", "window") or
@@ -1808,7 +1812,7 @@ class _Preview:
                                       "next_tab", "previous_tab", "close_tab", "reopen_tab"))
                                     for a in actions)
         if not (outcome in ("changed", "unverified") or text == engine.EDIT_WARNING
-                or (switch and outcome in ("failed", "timeout", "limit"))):
+                or (switch and outcome in ("failed", "timeout", "limit", "drawing_error"))):
             return
         # A new request must not bind itself to the old editor by accident.
         # Retain the draft only. Replaying old images or model choices on a
@@ -1833,9 +1837,9 @@ class _Preview:
         for job in (self.current, *self._peers):
             if job is None:
                 continue
+            job.stop_requested = True
             if job.edit_done.is_set():
                 # Keep the worker's result and pin. Stop still mutes any reply.
-                job.suppress_reply = True
                 continue
             job.cancel.set()
             if job.target is not None and job.dispatched:
@@ -2131,12 +2135,13 @@ class _Preview:
                     outcome, text = "failed", value or "Couldn’t finish the request."
                 mark, owner.guide_mark = owner.guide_mark, None
                 if (mark and outcome == "guide" and owner.guide and owner.images
-                        and not self.launch_only and not self.pending):
+                        and not self.launch_only and not self.pending
+                        and callable(getattr(self.desktop, "validate_guide_point", None))):
                     surface, point = mark
                     try:
-                        surface.validate(self.desktop)
+                        self._check_guide_target(surface, point)
                     except (RuntimeError, OSError, ValueError):
-                        outcome, text = "changed", "The target window changed. Ask again when ready."
+                        outcome, text = "changed", "The target moved or is covered. Show it and ask again."
                     else:
                         try:
                             self._highlight(*point, surface=surface)
@@ -2176,7 +2181,7 @@ class _Preview:
                         status = "Edits complete"
                     text += "\nChoose Find editors to refresh the list."
                 self._message(status, text)
-                if (not owner.cancel.is_set() and not owner.suppress_reply
+                if (not owner.cancel.is_set() and not owner.stop_requested
                         and not self.current and status != "Check editors"):
                     self._speak_status(outcome)
                 self._next()
@@ -2210,6 +2215,11 @@ class _Preview:
             except (RuntimeError, OSError):
                 pass  # The display may already have closed.
 
+    def _check_guide_target(self, surface, point):
+        # Recheck identity, bounds and the topmost control at the marked
+        # pixel together, without three extra desktop reads on Tk's thread.
+        self.desktop.validate_guide_point(*point, identity=surface.identity, expected_bounds=surface.rect)
+
     def _highlight(self, x=None, y=None, *, surface=None):
         self._clear()
         dismiss = self._marker = _show_marker(x, y)
@@ -2224,7 +2234,7 @@ class _Preview:
                 return
             self._marker_check = None
             try:
-                surface.validate(self.desktop)
+                self._check_guide_target(surface, (x, y))
             except (RuntimeError, OSError, ValueError):
                 expire()
                 return

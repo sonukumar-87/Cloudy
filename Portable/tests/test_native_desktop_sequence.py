@@ -131,6 +131,32 @@ def _x11_typing_stop(case, root, tk):
     case.assertEqual(pinned[:2], ("editor", wrapper))
     case.assertIn(pinned[2], {wrapper, root.winfo_id(), field.winfo_id()})
 
+    # The transparent center must remain visible to the X11 hit test. A
+    # separate non-activating panel over the same pixel must fail that test,
+    # even if the original entry retains keyboard focus throughout.
+    point = (field.winfo_rootx() + 80, field.winfo_rooty() + 16)
+    with linux._connect() as x, patch.dict(linux._CLASSES, classes, clear=True):
+        pointer = x.pointer()
+        bounds = desktop.bounds()
+        desktop.validate_guide_point(*point, identity=pinned, expected_bounds=bounds)
+        dismiss = gui._show_marker(*point)
+        try:
+            desktop.validate_guide_point(*point, identity=pinned, expected_bounds=bounds)
+            case.assertEqual((desktop.identity(), x.pointer()), (pinned, pointer))
+        finally:
+            dismiss()
+    panel = tk.Toplevel(root)
+    try:
+        panel.overrideredirect(True)
+        panel.geometry(f"36x24+{point[0] - 18}+{point[1] - 12}")
+        yield "map non-activating X11 panel", panel.winfo_viewable
+        with patch.dict(linux._CLASSES, classes, clear=True):
+            case.assertEqual(desktop.identity(), pinned)
+            with case.assertRaises(RuntimeError):
+                desktop.validate_guide_point(*point, identity=pinned, expected_bounds=bounds)
+    finally:
+        panel.destroy()
+
     original = linux._X11._send_checked
     sent = []
     stop = threading.Event()

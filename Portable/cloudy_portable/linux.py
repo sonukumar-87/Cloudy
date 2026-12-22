@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from contextlib import ExitStack, contextmanager
+from functools import cached_property
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
@@ -482,6 +483,10 @@ class _X11:
         if not (0 <= x < self.size[0] and 0 <= y < self.size[1]
                 and left <= x < left + w and top <= y < top + h):
             raise _Unavailable("outside-window")
+        # A client can span a gap between offset monitors inside the root.
+        monitors = self.monitors()
+        if monitors and not any(mx <= x < mx + mw and my <= y < my + mh for (mx, my, mw, mh), _ in monitors):
+            raise _Unavailable("outside-screen")
         # Walk the visible stack from root through any WM frame to the actual child.
         current, inside = self.root, False
         for _ in range(32):
@@ -496,10 +501,11 @@ class _X11:
             current = child
         raise _Unavailable("obscured-window")
 
-    def monitors(self):
-        # The extension and its library are optional even on an EWMH desktop.
+    @cached_property
+    def _has_monitors(self):
+        # Cache only the connection's RandR support, never the live layout.
         if not self._reply("query_extension", 5, b"RANDR")[8]:
-            return []
+            return False
         try:
             lib = _library("libxcb-randr.so.0")
             for name, types in (("randr_query_version", (_U, _U)), ("randr_get_monitors", (_U, _B))):
@@ -508,9 +514,12 @@ class _X11:
                     _bind(lib, "xcb_" + name + "_reply", _P, _P, _Cookie, _P),
                 )
         except _Unavailable:
-            return []
+            return False
         version = struct.unpack_from("=II", self._reply("randr_query_version", 1, 5), 8)
-        if version < (1, 5):
+        return version >= (1, 5)
+
+    def monitors(self):
+        if not self._has_monitors:
             return []
         return _monitor_rows(self._reply("randr_get_monitors", self.root, 1))
 
@@ -631,6 +640,11 @@ def _validate_expected(expected):
         raise ValueError("unsupported-target")
 
 
+def _validate_point(x, y):
+    if any(type(n) is not int or not 0 <= n <= 32767 for n in (x, y)):
+        raise ValueError("invalid-point")
+
+
 def _check_cancel(cancel):
     if cancel is not None and cancel.is_set():
         raise InterruptedError()
@@ -670,6 +684,17 @@ def _verify(x, pinned, *, before_send=None, expected_bounds=None):
                 or x._foreground() != pinned.window
                 or x._id("get_input_focus") != pinned.focus):
             raise _Unavailable("target-changed")
+
+
+def _verify_hit(x, pinned, pos, hit, expected_bounds, *, cursor=None):
+    def check_hit():
+        if x.hit(pinned.window, *pos) != hit:
+            raise _Unavailable("target-changed")
+        # Only Act observes the physical pointer to detect user takeover.
+        if cursor is not None and x.pointer() != cursor:
+            raise _Unavailable("pointer-moved")
+
+    _verify(x, pinned, before_send=check_hit, expected_bounds=expected_bounds)
 
 
 def _monitor_rows(data):
@@ -1091,9 +1116,22 @@ class Desktop:
                     _check_cancel(cancel)
                     x.pair(pinned.focus, 2, code, state | modifiers)
 
+    def validate_guide_point(self, x: int, y: int, *, identity, expected_bounds) -> None:
+        """Check the captured client under the ring's open center without dispatching input."""
+        _validate_point(x, y)
+        if identity is None or expected_bounds is None:
+            raise ValueError("missing-guide-target")
+        with _connect() as display:
+            pinned = display.target("")
+            if tuple(pinned) != identity:
+                raise _Unavailable("target-changed")
+            hit = display.hit(pinned.window, x, y)
+            if hit.bounds != expected_bounds:
+                raise _Unavailable("target-changed")
+            _verify_hit(display, pinned, (x, y), hit, expected_bounds)
+
     def click(self, x: int, y: int, expected: str = "", *, identity=None, cancel=None, expected_bounds=None) -> None:
-        if any(type(n) is not int or not 0 <= n <= 32767 for n in (x, y)):
-            raise ValueError("invalid-point")
+        _validate_point(x, y)
         self._buttons(1, 1, (x, y), expected, identity=identity, cancel=cancel, expected_bounds=expected_bounds)
 
     def scroll(self, amount: int, expected: str = "", *, identity=None, cancel=None, expected_bounds=None) -> None:
@@ -1111,16 +1149,8 @@ class Desktop:
             if expected_bounds is not None and hit.bounds != expected_bounds:
                 raise _Unavailable("target-changed")
 
-            def check_hit():
-                if x.hit(pinned.window, *pos) != hit:
-                    raise _Unavailable("target-changed")
-                # A click has its own destination. The physical cursor only
-                # signals user takeover and is never moved to that point.
-                if x.pointer() != cursor:
-                    raise _Unavailable("pointer-moved")
-
             for _ in range(count):
                 _check_cancel(cancel)
-                _verify(x, pinned, before_send=check_hit, expected_bounds=expected_bounds)
+                _verify_hit(x, pinned, pos, hit, expected_bounds, cursor=cursor)
                 _check_cancel(cancel)
                 x.pair(hit.window, 4, button, 0, (*pos, *hit.local))

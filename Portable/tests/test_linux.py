@@ -269,6 +269,11 @@ class SessionTests(unittest.TestCase):
             for value in (False, -1, 32768, "3", 1.0):
                 with self.assertRaises(ValueError):
                     desktop.click(1, value)
+                with self.assertRaises(ValueError):
+                    desktop.validate_guide_point(value, 1, identity=(), expected_bounds=())
+            for identity, bounds in ((None, (0, 0, 10, 10)), (("firefox", 5, 6), None)):
+                with self.assertRaises(ValueError):
+                    desktop.validate_guide_point(1, 1, identity=identity, expected_bounds=bounds)
             for amount in (True, 0, -101, 101, 1.0):
                 with self.assertRaises(ValueError):
                     desktop.scroll(amount)
@@ -316,6 +321,8 @@ class FakeX(linux._X11):
 
     def _reply(self, name, *args):
         self.calls.append((name, args))
+        if name == "query_extension" and args == (5, b"RANDR"):
+            return bytes(32)  # Root-only fallback unless a test supplies monitor geometry.
         if name == "intern_atom":
             return bytes(32)
         if name == "get_property":
@@ -1155,6 +1162,79 @@ class DesktopTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, f"^{reason}$"):
                     self.desktop.click(100, 40, "browser")
                 x.send.assert_not_called()
+
+    def test_act_and_guide_reject_a_gap_inside_the_root_and_client(self):
+        self.x.size = (3200, 1080)
+        self.x.client_size = (2660, 800)
+        self.x.monitors = Mock(return_value=[((0, 0, 1920, 1080), True), ((1920, 360, 1280, 720), False)])
+        captured = dict(identity=self.desktop.identity(), expected_bounds=self.desktop.bounds())
+        for point in ((1984, 100), (1920, 359)):
+            self.x.cursor = point
+            for action, args in ((self.desktop.click, point), (self.desktop.scroll, (-1,)),
+                                 (self.desktop.validate_guide_point, point)):
+                with self.subTest(point=point, action=action.__name__), self.assertRaisesRegex(
+                        RuntimeError, "^outside-screen$"):
+                    action(*args, **captured)
+        self.x.send.assert_not_called()
+        for point in ((1919, 359), (1920, 360)):
+            self.desktop.validate_guide_point(*point, **captured)
+            self.desktop.click(*point, **captured)
+        self.assertEqual([e[7:9] for e in self.x.events()], [(1919, 359)] * 2 + [(1920, 360)] * 2)
+
+    def test_monitor_coverage_is_rechecked_before_dispatch(self):
+        visible = [((0, 0, 1920, 1080), True)]
+        moved = [((500, 0, 1420, 1080), True)]
+        self.x.monitors = Mock(side_effect=[visible, visible, moved])
+        with self.assertRaisesRegex(RuntimeError, "^outside-screen$"):
+            self.desktop.scroll(2)
+        self.assertEqual([e[0] for e in self.x.events()], [4, 5])
+
+    def test_guide_refresh_checks_the_open_ring_center_without_pointer_or_input(self):
+        with patch.object(sys, "path", [str(_path.parents[1]), *sys.path]):
+            from cloudy_portable import linux_marker
+        captured = dict(identity=self.desktop.identity(), expected_bounds=self.desktop.bounds())
+        self.x.pointer_mask = 1 << 8  # A held button must not affect a read-only check.
+        launch = linux._Launch("browser", frozenset({b"firefox"}), float("inf"))
+        self.desktop._worker.launch = launch
+        point = (390, 320)
+        self.desktop.validate_guide_point(*point, **captured)
+        # Model the outline's SHAPE bounding region on the root. The color
+        # stroke is a child of the outline and cannot fill the center.
+        radius = linux_marker._RADIUS
+        spans = linux_marker._ring(17, radius)
+        translate = self.x._translate
+
+        def with_ring(src, dst, x, y):
+            u, v = x - point[0] + radius, y - point[1] + radius
+            if src == dst == self.x.root and any(r.y == v and r.x <= u < r.x + r.width for r in spans):
+                return 0x40001, x, y
+            return translate(src, dst, x, y)
+
+        with patch.object(self.x, "_translate", side_effect=with_ring):
+            self.desktop.validate_guide_point(*point, **captured)
+            with self.assertRaisesRegex(RuntimeError, "^obscured-window$"):
+                self.desktop.validate_guide_point(point[0] + 22, point[1], **captured)
+        for parent in (self.x.root, self.x.window):
+            with patch.dict(self.x.children, {parent: 0x40001}), self.assertRaisesRegex(
+                    RuntimeError, "^obscured-window$"):
+                self.desktop.validate_guide_point(*point, **captured)
+        self.assertIs(self.desktop._worker.launch, launch)
+        self.assertFalse(any(name == "query_pointer" for name, _ in self.x.calls))
+        self.x.send.assert_not_called()
+
+    def test_guide_point_rejects_stale_frames_and_mid_check_changes(self):
+        captured = dict(identity=self.desktop.identity(), expected_bounds=self.desktop.bounds())
+        for field, value in (("focus", self.x.focus + 1), ("wm_class", b"fixture\0Google-chrome\0"),
+                             ("client_size", (790, 600)), ("children", {self.x.root: 0x40001})):
+            for walk in (0, 1, 2):
+                x = SwitchingX(field, walk, value)
+                if not walk:
+                    setattr(x, field, value)
+                with self.subTest(field=field, walk=walk), patch.object(linux, "_X11", return_value=x), \
+                        self.assertRaises(RuntimeError):
+                    self.desktop.validate_guide_point(100, 40, **captured)
+                x.send.assert_not_called()
+                x.disconnect.assert_called_once_with(x.conn)
 
     def test_off_window_covered_or_foreign_child(self):
         for pos in ((790, 40), (40, 620), (50, 19)):

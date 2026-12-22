@@ -42,6 +42,7 @@ def x11_desktop():
     x.pointer.return_value = (50, 75)
     # One client directly under the root. Hit testing follows the live target.
     x.root, x.size, x.id_mask = 1, (800, 600), 255
+    x.monitors.return_value = [((0, 0, 800, 600), True)]
     x._translate.side_effect = lambda root, node, a, b: (x.target().window if node == root else 0, a, b)
     x.hit.side_effect = lambda *args: linux._X11.hit(x, *args)
     x._client_app.return_value = "editor"

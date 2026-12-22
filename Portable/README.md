@@ -131,6 +131,8 @@ These commands run locally in **Act** on Windows and Linux X11. They need no pla
 
 To get help with an unfamiliar control, select **Guide only**, choose a planner that accepts images and turn on window images. Put the target app behind Cloudy and ask **Where do I click to open the filter menu?** The selected planner receives the request and a window image. When it suggests a click, Cloudy can mark the location without moving the mouse or clicking. Text directions remain available if the ring cannot be shown.
 
+If another window covers the target or you switch windows, Guide dismisses its ring. A drawing followed by a shortcut stays tied to the original control. If a drawing fails before Cloudy can open a new destination, review any held text before sending it.
+
 The ring needs a local Windows desktop or an X11 server with SHAPE 1.1 and `libxcb-shape0` on Ubuntu. Wayland’s window picker supplies an image without a reliable global position. Guide shows text there, and **Draw a circle** still works on Cloudy’s drawing board.
 
 ## Move a window without a model

@@ -549,6 +549,70 @@ class Preview(unittest.TestCase):
         self.assertFalse(ui._held)
         self.thread.assert_not_called()
 
+    def test_failed_draw_before_launch_holds_typing_but_allows_independent_requests(self):
+        ui = self.ui
+        ui._submit("circle my cursor then open notes", True)
+        first = ui.current
+        ui._submit("type shopping list", True)
+        edit = ui.pending[-1]
+        ui._submit("open calculator", True)
+        ui._submit("new tab", True, guide_only=True)
+        with patch.object(ui, "_draw", side_effect=OSError("fixture")):
+            ui._event("draw", first, "pointer")
+        self.assertTrue(first.cancel.is_set())
+        self.assertTrue(first.draw_done.is_set())
+        ui._event("done", first, gui.engine.Result("stopped", 1, 0, 0, "Task stopped."))
+        self.assertEqual(list(ui._held), ["type shopping list"])
+        self.assertTrue(edit.cancel.is_set())
+        self.assertEqual(edit.text, "")
+        self.assertEqual(ui.current.text, "open calculator")
+        self.assertTrue(ui.pending[0].guide)
+        self.assertNotIn("shopping list", repr(ui.recent))
+
+    def test_draw_timeout_before_new_window_holds_edit(self):
+        ui = self.ui
+        ui._submit("draw a star then new window", True)
+        first = ui.current
+        ui._submit("type fixture", True)
+        desktop = Mock(spec=("active", "identity", "shortcut"))
+        desktop.active.return_value = "editor"
+        desktop.identity.return_value = (11, 12)
+        with patch.object(gui, "time") as clock, patch.object(first.draw_done, "wait", return_value=False):
+            clock.monotonic.side_effect = [10, 13]
+            gui._execute(desktop, first, ui.events)
+        with patch.object(ui, "_draw") as draw:
+            ui._poll()
+        draw.assert_not_called()
+        desktop.shortcut.assert_not_called()
+        self.assertIsNone(ui.current)
+        self.assertEqual(list(ui._held), ["type fixture"])
+        self.assertEqual(ui._message.call_args.args[0], "Drawing unavailable")
+
+    def test_failed_standalone_draw_does_not_hold_typing(self):
+        ui = self.ui
+        ui._submit("draw a star", True)
+        first = ui.current
+        ui._submit("type fixture", True)
+        with patch.object(ui, "_draw", side_effect=RuntimeError()):
+            ui._event("draw", first, "star")
+        self.finish(first)
+        self.assertFalse(ui._held)
+        self.assertEqual(ui.current.text, "type fixture")
+
+    def test_stop_after_failed_draw_clears_backlog_and_does_not_hold_new_work(self):
+        ui = self.ui
+        ui._submit("draw a star then open notes", True)
+        first = ui.current
+        ui._submit("type discarded", True)
+        with patch.object(ui, "_draw", side_effect=RuntimeError()):
+            ui._event("draw", first, "star")
+        ui._stop()
+        self.assertFalse(ui.pending)
+        ui._submit("type fresh", True)
+        self.finish(first)
+        self.assertFalse(ui._held)
+        self.assertEqual(ui.current.text, "type fresh")
+
     def test_uncertain_edit_does_not_replay_queued_requests_or_override_existing_draft(self):
         ui = self.ui
         ui._submit("type one", False)
@@ -2078,10 +2142,16 @@ class Preview(unittest.TestCase):
 
     def _guide_click(self):
         ui = self.ui
-        ui.desktop = Mock(spec=["active", "identity", "bounds", "click", "shortcut"])
+        ui.desktop = Mock(spec=["active", "identity", "bounds", "click", "shortcut", "validate_guide_point"])
         ui.desktop.active.return_value = "chrome"
         ui.desktop.identity.return_value = ("chrome", 42, 3)
         ui.desktop.bounds.return_value = (-1200, 30, 401, 201)
+
+        def validate_point(x, y, *, identity, expected_bounds):
+            if ui.desktop.identity() != identity or ui.desktop.bounds() != expected_bounds:
+                raise RuntimeError("target-changed")
+
+        ui.desktop.validate_guide_point.side_effect = validate_point
         job = ui.current = gui._Job("Point to the icon", False, "ollama", "fixture", True, True)
         planner = Mock(spec=["next", "close"])
         planner.next.return_value = '{"action":"click","x":250,"y":750}'
@@ -2102,12 +2172,43 @@ class Preview(unittest.TestCase):
         while not ui.events.empty():
             ui._event(*ui.events.get_nowait())
         show.assert_called_once_with(-1100, 180)
+        ui.desktop.validate_guide_point.assert_called_once_with(
+            -1100, 180, identity=("chrome", 42, 3), expected_bounds=(-1200, 30, 401, 201))
         self.root.after_idle.assert_not_called()
         self.root.after.call_args.args[1]()
         show.return_value.assert_called_once_with()
         self.root.after_idle.assert_called_once()
         ui.desktop.click.assert_not_called()
         self.assertNotIn("-1100", repr(ui._history))
+
+    def test_guide_rejects_a_covered_point_even_while_the_original_window_has_focus(self):
+        show = self.guard(gui, "_show_marker")
+        ui = self.ui
+        self._guide_click()
+        ui.desktop.validate_guide_point.side_effect = RuntimeError("private window detail")
+        while not ui.events.empty():
+            ui._event(*ui.events.get_nowait())
+        show.assert_not_called()
+        self.assertIn("target", ui._message.call_args.args[1].lower())
+        self.assertNotIn("private", ui._message.call_args.args[1])
+        ui.desktop.click.assert_not_called()
+        ui.desktop.shortcut.assert_not_called()
+
+    def test_guide_dismisses_a_mark_when_another_window_covers_the_point(self):
+        show = self.guard(gui, "_show_marker")
+        ui = self.ui
+        self._guide_click()
+        ui.restore = True
+        while not ui.events.empty():
+            ui._event(*ui.events.get_nowait())
+        show.assert_called_once_with(-1100, 180)
+        checks = [item.args[1] for item in self.root.after.call_args_list if item.args[0] == 180]
+        ui.desktop.validate_guide_point.side_effect = RuntimeError("obscured")
+        checks[-1]()
+        show.return_value.assert_called_once_with()
+        self.root.after_idle.assert_called_once()
+        ui.desktop.click.assert_not_called()
+        self.assertIsNone(ui._marker)
 
     def test_visible_guide_mark_expires_if_the_window_moves(self):
         show = self.guard(gui, "_show_marker")

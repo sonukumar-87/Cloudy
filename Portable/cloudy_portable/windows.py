@@ -1092,6 +1092,23 @@ class Desktop:
         if cancel is not None and cancel.is_set():
             raise StoppedAfterDispatch()
 
+    def validate_guide_point(self, x: int, y: int, *, identity, expected_bounds) -> None:
+        """Check the ring's transparent center in physical desktop pixels without sending input."""
+        point = (x, y)
+        if any(type(v) is not int or not -(2**31) <= v < 2**31 for v in point):
+            raise ValueError("invalid screen coordinates")
+        if identity is None or expected_bounds is None:
+            raise ValueError("missing Guide target")
+        with _LOCK, self._native().operation() as api, api.pixels():
+            target = self._target(api, "", keyboard=True, identity=identity)
+            pinned = api._pointer_target(target, point, expected_bounds)
+            _require(any(_contains(d.screen, point) for d in api.displays()), "outside displays")
+            # Monitor and process lookups can outlive a focus or stacking change.
+            # Avoid guard(), which sends WM_NULL to the application.
+            _require(api.target() == target, "foreground changed")
+            api._verify_pointer(target, point, pinned)
+            api._input_state(target)
+
     def click(self, x: int, y: int, expected: str = "", *, identity=None, cancel=None, expected_bounds=None) -> None:
         if any(type(v) is not int or not -(2**31) <= v < 2**31 for v in (x, y)):
             raise ValueError("invalid screen coordinates")
