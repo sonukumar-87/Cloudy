@@ -334,6 +334,9 @@ struct LiveSpeechGate {
     static let pauseSamples=VoiceExcerpt.rate*295/1000
     private static let breathSamples=VoiceExcerpt.rate*1250/1000
     private static let minimumSignal=VoiceExcerpt.rate*120/1000
+    // A short word can start with a voiced burst, a quiet consonant and
+    // a vowel. Keep just one span of sample positions, never extra audio.
+    private var onsetPrefix:Range<Int>?
     private var active=0,quiet=0
     private(set) var nextID=0
     private(set) var speaking:Int?
@@ -437,6 +440,16 @@ struct LiveSpeechGate {
                 pause = .breath
             }
             if speaking==nil && active>=Self.onsetSamples {
+                // The second burst must qualify on its own. Only then
+                // recover the start and voiced time of a nearby prefix.
+                // Repeated ticks cannot pool their way into an onset.
+                if let prefix=onsetPrefix,let latestStart,
+                   latestStart>prefix.upperBound,latestStart-prefix.upperBound<=Self.onsetSamples,
+                   signalEnd-latestStart==active {
+                    self.latestStart=prefix.lowerBound
+                    active+=prefix.count
+                }
+                onsetPrefix=nil
                 // Apple can deliver an untimed final without an onset.
                 // Keep the next pause, preview and missing result on one ID.
                 nextID=max(nextID,finalID)+1
@@ -444,10 +457,15 @@ struct LiveSpeechGate {
                 return .began(nextID)
             }
         } else if !idle {
-            // Bridge one 10 ms dip without crediting it as voiced time.
             guard let speaking else {
-                if active>=Self.onsetSamples/2,samples.count<=VoiceExcerpt.rate/100,
-                   let latestStart,samples.lowerBound-latestStart==active {return nil}
+                if active>=Self.onsetSamples/2,let latestStart,signalEnd-latestStart==active {
+                    // A single 10 ms dip still permits immediate onset.
+                    // A longer dip starts a fresh, independent candidate.
+                    if samples.upperBound-signalEnd<=VoiceExcerpt.rate/100 {return nil}
+                    close()
+                    onsetPrefix=latestStart..<signalEnd
+                    return nil
+                }
                 close();return nil
             }
             quiet += samples.count
@@ -459,6 +477,7 @@ struct LiveSpeechGate {
         return nil
     }
     private mutating func close() {
+        onsetPrefix=nil
         active=0
         quiet=0
         speaking=nil
@@ -474,6 +493,9 @@ struct LiveSpeechGate {
         return end>latestStart && end<=submitted
     }
     mutating func final(endingAt end:Int?) -> Int? {
+        // An Apple final for the prefix can arrive during the next
+        // candidate. Retire that prefix without closing the new signal.
+        if let onsetPrefix,let end,end>onsetPrefix.lowerBound,end<=submitted {self.onsetPrefix=nil}
         guard ownsLatest(endingAt:end) else {return nil}
         let turn=speaking
         close()
