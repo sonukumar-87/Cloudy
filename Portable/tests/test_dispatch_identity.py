@@ -56,6 +56,32 @@ def x11_desktop():
 
 
 class DispatchIdentityTests(unittest.TestCase):
+    def test_stop_during_last_key_pair_preserves_the_sent_action_count(self):
+        # Like the live Tk check, the first key reaches the editor *before*
+        # Stop. Count that input without ever sending the following key.
+        for fixture in (windows_desktop, x11_desktop):
+            with self.subTest(platform=fixture.__name__), fixture() as devices:
+                desktop, _, send, _, _ = devices
+                stop = Event()
+                send.side_effect = lambda *args, **kwargs: stop.set()
+                runner = engine.Engine(desktop, settle=0)
+                result = runner.run("Press left then press backspace", stop=stop)
+                send.assert_called_once()
+                self.assertEqual((result.outcome, result.actions, result.calls, result.captures),
+                                 ("stopped", 1, 0, 0))
+
+    def test_stop_counts_only_fully_sent_edits_and_always_warns_on_typing(self):
+        for fixture in (windows_desktop, x11_desktop):
+            for literal, count in (("x", 1), ("xx", 0)):
+                with self.subTest(platform=fixture.__name__, text=literal), fixture() as devices:
+                    desktop, _, send, _, _ = devices
+                    stop = Event()
+                    send.side_effect = lambda *args, **kwargs: stop.set()
+                    result = engine.Engine(desktop, settle=0).run("Type " + literal, stop=stop)
+                    send.assert_called_once()
+                    self.assertEqual((result.outcome, result.actions, result.text),
+                                     ("stopped", count, engine.EDIT_WARNING))
+
     def exercise(self, scenario):
         for fixture in (windows_desktop, x11_desktop):
             for method, plan in PLANS.items():

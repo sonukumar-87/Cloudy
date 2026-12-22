@@ -7,6 +7,11 @@ from dataclasses import dataclass
 
 from .web_requests import web_request
 
+
+class StoppedAfterDispatch(InterruptedError):
+    """All input pairs were sent before Stop. The app's result is still unknown."""
+
+
 BROWSERS = frozenset(("chrome", "edge", "firefox", "browser"))
 NAMES = {
     "browser": "browser", "web browser": "browser", "chrome": "chrome",

@@ -13,6 +13,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from . import display_target
+from .commands import StoppedAfterDispatch
 
 
 # GIO desktop IDs, in preference order. No command line or document arguments.
@@ -597,7 +598,10 @@ def _input_target(expected, identity, cancel):
         if identity is not None and tuple(pinned) != identity:
             raise _Unavailable("target-changed")
         yield x, pinned
-    _check_cancel(cancel)  # Include the last release and connection cleanup.
+    # Reached only if every pair completed, including the last release.
+    # Earlier interruptions still raise a plain InterruptedError.
+    if cancel is not None and cancel.is_set():
+        raise StoppedAfterDispatch()
 
 
 def _verify(x, pinned, *, before_send=None):

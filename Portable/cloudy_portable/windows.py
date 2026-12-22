@@ -16,6 +16,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from . import display_target
+from .commands import StoppedAfterDispatch
 
 
 # Windows uses LLP64. Fixed-width fields also let the ABI tests run on Unix.
@@ -1048,7 +1049,8 @@ class Desktop:
                     time.sleep(0.015)
                 _check_cancel(cancel)
                 api.send(target, events, cancel=cancel)
-        _check_cancel(cancel)  # Also catch Stop during the final batch or cleanup.
+        if cancel is not None and cancel.is_set():
+            raise StoppedAfterDispatch()
 
     def click(self, x: int, y: int, expected: str = "", *, identity=None, cancel=None) -> None:
         if any(type(v) is not int or not -(2**31) <= v < 2**31 for v in (x, y)):

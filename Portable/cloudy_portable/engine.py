@@ -10,7 +10,8 @@ from typing import Callable
 
 from .scroll_feedback import verify_scroll
 from .planners import EmptyPlan, PlannerReplyError, PlannerSetupError
-from .commands import APPS, BROWSERS, LAYOUTS, TAB_KEYS, Action, decode_action, local_plan, request_shape
+from .commands import (APPS, BROWSERS, LAYOUTS, TAB_KEYS, Action, StoppedAfterDispatch,
+                       decode_action, local_plan, request_shape)
 
 
 @dataclass(frozen=True)
@@ -325,6 +326,8 @@ class Engine:
             elif action.kind == "window":
                 try:
                     self.desktop.arrange(action.value, expected=current, **options)
+                except StoppedAfterDispatch:
+                    raise
                 except (OSError, RuntimeError, ValueError) as err:
                     check()
                     raise Changed("Couldn’t verify the placement. Check the active window and displays.") from err
@@ -344,7 +347,11 @@ class Engine:
 
         def perform(action, surface=None, observed=None):
             nonlocal steps, pinned_window
-            existing = post(action, surface, observed)
+            try:
+                existing = post(action, surface, observed)
+            except StoppedAfterDispatch:
+                steps += 1
+                raise Stopped("Stopped after dispatch.") from None
             steps += 1
             check()
             # Verify before the settling delay, for both native and planned
