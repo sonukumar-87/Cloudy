@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- On Mac, Windows and Linux, “Open the browser and search for NASA satellite photos” now goes straight to the default browser. Cloudy skips the planner and screen capture for this request. The browser still sends the query to the search service.
+- On Mac, speech recognition keeps the beginning of a word across a brief dip in volume. A pause between commands still starts a fresh turn.
+- In Mac Background mode, the planner can request a specific checkbox state. Cloudy checks the setting before acting, skips a redundant click and verifies the result on the same control.
+- Windows and Linux X11 recheck the window, focused control and Stop signal just before sending input. Clicks and scrolling also check for a moved or obscured target. Windows releases the mouse if the system accepts only the first half of a click.
+- On Windows and Linux, Cloudy no longer continues a plan after unconfirmed typing or scrolling. A click followed by an identical view cannot be marked complete on the planner’s word alone.
+- OpenRouter’s image picker on Windows and Linux now lists only models that accept both the prompt and its image and can reply in text.
+
 - The portable client explicitly decodes the Cloudy logo as a PNG so the system image loader cannot substitute another icon.
 - First launch now explains which local planner to install, how to set up Parakeet speech recognition and how to choose spoken replies separately. The walkthrough shows what each work mode can do on your desktop, with a first request to try.
 - Windows and Linux stop showing Listening if the local microphone driver stalls. Late transcripts are discarded. A driver that never returns can require restarting Cloudy.

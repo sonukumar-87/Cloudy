@@ -203,11 +203,15 @@ You can browse without a key. To send a planner request, set `OPENROUTER_API_KEY
 
 1. Choose **OpenRouter** under **Planner** in Act or Guide. On Wayland, choose **Guide only** first. Mute the mic and let queued work finish to unlock planner settings.
 2. Type a model ID, or choose **Find models** and select an ID. Only **Find models** contacts the public catalog. It sends no API key, request text or screenshot.
-3. The list defaults to models advertising text input and output. To find models with image input and text output, enable image sharing for the named recipient and choose **Find models** again. Cloudy remembers text and image choices separately during this session. If the catalog conflicts with a selection, choose a matching model. For a manual ID outside both lists, Cloudy cannot verify support. A listing does not confirm account access.
+3. The list defaults to models advertising text input and output. To find models that also accept images, enable image sharing for the named recipient and choose **Find models** again. Cloudy remembers text and image choices separately during this session. If the catalog conflicts with a selection, choose a matching model. For a manual ID outside both lists, Cloudy cannot verify support. A listing does not confirm account access.
 
 For a CLI request, use `--run` with `--provider openrouter --model MODEL_ID`. Replace `MODEL_ID` with the chosen ID. Add `--guide` for guidance without actions and `--visual` only if you intend to share images.
 
 ### Window images
+
+On Windows and X11, Cloudy rechecks the window and focused control before sending each planned input. If you switch targets or press **Stop** while an input is waiting, check the last change in the app before resuming.
+
+When a planner sends text or scrolls without a view of the result, Cloudy stops before another dependent action. With images enabled, a completely unchanged view after typing also stops the plan. If the planner reports success after a click but the view is identical, Cloudy asks you to check the result.
 
 For a visual scroll, Cloudy compares the next frame with the previous one on your computer. It looks for movement in the requested direction in the same window. If the view has not settled, it can check once more without sending the failed frames to the planner or scrolling again. A resize, a static page or an unrelated repaint is not proof that a scroll worked. Native and text-only requests never switch on capture to check a scroll.
 
