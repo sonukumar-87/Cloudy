@@ -419,6 +419,43 @@ class LaunchFocusTests(unittest.TestCase):
                 self.gio.g_app_info_launch.assert_called_once_with(11, None, None, None)
                 self.gio.g_object_unref.assert_called_once_with(11)
 
+    def test_new_tab_on_reused_worker_follows_the_current_browser(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.gio.g_app_info_get_id.return_value = b"firefox.desktop"
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            first = worker.submit(self.runner.run, "Open browser", self.stop).result()
+            self.assertEqual((first.outcome, first.actions), ("sent", 1))
+            self.x.send.assert_not_called()
+
+            # Switch to Chrome before the launch guard expires. A second
+            # launch would return focus to Firefox on the next poll.
+            self.x.window = self.x.parent = 0x30003
+            self.x.focus = 0x30005
+            self.x.wm_class = b"fixture\0Google-chrome\0"
+            self.next_class = b"fixture\0Firefox\0"
+            second = worker.submit(self.runner.run, "New tab", self.stop).result()
+
+        self.assertEqual((second.outcome, second.actions, second.calls, second.captures), ("sent", 1, 0, 0))
+        self.assertEqual([(e[0], e[1], e[5], e[11]) for e in self.x.events()],
+                         [(2, 28, 0x30005, 4), (3, 28, 0x30005, 4)])
+        self.gio.g_app_info_launch.assert_called_once_with(11, None, None, None)
+
+    def test_unconfirmed_launch_does_not_restrict_the_next_request(self):
+        def stop_during_launch(*_):
+            self.stop.set()
+            return 1
+
+        self.gio.g_app_info_get_id.return_value = b"google-chrome.desktop"
+        for outcome in ("changed", "timeout", "stopped"):
+            with self.subTest(outcome=outcome):
+                self.runner.seconds = 1 if outcome == "timeout" else 180
+                self.gio.g_app_info_launch.side_effect = stop_during_launch if outcome == "stopped" else None
+                first = self.runner.run("Open browser", self.stop)
+                self.assertEqual((first.outcome, first.actions), (outcome, 0))
+                self.stop.clear()
+                self.assertEqual(self.desktop.active(), "firefox")
+        self.x.send.assert_not_called()
+
     def test_unknown_or_unfocused_default_never_redirects_to_another_browser(self):
         for handler in (None, b"unrecognized.desktop", b"google-chrome.desktop"):
             with self.subTest(handler=handler):
@@ -473,6 +510,8 @@ class LaunchFocusTests(unittest.TestCase):
         self.assertEqual(self.desktop.active(), "")
         with ThreadPoolExecutor(1) as pool:
             self.assertEqual(pool.submit(self.desktop.active).result(), "firefox")
+            pool.submit(self.desktop.end_request).result()
+        self.assertEqual(self.desktop.active(), "")
         self.clock.monotonic.return_value += 6
         self.assertEqual(self.desktop.active(), "firefox")
         self.desktop.launch("browser")

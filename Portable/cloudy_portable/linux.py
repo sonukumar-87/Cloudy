@@ -929,6 +929,11 @@ class Desktop:
     def __init__(self):
         self._worker = threading.local()
 
+    def end_request(self) -> None:
+        # A launch can finish or stop before any input consumes its guard.
+        # A reused worker must resolve the next request's foreground afresh.
+        self._worker.launch = None
+
     def _pending(self):
         launch = getattr(self._worker, "launch", None)
         if launch is not None and time.monotonic() >= launch.expires:

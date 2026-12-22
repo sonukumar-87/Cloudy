@@ -835,6 +835,10 @@ class _Win32:
             _require(_contains(bounds, point), "outside control")
         return _PointerTarget(frame, hit, thread, pid, bounds)
 
+    def _verify_pointer(self, target, point, pinned):
+        current = self._pointer_target(target, point, pinned.frame)
+        _require(current == pinned, "pointer target changed")
+
     def guard(self, target, point=None, pinned=None, keys=()):
         # Pin the actual hit before native lookups can block. A click keeps
         # this same snapshot across cursor motion, which can reveal a sibling.
@@ -848,9 +852,7 @@ class _Win32:
             _require(self.system_command(hwnd, 0, 0, 0, 0x23, 250, C.byref(C.c_size_t())),
                      "foreground not responding")
         if point is not None:
-            current = self._pointer_target(target, point)
-            _require(current.frame == pinned.frame, "window moved")
-            _require(current == pinned, "pointer target changed")
+            self._verify_pointer(target, point, pinned)
         self._input_state(target, keys=keys, pointer=point is not None)
         return pinned
 
@@ -874,9 +876,14 @@ class _Win32:
                      and not e.key.flags & _UP and e.key.vk not in _BLOCKING_KEYS)
         if batch[0].kind == 1 and batch[0].key.flags & _UNICODE:
             keys += (0x1B,)  # Stop on held Escape even when the same field still has focus.
-        self.guard(target, point, pinned, keys)
+        pinned = self.guard(target, point, pinned, keys)
         if point is not None:
             _require(self.pointer() == point, "cursor moved")
+            _check_cancel(cancel)
+            # The pixel can stay fixed while the final cursor read outlives
+            # a window move, a control replacement or a change of capture.
+            self._verify_pointer(target, point, pinned)
+            self._input_state(target, keys=keys, pointer=True)
         # Target verification can take time. Check again at the batch boundary.
         _check_cancel(cancel)
         sent = self.inject(len(batch), batch, C.sizeof(_Input))
@@ -910,6 +917,12 @@ class Desktop:
         # Engine.run is synchronous. Never carry one worker's pending launch
         # over to a different worker using the same Desktop.
         self._worker = threading.local()
+
+    def end_request(self) -> None:
+        # A finished launch or interrupted window poll can leave a guard
+        # behind. Retire only this worker's state before its next request.
+        self._worker.launch = None
+        self._worker.opening = None
 
     def _native(self):
         if self._api is None:

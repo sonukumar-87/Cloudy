@@ -1169,6 +1169,30 @@ class Windows(unittest.TestCase):
         self.a.move.assert_called_once_with(-70, 180)
         self.assertEqual([c.args[0] for c in self.a.inject.call_args_list], [2, 1])
 
+    def test_final_cursor_read_cannot_redirect_a_click_or_wheel(self):
+        identity, frame = self.d.identity(), self.d.bounds()
+        for action, args in ((self.d.click, (-70, 180)), (self.d.scroll, (-1,))):
+            for field, value, reason in (
+                    ("bounds", lambda _: (frame[0] + 100, *frame[1:]), "window moved"),
+                    ("hit", lambda _: 82, "pointer target changed"),
+                    ("capture", 77, "foreground busy")):
+                api = fake_api()
+                with self.subTest(action=action.__name__, field=field), patch.object(self.d, "_api", api):
+                    api.hit = lambda _: 81
+                    cursor = api.cursor
+
+                    def read(out):
+                        # Leave the physical pixel unchanged. A wheel also
+                        # reads the cursor before pinning its destination.
+                        if api.system_command.called:
+                            setattr(api, field, value)
+                        return cursor(out)
+
+                    api.cursor = read
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        action(*args, expected="notes", identity=identity, expected_bounds=frame)
+                    api.inject.assert_not_called()
+
     def test_click_does_not_follow_a_sibling_control_revealed_by_hover(self):
         # Same process, thread, frame and keyboard focus. Only the child at
         # the destination changes when the mouse arrives.
@@ -1467,6 +1491,46 @@ class Windows(unittest.TestCase):
             self.d.launch("notes")
             self.assertEqual(self.d.active(), "notes")
             self.a.inject.assert_not_called()
+
+    def test_reused_worker_follows_current_browser_after_standalone_launch(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        runner = Engine(self.d, settle=0)
+        self.a.image = self.a.default
+        with ThreadPoolExecutor(max_workers=1) as worker, \
+                patch.object(self.a, "launch", return_value=self.a.default.casefold()) as launch:
+            first = worker.submit(runner.run, "open browser").result()
+            self.assertEqual((first.outcome, first.actions), ("sent", 1))
+            self.a.image = r"C:\Program Files\Mozilla Firefox\firefox.exe"
+            self.a.hwnd += 1
+            self.a.focus += 1
+            launch.side_effect = RuntimeError("unexpected second launch")
+            second = worker.submit(runner.run, "new tab").result()
+        launch.assert_called_once_with("browser")
+        self.assertEqual((second.outcome, second.actions), ("sent", 1))
+        self.a.inject.assert_called_once()
+        self.assertEqual([e.key.vk for e in self.a.inject.call_args.args[1] if not e.key.flags], [17, ord("T")])
+
+    def test_cancelled_window_poll_cannot_hide_unfocused_browser_on_next_request(self):
+        runner = Engine(self.d, settle=0)
+        self.a.image = r"C:\Program Files\Mozilla Firefox\firefox.exe"
+        self.a.enumerate_windows = lambda callback, arg: callback(self.a.hwnd, arg)
+        stop = threading.Event()
+
+        def interrupt(n, group, stride):
+            self.a.focus = None
+            stop.set()
+            return n
+
+        self.a.inject.side_effect = interrupt
+        first = runner.run("new window", stop)
+        self.assertEqual((first.outcome, first.actions), ("stopped", 1))
+        stop.clear()
+        with patch.object(self.d, "launch", side_effect=RuntimeError) as launch:
+            second = runner.run("new tab", stop)
+        launch.assert_not_called()
+        self.assertEqual((second.outcome, second.actions), ("changed", 0))
+        self.a.inject.assert_called_once()
 
     def test_no_key_replay_when_browser_never_takes_focus(self):
         self.a.image = r"C:\Program Files\Mozilla Firefox\firefox.exe"

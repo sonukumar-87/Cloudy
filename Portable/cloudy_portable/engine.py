@@ -568,6 +568,11 @@ class Engine:
             if isinstance(exc, ImportError):
                 return result("failed", "Install the optional dependency for this feature.")
             return result("failed", "Couldn’t complete this step. Check setup and the foreground app.")
+        finally:
+            # Launch hints are scoped to this request, even on cancellation
+            # or when the worker handles another command immediately.
+            if not self.guide and (end_request := getattr(self.desktop, "end_request", None)) is not None:
+                end_request()
 
 
 def describe(a: Action) -> str:
