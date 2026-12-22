@@ -154,7 +154,7 @@ class Engine:
         tab_change = False
         typing_started = False
         history = []
-        expected = ""
+        expected = None  # An observed "" means no supported app was active.
         pinned_window = None
 
         def result(outcome, text):
@@ -289,7 +289,7 @@ class Engine:
             if surface:
                 surface.validate(self.desktop)
             current = self.desktop.active()
-            if expected and current != expected:
+            if expected is not None and current != expected:
                 raise Changed("The previous app lost focus.")
             if action.kind == "key" and action.value == "new_tab":
                 browser = "browser" if action.target == "" else action.target
@@ -397,7 +397,8 @@ class Engine:
                     steps += 1
                     check()
                     return result("sent", "Request sent to the browser.")
-                if (any(a.kind != "draw" for a in actions)
+                first_desktop = next((a for a in actions if a.kind != "draw"), None)
+                if (first_desktop is not None
                         and getattr(self.desktop, "launch_only", lambda: False)() is True):
                     if len(actions) != 1 or actions[0].kind != "launch":
                         return result("changed", "Wayland accepts a single app launch. Choose Guide for other requests.")
@@ -406,12 +407,25 @@ class Engine:
                     steps += 1
                     check()
                     return result("sent", "Launch request sent. Wayland does not report focus.")
+                # Painting can block. Keep the original focused control until
+                # the first input, unless a launch will choose its own window.
+                before_draw = None
+                if actions[0].kind == "draw" and first_desktop and first_desktop.kind != "launch":
+                    expected = self.desktop.active()
+                    opens_browser = (first_desktop.kind == "key" and first_desktop.value == "new_tab"
+                                     and not _matches_recipient(expected, first_desktop.target or "browser"))
+                    if not opens_browser:
+                        if expected not in APPS - {"terminal"}:
+                            raise Changed("Select the target app first.")
+                        before_draw = read_identity()
                 self.status("On this computer")
                 for action in actions:
                     if steps >= self.max_steps:
                         return result("limit", "Step limit reached.")
                     follow = steps + 1 < len(actions)
-                    perform(action)
+                    perform(action, observed=before_draw)
+                    if action.kind != "draw":
+                        before_draw = None  # Tab may legitimately move focus.
                     if follow:
                         check(self.settle)
                 return result("sent", "Local action sent." if steps == 1 else f"{steps} local actions sent.")

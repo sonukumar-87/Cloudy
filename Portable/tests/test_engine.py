@@ -684,6 +684,93 @@ class DispatchTests(unittest.TestCase):
         self.check_result(self.dispatch("draw an arrow", draw=None), "failed")
         self.assertEqual(self.desktop.method_calls, [])
 
+    def test_leading_draw_cannot_redirect_input_during_paint_or_settling(self):
+        for goal, when, before, app, after, drawn in (
+                ("Circle my cursor then press Tab twice then Enter", "draw",
+                 (11, 12, 13), "notes", (21, 22, 23), 1),
+                ("Draw a star then press Enter", "wait",
+                 ("editor", 11, 13), "editor", ("editor", 21, 23), 1),
+                ("Draw a star then press Enter", "draw",
+                 (11, 12, 13), "editor", (21, 12, 23), 1),
+                ("Draw a star then clear drawings then scroll down", "wait",
+                 ("editor", 11, 13), "editor", ("editor", 11, 23), 2)):
+            with self.subTest(goal=goal, when=when, after=after):
+                self.desktop.reset_mock()
+                self.desktop.active.return_value = "editor"
+                self.desktop.identity.return_value = before
+
+                def switch(*args):
+                    self.desktop.active.return_value = app
+                    self.desktop.identity.return_value = after
+
+                self.draw.side_effect = switch if when == "draw" else None
+                self.stop.on_wait = switch if when == "wait" else None
+                self.check_result(self.dispatch(goal), "changed", actions=drawn)
+                self.assertEqual(self.effects(), [])
+
+    def test_leading_draw_allows_tab_to_move_focus_after_dispatch(self):
+        self.desktop.identity.return_value = ("chrome", 11, 1)
+
+        def move_focus(*args, **kwargs):
+            self.desktop.identity.return_value = ("chrome", 11, self.desktop.shortcut.call_count + 1)
+
+        self.desktop.shortcut.side_effect = move_focus
+        self.check_result(self.dispatch("Circle my cursor then press Tab twice then Enter"), "sent", actions=4)
+        self.assertEqual(self.effects(), [call.shortcut(k, expected="chrome") for k in ("tab", "tab", "enter")])
+
+    def test_leading_draw_cannot_adopt_a_window_when_the_original_is_unverified(self):
+        self.desktop.identity.return_value = None
+        self.draw.side_effect = lambda shape: setattr(self.desktop.identity, "return_value", (21, 22))
+        self.check_result(self.dispatch("Draw a star then press Enter"), "changed")
+        self.draw.assert_not_called()
+        self.desktop.shortcut.assert_not_called()
+
+    def test_draw_only_and_draw_before_launch_need_no_initial_window(self):
+        self.desktop.active.return_value = ""
+        self.desktop.identity.return_value = None
+        self.check_result(self.dispatch("Draw a star then clear drawings"), "sent", actions=2)
+        self.assertEqual(self.desktop.method_calls, [])
+
+        def launch(app):
+            self.desktop.active.assert_not_called()
+            self.desktop.identity.assert_not_called()
+            self.desktop.active.return_value = app
+            self.desktop.identity.return_value = (21, 22, 23)
+
+        self.desktop.launch.side_effect = launch
+        self.check_result(self.dispatch("Draw a star then open Firefox then reload"), "sent", actions=3)
+        self.assertEqual(self.effects(), [call.launch("firefox"), call.shortcut("reload", expected="firefox")])
+
+    def test_draw_before_new_tab_pins_an_existing_browser_but_allows_a_launch(self):
+        goal = "Draw a star then open a new tab in Chrome"
+        self.draw.side_effect = lambda shape: setattr(self.desktop.identity, "return_value", (21, 22))
+        self.check_result(self.dispatch(goal), "changed", actions=1)
+        self.assertEqual(self.effects(), [])
+
+        self.desktop.active.return_value = ""
+        self.desktop.identity.return_value = None
+        self.draw.side_effect = None
+
+        def launch(app):
+            self.desktop.active.return_value = app
+            self.desktop.identity.return_value = (31, 32)
+
+        self.desktop.launch.side_effect = launch
+        self.check_result(self.dispatch(goal), "sent", actions=2)
+        self.assertEqual(self.effects(), [call.launch("chrome"), call.shortcut("new_tab", expected="chrome")])
+
+    def test_draw_cannot_redirect_a_planned_browser_launch_to_an_unrelated_window(self):
+        def switch(shape):
+            self.desktop.active.return_value = "firefox"
+            self.desktop.identity.return_value = (21, 22)
+
+        self.draw.side_effect = switch
+        for app in ("editor", ""):
+            with self.subTest(app=app):
+                self.desktop.active.return_value = app
+                self.check_result(self.dispatch("Draw a star then new tab then press Enter"), "changed", actions=1)
+                self.assertEqual(self.effects(), [])
+
     def test_new_tab_waits_for_the_named_or_default_browser(self):
         for goal, launch, focused in (("Open a new tab in Chrome", "chrome", "chrome"),
                                       ("Open a new tab", "browser", "edge"),
