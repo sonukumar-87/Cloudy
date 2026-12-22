@@ -1894,7 +1894,16 @@ import Observation
     // "After this" schedules a turn. Only relative actions depend on the
     // native handoff and could otherwise act on the old foreground tab.
     private func discardRelativeShortcuts() {
-        upcoming.removeAll { turn in
+        // The next navigation or new tab verifies its own handoff. If it
+        // fails or stays in the background, it drops its own follow-ups.
+        let nextHandoff=upcoming.firstIndex { turn in
+            guard turn.afterWindow==nil else {return false}
+            if let shortcut=NativeShortcut.request(turn.text) {
+                return shortcut.action == .newTab && shortcut.app?.browser != false
+            }
+            return BrowserDestination.parse(turn.text) != nil || BrowserSearch.parse(turn.text) != nil
+        } ?? upcoming.endIndex
+        upcoming[..<nextHandoff].removeAll { turn in
             guard turn.isDeferred,turn.afterWindow==nil else {return false}
             if let shortcut=NativeShortcut.request(turn.text) {
                 return shortcut.app==nil && shortcut.action != .newTab
