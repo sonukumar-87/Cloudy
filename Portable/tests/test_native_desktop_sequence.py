@@ -103,7 +103,7 @@ def _widgets(parent):
         yield from _widgets(child)
 
 
-def _x11_typing_stop(case, root, tk):
+def _x11_typing_stop(case, root, tk, show_marker):
     """Interrupt one real X11 typing action in a disposable field on this window."""
     import struct
     from cloudy_portable import linux
@@ -139,7 +139,9 @@ def _x11_typing_stop(case, root, tk):
         pointer = x.pointer()
         bounds = desktop.bounds()
         desktop.validate_guide_point(*point, identity=pinned, expected_bounds=bounds)
-        dismiss = gui._show_marker(*point)
+        # This probe owns its ring. Keep the subsequent UI's marker history
+        # independent so an extra draw or missing Stop cannot pass unnoticed.
+        dismiss = show_marker(*point)
         try:
             desktop.validate_guide_point(*point, identity=pinned, expected_bounds=bounds)
             case.assertEqual((desktop.identity(), x.pointer()), (pinned, pointer))
@@ -238,7 +240,7 @@ class GuiLifecycleSmoke(unittest.TestCase):
             widgets = list(_widgets(root))
             entry, = [w for w in widgets if isinstance(w, tk.Entry) and w.bind("<Return>")]
             if sys.platform == "linux":
-                yield from _x11_typing_stop(self, root, tk)
+                yield from _x11_typing_stop(self, root, tk, show_marker)
                 entry.focus_set()
             buttons = [w for w in widgets if w.winfo_class() in ("Button", "TButton")]
             run, = [w for w in buttons if w.cget("text").split()[:1] == ["Run"]]
@@ -277,6 +279,7 @@ class GuiLifecycleSmoke(unittest.TestCase):
             yield "guide result", lambda: "Step shown" in history.get(0)
             self.assertTrue(visible())
             self.assertEqual(editor.actions, [])
+            self.assertEqual(marker_events, [])
             submit("circle my cursor")
             yield "cursor highlight", lambda: "Drawing" in history.get(0)
             self.assertIn("Sent", history.get(0))
