@@ -184,6 +184,10 @@ def _one(s: str) -> Action | None:
         return Action("scroll", "4" if s == "scroll up" else "-4")
     if s in ("clear annotations", "clear drawings", "clear the drawing"):
         return Action("draw", "clear")
+    if s in ("circle my cursor", "circle my pointer", "circle my mouse pointer",
+             "highlight my cursor", "highlight my pointer", "highlight my mouse pointer"):
+        # Local only. The model's drawing vocabulary never queries the user's pointer.
+        return Action("draw", "pointer")
     if s.startswith("draw "):
         obj = s[5:].removeprefix("a ").removeprefix("an ").removesuffix(" on screen")
         if obj in SHAPES[:-1]:

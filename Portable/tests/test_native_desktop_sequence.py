@@ -191,6 +191,18 @@ class GuiLifecycleSmoke(unittest.TestCase):
             resume.clear()
 
         editor = Editor(after_edit)
+        show_marker = gui._show_marker
+        marker_events = []
+
+        def observe_marker(x, y):
+            dismiss = show_marker(x, y)
+            marker_events.append("visible")
+
+            def close():
+                dismiss()
+                marker_events.append("closed")
+
+            return close
 
         def steps(root):
             def visible():
@@ -238,6 +250,14 @@ class GuiLifecycleSmoke(unittest.TestCase):
             selectors["Act"].invoke()
             yield "guide result", lambda: "Step shown" in history.get(0)
             self.assertTrue(visible())
+            self.assertEqual(editor.actions, [])
+            submit("circle my cursor")
+            yield "cursor highlight", lambda: "Drawing" in history.get(0)
+            self.assertIn("Sent", history.get(0))
+            self.assertEqual(marker_events, ["visible"])
+            self.assertTrue(visible())
+            stop.invoke()
+            self.assertEqual(marker_events, ["visible", "closed"])
             self.assertEqual(editor.actions, [])
             selectors["Background"].invoke()
             yield "editor picker", lambda: len([w for w in widgets if w.winfo_class() == "TCombobox"
@@ -330,7 +350,7 @@ class GuiLifecycleSmoke(unittest.TestCase):
         document = object()
         with patch.object(tk, "Tk", Fixture), patch.object(gui, "planner_for") as planner, \
                 patch.object(gui.voice, "Microphone") as mic, patch.object(engine, "capture") as capture, \
-                patch.object(gui, "_editor_api") as api:
+                patch.object(gui, "_show_marker", observe_marker), patch.object(gui, "_editor_api") as api:
             api.return_value.targets.return_value = [(document, "Practice window")]
             gui.run(editor)
         if errors:

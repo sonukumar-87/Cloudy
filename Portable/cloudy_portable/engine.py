@@ -137,12 +137,14 @@ def portal_frame(cancel):
 class Engine:
     def __init__(self, desktop, *, planner=None, visual=False, guide=False, grab=capture,
                  draw: Callable | None = None, status=lambda status: None,
-                 max_steps=24, seconds=180, settle=0.16):
+                 max_steps=24, seconds=180, settle=0.16,
+                 guide_point: Callable[[Surface, tuple[int, int]], None] | None = None):
         if not 1 <= max_steps <= 100 or not 1 <= seconds <= 600:
             raise ValueError("Task limit out of range")
         self.desktop, self.planner = desktop, planner
         self.visual, self.guide = visual, guide
         self.grab, self.draw, self.status = grab, draw, status
+        self.guide_point = guide_point
         self.max_steps, self.seconds, self.settle = max_steps, seconds, settle
 
     def run(self, goal: str, stop: threading.Event | None = None) -> Result:
@@ -178,8 +180,10 @@ class Engine:
             calls += 1
             instruction = goal
             if self.guide:
+                point = ("If asked where to click, suggest one visible target using a click action. "
+                         if image and app and self.guide_point else "")
                 instruction = ("Guide only. Suggest the next step or explain what is visible. "
-                               "No actions have been taken. Do not claim completion. Request: " + goal)
+                               "No actions have been taken. Do not claim completion. " + point + "Request: " + goal)
             try:
                 reply = self.planner.next(instruction, app, tuple(history), image, cancel)
             finally:
@@ -189,12 +193,17 @@ class Engine:
             check()
             return reply
 
-        def guide_result(hint):
+        def guide_result(hint, surface=None):
             if hint.kind == "ask":
                 return result("ask", hint.value)
             if hint.kind == "done":
                 # A planner's description isn't evidence of a completed task.
                 return result("answer", "Guide only. No actions were sent.\n" + hint.value)
+            # A portal frame has no trustworthy global origin. Never project it
+            # onto a desktop or send an input event in Guide.
+            if hint.kind == "click" and surface is not None and self.guide_point:
+                check()
+                self.guide_point(surface, surface.point(hint))
             return result("guide", describe(hint))
 
         def read_identity():
@@ -506,7 +515,7 @@ class Engine:
                     surface.validate(self.desktop)
                 action = decode_action(reply, bool(image))
                 if self.guide:
-                    return guide_result(action)
+                    return guide_result(action, surface)
                 if action.kind == "ask":
                     return result("ask", action.value)
                 # Different normalized coordinates can land on the same pixel.
@@ -576,6 +585,8 @@ class Engine:
 
 
 def describe(a: Action) -> str:
+    if a.kind == "draw" and a.value == "pointer":
+        return "Highlight the current pointer"
     if a.kind == "web":
         from urllib.parse import urlsplit
         browser = {"chrome": "Chrome", "edge": "Edge", "firefox": "Firefox"}.get(a.target, "your default browser")

@@ -1075,6 +1075,17 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("75%", guide.text)
         self.assertEqual(self.effects(), [])
 
+    def test_portal_coordinates_never_turn_into_a_global_marker(self):
+        self.desktop.launch_only.return_value = True
+        self.planner.next.side_effect = [CLICK]
+        guide_point = Mock()
+        with patch.object(engine, "portal_frame", return_value=b"window"):
+            result = self.dispatch(visual=True, guide=True, guide_point=guide_point)
+        self.check_result(result, "guide", calls=1, captures=1)
+        self.assertIn("25%", result.text)
+        guide_point.assert_not_called()
+        self.assertFalse(self.effects())
+
     def test_unsupported_focus_and_invalid_bounds_stop_before_capture(self):
         for unsupported in ("", "terminal", "other"):
             self.desktop.active.return_value = unsupported

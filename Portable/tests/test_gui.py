@@ -97,6 +97,36 @@ class Worker(unittest.TestCase):
         self.assertFalse(self.desktop.mock_calls)
         self.factory.assert_not_called()
 
+    def test_slow_draw_must_finish_before_a_following_key_can_run(self):
+        for success in (False, True):
+            with self.subTest(success=success):
+                self.desktop.reset_mock()
+                job = gui._Job("circle my cursor then press left", False, "native", "", False, False)
+                worker = threading.Thread(target=gui._execute, args=(self.desktop, job, self.events))
+                worker.start()
+                try:
+                    self.assertEqual(self.events.get(timeout=2)[0], "status")
+                    self.assertEqual(self.events.get(timeout=2), ("draw", job, "pointer"))
+                    # The normal inter-key delay is 160 ms. A blocked UI must
+                    # not let the next key go through while this paint waits.
+                    worker.join(0.28)
+                    self.desktop.shortcut.assert_not_called()
+                    self.assertTrue(worker.is_alive())
+                    if not success:
+                        job.cancel.set()
+                    job.draw_done.set()
+                    worker.join(2)
+                    self.assertFalse(worker.is_alive())
+                    if success:
+                        self.desktop.shortcut.assert_called_once_with("left", expected="notes")
+                    else:
+                        self.desktop.shortcut.assert_not_called()
+                finally:
+                    job.cancel.set()
+                    worker.join(2)
+                    while not self.events.empty():
+                        self.events.get_nowait()
+
     def test_wayland_guide_consent_routes_to_window_chooser(self):
         self.desktop = Mock()
         self.desktop.launch_only.return_value = True
@@ -1650,7 +1680,9 @@ class Preview(unittest.TestCase):
         self.assertIsNone(self.ui.current)
 
     def test_idle_restore_waits_for_voice_in_progress(self):
-        self.ui._submit("draw a star", False)
+        # A foreground key needs a minimize and subsequent restore. Drawing
+        # no longer sends the window to the background.
+        self.ui._submit("press tab", False)
         self.finish(self.ui.current)
         callback = self.root.after_idle.call_args.args[0]
         self.ui._submit("open notes", True)
@@ -1999,6 +2031,120 @@ class Preview(unittest.TestCase):
         self.assertIsNone(self.ui.current)
         self.thread.assert_not_called()
         self.assertFalse(self.ui.desktop.mock_calls)
+
+    def test_drawing_and_clearing_never_wait_for_desktop_focus(self):
+        self.minimize.side_effect = RuntimeError("window manager refused")
+        for text in ("draw a star", "clear annotations", "draw a circle then clear drawings"):
+            with self.subTest(text=text):
+                self.assertTrue(self.ui._submit(text, False))
+                job = self.ui.current
+                self.assertFalse(job.needs_minimize(False))
+                self.assertFalse(job.needs_minimize(True))
+                self.ui._start(job)
+                self.assertTrue(job.dispatched)
+                self.finish(job)
+        self.minimize.assert_not_called()
+        self.assertTrue(gui._Job("draw a star then press left", False, "native", "", False, False)
+                        .needs_minimize(False))
+
+    def test_local_cursor_ring_survives_stale_timers_but_stop_dismisses_it(self):
+        ui = self.ui
+        show = self.guard(gui, "_show_marker")
+        first, second = Mock(), Mock()
+        show.side_effect = [first, second]
+        for i, text in enumerate(("circle my cursor", "highlight my pointer")):
+            self.assertTrue(ui._submit(text, False))
+            job = ui.current
+            self.assertFalse(job.images)
+            ui._event("draw", job, "pointer")
+            show.assert_called_with(None, None)
+            if not i:
+                first_expiry = self.root.after.call_args.args[1]
+            self.finish(job)
+        first.assert_called_once_with()
+        first_expiry()
+        second.assert_not_called()
+        ui._stop()
+        second.assert_called_once_with()
+        self.minimize.assert_not_called()
+
+    def test_wayland_keeps_drawing_board_but_cannot_query_a_global_cursor(self):
+        ui = self.ui
+        ui.launch_only = True
+        self.assertFalse(ui._submit("Circle my cursor", False))
+        self.assertIn("X11", ui._message.call_args.args[1])
+        self.assertIsNone(ui.current)
+        self.assertTrue(ui._submit("Draw a circle", False))
+
+    def _guide_click(self):
+        ui = self.ui
+        ui.desktop = Mock(spec=["active", "identity", "bounds", "click", "shortcut"])
+        ui.desktop.active.return_value = "chrome"
+        ui.desktop.identity.return_value = ("chrome", 42, 3)
+        ui.desktop.bounds.return_value = (-1200, 30, 401, 201)
+        job = ui.current = gui._Job("Point to the icon", False, "ollama", "fixture", True, True)
+        planner = Mock(spec=["next", "close"])
+        planner.next.return_value = '{"action":"click","x":250,"y":750}'
+        with patch.object(gui, "planner_for", return_value=planner), \
+                patch.object(gui, "_capture", return_value=b"frame") as capture:
+            gui._execute(ui.desktop, job, ui.events)
+            capture.assert_called_once()
+        self.assertNotIn("-1200", repr(job))
+        ui.desktop.click.assert_not_called()
+        return job
+
+    def test_visual_guide_points_without_clicking_and_waits_to_restore(self):
+        show = self.guard(gui, "_show_marker")
+        ui = self.ui
+        self._guide_click()
+        ui.restore = True
+        self.root.state.return_value = "iconic"
+        while not ui.events.empty():
+            ui._event(*ui.events.get_nowait())
+        show.assert_called_once_with(-1100, 180)
+        self.root.after_idle.assert_not_called()
+        self.root.after.call_args.args[1]()
+        show.return_value.assert_called_once_with()
+        self.root.after_idle.assert_called_once()
+        ui.desktop.click.assert_not_called()
+        self.assertNotIn("-1100", repr(ui._history))
+
+    def test_visible_guide_mark_expires_if_the_window_moves(self):
+        show = self.guard(gui, "_show_marker")
+        ui = self.ui
+        self._guide_click()
+        ui.restore = True
+        while not ui.events.empty():
+            ui._event(*ui.events.get_nowait())
+        callbacks = [item.args[1] for item in self.root.after.call_args_list if item.args[0] < 1000]
+        self.assertTrue(callbacks)
+        ui.desktop.bounds.return_value = (-1170, 30, 401, 201)
+        callbacks[-1]()
+        show.return_value.assert_called_once_with()
+        self.root.after_idle.assert_called_once()
+        ui.desktop.click.assert_not_called()
+
+    def test_visual_guide_drops_late_marks_and_keeps_text_when_overlay_unavailable(self):
+        show = self.guard(gui, "_show_marker")
+        for reason in ("focus", "cancelled", "unavailable"):
+            with self.subTest(reason=reason):
+                show.reset_mock()
+                job = self._guide_click()
+                if reason == "focus":
+                    self.ui.desktop.identity.return_value = ("chrome", 42, 4)
+                elif reason == "cancelled":
+                    job.cancel.set()
+                else:
+                    show.side_effect = OSError("fixture")
+                while not self.ui.events.empty():
+                    self.ui._event(*self.ui.events.get_nowait())
+                if reason == "unavailable":
+                    show.assert_called_once()
+                    self.assertIn("25%", self.ui._message.call_args.args[1])
+                    self.assertNotIn("fixture", self.ui._message.call_args.args[1])
+                else:
+                    show.assert_not_called()
+                self.ui.desktop.click.assert_not_called()
 
     def test_failed_drawing_does_not_report_success(self):
         self.ui._submit("draw a star", True)

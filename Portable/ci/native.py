@@ -117,7 +117,7 @@ _CONTROLS = (
 )
 _WINDOWS_CHECKS = {
     "editor": (("test_windows.py", "NativeSmoke"),),
-    "controls": _CONTROLS,
+    "controls": (*_CONTROLS, ("test_windows_marker.py", "MarkerSmoke")),
     "background": (("test_windows_background.py", "NativeBackground"),
                    ("native_background.py", "WindowsParallelBackground", "ci")),
 }
@@ -126,7 +126,9 @@ _WINDOWS_CHECKS = {
 def _checks(module, case):
     # The Windows input probe also establishes whether this VM has a desktop.
     _run(module, case)
-    for check in _CONTROLS:
+    controls = _WINDOWS_CHECKS["controls"] if sys.platform == "win32" else (
+        *_CONTROLS, ("test_linux_marker.py", "MarkerSmoke"))
+    for check in controls:
         _run(*check)
     if sys.platform == "win32":
         for check in _WINDOWS_CHECKS["background"]:

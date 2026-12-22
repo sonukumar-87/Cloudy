@@ -390,8 +390,10 @@ class NativeGateTests(unittest.TestCase):
 
         for platform, expected in (
             ("linux", ["start", ("test_linux.py", "LinuxSmoke"), gui, setup, speech,
+                       ("test_linux_marker.py", "MarkerSmoke"),
                        ("native_background.py", "LinuxParallelBackground", "ci"), "end"]),
             ("win32", [("test_windows.py", "NativeSmoke"), gui, setup, speech,
+                       ("test_windows_marker.py", "MarkerSmoke"),
                        ("test_windows_background.py", "NativeBackground"),
                        ("native_background.py", "WindowsParallelBackground", "ci")]),
         ):
@@ -439,7 +441,8 @@ class NativeGateTests(unittest.TestCase):
 
     def test_windows_job_names_each_required_check_and_keeps_the_same_gates(self):
         env = {"CLOUDY_PORT_SMOKE": "1", "RUNNER_ENVIRONMENT": "github-hosted"}
-        for name, cases in (("editor", ["NativeSmoke"]), ("controls", ["GuiLifecycleSmoke", "FirstRunSmoke", "VoiceOptionsSmoke"]),
+        for name, cases in (("editor", ["NativeSmoke"]),
+                            ("controls", ["GuiLifecycleSmoke", "FirstRunSmoke", "VoiceOptionsSmoke", "MarkerSmoke"]),
                             ("background", ["NativeBackground", "WindowsParallelBackground"])):
             with patch.dict(os.environ, {}, clear=True), patch.object(sys, "platform", "win32"), \
                     patch.dict(native["main"].__globals__, _run=Mock()):

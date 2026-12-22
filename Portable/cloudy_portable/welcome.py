@@ -264,7 +264,9 @@ class Welcome:
 
         line(modes, "Choose a mode for new requests", heading)
         line(modes, "Guide only   ·   Alt+G", app.bold, _BLUE)
-        line(modes, "Preview without acting. A planner can still receive your request and enabled images.")
+        line(modes, "Preview without acting. A planner can receive your request and enabled images."
+             if app.launch_only else
+             "A planner can receive your request and enabled images. Cloudy can point without clicking.")
         line(modes, "Act   ·   Alt+A", app.bold, _BLUE)
         line(modes, "On Wayland, open apps or websites, search or draw. Choose Guide only to use a planner."
              if app.launch_only else "Run commands. Keep the target app just behind Cloudy for foreground actions.")

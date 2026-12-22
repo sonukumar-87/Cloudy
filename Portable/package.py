@@ -28,6 +28,8 @@ _REQUIRED = (*_NOTICES, "cloudy_portable/__init__.py", "cloudy_portable/__main__
              "cloudy_portable/openai_speech.py", "cloudy_portable/replies.py", "cloudy_portable/voice.py",
              "README.md", "requirements-optional.txt", "docs/voice.md", "docs/tray.md",
              "cloudy_portable/linux.py", "cloudy_portable/windows.py",
+             "cloudy_portable/linux_marker.py", "cloudy_portable/windows_marker.py",
+             "tests/test_linux_marker.py", "tests/test_windows_marker.py",
              "cloudy_portable/linux_background.py", "cloudy_portable/windows_background.py",
              "cloudy_portable/wayland.py", "tests/test_wayland.py",
              "tests/test_linux.py", "tests/test_windows.py", "docs/linux.md", "docs/windows.md", _ICON)
