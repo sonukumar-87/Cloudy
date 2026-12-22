@@ -2402,6 +2402,19 @@ def _smoke_child():
             if get_text(second, buf, len(buf)) != len(seed) or buf.value != seed:
                 raise AssertionError("recovery reached the other editor")
 
+            # One Left would land at the same caret. Observe all three real
+            # SendInput batches, including each matching release.
+            with patch.object(api, "inject", wraps=api.inject) as inject:
+                result = runner.run("press left twice then right")
+            if (result.outcome, result.actions, result.calls, result.captures) != ("sent", 3, 0, 0):
+                raise AssertionError("counted arrow sequence did not run locally")
+            batches = [(count, [(r.kind, r.key.vk, r.key.flags) for r in records])
+                       for count, records, _ in (call.args for call in inject.call_args_list)]
+            if batches != [(2, [(1, vk, w._EXTENDED), (1, vk, w._EXTENDED | w._UP)])
+                           for vk in (0x25, 0x25, 0x27)]:
+                raise AssertionError("expected separate Left, Left, Right key pairs")
+            expect_edit("CloudyAZ\u03a9", 7)
+
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--own-edit"]:

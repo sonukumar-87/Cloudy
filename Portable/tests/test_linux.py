@@ -2033,3 +2033,18 @@ class LinuxSmoke(unittest.TestCase):
                 wait_for(lambda: (entry.get(), entry.index(tk.INSERT)) == ("xAy", 2),
                          "Fresh request did not insert once at the stopped caret")
                 self.assertEqual(desktop.identity(), pinned)
+
+                # A single Left has the same net effect. Check every key pair
+                # delivered to this Entry and the caret after each movement.
+                keys = []
+                entry.bind("<KeyPress>", lambda event: keys.append(("down", event.keysym)))
+                entry.bind("<KeyRelease>", lambda event: keys.append(("up", event.keysym, entry.index(tk.INSERT))))
+                result = runner.run("press left twice then right")
+                self.assertEqual((result.outcome, result.actions, result.calls, result.captures),
+                                 ("sent", 3, 0, 0), result.text)
+                wait_for(lambda: len(keys) >= 6, "Counted arrow keys did not reach the editor")
+                self.assertEqual(keys, [("down", "Left"), ("up", "Left", 1),
+                                        ("down", "Left"), ("up", "Left", 0),
+                                        ("down", "Right"), ("up", "Right", 1)])
+                self.assertEqual((entry.get(), entry.index(tk.INSERT)), ("xAy", 1))
+                self.assertEqual(desktop.identity(), pinned)

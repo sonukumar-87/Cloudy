@@ -98,6 +98,30 @@ class LocalGrammarTests(unittest.TestCase):
         self.assertIsNone(local_plan("type one\ntwo"))
         self.assertIsNone(local_plan("type " + "a" * 508))
 
+    def test_navigation_counts_expand_before_the_eight_step_limit(self):
+        for request, expected in (
+            ("Cloudy, press left three times.", ("left",) * 3),
+            ("press Tab twice then Enter", ("tab", "tab", "enter")),
+            ("press the down arrow key 3 times, then right", ("down",) * 3 + ("right",)),
+            ("press up twice, then down four times", ("up",) * 2 + ("down",) * 4),
+            ("press right arrow eight times", ("right",) * 8),
+            ("zoom in twice and then zoom out once", ("zoom_in", "zoom_in", "zoom_out")),
+        ):
+            with self.subTest(request=request):
+                self.assertEqual(local_plan(request), tuple(Action("key", key) for key in expected))
+        self.assertEqual(local_plan("Type press left twice then enter"),
+                         (Action("type", "press left twice then enter"),))
+
+    def test_counts_cannot_broaden_an_ambiguous_or_unsupported_request(self):
+        for text in ("press tab eight times then enter", "press down 0 times", "press left 2.5 times",
+                     "press down -2 times", "press enter twice", "press delete 3 times", "paste twice",
+                     "open Chrome twice", "press tab twice then delete", "press left two times or three",
+                     "press left twice then explain the result", "press right then then down", "left twice",
+                     "press tab twice in Notes", "press left twice in Firefox in Chrome",
+                     "do not press left twice", "zoom out twice then enter", "open Chrome then enter"):
+            with self.subTest(text=text):
+                self.assertIsNone(local_plan(text))
+
     def test_request_limits_precede_routing(self):
         self.assertEqual(request_shape("x" * 4096), "planner")
         for text in ("", " \t\n", "type one\0two", "x" * 4097):
@@ -616,6 +640,28 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(self.desktop.method_calls, [])
         self.grab.assert_not_called()
         self.planner.next.assert_not_called()
+
+    def test_counted_navigation_has_no_model_calls_or_pixels_in_act_or_guide(self):
+        goal = "Press Tab twice then Enter"
+        preview = self.dispatch(goal, visual=True, guide=True)
+        self.check_result(preview, "guide")
+        self.assertEqual(preview.text, "Use tab → Use tab → Use enter")
+        self.assertFalse(self.desktop.method_calls)
+        self.check_result(self.dispatch(goal, visual=True), "sent", actions=3)
+        self.assertEqual(self.effects(), [call.shortcut(k, expected="chrome") for k in ("tab", "tab", "enter")])
+        self.grab.assert_not_called()
+        self.planner.next.assert_not_called()
+
+    def test_counted_navigation_stops_before_the_next_key_when_cancelled_or_redirected(self):
+        def switch(*args, **kw):
+            self.desktop.identity.return_value = (22, 12)
+        self.desktop.shortcut.side_effect = switch
+        self.check_result(self.dispatch("Press Tab twice then Enter"), "changed", actions=1)
+        self.desktop.shortcut.assert_called_once_with("tab", expected="chrome")
+        self.desktop.shortcut.reset_mock()
+        self.desktop.shortcut.side_effect = lambda *a, **k: self.stop.set()
+        self.check_result(self.dispatch("Press left three times"), "stopped", actions=1)
+        self.desktop.shortcut.assert_called_once_with("left", expected="chrome")
 
     def test_native_typing_preserves_literals_and_never_targets_a_browser(self):
         literal = "  Undo and then Stop!  "

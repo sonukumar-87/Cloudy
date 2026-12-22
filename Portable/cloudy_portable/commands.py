@@ -202,6 +202,43 @@ def _one(s: str) -> Action | None:
     return None
 
 
+_MAX_LOCAL_STEPS = 8
+_DIRECTIONS = {"left", "right", "up", "down"}
+_NUMBER_WORDS = {word: index for index, word in enumerate(
+    ("one", "two", "three", "four", "five", "six", "seven", "eight"), 1)}
+
+
+def _navigation(clause: str, after_press: bool) -> tuple[str, int] | None:
+    """An explicit count is permission for navigation, never for an arbitrary key."""
+    words = clause.split()
+    count = 1
+    if len(words) > 1 and words[-1] in ("once", "twice", "thrice"):
+        count = {"once": 1, "twice": 2, "thrice": 3}[words.pop()]
+    elif len(words) > 2 and words[-1] in ("time", "times"):
+        unit, number = words.pop(), words.pop()
+        count = int(number) if len(number) == 1 and number in "12345678" else _NUMBER_WORDS.get(number, 0)
+        if not count or (count == 1) != (unit == "time"):
+            return None
+    if words in (["zoom", "in"], ["zoom", "out"]):
+        return "zoom_" + words[-1], count
+    if words[:1] == ["press"]:
+        words.pop(0)
+    elif not after_press:
+        return None
+    if words[:1] == ["the"]:
+        words.pop(0)
+    if words[-1:] == ["key"]:
+        words.pop()
+    if len(words) == 2 and words[0] in _DIRECTIONS and words[1] == "arrow":
+        words.pop()
+    if len(words) != 1:
+        return None
+    key = words[0]
+    if key in _DIRECTIONS or key == "tab" or (count == 1 and key in ("enter", "escape")):
+        return key, count
+    return None
+
+
 def local_plan(text: str) -> tuple[Action, ...] | None:
     """Allow a chain only when the full utterance is understood locally."""
     if not text.strip() or len(text) > 512 or len(text.strip().splitlines()) > 1:
@@ -217,12 +254,23 @@ def local_plan(text: str) -> tuple[Action, ...] | None:
             return (Action("web", *link),)
     clauses = normalized.replace(", and then ", " then ").replace(" and then ", " then ")
     clauses = clauses.replace(", then ", " then ").replace(" and ", " then ").split(" then ")
-    if len(clauses) > 8:
+    if len(clauses) > _MAX_LOCAL_STEPS:
         return None
     result = []
+    after_press = False
     for clause in clauses:
+        # Expand into normal actions so every key uses the same cancellation,
+        # focus, pacing and accounting path as an explicitly spelled-out chain.
+        if navigation := _navigation(clause, after_press):
+            key, count = navigation
+            if len(result) + count > _MAX_LOCAL_STEPS:
+                return None
+            result.extend([Action("key", key)] * count)
+            after_press = key in _DIRECTIONS or key == "tab"
+            continue
+        after_press = False
         step = _one(clause.strip())
-        if step is None:
+        if step is None or len(result) == _MAX_LOCAL_STEPS:
             return None
         result.append(step)
     if any(x == Action("launch", "terminal") for x in result) and len(result) > 1:
