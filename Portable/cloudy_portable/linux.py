@@ -223,6 +223,12 @@ class _Target(NamedTuple):
     focus: int
 
 
+class _Hit(NamedTuple):
+    window: int
+    local: tuple[int, int]
+    bounds: tuple[int, int, int, int]
+
+
 class _X11:
     """One XCB connection per operation. No global Xlib handlers or input grabs."""
 
@@ -411,10 +417,17 @@ class _X11:
         data = self._reply("query_pointer", self.root)
         if not data[1]:
             raise _Unavailable("wrong-screen")
-        return struct.unpack_from("=hh", data, 16)
+        x, y, mask = struct.unpack_from("=hh4xH", data, 16)
+        # QueryPointer includes the five core buttons and eight modifiers.
+        # Leave drags and chords alone. Ignore Lock, conventional NumLock
+        # (Mod2) and the XKB group bits above Button5.
+        if mask & 0x1FFF & ~(2 | 16):
+            raise _Unavailable("pointer-busy")
+        return x, y
 
     def hit(self, window, x, y):
-        left, top, w, h = self.bounds(window)
+        bounds = self.bounds(window)
+        left, top, w, h = bounds
         if not (0 <= x < self.size[0] and 0 <= y < self.size[1]
                 and left <= x < left + w and top <= y < top + h):
             raise _Unavailable("outside-window")
@@ -427,7 +440,7 @@ class _X11:
             child, local_x, local_y = self._translate(self.root, current, x, y)
             if not child:
                 if inside:
-                    return current, local_x, local_y
+                    return _Hit(current, (local_x, local_y), bounds)
                 break
             current = child
         raise _Unavailable("obscured-window")
@@ -567,14 +580,37 @@ def _validate_expected(expected):
         raise ValueError("unsupported-target")
 
 
-def _check_typing_cancel(cancel):
+def _check_cancel(cancel):
     if cancel is not None and cancel.is_set():
         raise InterruptedError()
 
 
-def _verify(x, pinned):
+@contextmanager
+def _input_target(expected, identity, cancel):
+    # Resolve on the dispatch connection. A different child of the same app
+    # must not inherit an action planned for the original keyboard focus.
+    _check_cancel(cancel)
+    with _connect() as x:
+        _check_cancel(cancel)
+        pinned = x.target(expected)
+        _check_cancel(cancel)
+        if identity is not None and tuple(pinned) != identity:
+            raise _Unavailable("target-changed")
+        yield x, pinned
+    _check_cancel(cancel)  # Include the last release and connection cleanup.
+
+
+def _verify(x, pinned, *, before_send=None):
     if x.target(pinned.app) != pinned:
         raise _Unavailable("target-changed")
+    if before_send is not None:
+        # Recheck placement or hit after the slow focus walk. The extra
+        # queries can themselves outlive a change of client or focus.
+        before_send()
+        x._client_window(pinned.window)
+        if (x._client_app(pinned.window) != pinned.app or x._foreground() != pinned.window
+                or x._id("get_input_focus") != pinned.focus):
+            raise _Unavailable("target-changed")
 
 
 def _monitor_rows(data):
@@ -644,8 +680,9 @@ def _destination(rows, bounds, layout):
 class _WindowManager:
     """One local EWMH operation. Query existing atoms only, never set properties."""
 
-    def __init__(self, x):
+    def __init__(self, x, *, cancel=None):
         self.x = x
+        self.cancel = cancel
         self.supported = set(self.values(x.root, "_NET_SUPPORTED", 4))
         self.state_atom = self.require("_NET_WM_STATE")
         self.axes = (self.require("_NET_WM_STATE_MAXIMIZED_HORZ"),
@@ -690,24 +727,21 @@ class _WindowManager:
         return rect
 
     def request(self, pinned, atom, fields, confirmed, *, before_send=None):
+        _check_cancel(self.cancel)
         self.state(pinned.window)  # Recheck hidden/fullscreen after monitor queries.
-        _verify(self.x, pinned)
-        if before_send is not None:
-            # The identity walk takes several X11 round trips. Check the
-            # placement after it, keeping client and focus checks last.
-            before_send()
-            self.x._client_window(pinned.window)
-            if (self.x._client_app(pinned.window) != pinned.app or self.x._foreground() != pinned.window
-                    or self.x._id("get_input_focus") != pinned.focus):
-                raise _Unavailable("target-changed")
+        _verify(self.x, pinned, before_send=before_send)
+        _check_cancel(self.cancel)
         self.x.wm_message(pinned.window, atom, fields)
         # A checked SendEvent only confirms delivery to the X server.
         deadline = time.monotonic() + 1.0
         while True:
+            _check_cancel(self.cancel)
             _verify(self.x, pinned)
             if confirmed():
                 _verify(self.x, pinned)
+                _check_cancel(self.cancel)
                 return
+            _check_cancel(self.cancel)
             if time.monotonic() >= deadline:
                 raise _Unavailable("arrange-unverified")
             time.sleep(0.025)
@@ -830,6 +864,7 @@ class Desktop:
     """Linux desktop contract. Construction has no side effects."""
 
     supports_typing_cancel = True
+    supports_pinned_input = True
 
     def launch_only(self) -> bool:
         """An explicitly identified Wayland desktop can only send launch requests."""
@@ -911,71 +946,76 @@ class Desktop:
             _verify(x, pinned)
             return rect
 
-    def arrange(self, layout: str, *, expected: str) -> None:
+    def arrange(self, layout: str, *, expected: str, identity=None, cancel=None) -> None:
         if type(layout) is not str or layout not in _LAYOUTS:
             raise ValueError("unsupported-layout")
         _validate_expected(expected)
         if not expected:
             raise ValueError("unsupported-target")
-        with _connect() as x:
-            pinned = x.target(expected)
-            _WindowManager(x).arrange(pinned, layout)
+        with _input_target(expected, identity, cancel) as (x, pinned):
+            _WindowManager(x, cancel=cancel).arrange(pinned, layout)
+            _check_cancel(cancel)
             _verify(x, pinned)
 
-    def shortcut(self, action: str, expected: str = "") -> None:
+    def shortcut(self, action: str, expected: str = "", *, identity=None, cancel=None) -> None:
         if type(action) is not str or action not in _SHORTCUTS:
             raise ValueError("unsupported-shortcut")
         key, modifiers = _SHORTCUTS[action]
-        self._keys((key,), modifiers, expected, browser_only=action in _BROWSER_KEYS)
+        self._keys((key,), modifiers, expected, browser_only=action in _BROWSER_KEYS,
+                   identity=identity, cancel=cancel)
 
-    def type_text(self, text: str, expected: str = "", *, cancel=None) -> None:
+    def type_text(self, text: str, expected: str = "", *, identity=None, cancel=None) -> None:
         # Never turn untrusted text into Enter, Tab or an accelerator.
         if type(text) is not str or not 1 <= len(text) <= 4096 or not text.isprintable():
             raise ValueError("unsupported-text")
-        self._keys(text, 0, expected, cancel=cancel)
-        _check_typing_cancel(cancel)  # Include the last release and connection cleanup.
+        self._keys(text, 0, expected, identity=identity, cancel=cancel)
 
-    def _keys(self, keys, modifiers, expected, *, browser_only=False, cancel=None):
+    def _keys(self, keys, modifiers, expected, *, browser_only=False, identity=None, cancel=None):
         _validate_expected(expected)
-        _check_typing_cancel(cancel)
-        with _connect() as x:
-            pinned = x.target(expected)
+        with _input_target(expected, identity, cancel) as (x, pinned):
             if browser_only and pinned.app not in _BROWSERS:
                 raise _Unavailable("wrong-app")
             with _keyboard(x.conn) as (table, check_state):
+                _check_cancel(cancel)
                 if any(key not in table for key in keys):
                     raise _Unavailable("unmapped-key")
                 for key in keys:
-                    _check_typing_cancel(cancel)
+                    _check_cancel(cancel)
                     code, state = table[key]
                     check_state()
                     _verify(x, pinned)
                     # Recheck after the X round trips. Once started, always
                     # send both press and release to the same pinned child.
-                    _check_typing_cancel(cancel)
+                    _check_cancel(cancel)
                     x.pair(pinned.focus, 2, code, state | modifiers)
 
-    def click(self, x: int, y: int, expected: str = "") -> None:
+    def click(self, x: int, y: int, expected: str = "", *, identity=None, cancel=None) -> None:
         if any(type(n) is not int or not 0 <= n <= 32767 for n in (x, y)):
             raise ValueError("invalid-point")
-        self._buttons(1, 1, (x, y), expected)
+        self._buttons(1, 1, (x, y), expected, identity=identity, cancel=cancel)
 
-    def scroll(self, amount: int, expected: str = "") -> None:
+    def scroll(self, amount: int, expected: str = "", *, identity=None, cancel=None) -> None:
         if type(amount) is not int or not 1 <= abs(amount) <= 100:
             raise ValueError("invalid-scroll")
-        self._buttons(4 if amount > 0 else 5, abs(amount), None, expected)
+        self._buttons(4 if amount > 0 else 5, abs(amount), None, expected, identity=identity, cancel=cancel)
 
-    def _buttons(self, button, count, point, expected):
+    def _buttons(self, button, count, point, expected, *, identity=None, cancel=None):
         _validate_expected(expected)
-        with _connect() as x:
-            pinned = x.target(expected)
-            pos = x.pointer() if point is None else point
+        with _input_target(expected, identity, cancel) as (x, pinned):
+            cursor = x.pointer()
+            pos = cursor if point is None else point
             hit = x.hit(pinned.window, *pos)
-            for _ in range(count):
-                if point is None and x.pointer() != pos:
-                    raise _Unavailable("pointer-moved")
+
+            def check_hit():
                 if x.hit(pinned.window, *pos) != hit:
                     raise _Unavailable("target-changed")
-                _verify(x, pinned)
-                window, local_x, local_y = hit
-                x.pair(window, 4, button, 0, (*pos, local_x, local_y))
+                # A click has its own destination. The physical cursor only
+                # signals user takeover and is never moved to that point.
+                if x.pointer() != cursor:
+                    raise _Unavailable("pointer-moved")
+
+            for _ in range(count):
+                _check_cancel(cancel)
+                _verify(x, pinned, before_send=check_hit)
+                _check_cancel(cancel)
+                x.pair(hit.window, 4, button, 0, (*pos, *hit.local))

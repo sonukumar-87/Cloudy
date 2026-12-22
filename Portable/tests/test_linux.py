@@ -306,6 +306,8 @@ class FakeX(linux._X11):
         self.frame, self.control = 300, 0x10006
         self.children = {self.root: self.frame, self.frame: self.window, self.window: self.control}
         self.cursor = (70, 90)
+        self.pointer_mask = 0
+        self.client_size = (800, 600)
         self.calls = []
         self.send = Mock(return_value=17)
         self.check = Mock(return_value=None)
@@ -334,7 +336,7 @@ class FakeX(linux._X11):
         if name == "get_window_attributes":
             return struct.pack("=26xBB4x", 2 if self.viewable else 0, int(self.override_redirect))
         if name == "get_geometry":
-            return struct.pack("=8xIhhHH12x", self.root, 5, 8, 800, 600)
+            return struct.pack("=8xIhhHH12x", self.root, 5, 8, *self.client_size)
         if name == "translate_coordinates":
             src, dst, x, y = args
             if src == self.window and dst == self.root:
@@ -342,7 +344,7 @@ class FakeX(linux._X11):
             if src == self.root:
                 return struct.pack("=xB6xIhh16x", 1, self.children.get(dst, 0), x + 10, y - 20)
         if name == "query_pointer":
-            return struct.pack("=xB14xhh12x", 1, *self.cursor)
+            return struct.pack("=xB14xhh4xH6x", 1, *self.cursor, self.pointer_mask)
         raise AssertionError((name, args))
 
     def events(self):
@@ -357,19 +359,20 @@ class FakeX(linux._X11):
 
 
 class SwitchingX(FakeX):
-    """Change one ID while the last viewability reply is in flight."""
+    """Change desktop state while a viewability reply is in flight."""
 
-    def __init__(self, field, walk):
+    def __init__(self, field, walk, value=None):
         super().__init__()
         self.field = field
         self.walk = walk
+        self.value = getattr(self, field) + 1 if value is None else value
 
     def _reply(self, name, *args):
         reply = super()._reply(name, *args)
         if name == "get_window_attributes" and args == (self.window,):
             self.walk -= 1
             if self.walk == 0:
-                setattr(self, self.field, getattr(self, self.field) + 1)
+                setattr(self, self.field, self.value)
         return reply
 
 
@@ -461,6 +464,96 @@ class DesktopTests(unittest.TestCase):
         self.assertNotEqual(self.desktop.identity(), before)
         self.assertEqual(self.desktop.bounds(), (-10, 20, 800, 600))
         self.assertTrue(all(args[2] in (67, 68, 101) for op, args in self.x.calls if op == "get_property"))
+
+    _actions = (("shortcut", ("tab",)), ("type_text", ("aa",)), ("click", (100, 40)),
+                ("scroll", (3,)), ("arrange", ("left",)))
+
+    def test_all_actions_require_the_full_supplied_identity_on_the_action_connection(self):
+        self.assertIs(linux.Desktop.supports_pinned_input, True)
+        app, window, focus = self.desktop.identity()
+        for name, args in self._actions:
+            for identity in (("chrome", window, focus), (app, window + 1, focus),
+                             (app, window, focus + 1), (app, window), ()):
+                x = FakeX()
+                with self.subTest(action=name, identity=identity), \
+                        patch.object(linux, "_X11", return_value=x) as connect, \
+                        patch.object(linux, "_keyboard") as keyboard, patch.object(x, "pointer") as pointer, \
+                        patch.object(linux, "_WindowManager") as manager:
+                    with self.assertRaisesRegex(RuntimeError, "^target-changed$"):
+                        getattr(self.desktop, name)(*args, expected="browser", identity=identity, cancel=Event())
+                    connect.assert_called_once()
+                    keyboard.assert_not_called()
+                    pointer.assert_not_called()
+                    manager.assert_not_called()
+                    x.send.assert_not_called()
+                    x.disconnect.assert_called_once_with(x.conn)
+
+    def test_matching_full_identity_allows_each_action_with_generic_browser_expected(self):
+        identity = self.desktop.identity()
+        for name, args in self._actions:
+            x = ManagedX() if name == "arrange" else FakeX()
+            with self.subTest(action=name), patch.object(linux, "_X11", return_value=x):
+                getattr(self.desktop, name)(*args, expected="browser", identity=identity, cancel=Event())
+                self.assertEqual(x.send.call_count, {"type_text": 4, "scroll": 6, "arrange": 1}.get(name, 2))
+                x.disconnect.assert_called_once_with(x.conn)
+
+    def test_stop_before_and_during_connection_blocks_every_action(self):
+        for name, args in self._actions:
+            stop = Event()
+            x = FakeX()
+
+            def open_display(_):
+                stop.set()
+                return x
+
+            with self.subTest(action=name), patch.object(linux, "_X11", side_effect=open_display) as connect:
+                for _ in range(2):  # The second call starts already cancelled.
+                    with self.assertRaises(InterruptedError):
+                        getattr(self.desktop, name)(*args, expected="browser", cancel=stop)
+                connect.assert_called_once()
+                self.assertEqual(x.calls, [])
+                x.send.assert_not_called()
+                x.disconnect.assert_called_once_with(x.conn)
+
+    def test_stop_in_final_native_verification_blocks_each_first_dispatch(self):
+        verify = linux._verify
+        identity = self.desktop.identity()
+        for name, args in self._actions:
+            x = ManagedX() if name == "arrange" else FakeX()
+            stop = Event()
+
+            def stop_after_check(*args, **kwargs):
+                verify(*args, **kwargs)
+                stop.set()
+
+            with self.subTest(action=name), patch.object(linux, "_X11", return_value=x), \
+                    patch.object(linux, "_verify", side_effect=stop_after_check):
+                with self.assertRaises(InterruptedError):
+                    getattr(self.desktop, name)(*args, expected="browser", identity=identity, cancel=stop)
+                x.send.assert_not_called()
+                x.disconnect.assert_called_once_with(x.conn)
+
+    def test_cancelled_press_still_releases_once_and_stops_remaining_notches(self):
+        identity = self.desktop.identity()
+        for name, args, kind, code in (("shortcut", ("tab",), 2, 23), ("click", (100, 40), 4, 1),
+                                       ("scroll", (-3,), 4, 5)):
+            x = FakeX()
+            stop = Event()
+
+            def stop_on_press(*args):
+                if args[-1][0] == kind:
+                    stop.set()
+                    x.focus += 1
+                return 17
+
+            x.send.side_effect = stop_on_press
+            with self.subTest(action=name), patch.object(linux, "_X11", return_value=x):
+                with self.assertRaises(InterruptedError):
+                    getattr(self.desktop, name)(*args, expected="browser", identity=identity, cancel=stop)
+                destination = identity[2] if kind == 2 else x.control
+                self.assertEqual([(e[0], e[1], e[5]) for e in x.events()],
+                                 [(kind, code, destination), (kind + 1, code, destination)])
+                x.disconnect.assert_called_once_with(x.conn)
 
     def test_controller_evidence_requires_own_pid_and_focused_window(self):
         self.x.wm_class = b"fixture\0Cloudy\0"
@@ -774,6 +867,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.x.disconnect.call_count, 2)
 
     def test_click_translates_and_scroll_uses_pointer_in_both_directions(self):
+        self.x.pointer_mask = 2 | 16 | (3 << 13)  # Locks and XKB group bits are harmless.
         self.desktop.click(100, 40, "browser")
         self.desktop.scroll(2, "firefox")
         self.desktop.scroll(-1)
@@ -783,6 +877,58 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual([(e[0], e[1], e[11]) for e in events],
                          [(4, 1, 0), (5, 1, 256), (4, 4, 0), (5, 4, 2048),
                           (4, 4, 0), (5, 4, 2048), (4, 5, 0), (5, 5, 4096)])
+
+    def test_held_buttons_and_modifiers_block_click_and_scroll(self):
+        for mask in (1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12, 1, 4, 8, 32, 64, 128):
+            self.x.pointer_mask = mask
+            for action, args in (("click", (100, 40)), ("scroll", (-1,))):
+                with self.subTest(action=action, mask=mask), self.assertRaisesRegex(
+                        RuntimeError, "^pointer-busy$"):
+                    getattr(self.desktop, action)(*args)
+        self.x.send.assert_not_called()
+
+    def test_click_rechecks_child_and_bounds_after_focus_walk(self):
+        # The client and keyboard focus stay the same through every change.
+        for field, value, reason in (
+            ("children", {**self.x.children, self.x.window: self.x.control + 1}, "target-changed"),
+            ("children", {**self.x.children, self.x.root: 0x40001}, "obscured-window"),
+            ("client_size", (600, 600), "target-changed"),
+            ("cursor", (71, 90), "pointer-moved"),
+        ):
+            x = SwitchingX(field, 2, value)
+            with self.subTest(field=field, value=value), patch.object(linux, "_X11", return_value=x):
+                with self.assertRaisesRegex(RuntimeError, f"^{reason}$"):
+                    self.desktop.click(100, 40, "firefox")
+                x.send.assert_not_called()
+
+    def test_scroll_stops_on_takeover_during_next_focus_check(self):
+        for field, value, reason in (("cursor", (71, 90), "pointer-moved"),
+                                     ("pointer_mask", 1 << 8, "pointer-busy")):
+            x = SwitchingX(field, 3, value)
+            with self.subTest(field=field), patch.object(linux, "_X11", return_value=x):
+                with self.assertRaisesRegex(RuntimeError, f"^{reason}$"):
+                    self.desktop.scroll(3, "firefox")
+                self.assertEqual([(e[0], e[1], e[5]) for e in x.events()],
+                                 [(4, 4, x.control), (5, 4, x.control)])
+
+    def test_late_pointer_read_cannot_hide_a_changed_client_or_focus(self):
+        for field, value, reason in (("focus", self.x.focus + 1, "target-changed"),
+                                     ("wm_class", b"i\0Chromium\0", "target-changed"),
+                                     ("transient_for", 123, "unsupported-window-state")):
+            x = FakeX()
+            pointer = x.pointer
+
+            def delayed():
+                pos = pointer()
+                if x.pointer.call_count == 2:
+                    setattr(x, field, value)
+                return pos
+
+            x.pointer = Mock(side_effect=delayed)
+            with self.subTest(field=field), patch.object(linux, "_X11", return_value=x):
+                with self.assertRaisesRegex(RuntimeError, f"^{reason}$"):
+                    self.desktop.click(100, 40, "browser")
+                x.send.assert_not_called()
 
     def test_off_window_covered_or_foreign_child(self):
         for pos in ((790, 40), (40, 620), (50, 19)):
@@ -1267,6 +1413,41 @@ class ArrangeTests(unittest.TestCase):
         self.assertEqual(self.x.props[201], [202, 203])
         self.assertGreater(self.x.rect[0], 901)
         self.assertEqual(self.x.send.call_count, 3)
+
+    def test_stop_during_transfer_checks_blocks_each_remaining_wm_message(self):
+        verify = linux._verify
+        identity = self.desktop.identity()
+        for completed in (0, 1, 2):  # Stop before restore, move or remaximize.
+            x = ManagedX()
+            x.props[201] = [202, 203]
+            stop = Event()
+
+            def stop_at_dispatch(*args, **kwargs):
+                verify(*args, **kwargs)
+                if kwargs.get("before_send") and x.send.call_count == completed:
+                    stop.set()
+
+            with self.subTest(completed=completed), patch.object(linux, "_X11", return_value=x), \
+                    patch.object(linux, "_verify", side_effect=stop_at_dispatch):
+                with self.assertRaises(InterruptedError):
+                    self.desktop.arrange("other_display", expected="browser", identity=identity, cancel=stop)
+                self.assertEqual(x.send.call_count, completed)
+                x.disconnect.assert_called_once_with(x.conn)
+
+    def test_stop_waiting_for_maximize_ends_poll_without_replay(self):
+        self.x.send.side_effect = None  # No acknowledgement from the WM.
+        stop = Event()
+
+        def cancel_wait(_):
+            self.assertFalse(stop.is_set(), "polled again after Stop")
+            stop.set()
+
+        with patch.object(linux.time, "sleep", side_effect=cancel_wait) as wait:
+            with self.assertRaises(InterruptedError):
+                self.desktop.arrange("maximize", expected="firefox", cancel=stop)
+        wait.assert_called_once()
+        self.x.send.assert_called_once()
+        self.x.disconnect.assert_called_once_with(self.x.conn)
 
     def test_doctor_probes_wm_without_dispatch(self):
         with patch.object(linux, "_keyboard", return_value=nullcontext()), patch.object(linux, "_Launcher"):
