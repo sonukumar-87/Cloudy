@@ -694,6 +694,7 @@ private struct OpeningRoom {
 /// Tracks room sound separately from transcript timing. All state belongs
 /// to one microphone input and is reset on device and decoder changes.
 struct SpeechLevels {
+    private static let onsetFloor=0.0010
     private var floor=0.0013
     private var foreground=0.0
     private var room=SteadyRoomTone()
@@ -707,6 +708,8 @@ struct SpeechLevels {
     private var leadingLimit:Double?
     private var quietLow=0.0,quietHigh=0.0
     private var quietCount=0
+    private var faintPeak=0.0
+    private var faintSamples=0,riseSamples=0
     private var pendingAttack=0
     private(set) var confirmedPrefix=0
 
@@ -741,6 +744,29 @@ struct SpeechLevels {
         quietCount=0
     }
 
+    // After near-silence the room can straddle the onset floor, resetting
+    // tentative onsets. Learn it only after a sustained rise, so neither
+    // a short soft word by itself nor an isolated tick raises the floor.
+    private mutating func returningRoom(_ rms:Double,samples:Int,idle:Bool)->Double? {
+        if verifiedRoom>0,verifiedRoom<SteadyRoomTone.releaseFloor,idle || faintSamples>0 {
+            if rms>=Self.onsetFloor*0.9,rms<=Self.onsetFloor*1.1 {
+                if riseSamples>0 {faintPeak=0;faintSamples=0}
+                faintPeak=max(faintPeak,rms)
+                faintSamples+=samples
+                riseSamples=0
+                return nil
+            }
+            // One 10 ms window can straddle the room and the word.
+            if faintSamples>=VoiceExcerpt.rate/10,rms>Self.onsetFloor*1.1,
+               riseSamples==0 || rms>=Self.onsetFloor*1.6 {
+                riseSamples+=samples
+                return riseSamples>=VoiceExcerpt.rate/10 ? faintPeak:nil
+            }
+        }
+        faintPeak=0;faintSamples=0;riseSamples=0
+        return nil
+    }
+
     mutating func observe(_ rms:Double,samples:Int,activity:LiveSpeechGate) -> (signal:Bool,cutoff:Double) {
         // The ambient estimate only learns from quiet frames. After loud
         // speech, a fan above that estimate could otherwise count as speech
@@ -753,9 +779,10 @@ struct SpeechLevels {
         }
         let empty=activity.repeatedEmpty
         let ceiling=0.018
+        let returning=returningRoom(rms,samples:samples,idle:activity.idle)
         // Include the 60 ms onset in the reference for fast speakers.
-        // A failed onset discards its history on the next idle window.
-        let ambient=room.observe(rms,samples:samples,foreground:foreground)
+        // A failed onset discards its speech history on the next idle window.
+        let ambient=room.observe(rms,samples:samples,foreground:foreground) ?? returning
         let lower=roomReturn.observe(rms,samples:samples,confirmed:activity.confirmed,verified:verifiedRoom)
         if let estimate=opening.observe(rms,samples:samples,activity:activity) {
             // Keep the upper noise envelope separate from the median.
@@ -785,7 +812,7 @@ struct SpeechLevels {
         let relative=activity.confirmed ? foreground*0.08 : 0
         // Let the end of an already-started whisper fall a little below
         // the onset floor. Room tone and a recent loud voice still win.
-        let minimum=activity.confirmed && verifiedRoom>0 ? SteadyRoomTone.releaseFloor : 0.0010
+        let minimum=activity.confirmed && verifiedRoom>0 ? SteadyRoomTone.releaseFloor : Self.onsetFloor
         var cutoff=min(limit,max(minimum,relative,baseline*multiplier,roomPeak*1.25))
         // A room tick can straddle two frames. Only after a clear drop
         // from loud speech require a third frame for moderate excursions.
