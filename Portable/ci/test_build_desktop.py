@@ -1,5 +1,6 @@
 """Offline packaging checks. No freezer, display, microphone or optional wheels."""
 
+from collections import namedtuple
 from contextlib import redirect_stdout
 import hashlib
 import importlib.util
@@ -8,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import runpy
 import sys
 import tarfile
 import tempfile
@@ -56,6 +58,21 @@ def _binary(path, system):
     path.chmod(0o755)
 
 
+class _Version(namedtuple("VSVersionInfo", "ffi kids")):
+    """Stand in for the freezer's resource object on hosts without PyInstaller."""
+
+    def toRaw(self):
+        return repr(self).encode("utf-8")
+
+
+def _version_fixture():
+    return SimpleNamespace(
+        VSVersionInfo=_Version, FixedFileInfo=namedtuple("FixedFileInfo", "filevers prodvers flags"),
+        StringFileInfo=namedtuple("StringFileInfo", "kids"), StringTable=namedtuple("StringTable", "name kids"),
+        StringStruct=namedtuple("StringStruct", "name val"), VarFileInfo=namedtuple("VarFileInfo", "kids"),
+        VarStruct=namedtuple("VarStruct", "name kids"), read_version_info_from_executable=Mock())
+
+
 class DesktopBuildTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(dir=CI)
@@ -75,6 +92,7 @@ class DesktopBuildTests(unittest.TestCase):
             self.assertEqual("--windowed" in args, system == "win32")
             self.assertEqual("--onefile" in args, system == "win32")
             self.assertEqual("--onedir" in args, system == "linux")
+            self.assertEqual(args.count("--version-file"), int(system == "win32"))
             self.assertIn("pystray._win32" if system == "win32" else "pystray._xorg", args)
             for module in ("gi._gi", "gi.repository.Gtk", "gi.repository.Atspi", "pyatspi"):
                 self.assertEqual(module in args, system == "linux")
@@ -92,10 +110,41 @@ class DesktopBuildTests(unittest.TestCase):
             self.assertNotIn("--collect-all", args)
             self.assertNotIn("onnxruntime", [args[i + 1] for i, v in enumerate(args) if v == "--collect-data"])
 
-    def _simulate(self, system, *, missing=False, missing_x11=False):
+    def test_windows_metadata_tracks_release_and_preview_components(self):
+        vi = _version_fixture()
+        with patch.dict(sys.modules, {"PyInstaller.utils.win32": SimpleNamespace(versioninfo=vi)}):
+            for label, numeric, flags in (("0.1.0-preview.5", (0, 1, 0, 5), 2),
+                                          ("12.34.56-preview.123", (12, 34, 56, 123), 2),
+                                          ("12.34.56", (12, 34, 56, 0), 0)):
+                with self.subTest(label=label), patch.object(build, "VERSION", label):
+                    resource = build._windows_version()
+                    self.assertEqual(resource.ffi, (numeric, numeric, flags))
+                    strings, variables = resource.kids
+                    table, = strings.kids
+                    self.assertEqual(table.name, "040904B0")
+                    self.assertEqual(variables.kids, [("Translation", [1033, 1200])])
+                    self.assertEqual(dict(table.kids), {
+                        "ProductName": "Cloudy", "FileDescription": "Cloudy Desktop Assistant",
+                        "ProductVersion": label, "FileVersion": label,
+                        "InternalName": "Cloudy", "OriginalFilename": "Cloudy.exe"})
+            for label in ("0.1.0-preview.", "1.2.3-preview.65536", "1.65536.3", "1.2.3-preview.4-extra"):
+                with self.subTest(label=label), patch.object(build, "VERSION", label), self.assertRaises(ValueError):
+                    build._windows_version()
+
+    def _simulate(self, system, *, missing=False, missing_x11=False, missing_marker=False, corrupt=None):
         calls = []
         dest = self.root / "dist"
         name = "Cloudy-0.1.0-preview.5-" + ("windows-x64.exe" if system == "win32" else "linux-x64.tar.gz")
+        vi = _version_fixture()
+
+        def read_resource(filename):
+            self.assertEqual(len(calls), 1, "verify the packaged EXE before running it")
+            self.assertEqual(Path(filename).name, name)
+            # The offline freezer appends its fixture after the synthetic PE header.
+            resource = Path(filename).read_bytes()[64 + 94:]
+            return SimpleNamespace(toRaw=lambda: resource) if resource else None
+
+        vi.read_version_info_from_executable.side_effect = read_resource
 
         def run(args, *, cwd, check, env, **options):
             if args[0] == "dbus-run-session":
@@ -113,6 +162,14 @@ class DesktopBuildTests(unittest.TestCase):
                 output = Path(args[args.index("--distpath") + 1])
                 binary = output / ("Cloudy.exe" if system == "win32" else "Cloudy/Cloudy")
                 _binary(binary, system)
+                if system == "win32":
+                    self.assertIn("--version-file", args)
+                    version = Path(args[args.index("--version-file") + 1])
+                    self.assertEqual(version.parent, output.parent)
+                    raw = version.read_bytes()
+                    self.assertIn(b"0.1.0-preview.5", raw)
+                    with binary.open("ab") as handle:
+                        handle.write(corrupt(raw) if corrupt else raw)
                 if system == "linux":
                     internal = binary.parent / "_internal"
                     (internal / "gi_typelibs").mkdir(parents=True)
@@ -133,17 +190,24 @@ class DesktopBuildTests(unittest.TestCase):
                 self.assertEqual(executable.name, name)
             if args[1] == "--smoke-file" and not missing:
                 Path(args[2]).write_text(json.dumps(_proof(system)), encoding="utf-8")
-            return SimpleNamespace(stdout=b"" if missing_x11 else build._X11_OK.encode() + b"\n")
+            stdout = b"" if missing_x11 else build._X11_OK.encode() + b"\n"
+            if system == "linux" and not missing_marker:
+                stdout += build._MARKER_OK.encode() + b"\n"
+            return SimpleNamespace(stdout=stdout)
 
         with (patch.object(build, "DIST", dest), patch.object(build.platform, "machine", return_value="AMD64"),
               patch.object(build, "sys", SimpleNamespace(platform=system, executable=sys.executable)),
+              patch.dict(sys.modules, {"PyInstaller.utils.win32": SimpleNamespace(versioninfo=vi)
+                                      if system == "win32" else None}),
               patch.object(build, "_linux_inputs") as prepare,
               patch.object(build.subprocess, "run", side_effect=run), redirect_stdout(io.StringIO())):
             build.build()
+        self.assertEqual(vi.read_version_info_from_executable.call_count, int(system == "win32"))
         self.assertEqual(prepare.call_count, int(system == "linux"))
         self.assertEqual([call[1] for call in calls[1:]], ["--doctor", "--smoke-file"])
         report = json.loads((dest / (name + ".smoke.json")).read_text(encoding="utf-8"))
         self.assertEqual(report.get("x11_background_dependencies"), True if system == "linux" else None)
+        self.assertEqual(report.get("x11_marker_dependencies"), True if system == "linux" else None)
         digest = hashlib.sha256((dest / name).read_bytes()).hexdigest()
         self.assertEqual((dest / (name + ".sha256")).read_bytes(), f"{digest}  {name}\n".encode())
         return dest / name
@@ -151,10 +215,17 @@ class DesktopBuildTests(unittest.TestCase):
     def test_windowed_exe_checked_and_hashed(self):
         exe = self._simulate("win32")
         data = bytearray(exe.read_bytes())
-        data[-2] = 3  # Console subsystem.
+        data[64 + 92] = 3  # Console subsystem.
         exe.write_bytes(data)
         with self.assertRaises(RuntimeError):
             build.check_binary(exe, "win32")
+
+    def test_missing_or_wrong_embedded_metadata_stops_before_smoke_or_publication(self):
+        for value in (None, b"Cloudy Desktop Assistant", b"val='Cloudy'", b"0.1.0-preview.5",
+                      b"filevers=(0, 1, 0, 5)", b"prodvers=(0, 1, 0, 5)", b"flags=2"):
+            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "version resource"):
+                self._simulate("win32", corrupt=lambda raw: raw.replace(value, b"stale", 1) if value else b"")
+            self.assertFalse((self.root / "dist").exists())
 
     @unittest.skipIf(os.name == "nt", "Unix execution mode is checked on Unix")
     def test_tar_smokes_extracted_executable_and_preserves_mode(self):
@@ -176,13 +247,44 @@ class DesktopBuildTests(unittest.TestCase):
                          {"gi", "pyatspi", "dbus", "cairo", "PyGObject-3.48.2.egg-info",
                           "_dbus_bindings.cpython-312-x86_64-linux-gnu.so"})
         script = self.root / "linux_entry.py"
-        compile(script.read_bytes(), str(script), "exec")
+        # Normal launches must still work when the optional marker cannot load.
+        desktop = SimpleNamespace(main=Mock(return_value=0), _streams=Mock())
+        modules = {"desktop_entry": desktop, "multiprocessing": Mock(), "cloudy_portable": None}
+        for args, flag in (([], "1"), (["--doctor"], "1"), (["--smoke-file", "proof"], "")):
+            with (patch.dict(sys.modules, modules), patch.object(sys, "argv", [str(script), *args]),
+                  patch.dict(os.environ, CLOUDY_CHECK_X11=flag), self.assertRaises(SystemExit) as exit_):
+                runpy.run_path(str(script), run_name="__main__")
+            self.assertEqual(exit_.exception.code, 0)
+            desktop.main.assert_called_with(args)
 
     @unittest.skipIf(os.name == "nt", "Unix archive mode")
     def test_desktop_and_voice_success_without_frozen_x11_check_cannot_publish(self):
         with self.assertRaisesRegex(RuntimeError, "X11 background"):
             self._simulate("linux", missing_x11=True)
+        with self.assertRaisesRegex(RuntimeError, "X11 marker"):
+            self._simulate("linux", missing_marker=True)
         self.assertFalse((self.root / "dist").exists())
+
+    def test_frozen_marker_requires_bundled_module_and_shape_symbols_without_drawing(self):
+        names = ("xcb_shape_query_version", "xcb_shape_query_version_reply", "xcb_shape_get_rectangles",
+                 "xcb_shape_get_rectangles_reply", "xcb_shape_rectangles_checked")
+        shape = SimpleNamespace(**{name: Mock(side_effect=AssertionError("native call")) for name in names})
+        marker = SimpleNamespace(__file__=str(self.root / "cloudy_portable/linux_marker.py"),
+                                 _library=Mock(return_value=shape), show=Mock(side_effect=AssertionError("draw")))
+        with (patch.dict(sys.modules, {"cloudy_portable": SimpleNamespace(linux_marker=marker)}),
+              patch.object(sys, "_MEIPASS", str(self.root), create=True)):
+            build._check_x11_marker()
+            marker._library.assert_called_once_with("libxcb-shape.so.0")
+            for name in names:
+                with (self.subTest(name=name), patch.object(shape, name, None),
+                      self.assertRaisesRegex(RuntimeError, name)):
+                    build._check_x11_marker()
+            for field, value in (("__file__", str(CI / "host.py")), ("show", None)):
+                with patch.object(marker, field, value), self.assertRaises(RuntimeError):
+                    build._check_x11_marker()
+            marker._library.side_effect = RuntimeError("missing-libxcb-shape.so.0")
+            with self.assertRaisesRegex(RuntimeError, "missing-libxcb-shape"):
+                build._check_x11_marker()
 
     @unittest.skipIf(os.name == "nt", "Unix archive mode")
     def test_missing_native_library_cannot_be_masked_by_an_installed_system_copy(self):
@@ -249,7 +351,7 @@ class DesktopBuildTests(unittest.TestCase):
             with (self.subTest(system=system, reason=reason), patch.object(entry, "sys", SimpleNamespace(
                     platform=system, frozen=True)), patch.object(entry.time, "monotonic", side_effect=[0, 9]),
                     patch.object(entry, "_imports") as imports, patch.object(build.subprocess, "run",
-                        return_value=SimpleNamespace(stdout=build._X11_OK.encode()))):
+                        return_value=SimpleNamespace(stdout=f"{build._X11_OK}\n{build._MARKER_OK}\n".encode()))):
                 with self.assertRaisesRegex(RuntimeError, "capabilities"):
                     entry._smoke(path, cli)
                 imports.assert_not_called()

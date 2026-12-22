@@ -84,7 +84,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            xvfb xauth openbox x11-utils libxkbcommon-x11-0 libportaudio2 libasound2t64 \
+            xvfb xauth openbox x11-utils libxkbcommon-x11-0 libxcb-shape0 libportaudio2 libasound2t64 \
             dbus-daemon at-spi2-core libatk-adaptor gir1.2-atspi-2.0 gir1.2-gtk-3.0 \
             python3-pyatspi python3-gi python3-gi-cairo python3-dbus
       - name: Install runtime and packaging dependencies
